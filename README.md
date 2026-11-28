@@ -2,11 +2,6 @@
 
 Afterhours is a local-first, agentic DJ engine. It turns musical direction into a set plan, prepares a queue, and supervises transitions using deck readback. It exposes a local HTTP API for clients and uses VirtualDJ for audio playback and mixing.
 
-- **Plan a set** from an available catalog, a target tempo and energy range, and measured cue candidates.
-- **Run or supervise the mix** with a guarded playback queue, transition planning, and manual takeover.
-- **Build a client** around session state, playback telemetry, recaps, and optional guest requests.
-- **Add integrations** for planning, voice, or performance media when you supply credentials and enable them.
-
 ## Quick start
 
 Use Python 3.11 or later on a POSIX system. Use Node.js 24 or later for the JavaScript tests. The optional native analysis bridge targets Apple Silicon Macs.
@@ -38,7 +33,7 @@ The music service identifies itself as `afterhours-music`. Clients obtain a loca
 
 The music adapter reports unavailable or stale deck readings when it cannot verify native state. Model planning, media generation, hardware response, and listening quality each require their own verification.
 
-## Develop
+## Verification
 
 ```sh
 ./setup
@@ -46,6 +41,10 @@ The music adapter reports unavailable or stale deck readings when it cannot veri
 npm test
 ```
 
-Tests use disposable state and simulated peers. See [testing](docs/TESTING.md), [architecture](docs/AGENT-ARCHITECTURE.md), and [configuration](docs/CONFIGURATION.md).
+Tests use disposable state and simulated peers.
+
+## Documentation
+
+See [testing](docs/TESTING.md), [architecture](docs/AGENT-ARCHITECTURE.md), and [configuration](docs/CONFIGURATION.md).
 
 The project is licensed under the [MIT License](LICENSE). VirtualDJ and its SDK are separate dependencies. See [release checklist](docs/release-checklist.md) for the publication checklist.

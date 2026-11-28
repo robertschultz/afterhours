@@ -11,7 +11,7 @@ import re
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from afterhours.paths import data_root
+from afterhours.paths import data_root, provider_config_lines
 
 ROOT = data_root()
 DEFAULT_MODEL='gpt-5.6-luna'
@@ -86,11 +86,9 @@ def provider_error(exc):
 def api_key():
     value=os.environ.get('OPENAI_API_KEY','')
     if not value:
-        path=ROOT/'.env.local'
-        if path.is_file() and not path.is_symlink():
-            for line in path.read_text().splitlines():
-                match=re.fullmatch(r'\s*(?:export\s+)?OPENAI_API_KEY\s*=\s*(.+?)\s*',line)
-                if match:value=match[1].strip('\"\'');break
+        for line in provider_config_lines(ROOT):
+            match=re.fullmatch(r'\s*(?:export\s+)?OPENAI_API_KEY\s*=\s*(.+?)\s*',line)
+            if match:value=match[1].strip('\"\'');break
     return value if value.startswith('sk-') and len(value)>20 else None
 
 

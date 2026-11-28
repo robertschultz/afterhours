@@ -18,13 +18,13 @@ See the [project README](../README.md) for setup. The music service owns the cat
 | `OPENAI_API_KEY` | Optional planning and voice credential. Live use requires an explicit session allowance. |
 | `FAL_KEY` | Optional provider credential for performance media. Submission limits default to zero. |
 
-Create a dedicated data directory for a new workspace. Configure provider credentials in the local process environment. The planning service also reads its OpenAI key from `.env.local` in the data directory. Keep secrets and runtime outputs outside the source repository.
+Create a dedicated data directory for a new workspace. Configure provider credentials in the local process environment. The planning service also reads its OpenAI key from `.env.local` in the data directory. Keep this file owner-only (`chmod 600 .env.local` from the data directory). The loader skips symbolic links, files writable by other users, and files owned by another account.
 
 An override must fit the existing approved request and run budgets. Verify the model’s rates before configuring them.
 
 ## Upgrading from Crategent
 
-Clones of the original Afterhours repository should use the [Afterhours Old repository](https://github.com/robertschultz/afterhours-old) as their remote.
+Clones of the original Afterhours repository should use the [Cue repository](https://github.com/robertschultz/cue) as their remote.
 
 - Point `AFTERHOURS_DATA_ROOT` at your previous data directory to reuse local catalogs, preferences, saved sets, and run history. The previous default was `${XDG_DATA_HOME:-$HOME/.local/share}/crategent`. Older checkouts could use their `engine/` directory.
 - Switch launch scripts to `./start-afterhours` and update any `CRATEGENT_*` environment variables to `AFTERHOURS_*`. Update clients that check the service identity or call the optional MCP tools. The new service names are `afterhours-music` and `afterhours-performance`, and the MCP tools are `afterhours_state`, `afterhours_direct`, and `afterhours_receipt`.

@@ -126,6 +126,18 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(env['AFTERHOURS_ANALYSIS_REPORTS_DIR'],str(self.root/'.runtime/audio-analysis'))
         self.assertNotIn('fixture-key',json.dumps(self.config))
 
+    def test_private_config_ignores_symlinks_and_shared_writable_files(self):
+        path = self.root / '.env.local'
+        target = self.root / 'settings'
+        target.write_text('FAL_KEY=fixture')
+        path.symlink_to(target)
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertNotIn('FAL_KEY', runtime.child_environment(self.config))
+            path.unlink()
+            target.rename(path)
+            path.chmod(0o666)
+            self.assertNotIn('FAL_KEY', runtime.child_environment(self.config))
+
     def test_manifest_rejects_relative_paths_and_colliding_ports(self):
         path=self.root/'runtime.json';path.write_text(json.dumps(self.config))
         self.assertEqual(runtime.read_manifest(path),self.config)

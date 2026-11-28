@@ -165,7 +165,8 @@ def resume_pair(snapshot, allow_paused=False):
     return current, next(d for d in decks if d['deck'] == deck_rotation.following(current['deck'], rotation))
 
 
-def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, actual_entry=None, latest_beat=None):
+def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, actual_entry=None,
+           latest_beat=None, elapsed_loop_seconds=0):
     """Earliest verified exit with lead time, preserving the actual entry.
 
     A different candidate supplies only its measured exit region. The track is
@@ -188,7 +189,15 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         earliest = max(earliest, cue['entryBeat']+row['startOffsetBeats']+row['durationBeats']+row['settleBeats'])
     source = next((t for t in (snapshot.get('analysis') or {}).get('tracks', []) if t['id'] == current['id']), {})
     entry = actual_entry or cue
-    target = earliest if entry_interval is None else entry['entryBeat'] + entry_interval * current['bpm'] / 60
+    if entry_interval is None:
+        target = earliest
+    else:
+        if (type(elapsed_loop_seconds) not in (int, float) or not math.isfinite(elapsed_loop_seconds)
+                or elapsed_loop_seconds < 0):
+            raise ValueError('The elapsed incoming loop time is invalid.')
+        # A continuous loop spends wall time while replaying the same local
+        # beats. Keep the original cue and aim for an earlier verified exit.
+        target = entry['entryBeat'] + (entry_interval - elapsed_loop_seconds) * current['bpm'] / 60
     blend = 0 if final else fade_beats
     valid = []
     for candidate in source.get('cueCandidates', []):
@@ -223,8 +232,11 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
                   segmentBeats=window['endBeat']-entry['entryBeat'],
                   basis='operator-steered-measured-exit', originalCandidateId=cue['id'])
     if entry_interval is not None:
+        position_seconds = (selected['exitBeat'] - entry['entryBeat']) * 60 / current['bpm']
         window.update(basis='cadence-measured-exit', requestedEntryInterval=entry_interval,
-                      plannedEntryInterval=(selected['exitBeat']-entry['entryBeat'])*60/current['bpm'])
+                      plannedEntryInterval=position_seconds + elapsed_loop_seconds)
+        if elapsed_loop_seconds:
+            window['elapsedLoopSeconds'] = elapsed_loop_seconds
     return window
 
 

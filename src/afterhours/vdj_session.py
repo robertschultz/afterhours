@@ -2655,13 +2655,39 @@ class DJSession:
                 # The native loop was skipped. Preserve the conventional mix.
                 return
             try:
-                observed = self.telemetry(client, clock_only=True)
-                if abs(observed['crossfader'] - deck_rotation.crossfader_end(outgoing)) > .001:
-                    raise MixerControlChanged('Crossfader moved while checking incoming signal. No crossfade was sent.')
-                pair = observed['decks']
-                incoming_state = {**pair[incoming - 1], 'level': self.read(client, 'source_signal_level', incoming)}
-                recipe['bassSwapInitialProof'] = self.mixer.confirm_incoming(
-                    incoming_state, pair[outgoing - 1], expected_ids=expected_ids,
+                # The native transport can report Play before it emits the first audio buffer.
+                deadline = time.monotonic() + .140
+                for attempt in range(5):
+                    observed = self.telemetry(client, clock_only=True)
+                    if abs(observed['crossfader'] - deck_rotation.crossfader_end(outgoing)) > .001:
+                        raise MixerControlChanged('Crossfader moved while checking incoming signal. No crossfade was sent.')
+                    pair = observed['decks']
+                    outgoing_state, incoming_state = pair[outgoing - 1], pair[incoming - 1]
+                    if ((outgoing_state.get('id'), incoming_state.get('id')) != expected_ids
+                            or not all(deck.get('playing') for deck in (outgoing_state, incoming_state))):
+                        raise MixerControlChanged('The playing pair changed while checking incoming signal. No crossfade was sent.')
+                    if not all(as_bool(self.read(client, 'crossfader_side', deck, deck_rotation.side(deck)))
+                               for deck in (outgoing, incoming)):
+                        raise MixerControlChanged('Deck crossfader assignments changed while checking incoming signal. No crossfade was sent.')
+                    level = number(self.read(client, 'source_signal_level', incoming), 0, 1)
+                    incoming_state = {**incoming_state, 'level': level}
+                    remaining = deadline - time.monotonic()
+                    if remaining >= 0 and self.mixer.signal_proof(incoming_state, outgoing_state) is not None:
+                        recipe['bassSwapInitialProof'] = self.mixer.confirm_incoming(
+                            incoming_state, outgoing_state, expected_ids=expected_ids,
+                        )
+                        return
+                    if attempt == 4 or remaining <= 0:
+                        break
+                    self.sleep(min(.030, remaining))
+                bpm_error = abs(outgoing_state['bpm'] - incoming_state['bpm'])
+                elapsed = incoming_state['phaseClock'] - outgoing_state['phaseClock']
+                delta = (outgoing_state['phase'] + elapsed * outgoing_state['bpm'] / 60 - incoming_state['phase']) % 1
+                phase_error = min(delta, 1 - delta)
+                raise MixerControlChanged(
+                    'Incoming signal and synchronized phase could not be confirmed. '
+                    f'Last readback: source peak {level:.4f}, tempo difference {bpm_error:.3f} BPM, '
+                    f'phase difference {phase_error:.3f} beats. The crossfader stays on the outgoing track.'
                 )
             except (BridgeError, OSError, ValueError) as exc:
                 paused = self._pause_unheard_incoming(client, outgoing, incoming, expected_ids)
@@ -2896,6 +2922,7 @@ class DJSession:
             self.event(f"Set {'resumed' if resume else 'started'} · {order[index]['title']}", 'playing')
             resumed_index = index if resume else None
             return_to_verified_exit=False
+            elapsed_loop_seconds = 0
             while index<len(order):
                 track=order[index]
                 self.update(index=index)
@@ -2951,7 +2978,8 @@ class DJSession:
                     try:
                         resume_window = copilot_commands.retime(self.snapshot(), current, recipe['fadeBeats'],
                             entry_interval=entry_cadence[index % len(entry_cadence)],
-                            actual_entry=resume_window if immediate and index == 0 else None)
+                            actual_entry=resume_window if immediate and index == 0 else None,
+                            elapsed_loop_seconds=elapsed_loop_seconds)
                     except ValueError as exc:
                         if resume_window is None:
                             raise BridgeError(str(exc)) from exc
@@ -3044,7 +3072,8 @@ class DJSession:
                                 try:
                                     window=copilot_commands.retime(self.snapshot(),current,recipe['fadeBeats'],
                                         entry_interval=entry_cadence[index % len(entry_cadence)],actual_entry=window,
-                                        latest_beat=goal+min(16,current['bpm']*8/60))
+                                        latest_beat=goal+min(16,current['bpm']*8/60),
+                                        elapsed_loop_seconds=elapsed_loop_seconds)
                                 except ValueError as exc:
                                     raise BridgeError('Mixer checks missed the transition window. '+str(exc)) from exc
                                 retried_mixer_window=True
@@ -3230,6 +3259,11 @@ class DJSession:
                     raise BridgeError('Outgoing deck did not pause. Scheduling stopped.')
                 self.handoff.cancel_ramps(client)
                 loop_release = self.handoff.release_loop(client)
+                elapsed_loop_seconds = 0
+                if loop_strategy == 'incoming' and loop_state['status'] == 'landed':
+                    loop_bpm = number(t['decks'][incoming-1]['bpm'],40,300)
+                    elapsed_loop_seconds = loop_state['wraps'] * loop_state['beats'] * 60 / loop_bpm
+                    loop_state['estimatedRepeatSeconds'] = elapsed_loop_seconds
                 if 'loop' in evidence:
                     evidence['loop']['releaseStatus'] = loop_release
                     evidence['loop']['released'] = loop_release == 'released'

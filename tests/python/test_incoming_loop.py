@@ -1,12 +1,12 @@
 """Validate continuous-loop planning and handoff with semantic deck readbacks."""
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from afterhours.cue_planner import window_stats
 from afterhours.incoming_loop import ShortIntro, find_short_intro, schedule_loop
-from afterhours.playback import PlaybackError
+from afterhours.playback import Action, PlaybackError, Reading
 from afterhours.vdj_mixing import MixerControlChanged, NativeHandoff, loop_cleanup_descriptor
-from afterhours.virtualdj_playback import native_action
+from afterhours.virtualdj_playback import VirtualDJConnection, native_action
 
 
 RECORDING = 'b' * 64
@@ -120,6 +120,28 @@ class IncomingLoopTests(unittest.TestCase):
         self.assertIsNone(handoff.loop)
         self.assertEqual(decks.kinds(), ['set_master_deck', 'start_synced', 'ramp'])
         self.assertEqual(decks.actions[-1].args[4:], (1, 16))
+
+    def test_native_loop_back_read_distinguishes_smart_from_backward(self):
+        transport = Mock()
+        connection = VirtualDJConnection(transport)
+        for mode, expected in (('Smart', False), ('No', False), ('Yes', True)):
+            with self.subTest(mode=mode):
+                transport.query.return_value = mode
+                self.assertIs(connection.read(Reading('loop_back', 2)), expected)
+                transport.query.assert_called_with("deck 2 setting 'loopBackMode'", 'text')
+        for mode in ('', 'unrecognized', None, 0):
+            with self.subTest(mode=mode):
+                transport.query.return_value = mode
+                with self.assertRaisesRegex(PlaybackError, 'did not confirm its loop-back'):
+                    connection.read(Reading('loop_back', 2))
+
+    def test_native_paused_loop_dispatch_rechecks_forward_or_smart_mode(self):
+        self.assertEqual(
+            native_action(Action('enter_continuous_loop_if_paused', 2, (4,))),
+            "deck 2 play ? nothing : deck 2 loop ? nothing : deck 2 loop_roll_mode ? nothing : "
+            "deck 2 param_equal `setting 'loopBackMode'` 'no' ? deck 2 loop 4 : "
+            "deck 2 param_equal `setting 'loopBackMode'` 'smart' ? deck 2 loop 4 : nothing",
+        )
 
     def test_detected_relative_phase_error_never_dispatches_late_exit(self):
         decks = LoopDecks()

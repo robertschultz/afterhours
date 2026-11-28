@@ -4,6 +4,9 @@ import os
 
 from afterhours.catalog import locator_digest, recording_id
 from afterhours.dj_bridge import VirtualDJ
+from afterhours.playback import PlaybackError
+
+LOOP_BACK_SETTING = "setting 'loopBackMode'"
 
 # Field names are independent of wire commands and return normalized identities.
 READ_FIELDS = {
@@ -39,7 +42,7 @@ READ_FIELDS = {
     'loop_beats': ('get_active_loop', None),
     'loop_start_ms': ('get_loop_in_time', None),
     'loop_end_ms': ('get_loop_out_time', None),
-    'loop_back': ('loop_back', 'bool'),
+    'loop_back': (LOOP_BACK_SETTING, 'text'),
     'loop_roll_mode': ('loop_roll_mode', 'bool'),
     'internal_mixer': ('mixermode', 'bool'),
     'eq_bypassed': ('fake_eq', 'bool'),
@@ -97,6 +100,12 @@ def native_read(query, client, reading):
                 raise ValueError('Invalid deck observation argument.')
             script = script.format(reading.argument)
     value = query(client, deck_prefix(reading.deck) + script, kind)
+    if reading.field == 'loop_back':
+        # Smart starts the loop at the playhead when activated on a paused deck.
+        mode = value.strip().lower() if isinstance(value, str) else None
+        if mode not in ('no', 'smart', 'yes'):
+            raise PlaybackError('VirtualDJ did not confirm its loop-back setting.')
+        return mode == 'yes'
     if reading.field in ('recording_id', 'selection_id'):
         digest = locator_digest(str(value))
         return recording_id('virtualdj', digest) if reading.field == 'recording_id' else digest
@@ -110,9 +119,11 @@ def native_action(action):
         length, = args
         if action.deck is None or type(length) is not int or length not in (4, 8):
             raise ValueError('Invalid paused loop length or deck.')
-        return (prefix + 'play ? nothing : ' + prefix + 'loop ? nothing : '
-                + prefix + 'loop_back ? nothing : ' + prefix + 'loop_roll_mode ? nothing : '
-                + prefix + f'loop {length}')
+        loop = f'{prefix}loop {length}'
+        return (f'{prefix}play ? nothing : {prefix}loop ? nothing : '
+                f'{prefix}loop_roll_mode ? nothing : '
+                f"{prefix}param_equal `{LOOP_BACK_SETTING}` 'no' ? {loop} : "
+                f"{prefix}param_equal `{LOOP_BACK_SETTING}` 'smart' ? {loop} : nothing")
     if kind == 'unload_if_paused':
         return prefix + 'play ? nothing : ' + prefix + 'unload'
     if kind == 'set_control':

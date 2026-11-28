@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {VideoFrameMonitor} from '../../src/afterhours/web/video-frame-monitor.js';
-import {DirectorController} from '../../src/afterhours/web/director-controller.js';
+import {VideoFrameMonitor} from '../../src/hyphy_engine/web/video-frame-monitor.js';
+import {DirectorController} from '../../src/hyphy_engine/web/director-controller.js';
 
 function fixture(callbacks=true){
   let callback,quality={totalVideoFrames:1,droppedVideoFrames:0},cancelled=0;

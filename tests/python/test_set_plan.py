@@ -7,12 +7,12 @@ import threading
 import unittest
 from unittest.mock import Mock,patch
 
-from afterhours import dj_settings
-from afterhours import cue_planner
-from afterhours import set_plan
-from afterhours.dj_agent import DJAgent,validate_decision,music_context,planning_request,MAX_REQUEST_BYTES
-from afterhours.record_crate import RecordCrate
-from afterhours.vdj_session import DJSession
+from hyphy_engine import dj_settings
+from hyphy_engine import cue_planner
+from hyphy_engine import set_plan
+from hyphy_engine.dj_agent import DJAgent,validate_decision,music_context,planning_request,MAX_REQUEST_BYTES
+from hyphy_engine.record_crate import RecordCrate
+from hyphy_engine.vdj_session import DJSession
 from test_dj_agent import decision
 from test_recording_availability import records
 from test_provider_eligibility import restrict,decoded_proof
@@ -198,7 +198,7 @@ class SetPlanTests(unittest.TestCase):
             s.update(analysis=prepared_report([evidence]))
             a.set_projection=set_plan.Projection(root)
             self.assertEqual(a.snapshot()['setPlan']['preparation']['preparedCount'],1)
-            with patch('afterhours.set_plan.verified_energy',side_effect=AssertionError('Unchanged proof read again')):
+            with patch('hyphy_engine.set_plan.verified_energy',side_effect=AssertionError('Unchanged proof read again')):
                 self.assertEqual(a.snapshot()['setPlan']['preparation']['preparedCount'],1)
             path=root/(track['engine']['selection_id']+'.json');data=json.loads(path.read_text());data['features'][0]['rmsDb']=-19;path.write_text(json.dumps(data))
             self.assertEqual(a.snapshot()['setPlan']['preparation']['preparedCount'],0)
@@ -285,7 +285,7 @@ class SetPlanTests(unittest.TestCase):
             for track in tracks:
                 for suffix in ('.json','.verified.json'):(root/(track['id'].removeprefix('virtualdj:')+suffix)).write_text('{}')
             # Receipt validation is independently tested above; isolate cache behavior.
-            with patch('afterhours.set_plan.verified_energy',return_value={'reportDigest':'synthetic-cache-digest'}) as read:
+            with patch('hyphy_engine.set_plan.verified_energy',return_value={'reportDigest':'synthetic-cache-digest'}) as read:
                 for track in tracks:self.assertTrue(validator.valid(track))
                 for track in tracks:self.assertTrue(validator.valid(track))
                 self.assertEqual(read.call_count,71)

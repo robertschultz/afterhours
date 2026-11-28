@@ -4,14 +4,14 @@ import math
 import time
 import unittest
 from unittest.mock import patch
-from afterhours import ai_mix
-from afterhours import cue_planner
+from hyphy_engine import ai_mix
+from hyphy_engine import cue_planner
 from test_cue_planner import fixture
-from afterhours.program_timeline import set_timeline
+from hyphy_engine.program_timeline import set_timeline
 
 
 class TimelineTests(unittest.TestCase):
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_opening_playhead_keeps_the_audio_played_before_the_plan_was_ready(self,_):
         s=self.state();s['executionPlan']['applied']=True
         s.update(startup={'status':'ready','openingId':'0','entryBeat':0,'entrySeconds':0},active=True,phase='playing')
@@ -21,8 +21,8 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(result['segments'][0]['entryBeat'],0)
         self.assertEqual(s['executionPlan'],plan)
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=((0,20,-12),(20,80,-18)))
-    @patch('afterhours.program_timeline.verified_energy',return_value={'reportDigest':'verified','contour':[]})
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=((0,20,-12),(20,80,-18)))
+    @patch('hyphy_engine.program_timeline.verified_energy',return_value={'reportDigest':'verified','contour':[]})
     def test_manual_playhead_moves_without_a_prepared_set_and_never_invents_a_queue(self,energy,contour):
         sid='virtualdj:'+'a'*64
         deck={'id':sid,'deck':1,'title':'Manual recording','loaded':True,'playing':True,'position':12,
@@ -38,7 +38,7 @@ class TimelineTests(unittest.TestCase):
         state.update(phase='takeover',executionPlan={'applied':True,'targetBpm':125})
         self.assertEqual(set_timeline(state,deck)['positionSeconds'],23)
 
-    @patch('afterhours.program_timeline.verified_energy',return_value=None)
+    @patch('hyphy_engine.program_timeline.verified_energy',return_value=None)
     def test_missing_manual_waveform_stays_empty_and_stale_playhead_is_rejected(self,energy):
         deck={'id':'virtualdj:'+'a'*64,'deck':1,'loaded':True,'position':4,
               'controls':{'durationMs':100000,'sampledAt':time.time()}}
@@ -48,7 +48,7 @@ class TimelineTests(unittest.TestCase):
         deck['controls']['sampledAt']-=10;self.assertIsNone(set_timeline({'id':'manual'},deck))
         self.assertEqual(energy.call_count,1)
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_hold_keeps_current_ownership_without_inventing_audio_or_rewriting_cues(self,_):
         s=self.state();before=copy.deepcopy(s)
         original=set_timeline(s,{'id':'0','beatPosition':180})
@@ -66,9 +66,9 @@ class TimelineTests(unittest.TestCase):
         s['copilot']['held']=False
         self.assertEqual(set_timeline(s,{'id':'0','beatPosition':180}),original)
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_operator_retime_moves_queue_and_survives_handoff_without_changing_source_plan(self,_):
-        from afterhours import copilot_commands
+        from hyphy_engine import copilot_commands
         s=self.state();original=copy.deepcopy(s['executionPlan']);s['index']=0
         cue=copy.deepcopy(s['analysis']['tracks'][0]['cueCandidates'][0])
         cue.update(id='later',entryBeat=128,entrySeconds=128*60/155,exitBeat=192,
@@ -86,7 +86,7 @@ class TimelineTests(unittest.TestCase):
         after=set_timeline(s,{'id':'1','beatPosition':80})
         self.assertEqual(after,during);self.assertEqual(s['executionPlan'],original)
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_retime_cannot_invent_an_unverified_timeline_exit(self,_):
         s=self.state();s['index']=0;cue=s['executionPlan']['selections'][0]
         s['timing']={'basis':'operator-steered-measured-exit','originalCandidateId':cue['id'],
@@ -104,7 +104,7 @@ class TimelineTests(unittest.TestCase):
         plan=cue_planner.compile_plan(review,report,report['tracks'],30);plan['applied']=True
         return {'id':'fixture','order':report['tracks'],'analysis':report,'executionPlan':plan,'startedAt':100,'transitions':[]}
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_crossfade_keeps_continuous_clock_and_projects_all_queued_recordings(self,_):
         s=self.state();a,b=s['executionPlan']['selections'][:2]
         before=set_timeline(s,{'id':a['trackId'],'beatPosition':a['exitBeat']+16})
@@ -116,7 +116,7 @@ class TimelineTests(unittest.TestCase):
         self.assertTrue(all(row[0]>=segment['startSeconds'] and row[0]+row[1]<=segment['endSeconds']+.001
                             for segment in after['segments'] for row in segment['contour']))
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_observed_anchor_survives_handoff_completion_and_new_queue_tail(self,_):
         s=self.state();a,b=s['executionPlan']['selections'][:2]
         observed={'from':a['trackId'],'to':b['trackId'],'observedStartBeat':a['exitBeat']+.25}
@@ -133,7 +133,7 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(three['segments'][:2],complete['segments'][:2])
         self.assertEqual(three['positionSeconds'],complete['positionSeconds'])
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_unprepared_or_missing_measurements_do_not_invent_energy(self,_):
         s=self.state();s.pop('startedAt');s['analysis']['tracks'][0]['energyMap']=None
         data=set_timeline(s,{'id':'0','beatPosition':128})
@@ -151,7 +151,7 @@ class TimelineTests(unittest.TestCase):
             for i,track in enumerate(s['order'])]
         return s
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_ramp_projection_integrates_tempo_instead_of_using_opening_bpm(self,_):
         s=self.ramped_state();cue=s['executionPlan']['selections'][0]
         data=set_timeline(s,{'id':cue['trackId'],'beatPosition':cue['entryBeat']+20})
@@ -162,7 +162,7 @@ class TimelineTests(unittest.TestCase):
         self.assertNotAlmostEqual(data['positionSeconds'],20*60/155,places=4)
         self.assertEqual(data['timingBasis'],'prepared-tempo-route')
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_descending_and_flat_tempo_routes_are_finite_and_positive(self,_):
         for falling in (False,True):
             s=self.ramped_state(falling);cue=s['executionPlan']['selections'][0]
@@ -173,7 +173,7 @@ class TimelineTests(unittest.TestCase):
             target=154 if falling else 156
             self.assertAlmostEqual(results[-1]-results[-2],24*60/target)
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_tempo_route_handoff_keeps_the_same_clock_from_either_deck(self,_):
         s=self.ramped_state();a,b=s['executionPlan']['selections'][:2]
         observed=a['exitBeat']+.25
@@ -185,7 +185,7 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(outgoing['segments'],incoming['segments'])
         self.assertEqual(incoming['segments'][1]['entryBeat'],b['entryBeat']+.1)
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_loudness_windows_follow_local_tempo_not_uniform_stretch(self,_):
         s=self.ramped_state();cue=s['executionPlan']['selections'][0]
         seconds_per_source_beat=(cue['exitSeconds']-cue['entrySeconds'])/(cue['exitBeat']-cue['entryBeat'])
@@ -198,7 +198,7 @@ class TimelineTests(unittest.TestCase):
         self.assertAlmostEqual(second[1],4*60/156)
         self.assertEqual((first[2],second[2]),(-10,-12))
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_display_segments_partition_overlaps_without_changing_audio_intervals(self,_):
         s=self.ramped_state();data=set_timeline(s,{})
         audio=data['segments'];display=data['displaySegments']
@@ -214,7 +214,7 @@ class TimelineTests(unittest.TestCase):
             self.assertEqual(item['timing'],'display-ownership')
         self.assertEqual(s,self.ramped_state())  # Projection must not mutate the engine plan.
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_invalid_or_partial_routes_do_not_publish_plausible_wrong_timing(self,_):
         for change in ('short','identity','nan','zero','negative','discontinuous','instant-change'):
             s=self.ramped_state();rows=s['executionPlan']['tempoSchedule']
@@ -227,7 +227,7 @@ class TimelineTests(unittest.TestCase):
             elif change=='instant-change':rows[0]['durationBeats']=0
             with self.subTest(change=change):self.assertIsNone(set_timeline(s,{}))
 
-    @patch('afterhours.program_timeline.detailed_contour',return_value=())
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
     def test_bad_cues_and_contours_cannot_crash_the_program_endpoint(self,_):
         for field in ('entryBeat','entrySeconds','exitBeat','maxBlendBeats'):
             s=self.state();s['executionPlan']['selections'][0][field]=None

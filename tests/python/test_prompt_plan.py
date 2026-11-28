@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from afterhours.dj_agent import DJAgent, MAX_REQUEST_BYTES, planning_request, validate_decision
-from afterhours import prompt_plan
+from hyphy_engine.dj_agent import DJAgent, MAX_REQUEST_BYTES, planning_request, validate_decision
+from hyphy_engine import prompt_plan
 from test_dj_agent import decision, settled
 from test_dj_request import populated_packet
 from test_session_curation import RunSession

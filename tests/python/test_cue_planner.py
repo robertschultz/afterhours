@@ -6,9 +6,9 @@ import threading
 import unittest
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
-from afterhours import ai_mix
-from afterhours import cue_planner as cp
-from afterhours.vdj_session import DJSession
+from hyphy_engine import ai_mix
+from hyphy_engine import cue_planner as cp
+from hyphy_engine.vdj_session import DJSession
 
 
 def fixture(count=4,seconds=30):
@@ -73,7 +73,7 @@ class CueTests(unittest.TestCase):
 
     def test_receipt_digest_changes_require_preparation(self):
         _,report,_=fixture();t=report['tracks'][0]
-        with patch('afterhours.cue_planner.read_scan',return_value=({'features':[]},'changed')):
+        with patch('hyphy_engine.cue_planner.read_scan',return_value=({'features':[]},'changed')):
             with self.assertRaisesRegex(ValueError,'changed'):cp.measured_rows(t)
 
     def test_identity_staleness_and_overlap_guards(self):
@@ -115,7 +115,7 @@ class CueTests(unittest.TestCase):
         _,report,response=fixture()
         opener=Mock(return_value=io.BytesIO(json.dumps({'status':'completed','output':[{'type':'message','content':[
             {'type':'output_text','text':json.dumps(response)}]}]}).encode()))
-        with patch('afterhours.ai_mix.api_key',return_value='sk-fixture-only') as key:
+        with patch('hyphy_engine.ai_mix.api_key',return_value='sk-fixture-only') as key:
             with self.assertRaises(ValueError):ai_mix.plan(report,30,opener=opener)
             key.assert_not_called();opener.assert_not_called()
             result=ai_mix.plan(report,30,approved=True,opener=opener)
@@ -150,13 +150,13 @@ class CueTests(unittest.TestCase):
         openers=[Mock(return_value=io.BytesIO(bad)),
                  Mock(side_effect=HTTPError('private',429,'',{},io.BytesIO(b'{"error":{"code":"credit_balance_exhausted"}}')))]
         for opener in openers:
-            with patch('afterhours.ai_mix.api_key',return_value='sk-fixture-only'),self.assertRaises(ValueError):
+            with patch('hyphy_engine.ai_mix.api_key',return_value='sk-fixture-only'),self.assertRaises(ValueError):
                 ai_mix.plan(report,30,approved=True,opener=opener)
             opener.assert_called_once()
 
     def test_missing_cue_schema_is_rejected_before_key_or_network(self):
         _,report,_=fixture();report['tracks'][0]['cueCandidates']=[]
-        with patch('afterhours.ai_mix.api_key') as key:
+        with patch('hyphy_engine.ai_mix.api_key') as key:
             opener=Mock()
             with self.assertRaisesRegex(ValueError,'no request was sent'):
                 ai_mix.plan(report,30,approved=True,opener=opener)
@@ -175,7 +175,7 @@ class CueTests(unittest.TestCase):
         _,report,response=fixture();review=ai_mix.validate_plan(response,report,30)
         s=DJSession(threading.Lock());s.update(candidates=report['tracks'],order=report['tracks'],analysis=report,aiReview=review)
         peer=Mock();peer.status.return_value={'automix':False,'decks':[{'playing':False},{'playing':False}]}
-        with patch.object(s,'_launch',side_effect=lambda f,p:f(peer)),patch.object(s,'prepare_deck') as prepare,patch.object(s,'send') as send,patch.object(s,'telemetry'),patch('afterhours.cue_planner.verify_receipts') as verify:
+        with patch.object(s,'_launch',side_effect=lambda f,p:f(peer)),patch.object(s,'prepare_deck') as prepare,patch.object(s,'send') as send,patch.object(s,'telemetry'),patch('hyphy_engine.cue_planner.verify_receipts') as verify:
             s.apply_plan();verify.assert_called_once();self.assertEqual(prepare.call_count,2)
             send.assert_called_once_with(peer,'crossfader 0%')
             self.assertTrue(s.snapshot()['executionPlan']['applied'])

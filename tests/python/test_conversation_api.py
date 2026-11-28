@@ -2,9 +2,9 @@
 import http.client,json,threading,unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import Mock,patch
-from afterhours import server
-from afterhours.dj_agent import DJAgent
-from afterhours.live_voice import LiveVoice
+from hyphy_engine import server
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.live_voice import LiveVoice
 from test_dj_agent import Session,decision,settled
 
 class ConversationHTTPTests(unittest.TestCase):
@@ -156,7 +156,7 @@ class ConversationHTTPTests(unittest.TestCase):
         for _ in range(8):self.agent.tick(force=True)
         self.assertEqual(self.agent.session.calls,[('analyze',)])
     def test_background_retry_only_resets_a_blocked_running_job(self):
-        from afterhours.vdj_session import DJSession
+        from hyphy_engine.vdj_session import DJSession
         local=DJSession(threading.Lock())
         with patch.object(server,'DJ_SESSION',local):
             self.assertEqual(self.call('/api/set-session',{'action':'retry-background'})[0],409)

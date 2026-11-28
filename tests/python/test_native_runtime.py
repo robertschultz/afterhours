@@ -8,20 +8,20 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from afterhours import native_runtime as runtime
+from hyphy_engine import native_runtime as runtime
 
 SERVICE='''import argparse,json
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from afterhours.web_runtime import LoopbackHTTPServer
+from hyphy_engine.web_runtime import LoopbackHTTPServer
 p=argparse.ArgumentParser();p.add_argument('--port',type=int);args,_=p.parse_known_args()
 kind='music' if Path(__file__).name=='server.py' else 'performance'
 class H(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
     def do_GET(self):
-        values={'/api/config':{'token':'x'*32,'service':'afterhours-music'},
+        values={'/api/config':{'token':'x'*32,'service':'hyphy-engine-music'},
             '/api/set-session':{'active':False,'phase':'stopped','order':[]},
-            '/api/performance/config':{'token':'y'*32,'service':'afterhours-performance','director':{}},
+            '/api/performance/config':{'token':'y'*32,'service':'hyphy-engine-performance','director':{}},
             '/api/performance':{'director':{},'mode':'paused','segments':[]}}
         body=json.dumps(values.get(self.path,{})).encode()
         self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
@@ -123,7 +123,7 @@ class RuntimeTests(unittest.TestCase):
         with patch.dict(os.environ,{},clear=True):env=runtime.child_environment(self.config)
         self.assertEqual(env['OPENAI_API_KEY'],'fixture-key');self.assertEqual(env['FAL_KEY'],'fixture-fal')
         self.assertNotIn('NOT_ALLOWED',env)
-        self.assertEqual(env['AFTERHOURS_ANALYSIS_REPORTS_DIR'],str(self.root/'.runtime/audio-analysis'))
+        self.assertEqual(env['HYPHY_ENGINE_ANALYSIS_REPORTS_DIR'],str(self.root/'.runtime/audio-analysis'))
         self.assertNotIn('fixture-key',json.dumps(self.config))
 
     def test_private_config_ignores_symlinks_and_shared_writable_files(self):

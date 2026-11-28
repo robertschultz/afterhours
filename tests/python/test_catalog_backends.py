@@ -2,10 +2,10 @@
 from contextlib import nullcontext
 import unittest
 
-from afterhours.catalog import locator_digest
-from afterhours.engine import create_session
-from afterhours.playback import PlaybackError
-from afterhours.track_metadata import catalog_track
+from hyphy_engine.catalog import locator_digest
+from hyphy_engine.engine import create_session
+from hyphy_engine.playback import PlaybackError
+from hyphy_engine.track_metadata import catalog_track
 
 
 class MemoryCatalog:

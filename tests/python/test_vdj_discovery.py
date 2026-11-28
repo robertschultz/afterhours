@@ -3,12 +3,12 @@ import copy
 import threading
 import unittest
 from unittest.mock import Mock, patch
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_discovery import CatalogSearch
-from afterhours.vdj_session import DJSession,NativeStreamRejected
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_discovery import CatalogSearch
+from hyphy_engine.vdj_session import DJSession,NativeStreamRejected
 from test_cue_planner import fixture
-from afterhours import ai_mix
-from afterhours import cue_planner
+from hyphy_engine import ai_mix
+from hyphy_engine import cue_planner
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -27,8 +27,8 @@ class DiscoveryTests(unittest.TestCase):
         ]
         rows = [{'id': str(i), 'artist': variant.get('artist', 'Artist'),
                  'metadata': {**base, **variant, 'id': str(i)}} for i, variant in enumerate(variants)]
-        with (patch('afterhours.vdj_catalog.folder_state', return_value={'id': 'folder'}),
-              patch('afterhours.vdj_catalog.selection', side_effect=rows),
+        with (patch('hyphy_engine.vdj_catalog.folder_state', return_value={'id': 'folder'}),
+              patch('hyphy_engine.vdj_catalog.selection', side_effect=rows),
               patch.object(session, 'send')):
             job.step(None)
             now[0] = 2.0
@@ -43,7 +43,7 @@ class DiscoveryTests(unittest.TestCase):
         job=Mock();job.done=False
         def finish(client): job.done=True;s.update(catalogSearch={'status':'complete','message':'Search complete.'})
         job.step.side_effect=finish
-        with patch('afterhours.vdj_session.CatalogSearch',return_value=job),patch.object(s,'_launch') as launch,patch.object(s,'telemetry') as observe,patch.object(s,'send') as send:
+        with patch('hyphy_engine.vdj_session.CatalogSearch',return_value=job),patch.object(s,'_launch') as launch,patch.object(s,'telemetry') as observe,patch.object(s,'send') as send:
             s.discover_more('Requested artist')
             launch.call_args.args[0]('native-client')
             observe.assert_called_once_with('native-client');send.assert_not_called()
@@ -53,7 +53,7 @@ class DiscoveryTests(unittest.TestCase):
         for explicit in (False,True):
             s=DJSession(threading.Lock());s.folder={'id':'old'};s.update(order=[{'id':'keep'}])
             job=CatalogSearch(s,['Artist'],'','',40,300,recheck_missing=explicit)
-            with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'new'}),patch.object(s,'send'):
+            with patch('hyphy_engine.vdj_catalog.folder_state',return_value={'id':'new'}),patch.object(s,'send'):
                 if explicit:
                     job.step(None);self.assertEqual(s.folder['id'],'new')
                     self.assertEqual(s.snapshot()['order'],[{'id':'keep'}])
@@ -65,7 +65,7 @@ class DiscoveryTests(unittest.TestCase):
         s=DJSession(threading.Lock());now=[0.0]
         job=CatalogSearch(s,['John Summit','Dom Dolla'],'John Summit; Dom Dolla','Tech House',124,128,clock=lambda:now[0])
         row={'id':'one','artist':'John Summit','metadata':{'id':'one','title':'Test title','artist':'John Summit','genre':'Tech House','bpm':126}}
-        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'folder'}),patch('afterhours.vdj_catalog.selection',return_value=row),patch.object(s,'send'):
+        with patch('hyphy_engine.vdj_catalog.folder_state',return_value={'id':'folder'}),patch('hyphy_engine.vdj_catalog.selection',return_value=row),patch.object(s,'send'):
             job.step(None);state=s.snapshot()['catalogSearch']
             self.assertEqual(state['term'],'John Summit');self.assertEqual(state['examined'],0)
             self.assertEqual(state['filters'],{'artist':'John Summit; Dom Dolla','genre':'Tech House','bpmMin':124,'bpmMax':128})
@@ -82,7 +82,7 @@ class DiscoveryTests(unittest.TestCase):
         now=[0.0];job=CatalogSearch(s,['Reference one','Reference two'],'','House',120,130,clock=lambda:now[0])
         rows=iter({'id':str(i),'artist':'Fixture','metadata':{'id':str(i),'title':f'Track {i}',
             'artist':'Fixture','genre':'House','bpm':125}} for i in range(20))
-        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'folder'}),patch('afterhours.vdj_catalog.selection',side_effect=lambda *a:next(rows)),patch.object(s,'send') as send:
+        with patch('hyphy_engine.vdj_catalog.folder_state',return_value={'id':'folder'}),patch('hyphy_engine.vdj_catalog.selection',side_effect=lambda *a:next(rows)),patch.object(s,'send') as send:
             for _ in range(20):
                 job.step(None);now[0]+=.8
                 if job.done:break
@@ -94,7 +94,7 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_empty_search_has_a_short_deadline_and_partial_finds_survive(self):
         s=DJSession(threading.Lock());now=[0.0];job=CatalogSearch(s,['Missing'],'','',100,130,clock=lambda:now[0])
-        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'folder'}),patch.object(s,'send'):
+        with patch('hyphy_engine.vdj_catalog.folder_state',return_value={'id':'folder'}),patch.object(s,'send'):
             job.step(None);now[0]=26;job.step(None)
         self.assertTrue(job.done);self.assertIn('Keeping',s.snapshot()['catalogSearch']['message'])
 
@@ -152,7 +152,7 @@ class QueueRevisionTests(unittest.TestCase):
         s,original = self.prepared()
         s.update(index=1,entryCadence=[60,30],rollingQueue={'status':'preparing'},
                  queuedUpdate={'rollingTrackId':'future','tracks':s.state['order']})
-        with patch('afterhours.cue_planner.verify_receipts'),patch.object(s,'send') as send:
+        with patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'send') as send:
             order,plan = s.substitute_rejected_preload(2)
         self.assertEqual([row['id'] for row in order],['0','1','3'])
         self.assertEqual(plan['selections'][:2],original['selections'][:2])
@@ -182,7 +182,7 @@ class QueueRevisionTests(unittest.TestCase):
             pending=result['queuedUpdate']['prepared']['executionPlan']
             self.assertEqual(pending['selections'][:2],original['selections'][:2])
             self.assertEqual(pending['transitions'][0],original['transitions'][0])
-            with patch('afterhours.cue_planner.verify_receipts') as verify:
+            with patch('hyphy_engine.cue_planner.verify_receipts') as verify:
                 order,plan=s.adopt_queue(1);verify.assert_called_once()
             self.assertEqual([t['id'] for t in order],ids);self.assertTrue(plan['applied'])
             self.assertEqual(plan['selections'][2]['trackId'],'3')
@@ -202,14 +202,14 @@ class QueueRevisionTests(unittest.TestCase):
         s.state['candidates'].append({'id':'new','title':'New recording','bpm':155})
         result=s.revise_queue(['0','1','new'],reason='New music requested')
         self.assertEqual(result['queuedUpdate']['status'],'needs-analysis')
-        with patch('afterhours.cue_planner.verify_receipts') as verify:
+        with patch('hyphy_engine.cue_planner.verify_receipts') as verify:
             self.assertIsNone(s.adopt_queue(1));verify.assert_not_called()
         self.assertEqual([t['id'] for t in s.snapshot()['order']],['0','1','2','3'])
 
     def test_stale_cue_evidence_or_late_revision_cannot_be_adopted(self):
         s,_=self.prepared();ids=['0','1','3','2']
         s.revise_queue(ids,mix_transitions=self.transitions(ids))
-        with patch('afterhours.cue_planner.verify_receipts',side_effect=ValueError('changed receipt')):
+        with patch('hyphy_engine.cue_planner.verify_receipts',side_effect=ValueError('changed receipt')):
             with self.assertRaisesRegex(ValueError,'changed receipt'):s.adopt_queue(1)
         self.assertEqual([t['id'] for t in s.snapshot()['order']],['0','1','2','3'])
         self.assertIsNone(s.adopt_queue(2))

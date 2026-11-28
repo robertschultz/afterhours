@@ -7,7 +7,7 @@ import subprocess
 from PIL import Image, ImageDraw
 
 
-web = Path(__file__).resolve().parents[1] / "src/afterhours/web"
+web = Path(__file__).resolve().parents[1] / "src/hyphy_engine/web"
 ffmpeg = shutil.which("ffmpeg")
 if not ffmpeg:
     raise SystemExit("FFmpeg is required to regenerate the demo clips.")
@@ -21,7 +21,7 @@ for name, poster, color in (("rivet", "performer.png", "#32bb9d"),
     for radius in range(22, 140, 15):
         draw.ellipse((320-radius, 171-radius, 320+radius, 171+radius), outline=color, width=2)
     draw.ellipse((309, 160, 331, 182), fill=color)
-    draw.text((24, 330), "AFTERHOURS  /  SYNTHETIC PREVIEW", fill="#e6efea")
+    draw.text((24, 330), "HYPHY_ENGINE  /  SYNTHETIC PREVIEW", fill="#e6efea")
     image.save(web / "assets" / poster)
     subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-loop", "1",
                     "-i", str(web / "assets" / poster), "-t", "8", "-r", "24",

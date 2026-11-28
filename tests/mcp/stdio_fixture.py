@@ -5,7 +5,7 @@ import socket
 import sys
 
 sys.dont_write_bytecode=True
-port=int(os.environ['AFTERHOURS_TEST_PEER_PORT'])
+port=int(os.environ['HYPHY_ENGINE_TEST_PEER_PORT'])
 if port in (7474,7475,8765,8768):raise RuntimeError('Fixture cannot use installed-service ports')
 real_socket=socket.socket
 real_getaddrinfo=socket.getaddrinfo
@@ -34,5 +34,5 @@ if sys.argv[1:2]==['--management']:
     sys.argv=sys.argv[1:]
     runpy.run_path(str(Path(__file__).resolve().parents[2]/'scripts'/'mcp-client.py'),run_name='__main__')
 else:
-    from afterhours.mcp_stdio import main
+    from hyphy_engine.mcp_stdio import main
     raise SystemExit(main())

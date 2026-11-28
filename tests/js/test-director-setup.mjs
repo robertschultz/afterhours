@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {beginDirectorSession} from '../../src/afterhours/web/director-setup.js';
+import {beginDirectorSession} from '../../src/hyphy_engine/web/director-setup.js';
 
 test('explicit On prepares the selected reference before one admission',async()=>{
   const calls=[],progress=[],request={profile:'director-live-v1',consent:true,minutes:5};

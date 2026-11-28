@@ -1,7 +1,7 @@
-#ifndef AFTERHOURS_REPORT_DIR
-#define AFTERHOURS_REPORT_DIR "/tmp/afterhours-plugin-fixture"
+#ifndef HYPHY_ENGINE_REPORT_DIR
+#define HYPHY_ENGINE_REPORT_DIR "/tmp/hyphy-engine-plugin-fixture"
 #endif
-#include "AfterhoursAnalysis.cpp"
+#include "HyphyEngineAnalysis.cpp"
 #include <cassert>
 #include <iostream>
 class Peer:public IVdjCallbacks8{
@@ -29,13 +29,13 @@ public:
  }
 };
 int main(){
- Peer cb;AfterhoursAnalysis p;p.cb=&cb;p.SampleRate=44100;p.OnLoad();p.OnStart();
+ Peer cb;HyphyEngineAnalysis p;p.cb=&cb;p.SampleRate=44100;p.OnLoad();p.OnStart();
  cb.playing=true;*cb.button=1;p.OnParameter(1);assert(std::strstr(cb.status,"refused"));
  cb.playing=false;cb.available=false;*cb.button=1;p.OnParameter(1);assert(std::strstr(cb.status,"incomplete"));
  cb.available=true;auto copy=cb.samples;*cb.button=1;p.OnParameter(1);assert(std::strstr(cb.status,"Buffer read finished"));
  assert(copy==cb.samples);assert(cb.sends==0);assert(p.OnGetSongBuffer(20,10)==cb.samples.data()+40);
  std::vector<std::pair<std::filesystem::path,std::string>> originals;
- for(auto&e:std::filesystem::directory_iterator(AFTERHOURS_REPORT_DIR))if(e.path().extension()==".json"&&e.path().string().find(".waveform.")==std::string::npos){std::ifstream in(e.path());originals.push_back({e.path(),std::string(std::istreambuf_iterator<char>(in),{})});}
+ for(auto&e:std::filesystem::directory_iterator(HYPHY_ENGINE_REPORT_DIR))if(e.path().extension()==".json"&&e.path().string().find(".waveform.")==std::string::npos){std::ifstream in(e.path());originals.push_back({e.path(),std::string(std::istreambuf_iterator<char>(in),{})});}
  *cb.waveButton=1;p.OnParameter(3);assert(std::strstr(cb.status,"Buffer read finished"));
  for(auto&entry:originals){std::ifstream in(entry.first);assert(std::string(std::istreambuf_iterator<char>(in),{})==entry.second);}
  assert(copy==cb.samples&&cb.sends==0);

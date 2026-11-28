@@ -2,7 +2,7 @@ import socket
 import subprocess
 import unittest
 from unittest.mock import Mock, patch
-from afterhours import run_afterhours as launcher
+from hyphy_engine import run_engine as launcher
 
 
 class LauncherTests(unittest.TestCase):
@@ -24,9 +24,9 @@ class LauncherTests(unittest.TestCase):
     def test_readiness_requires_the_expected_service_identity(self):
         child = Mock()
         child.poll.return_value = None
-        service = ('music', 'afterhours.server', 9876, '/api/config')
+        service = ('music', 'hyphy_engine.server', 9876, '/api/config')
         with patch.object(launcher, 'SERVICES', (service,)), \
-             patch.object(launcher, 'read_json', side_effect=[{}, {'service': 'afterhours-music'}]) as read, \
+             patch.object(launcher, 'read_json', side_effect=[{}, {'service': 'hyphy-engine-music'}]) as read, \
              patch.object(launcher.time, 'sleep') as sleep:
             launcher.wait_ready([child])
         self.assertEqual(read.call_count, 2)

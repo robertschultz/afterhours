@@ -7,10 +7,10 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from afterhours import ai_mix
-from afterhours import cue_planner
+from hyphy_engine import ai_mix
+from hyphy_engine import cue_planner
 from test_cue_planner import fixture
-from afterhours.vdj_session import DJSession, TrackMetadataChanged
+from hyphy_engine.vdj_session import DJSession, TrackMetadataChanged
 
 
 class CompletedJob:
@@ -59,7 +59,7 @@ class BackgroundMetadataTests(unittest.TestCase):
 
     def test_checked_metadata_survives_ready_commit_and_handoff_adoption(self):
         session, catalog, checked, original_plan = self.prepared()
-        with patch('afterhours.cue_planner.verify_receipts') as verify, \
+        with patch('hyphy_engine.cue_planner.verify_receipts') as verify, \
              patch.object(session, 'send') as send, patch.object(session, 'factory') as native:
             session.service_background(None, 30)
             ready = session.snapshot()
@@ -93,7 +93,7 @@ class BackgroundMetadataTests(unittest.TestCase):
 
     def test_failed_receipt_does_not_publish_partially_checked_tracks(self):
         session, catalog, _, _ = self.prepared()
-        with patch('afterhours.cue_planner.verify_receipts', side_effect=ValueError('changed receipt')):
+        with patch('hyphy_engine.cue_planner.verify_receipts', side_effect=ValueError('changed receipt')):
             session.service_background(None, 30)
         state = session.snapshot()
         self.assertEqual(state['queuedUpdate']['status'], 'blocked')
@@ -104,7 +104,7 @@ class BackgroundMetadataTests(unittest.TestCase):
 
     def test_adopted_checked_recording_prepares_but_a_new_key_change_still_holds(self):
         session, _, checked, _ = self.prepared()
-        with patch('afterhours.cue_planner.verify_receipts'):
+        with patch('hyphy_engine.cue_planner.verify_receipts'):
             session.service_background(None, 30)
             order, _ = session.adopt_queue(1)
         track = order[2]
@@ -128,7 +128,7 @@ class BackgroundMetadataTests(unittest.TestCase):
             job.owned = False
             session.state['queuedUpdate']['id'] = 'newer-revision'
         job.close = close
-        with patch('afterhours.cue_planner.verify_receipts') as verify:
+        with patch('hyphy_engine.cue_planner.verify_receipts') as verify:
             session.service_background(None, 30)
         state = session.snapshot()
         self.assertEqual(state['queuedUpdate']['id'], 'newer-revision')

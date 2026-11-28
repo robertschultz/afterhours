@@ -3,8 +3,8 @@ import copy
 import json
 import unittest
 
-from afterhours.dj_agent import SCHEMA, catalog_schema, music_context, planning_request, validate_decision
-from afterhours.vdj_session import song_identity, validate_order
+from hyphy_engine.dj_agent import SCHEMA, catalog_schema, music_context, planning_request, validate_decision
+from hyphy_engine.vdj_session import song_identity, validate_order
 from test_dj_agent import Session, decision
 
 

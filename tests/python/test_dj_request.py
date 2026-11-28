@@ -4,7 +4,7 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours.dj_agent import MAX_REQUEST_BYTES, SCHEMA, HANDOFF_INSTRUCTIONS, PERFORMANCE_INSTRUCTIONS, evaluate, music_context, planning_request
+from hyphy_engine.dj_agent import MAX_REQUEST_BYTES, SCHEMA, HANDOFF_INSTRUCTIONS, PERFORMANCE_INSTRUCTIONS, evaluate, music_context, planning_request
 
 
 def populated_packet():
@@ -213,7 +213,7 @@ class PlanningRequestTests(unittest.TestCase):
         response.read.return_value=json.dumps({'id':'fixture-response','status':'completed',
             'output':[{'type':'message','content':[{'type':'output_text','text':'{}'}]}]}).encode()
         opener=Mock(return_value=response)
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             _,receipt=evaluate(packet,opener)
         self.assertEqual(opener.call_count,1)
         wire=opener.call_args.args[0].data
@@ -230,7 +230,7 @@ class PlanningRequestTests(unittest.TestCase):
     def test_oversized_mandatory_context_still_fails_before_any_provider_call(self):
         opener=Mock(side_effect=AssertionError('No provider call expected.'))
         request={'role':'user','text':'x'*MAX_REQUEST_BYTES}
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             with self.assertRaisesRegex(ValueError,'context is too large'):
                 evaluate({'operatorRequest':request,'messages':[request]},opener)
         opener.assert_not_called()

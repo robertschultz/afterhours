@@ -4,9 +4,9 @@ import argparse
 import json
 from pathlib import Path
 
-from afterhours import queue_planning
-from afterhours.agent_loop import Lookups
-from afterhours.dj_agent import music_context
+from hyphy_engine import queue_planning
+from hyphy_engine.agent_loop import Lookups
+from hyphy_engine.dj_agent import music_context
 
 
 def main():

@@ -23,7 +23,7 @@ jobs:
           node-version: '24'
       - run: ./setup
         env:
-          AFTERHOURS_HYPHY_CURATOR: "1"
+          HYPHY_ENGINE_HYPHY_CURATOR: "1"
       - run: .venv/bin/python scripts/test-python.py
       - run: npm test
 
@@ -40,13 +40,13 @@ jobs:
       - name: Build and install the wheel
         run: |
           python -m pip wheel --no-deps --wheel-dir dist .
-          python -m venv "$RUNNER_TEMP/afterhours-wheel"
-          "$RUNNER_TEMP/afterhours-wheel/bin/python" -m pip install dist/*.whl
+          python -m venv "$RUNNER_TEMP/hyphy-engine-wheel"
+          "$RUNNER_TEMP/hyphy-engine-wheel/bin/python" -m pip install dist/*.whl
       - name: Exercise the installed library outside the repository
         env:
-          AFTERHOURS_DATA_ROOT: ${{ runner.temp }}/afterhours-data
+          HYPHY_ENGINE_DATA_ROOT: ${{ runner.temp }}/hyphy-engine-data
         run: |
           cp tests/python/test_embedded_engine.py "$RUNNER_TEMP/"
           cd "$RUNNER_TEMP"
-          ./afterhours-wheel/bin/afterhours --check
-          ./afterhours-wheel/bin/python -m unittest -v test_embedded_engine
+          ./hyphy-engine-wheel/bin/hyphy-engine --check
+          ./hyphy-engine-wheel/bin/python -m unittest -v test_embedded_engine

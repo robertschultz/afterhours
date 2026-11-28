@@ -8,16 +8,16 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours import copilot_commands
-from afterhours.dj_agent import DJAgent
-from afterhours.mcp_auth import ControlError, client_config, local_url, write_credentials
-from afterhours.mcp_control import MCPControl
-from afterhours.mcp_receipts import ReceiptStore, ExternalGrant
+from hyphy_engine import copilot_commands
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.mcp_auth import ControlError, client_config, local_url, write_credentials
+from hyphy_engine.mcp_control import MCPControl
+from hyphy_engine.mcp_receipts import ReceiptStore, ExternalGrant
 from test_dj_agent import Session, decision, settled
 from test_cue_planner import fixture as cue_fixture
-from afterhours.vdj_session import DJSession
-from afterhours.vdj_discovery import CatalogSearch
-from afterhours.vdj_catalog import VirtualDJCatalog
+from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.vdj_discovery import CatalogSearch
+from hyphy_engine.vdj_catalog import VirtualDJCatalog
 
 
 class FakeSession(Session):
@@ -286,7 +286,7 @@ class MCPTests(unittest.TestCase):
                           authorize=grant.check,finish=grant.finish)
         job.publish('queued','Fixture queued')
         self.store.revoke(self.music['clientId'])
-        with patch('afterhours.vdj_catalog.folder_state') as native:
+        with patch('hyphy_engine.vdj_catalog.folder_state') as native:
             self.assertCode('client-revoked',lambda:job.step(Mock()))
             native.assert_not_called()
         job.publish('error','PRIVATE_PROVIDER_BODY')
@@ -311,7 +311,7 @@ class MCPTests(unittest.TestCase):
 
     def test_model_selected_catalog_search_rechecks_revocation_before_every_step(self):
         job=self.model_search()
-        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'synthetic-folder'}) as native:
+        with patch('hyphy_engine.vdj_catalog.folder_state',return_value={'id':'synthetic-folder'}) as native:
             job.step(Mock());self.assertEqual(self.session.send.call_count,1)
             self.store.revoke(self.music['clientId']);native.reset_mock()
             self.assertCode('client-revoked',lambda:job.step(Mock()))
@@ -322,7 +322,7 @@ class MCPTests(unittest.TestCase):
 
     def test_model_selected_catalog_search_cannot_dispatch_after_expiry(self):
         job=self.model_search();self.now+=601
-        with patch('afterhours.vdj_catalog.folder_state') as native:
+        with patch('hyphy_engine.vdj_catalog.folder_state') as native:
             self.assertCode('grant-expired',lambda:job.step(Mock()))
             native.assert_not_called();self.session.send.assert_not_called()
 
@@ -517,7 +517,7 @@ class MCPTests(unittest.TestCase):
                 def provider(*args,**kwargs):
                     self.store.revoke(client['clientId'])
                     return {'decision':'propose','private':'PRIVATE_PROVIDER_BODY'}
-                with patch.object(session,'_launch') as launch,patch('afterhours.cue_planner.verify_receipts'),patch('afterhours.ai_mix.plan',side_effect=provider) as plan:
+                with patch.object(session,'_launch') as launch,patch('hyphy_engine.cue_planner.verify_receipts'),patch('hyphy_engine.ai_mix.plan',side_effect=provider) as plan:
                     session.review_mix(approved=True,authorize=lambda:grant.consume('review'),confirm_authorization=grant.check)
                     if boundary=='before-dispatch':self.store.revoke(client['clientId'])
                     self.assertCode('client-revoked',lambda:launch.call_args.args[0](peer))
@@ -535,7 +535,7 @@ class MCPTests(unittest.TestCase):
         session.update(candidates=report['tracks'],order=report['tracks'],analysis=report)
         peer=Mock();peer.status.return_value={'automix':False,'decks':[{'playing':False},{'playing':False}]}
         def provider(*args,**kwargs):self.now+=601;return {'decision':'propose'}
-        with patch.object(session,'_launch') as launch,patch('afterhours.cue_planner.verify_receipts'),patch('afterhours.ai_mix.plan',side_effect=provider) as plan:
+        with patch.object(session,'_launch') as launch,patch('hyphy_engine.cue_planner.verify_receipts'),patch('hyphy_engine.ai_mix.plan',side_effect=provider) as plan:
             session.review_mix(approved=True,authorize=lambda:grant.consume('review'),confirm_authorization=grant.check)
             self.assertCode('grant-expired',lambda:launch.call_args.args[0](peer))
         plan.assert_called_once();self.assertIsNone(session.state['aiReview'])

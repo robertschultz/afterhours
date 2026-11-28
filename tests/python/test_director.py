@@ -6,9 +6,9 @@ import io
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
-from afterhours.director import DirectorGate, APP
-from afterhours.director_signaling import signaling_error
-from afterhours.performance_server import make_server
+from hyphy_engine.director import DirectorGate, APP
+from hyphy_engine.director_signaling import signaling_error
+from hyphy_engine.performance_server import make_server
 
 OFFER={'app_id':APP,'sdp':'v=0\r\na=test-offer','type':'offer'}
 SESSION='https://wma.fal.run/session'
@@ -63,7 +63,7 @@ class GateTests(unittest.TestCase):
 
 class HttpTests(unittest.TestCase):
     def setUp(self):
-        self.temporary=tempfile.TemporaryDirectory();self.server=make_server(0,captures=self.temporary.name,profiles=__import__('afterhours.agent_profiles', fromlist=['AgentProfiles']).AgentProfiles(self.temporary.name));self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start();self.base=f'http://127.0.0.1:{self.server.server_port}'
+        self.temporary=tempfile.TemporaryDirectory();self.server=make_server(0,captures=self.temporary.name,profiles=__import__('hyphy_engine.agent_profiles', fromlist=['AgentProfiles']).AgentProfiles(self.temporary.name));self.thread=threading.Thread(target=self.server.serve_forever,daemon=True);self.thread.start();self.base=f'http://127.0.0.1:{self.server.server_port}'
     def tearDown(self):self.server.shutdown();self.server.server_close();self.thread.join();self.temporary.cleanup()
     def post(self,path,body,headers=None):
         return urlopen(Request(self.base+path,method='POST',data=json.dumps(body).encode(),headers={'Content-Type':'application/json','X-Performance-Token':self.server.token,**(headers or {})}),timeout=2)

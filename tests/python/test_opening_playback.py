@@ -3,13 +3,13 @@ import copy
 import threading
 import unittest
 from unittest.mock import Mock,patch
-from afterhours import ai_mix
-from afterhours import cue_planner
-from afterhours.dj_bridge import BridgeError
-from afterhours.opening_playback import OpeningHandoffHeld,measured_plan,start_and_prepare
+from hyphy_engine import ai_mix
+from hyphy_engine import cue_planner
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.opening_playback import OpeningHandoffHeld,measured_plan,start_and_prepare
 from test_cue_planner import fixture
-from afterhours.vdj_catalog import identity
-from afterhours.vdj_session import DJSession,TrackMetadataChanged
+from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.vdj_session import DJSession,TrackMetadataChanged
 
 
 class OpeningTests(unittest.TestCase):
@@ -53,7 +53,7 @@ class OpeningTests(unittest.TestCase):
             def step(job,c,remaining):job.done=True
             def snapshot(job):return {'message':'Checked','status':'complete','deck':3}
             def close(job,c):trace.append('close-analysis')
-        with patch('afterhours.opening_playback.BackgroundAnalysis',Analysis),patch('afterhours.opening_playback.TransitionMixer') as mixer,patch('afterhours.cue_planner.verify_receipts'):
+        with patch('hyphy_engine.opening_playback.BackgroundAnalysis',Analysis),patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,patch('hyphy_engine.cue_planner.verify_receipts'):
             mixer.return_value.baselines={}
             order,plan,t,window=start_and_prepare(s,None,s.snapshot()['order'])
         self.assertLess(trace.index('deck 1 play'),trace.index('analyze'))
@@ -104,7 +104,7 @@ class OpeningTests(unittest.TestCase):
     def test_analysis_timeout_holds_handoff_without_replaying_or_stopping_opening(self):
         s,_,trace,playing,_=self.setup_session()
         job=Mock(done=True,error='Audio analysis did not settle in time.',analysis_timed_out=True,cache={})
-        with patch('afterhours.opening_playback.BackgroundAnalysis',return_value=job),patch('afterhours.opening_playback.TransitionMixer') as mixer:
+        with patch('hyphy_engine.opening_playback.BackgroundAnalysis',return_value=job),patch('hyphy_engine.opening_playback.TransitionMixer') as mixer:
             mixer.return_value.baselines={}
             with self.assertRaises(OpeningHandoffHeld):start_and_prepare(s,None,s.snapshot()['order'])
         self.assertTrue(playing[0])
@@ -119,7 +119,7 @@ class OpeningTests(unittest.TestCase):
             send(c,v)
             if v=='deck 1 play':playing[0]=False
         s.send=uncertain
-        with patch('afterhours.opening_playback.BackgroundAnalysis') as job,patch('afterhours.opening_playback.TransitionMixer') as mixer:
+        with patch('hyphy_engine.opening_playback.BackgroundAnalysis') as job,patch('hyphy_engine.opening_playback.TransitionMixer') as mixer:
             mixer.return_value.baselines={}
             with self.assertRaisesRegex(BridgeError,'No second Play'):start_and_prepare(s,None,s.snapshot()['order'])
             job.assert_not_called()
@@ -132,7 +132,7 @@ class OpeningTests(unittest.TestCase):
             send(client,script)
             if script=='deck 1 play':beat[0]=0
         s.send=stalled
-        with patch('afterhours.opening_playback.BackgroundAnalysis') as job,patch('afterhours.opening_playback.TransitionMixer'):
+        with patch('hyphy_engine.opening_playback.BackgroundAnalysis') as job,patch('hyphy_engine.opening_playback.TransitionMixer'):
             with self.assertRaisesRegex(BridgeError,'playhead did not advance'):
                 start_and_prepare(s,None,s.snapshot()['order'])
             job.assert_not_called()
@@ -151,7 +151,7 @@ class OpeningTests(unittest.TestCase):
         plan=cue_planner.compile_plan(review,report,s.state['order'],30);plan['applied']=True
         s.update(analysis=report,aiReview=review,executionPlan=plan)
         actual={**s.state['order'][2],'camelot':'3B','key':'C#'}
-        with patch('afterhours.cue_planner.verify_receipts'):
+        with patch('hyphy_engine.cue_planner.verify_receipts'):
             order,prepared=s.refresh_key_plan(s.snapshot(),actual,2)
         self.assertEqual(order[2]['camelot'],'3B')
         self.assertEqual(prepared['executionPlan']['selections'],plan['selections'])

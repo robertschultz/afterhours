@@ -8,12 +8,12 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours.catalog_browser import CatalogBrowser, context
-from afterhours.dj_agent import DJAgent, music_context
-from afterhours.dj_bridge import BridgeError
-from afterhours.record_crate import RecordCrate, page_parameters, WORKING_LIMIT
-from afterhours.vdj_discovery import CatalogSearch
-from afterhours.vdj_session import DJSession
+from hyphy_engine.catalog_browser import CatalogBrowser, context
+from hyphy_engine.dj_agent import DJAgent, music_context
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.record_crate import RecordCrate, page_parameters, WORKING_LIMIT
+from hyphy_engine.vdj_discovery import CatalogSearch
+from hyphy_engine.vdj_session import DJSession
 
 
 def track(i, **extra):
@@ -98,7 +98,7 @@ class RecordCrateTests(unittest.TestCase):
         self.assertIsNone(crate.get('unconsidered'))
 
     def test_same_artwork_callback_keeps_provider_database_read_only(self):
-        from afterhours.track_artwork import TrackArtwork, recording_id
+        from hyphy_engine.track_artwork import TrackArtwork, recording_id
         from test_track_artwork import XML_COVER
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -159,8 +159,8 @@ class CrateSessionTests(unittest.TestCase):
         now = [0.0]
         job = CatalogSearch(s, ['Fresh artist'], '', '', 40, 300, clock=lambda: now[0])
         rows = iter({'id': str(i), 'artist': f'Artist {i}', 'metadata': track(i)} for i in range(48, 80))
-        with patch('afterhours.vdj_catalog.folder_state', return_value={'id': 'a' * 64}), \
-             patch('afterhours.vdj_catalog.selection', side_effect=lambda *args: next(rows)), patch.object(s, 'send') as send:
+        with patch('hyphy_engine.vdj_catalog.folder_state', return_value={'id': 'a' * 64}), \
+             patch('hyphy_engine.vdj_catalog.selection', side_effect=lambda *args: next(rows)), patch.object(s, 'send') as send:
             for _ in range(30):
                 job.step(None);now[0] += 1
                 if job.done:break
@@ -179,8 +179,8 @@ class CrateSessionTests(unittest.TestCase):
                 now = [0.0]
                 job = CatalogSearch(s, ['Daft Punk'], '', '', 40, 300, clock=lambda: now[0], recheck_missing=explicit_import)
                 rows = iter({'id': str(i), 'artist': 'Daft Punk', 'metadata': track(i, artist='Daft Punk')} for i in range(12))
-                with patch('afterhours.vdj_catalog.folder_state', return_value={'id': 'a' * 64}), \
-                     patch('afterhours.vdj_catalog.selection', side_effect=lambda *args: next(rows)), patch.object(s, 'send'):
+                with patch('hyphy_engine.vdj_catalog.folder_state', return_value={'id': 'a' * 64}), \
+                     patch('hyphy_engine.vdj_catalog.selection', side_effect=lambda *args: next(rows)), patch.object(s, 'send'):
                     for _ in range(30):
                         job.step(None);now[0] += 1
                         if job.done:break
@@ -249,7 +249,7 @@ class CrateSessionTests(unittest.TestCase):
         self.assertEqual(archived['bpm'], 125.125)
 
     def test_spare_deck_helper_persists_attempts_to_shared_crate(self):
-        from afterhours.background_analysis import BackgroundAnalysis
+        from hyphy_engine.background_analysis import BackgroundAnalysis
         s = self.session();row = track(9)
         job = BackgroundAnalysis(s, 'revision', [row], deck=3)
         # Stop at the first mailbox request. The helper has already archived
@@ -310,7 +310,7 @@ class CrateSessionTests(unittest.TestCase):
 
 class CatalogCrateRouteTests(unittest.TestCase):
     def test_get_requires_local_token_and_bounds_page_with_artwork(self):
-        from afterhours import server
+        from hyphy_engine import server
         s = DJSession(threading.Lock());rows = [track(i) for i in range(70)]
         s.update(candidates=rows)
         handler = object.__new__(server.Handler)

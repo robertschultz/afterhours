@@ -9,13 +9,13 @@ import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock,patch
 
-from afterhours.background_analysis import BackgroundAnalysis,cleanup_analysis_deck,merge_cleanup_pending
-from afterhours.preparation_pool import PreparationPool
-from afterhours.dj_bridge import BridgeError
-from afterhours.session_recovery import SessionRecovery
-from afterhours.vdj_catalog import identity
-from afterhours.vdj_mixing import NativeHandoff,TransitionMixer
-from afterhours.vdj_session import DJSession
+from hyphy_engine.background_analysis import BackgroundAnalysis,cleanup_analysis_deck,merge_cleanup_pending
+from hyphy_engine.preparation_pool import PreparationPool
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.session_recovery import SessionRecovery
+from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.vdj_mixing import NativeHandoff,TransitionMixer
+from hyphy_engine.vdj_session import DJSession
 from test_background_analysis import Peer
 
 
@@ -169,10 +169,10 @@ class AnalysisCleanupTests(unittest.TestCase):
         self.assertEqual(s.state['cleanupPending'],{'ramps':[],'unknown':True})
 
     def test_effect_change_during_restoration_is_not_followed_by_unload(self):
-        s,p,j=self.owned();from afterhours.audio_analysis import PLUGIN
+        s,p,j=self.owned();from hyphy_engine.audio_analysis import PLUGIN
         p.values['deck 3 get_effect_name 1']=PLUGIN
         def changed(*args):p.values['deck 3 get_effect_name 1']='Operator Echo'
-        with patch('afterhours.background_analysis.restore_effect',side_effect=changed):
+        with patch('hyphy_engine.background_analysis.restore_effect',side_effect=changed):
             with self.assertRaisesRegex(BridgeError,'effect cleanup'):j.close(p)
         self.assertTrue(j.owned);self.assertEqual(p.commands,[]);self.assertTrue(p.values['deck 3 loaded'])
 
@@ -295,11 +295,11 @@ class AnalysisCleanupTests(unittest.TestCase):
         handoff=NativeHandoff(Mock(),Mock(),Mock());handoff.ramps['crossfade']=1;s.handoff=handoff
         p.fail_ramp=True;s.factory=lambda *a,**kw:nullcontext(p);s.control_lock.acquire()
         s._work(lambda client:None)
-        self.assertEqual(s.state['cleanupPending'],{'ramps':['1:afterhours_crossfade'],'unknown':False})
+        self.assertEqual(s.state['cleanupPending'],{'ramps':['1:hyphy_engine_crossfade'],'unknown':False})
         self.assertIsNone(s.handoff)
         p.fail_ramp=False;s.retry_paused_cleanup(p)
         self.assertFalse(s.state['resumeBlocked'])
-        self.assertEqual(p.commands,["deck 1 repeat_stop 'afterhours_crossfade'"]*2)
+        self.assertEqual(p.commands,["deck 1 repeat_stop 'hyphy_engine_crossfade'"]*2)
 
     def test_owned_audible_ramps_are_stopped_before_slow_analysis_cleanup(self):
         s,p,j=self.owned();s.background_job=j
@@ -308,7 +308,7 @@ class AnalysisCleanupTests(unittest.TestCase):
         close=j.close
         def cleanup(client):
             self.assertEqual(handoff.ramps,{});self.assertEqual(mixer.ramps,{})
-            self.assertEqual(p.commands,["deck 1 repeat_stop 'afterhours_crossfade'","deck 1 repeat_stop 'afterhours_out_low'"])
+            self.assertEqual(p.commands,["deck 1 repeat_stop 'hyphy_engine_crossfade'","deck 1 repeat_stop 'hyphy_engine_out_low'"])
             close(client)
         j.close=cleanup;s.factory=lambda *a,**kw:nullcontext(p);s.control_lock.acquire()
         s._work(lambda client:None)
@@ -321,11 +321,11 @@ class AnalysisCleanupTests(unittest.TestCase):
             def __init__(self,target,args,**kw):self.target,self.args=target,args
             def start(self):self.target(*self.args)
             def is_alive(self):return False
-        with patch('afterhours.vdj_session.threading.Thread',InlineThread):s.stop(pause=True)
+        with patch('hyphy_engine.vdj_session.threading.Thread',InlineThread):s.stop(pause=True)
         self.assertEqual(p.commands,['deck 1 pause & deck 2 pause'])
         self.assertTrue(p.values['deck 3 play']);self.assertTrue(s.state['resumeBlocked'])
         p.values['deck 3 play']=False;p.commands.clear()
-        with patch('afterhours.vdj_session.threading.Thread',InlineThread):s.stop(pause=True)
+        with patch('hyphy_engine.vdj_session.threading.Thread',InlineThread):s.stop(pause=True)
         self.assertFalse(s.state['resumeBlocked']);self.assertFalse(p.values['deck 3 loaded'])
         self.assertFalse(any('deck 3 pause' in cmd for cmd in p.commands))
 

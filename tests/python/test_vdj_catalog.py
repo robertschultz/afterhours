@@ -2,8 +2,8 @@
 import unittest
 from unittest.mock import patch
 
-from afterhours.dj_bridge import BridgeError, VirtualDJ, encode_osc, decode_osc
-from afterhours.vdj_catalog import (catalog_search, catalog_status, count_value, identity,
+from hyphy_engine.dj_bridge import BridgeError, VirtualDJ, encode_osc, decode_osc
+from hyphy_engine.vdj_catalog import (catalog_search, catalog_status, count_value, identity,
                          load_selected, queue_selected, search_literal, selection)
 
 
@@ -211,7 +211,7 @@ class CatalogTests(unittest.TestCase):
 
     def test_expected_loaded_identity_is_verified_without_claiming_audio(self):
         peer = CatalogPeer()
-        with patch("afterhours.vdj_catalog.time.sleep"):
+        with patch("hyphy_engine.vdj_catalog.time.sleep"):
             result = load_selected(peer, 2, **peer.options())
         self.assertTrue(result["verified"])
         self.assertFalse(result["playback_verified"])
@@ -221,7 +221,7 @@ class CatalogTests(unittest.TestCase):
         for field in ("wrong_track", "confirmation_error", "deck_error"):
             peer = CatalogPeer()
             setattr(peer, field, True)
-            with self.subTest(field=field), patch("afterhours.vdj_catalog.time.sleep"):
+            with self.subTest(field=field), patch("hyphy_engine.vdj_catalog.time.sleep"):
                 result = load_selected(peer, 2, **peer.options())
             self.assertTrue(result["sent"])
             self.assertFalse(result["verified"])

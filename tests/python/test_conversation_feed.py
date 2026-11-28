@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from afterhours import conversation_feed
-from afterhours.dj_agent import DJAgent
+from hyphy_engine import conversation_feed
+from hyphy_engine.dj_agent import DJAgent
 from test_dj_agent import Session, decision, settled
 from test_planner_journal import reviewed
 import test_planner_journal

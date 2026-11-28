@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {MusicConnection} from '../../src/afterhours/web/music-client.js';
+import {MusicConnection} from '../../src/hyphy_engine/web/music-client.js';
 const response = (value, status=200) => ({ok:status===200,status,json:async()=>value});
 const state = {connected:true,decks:[{deck:1,title:'Original test track',playing:false}],automix:false};
 const preview = {connected:true,read_only:true,automix:false,availability:'automix-off',queue_count:8,upcoming:[],complete:false,snapshot_atomic:false};
@@ -133,7 +133,7 @@ test('queue reads cannot clear uncertainty or dispatch during another read',asyn
 });
 test('old backend preview failure leaves fresh transport usable',async()=>{
   const {client}=harness({queue:()=>response({error:'Unknown API path'},404)});await client.refresh();
-  await assert.rejects(client.readQueue(),/Unknown API/);assert.equal(client.queueUnsupported,true);assert.match(client.queueError,/Restart Afterhours at a break/);
+  await assert.rejects(client.readQueue(),/Unknown API/);assert.equal(client.queueUnsupported,true);assert.match(client.queueError,/Restart Hyphy Engine at a break/);
   assert.equal(client.ready,true);assert.equal(client.queue,null);await client.command('play');
 });
 test('failed preview clears old rows and recovers only on another explicit read',async()=>{

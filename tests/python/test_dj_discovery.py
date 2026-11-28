@@ -1,6 +1,6 @@
 import unittest
 
-from afterhours import dj_discovery, queue_planning
+from hyphy_engine import dj_discovery, queue_planning
 
 
 class DiscoveryTests(unittest.TestCase):

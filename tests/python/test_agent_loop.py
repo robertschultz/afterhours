@@ -9,13 +9,13 @@ always been, with a short digest of what the lookups showed.
 import copy,json,unittest
 from unittest.mock import patch
 
-from afterhours import agent_loop
-from afterhours import dj_agent
-from afterhours import record_crate
-from afterhours import session_curation
-from afterhours.dj_agent import (DJAgent,evaluate,music_context,planning_request,turn_steps,EvaluationSuperseded,LOOP_REQUESTS,
+from hyphy_engine import agent_loop
+from hyphy_engine import dj_agent
+from hyphy_engine import record_crate
+from hyphy_engine import session_curation
+from hyphy_engine.dj_agent import (DJAgent,evaluate,music_context,planning_request,turn_steps,EvaluationSuperseded,LOOP_REQUESTS,
                       LOOP_SECONDS,LOOP_TURN_CEILING,TEXT_REQUESTS,TEXT_REQUEST_RESERVE,TEXT_TURN_CEILING,MAX_REQUEST_BYTES)
-from afterhours.planner_journal import PlannerJournal
+from hyphy_engine.planner_journal import PlannerJournal
 from test_dj_agent import Session,decision,settled
 
 
@@ -422,7 +422,7 @@ class LoopTests(unittest.TestCase):
     def run_loop(self,provider,session=None,steps=None,book='default',request=None,**options):
         session=session or snapshot();request=request or packet(session)
         book=lookups(session) if book=='default' else book
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             return evaluate(request,provider,lookups=book,on_step=(steps.append if steps is not None else None),**options)
 
     def test_lookups_are_asked_first_and_the_decision_reads_their_digest(self):
@@ -626,7 +626,7 @@ class CrateReachTests(unittest.TestCase):
         search={'text':'stored gem','genre':None,'bpmMin':None,'bpmMax':None,'limit':8}
         provider=Provider(asks(call('search_catalog',search)),ready(),decides(['t01','t77']))
         agent,session=self.agent(provider,hydrate)
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('find me that stored gem',message_id='m1',approved=True);settled(agent);agent.tick(force=True);state=settled(agent)
         self.assertEqual(recalled,['t77']);self.assertEqual(state['proposal']['trackIds'],['t01','t77'])
         self.assertIn('t77',[t['id'] for t in session.snapshot()['candidates']])
@@ -638,7 +638,7 @@ class CrateReachTests(unittest.TestCase):
         search={'text':'stored gem','genre':None,'bpmMin':None,'bpmMax':None,'limit':8}
         provider=Provider(asks(call('search_catalog',search)),ready(),decides(['t01','t02','t03','t77']))
         agent,session=self.agent(provider,hydrate)
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('find me that stored gem',message_id='m1',approved=True);settled(agent);agent.tick(force=True);settled(agent)
         self.assertTrue({'t01','t02','t03','t77'}<=set(kept))
 
@@ -650,7 +650,7 @@ class CrateReachTests(unittest.TestCase):
             return decides(['t01','t77'])
         provider=Provider(asks(call('search_catalog',search)),ready(),final)
         agent,session=self.agent(provider,lambda session,ids:recalled.extend(ids))
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('find me that stored gem',message_id='m1',approved=True);state=settled(agent)
         self.assertEqual(recalled,[])
         self.assertEqual(state['status'],'pending');self.assertNotIn('Discover music again',state['message'])
@@ -664,7 +664,7 @@ class CrateReachTests(unittest.TestCase):
             return decides(['t01','t77'])
         provider=Provider(asks(call('search_catalog',search)),ready(),final)
         agent,session=self.agent(provider,lambda session,ids:recalled.extend(ids))
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('find me that stored gem',message_id='m1',approved=True);settled(agent);agent.tick(force=True);settled(agent)
         self.assertEqual(recalled,[])
 
@@ -673,7 +673,7 @@ class CrateReachTests(unittest.TestCase):
         search={'text':'stored gem','genre':None,'bpmMin':None,'bpmMax':None,'limit':8}
         provider=Provider(asks(call('search_catalog',search)),ready(),decides(['t01','t02']))
         agent,_=self.agent(provider,lambda session,ids:recalled.extend(ids))
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('look for that stored gem',message_id='m1',approved=True);settled(agent);agent.tick(force=True);settled(agent)
         self.assertEqual(recalled,[])
 
@@ -716,7 +716,7 @@ class AgentIntegrationTests(unittest.TestCase):
         provider=Provider(asks(call('search_catalog',SEARCH),call('check_transition',{'fromId':'t01','toId':'t03'},'c2')),
                           ready(),decides(['t01','t03']))
         agent,_=self.agent(provider)
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('something deeper',message_id='m1',approved=True);settled(agent);agent.tick(force=True);state=settled(agent)
         self.assertEqual(len(provider.requests),3)
         steps=[s['text'] for s in state['reasoning']['rounds'][-1]['steps']]
@@ -727,7 +727,7 @@ class AgentIntegrationTests(unittest.TestCase):
 
     def test_the_operator_turn_reports_the_approved_loop_ceiling(self):
         agent,_=self.agent(Provider(ready(),decides()))
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('something deeper',message_id='m1',approved=True)
             self.assertEqual(agent.snapshot()['allowance']['turnCeilingUSD'],LOOP_TURN_CEILING)
             agent.tick(force=True);settled(agent)
@@ -745,7 +745,7 @@ class AgentIntegrationTests(unittest.TestCase):
             session.state['index']=1      # the set moved on while the planner was looking things up
             return asks(call('search_catalog',SEARCH))
         provider=Provider(advance,ready(),decides(['t01','t03']));agent.opener=provider
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('something deeper',message_id='m1',approved=True);state=settled(agent)
         self.assertEqual(len(provider.requests),1)
         self.assertEqual(state['reasoning']['rounds'][-1]['status'],'superseded')
@@ -758,7 +758,7 @@ class AgentIntegrationTests(unittest.TestCase):
                 return ready() if 'tools' in body else decides(['t01','t02','t03'])
             provider=Provider(advance);agent.opener=provider
             session.state['order']=crate()[:3];session.update(active=True,phase='playing',index=0)
-            with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+            with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
                 if typed:agent.message('something deeper',message_id='m1',approved=True)
                 else:agent.enable(True,1800,60);agent.message('something deeper',source='voice',message_id='m1')
                 state=settled(agent)
@@ -789,7 +789,7 @@ class AgentIntegrationTests(unittest.TestCase):
                 holder['s'].state['index']+=1      # the set keeps moving while the refill looks things up
                 return asks(call('check_transition',{'fromId':'t01','toId':'t%02d'%(3+count[0]%40)}))
             return ready() if 'tools' in body else decides(['t01','t02','t03'])
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             provider,agent,session=self.talk(step);holder['s']=session
             base=len(provider.requests);budget=agent.turn_budget;replies=len([m for m in agent.snapshot()['messages'] if m['role']=='assistant'])
             moving[0]=True;session.state['index']=1
@@ -809,7 +809,7 @@ class AgentIntegrationTests(unittest.TestCase):
                     mode.update(mode='mix',selectionEpoch=mode.get('selectionEpoch',0)+1);holder['s'].state['copilot']=mode
                     return asks(call('check_transition',{'fromId':'t01','toId':'t%02d'%(3+count[0]%40)}))
                 return ready() if 'tools' in body else decides(['t01','t02','t03'])
-            with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+            with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
                 if automatic:
                     provider,agent,session=self.talk(step);holder['s']=session;session.state['index']=1
                 else:
@@ -837,7 +837,7 @@ class AgentIntegrationTests(unittest.TestCase):
             if count[0]<=2:value['search']=search
             reply=decides();reply['output'][0]['content'][0]['text']=json.dumps(value);return reply
         provider=Provider(step);agent,session=self.agent(provider);holder['s']=session;session.state['order']=[]
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.enable(True,1800,60);agent.message('find me some deeper house',source='voice',message_id='m1');settled(agent)
             for _ in range(3):agent.last_request=0;agent.tick(force=True);settled(agent)
             self.assertTrue(agent.awaiting_catalog)
@@ -855,7 +855,7 @@ class AgentIntegrationTests(unittest.TestCase):
                 holder['s'].state['index']+=1
                 return asks(call('check_transition',{'fromId':'t01','toId':'t%02d'%(3+len(holder['p'].requests)%40)}))
             return decides(['t01','t02','t03'])
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             provider,agent,session=self.talk(lambda body:ready() if 'tools' in body else decides(['t01','t02','t03']))
             holder.update(s=session,p=provider);provider.script=[step];base=len(provider.requests)
             session.state['order']=crate()[:40];session.state['index']=1
@@ -871,7 +871,7 @@ class AgentIntegrationTests(unittest.TestCase):
 
     def test_an_unused_allowance_goes_back_only_to_the_turn_it_belongs_to(self):
         agent,_=self.agent(Provider(ready(),decides()))
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('something deeper',message_id='m1',approved=True);settled(agent);agent.tick(force=True);settled(agent)
         self.assertLessEqual(agent.turn_budget,TEXT_REQUESTS*LOOP_REQUESTS)
         self.assertEqual(agent.turn_budget,TEXT_REQUESTS*LOOP_REQUESTS-2)

@@ -18,7 +18,7 @@ def main():
     with test_environment():
         suite=unittest.defaultTestLoader.loadTestsFromName('test_stdio')
         result=unittest.TextTestRunner(verbosity=2).run(suite)
-        server=sys.modules.get('afterhours.server')
+        server=sys.modules.get('hyphy_engine.server')
         if server:
             for item in (server.ROOM_REQUESTS,server.GUEST_COORDINATOR,server.TRACK_ARTWORK,
                          server.RUN_ARCHIVE,server.DJ_SESSION.crate,server.GUEST_LEDGER):

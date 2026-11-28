@@ -2,11 +2,11 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours.cue_planner import window_stats
-from afterhours.incoming_loop import ShortIntro, find_short_intro, schedule_loop
-from afterhours.playback import Action, PlaybackError, Reading
-from afterhours.vdj_mixing import MixerControlChanged, NativeHandoff, loop_cleanup_descriptor
-from afterhours.virtualdj_playback import VirtualDJConnection, native_action
+from hyphy_engine.cue_planner import window_stats
+from hyphy_engine.incoming_loop import ShortIntro, find_short_intro, schedule_loop
+from hyphy_engine.playback import Action, PlaybackError, Reading
+from hyphy_engine.vdj_mixing import MixerControlChanged, NativeHandoff, loop_cleanup_descriptor
+from hyphy_engine.virtualdj_playback import VirtualDJConnection, native_action
 
 
 RECORDING = 'b' * 64
@@ -178,10 +178,10 @@ class IncomingLoopTests(unittest.TestCase):
 
     def test_stale_master_never_dispatches_a_loop_exit(self):
         decks = LoopDecks()
-        with patch('afterhours.vdj_mixing.time.monotonic', return_value=10):
+        with patch('hyphy_engine.vdj_mixing.time.monotonic', return_value=10):
             handoff, _, _ = self.start(decks)
             decks.sample(handoff, 100, 2)
-        with patch('afterhours.vdj_mixing.time.monotonic', return_value=11.1):
+        with patch('hyphy_engine.vdj_mixing.time.monotonic', return_value=11.1):
             with self.assertRaisesRegex(PlaybackError, 'stale'):
                 decks.sample(handoff, 100, 2)
         self.assertNotIn('exit_loop', decks.kinds())

@@ -9,8 +9,8 @@ from http.server import ThreadingHTTPServer
 from urllib.request import urlopen
 from unittest.mock import Mock, patch
 
-from afterhours.track_artwork import TrackArtwork, beatport_cover, recording_id
-from afterhours.vdj_catalog import identity
+from hyphy_engine.track_artwork import TrackArtwork, beatport_cover, recording_id
+from hyphy_engine.vdj_catalog import identity
 
 
 XML_COVER='https://geo-media.beatport.com/image_size/1400x1400/11111111-aaaa-aaaa-aaaa-111111111111.jpg'
@@ -104,8 +104,8 @@ class TrackArtworkTests(unittest.TestCase):
                'telemetry':{'decks':[{'id':sid,'deck':1}]},
                'backgroundAnalysis':{'decks':[{'trackId':sid,'deck':3}]}}
         before=copy.deepcopy(state)
-        with patch('afterhours.track_artwork.sqlite3.connect',side_effect=AssertionError('disk access on snapshot')), \
-                patch('afterhours.track_artwork.ET.iterparse',side_effect=AssertionError('disk access on snapshot')):
+        with patch('hyphy_engine.track_artwork.sqlite3.connect',side_effect=AssertionError('disk access on snapshot')), \
+                patch('hyphy_engine.track_artwork.ET.iterparse',side_effect=AssertionError('disk access on snapshot')):
             result=self.art.decorate(state)
         self.assertEqual(state,before)
         for row in [result['order'][0],result['candidates'][0],result['telemetry']['decks'][0],result['backgroundAnalysis']['decks'][0]]:
@@ -127,7 +127,7 @@ class TrackArtworkTests(unittest.TestCase):
             finally:release.set();self.art.close()
         self.assertFalse(self.art.worker.is_alive())
     def test_live_snapshot_omits_buffered_transition_evidence(self):
-        from afterhours.vdj_session import DJSession
+        from hyphy_engine.vdj_session import DJSession
         session = DJSession(threading.Lock())
         session.update(order=[{'id':recording_id(123)}], analysis={'tracks':['full-report']},
                        transitions=[{'samples':['native-readback']}],
@@ -141,7 +141,7 @@ class TrackArtworkTests(unittest.TestCase):
         self.assertEqual(full['transitions'][0]['samples'], ['native-readback'])
 
     def test_http_read_supplies_art_without_playback_calls(self):
-        from afterhours import server
+        from hyphy_engine import server
         self.xml([('netsearch://bp123',XML_COVER)]);self.art.refresh()
         state={'order':[{'id':recording_id(123)}],'phase':'idle','active':False}
         httpd=ThreadingHTTPServer(('127.0.0.1',0),server.Handler)

@@ -5,9 +5,9 @@ import threading
 import unittest
 from unittest.mock import Mock
 
-from afterhours.guest_requests import GuestLedger
-from afterhours.guest_coordinator import GuestCoordinator,public_facts,verdicts
-from afterhours.dj_agent import DJAgent,planning_request,MAX_REQUEST_BYTES
+from hyphy_engine.guest_requests import GuestLedger
+from hyphy_engine.guest_coordinator import GuestCoordinator,public_facts,verdicts
+from hyphy_engine.dj_agent import DJAgent,planning_request,MAX_REQUEST_BYTES
 from test_dj_agent import decision,settled
 from test_preview_continuation import measured_session
 from test_provider_eligibility import restrict

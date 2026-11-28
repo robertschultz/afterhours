@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {LiveVoiceClient} from '../../src/afterhours/web/live-voice.js';
+import {LiveVoiceClient} from '../../src/hyphy_engine/web/live-voice.js';
 class Channel extends EventTarget {readyState='open';sent=[];send(text){this.sent.push(JSON.parse(text));}close(){this.readyState='closed';this.dispatchEvent(new Event('close'));}}
 class Peer extends EventTarget {
   iceGatheringState='complete';connectionState='connected';channel=new Channel();closed=false;

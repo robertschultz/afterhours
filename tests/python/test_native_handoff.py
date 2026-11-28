@@ -1,9 +1,9 @@
 """Four-deck dispatch regressions; simulated VDJ peer, never real transport."""
 import unittest
 
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_mixing import NativeHandoff
-from afterhours.vdj_catalog import identity
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_mixing import NativeHandoff
+from hyphy_engine.vdj_catalog import identity
 
 
 class Peer:
@@ -94,7 +94,7 @@ class NativeHandoffTests(unittest.TestCase):
         handoff = NativeHandoff(lambda c, s, k=None: c.query(s, k), lambda c, s: c.send(s), peer.sleep.append)
         handoff.dispatch(client, 1, 2, 16, loop_recording=identity(locator))
         self.assertLess(peer.sent.index('deck 1 loop 8'), peer.sent.index('deck 2 play_sync'))
-        self.assertIn("deck 2 repeat_start_fade 'afterhours_crossfade'", peer.sent[-1])
+        self.assertIn("deck 2 repeat_start_fade 'hyphy_engine_crossfade'", peer.sent[-1])
         self.assertEqual(handoff.release_loop(client), 'released')
         self.assertFalse(loop['active'])
 
@@ -123,7 +123,7 @@ class NativeHandoffTests(unittest.TestCase):
                     self.assertIn(f' {endpoint} 16bt & crossfader',p.sent[-1])
                     self.assertFalse(any('mix_now' in s or 'goto' in s or 'deck 3 ' in s or 'deck 4 ' in s for s in p.sent))
                     h.cancel_ramps(p)
-                    self.assertEqual(p.sent[-1],f"deck {outgoing} repeat_stop 'afterhours_crossfade'")
+                    self.assertEqual(p.sent[-1],f"deck {outgoing} repeat_stop 'hyphy_engine_crossfade'")
                     self.assertFalse(h.ramps)
 
     def test_delayed_start_is_read_again_but_never_replayed(self):

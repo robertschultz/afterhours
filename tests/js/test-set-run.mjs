@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {draftOrder,validateRun,createRun,nextInRun,advanceRun,finishRun,releaseRun} from '../../src/afterhours/web/set-run.js';
-import {SetRunClient,localPlaybackReady} from '../../src/afterhours/web/set-run-client.js';
+import {draftOrder,validateRun,createRun,nextInRun,advanceRun,finishRun,releaseRun} from '../../src/hyphy_engine/web/set-run.js';
+import {SetRunClient,localPlaybackReady} from '../../src/hyphy_engine/web/set-run-client.js';
 const tracks=[{id:'a',title:'A',bpm:120,duration:60},{id:'b',title:'B',bpm:122,duration:60},{id:'c',title:'C',bpm:124,duration:60}];
 const draft={anchor:tracks[0],tracks:tracks.slice(1)},sessionId='audio-session';
 const context={sessionId,tracks,decodedIds:new Set(tracks.map(t=>t.id))};
 const command={sessionId,requestId:'request-1234',trackIds:['a','c','b']};
 const now=100000;
-const state={connected:true,app:'Afterhours',backend:'Web Audio',audioEnabled:true,capabilities:['set-run-v1'],sessionId,updated:100,library:tracks};
+const state={connected:true,app:'Hyphy Engine',backend:'Web Audio',audioEnabled:true,capabilities:['set-run-v1'],sessionId,updated:100,library:tracks};
 const response=(data,status=200)=>({ok:status<400,status,json:async()=>data});
 test('a draft includes its anchor once and preserves the edited order',()=>{assert.deepEqual(draftOrder(draft),['a','b','c']);assert.deepEqual(validateRun(command,context),['a','c','b']);});
 test('catalog snapshots cannot be converted into a local playback order',()=>{assert.throws(()=>draftOrder({...draft,tracks:[{...tracks[1],metadata:{source:'virtualdj.browser'}}]}),/Catalog/);});

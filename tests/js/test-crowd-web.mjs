@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {CrowdClient, CrowdError, validateState, validateSearch, validateReceipt, validatePoll, validateVoteReceipt,
-  currentProgram, currentRequest, safeArt, discardInvalidSaved, fallbackSleeve} from '../../src/afterhours/crowd_web/core.mjs';
+  currentProgram, currentRequest, safeArt, discardInvalidSaved, fallbackSleeve} from '../../src/hyphy_engine/crowd_web/core.mjs';
 import {artFor, sleeveCss, DEMO_ART, PALETTE} from '../fixtures/client/art.ts';
 
 const base = 'http://127.0.0.1:19009/r/invitationfixture0001';

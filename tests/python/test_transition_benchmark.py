@@ -7,7 +7,7 @@ import wave
 
 import numpy as np
 
-from afterhours.transition_benchmark import ARMS, FIXTURES, RATE, cue_preview, expected_timing, fixture_sources, run
+from hyphy_engine.transition_benchmark import ARMS, FIXTURES, RATE, cue_preview, expected_timing, fixture_sources, run
 
 
 class TransitionBenchmarkTests(unittest.TestCase):

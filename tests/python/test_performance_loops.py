@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
-from afterhours.performance import Performance
+from hyphy_engine.performance import Performance
 
 
 class SavedLoopTests(unittest.TestCase):
@@ -17,8 +17,8 @@ class SavedLoopTests(unittest.TestCase):
         self.profile={'id':'fixture-dj','name':'Fixture DJ','poster':'/agent-media/reference.jpg','prompt':'Fixture motion'}
         self.entry={'referencePoster':self.profile['poster'],'clip':'/media/character-loops/dj-one.mp4','duration':10,'loopBeats':24}
         self.save(self.entry)
-        self.root_patch=patch('afterhours.performance.ROOT',self.root);self.root_patch.start()
-        self.visual_patch=patch('afterhours.agent_profiles.AgentProfiles.visual',side_effect=lambda _:dict(self.profile));self.visual_patch.start()
+        self.root_patch=patch('hyphy_engine.performance.ROOT',self.root);self.root_patch.start()
+        self.visual_patch=patch('hyphy_engine.agent_profiles.AgentProfiles.visual',side_effect=lambda _:dict(self.profile));self.visual_patch.start()
         self.provider=Mock();self.performance=Performance(self.provider,1)
 
     def tearDown(self):
@@ -80,13 +80,13 @@ class SavedLoopTests(unittest.TestCase):
         self.provider.generate.assert_not_called()
 
     def test_director_reference_uses_selected_custom_and_revised_builtin_images(self):
-        from afterhours.performance_server import reference_file
+        from hyphy_engine.performance_server import reference_file
         base=self.root/'web/agent-media';base.mkdir()
         for character,marker in [('fixture-dj','a'),('nova','b')]:
             path=base/(marker*32+'.jpg');path.write_bytes(character.encode())
             profile={**self.profile,'id':character,'poster':'/agent-media/'+path.name}
             self.performance.assign_live_lead(profile)
-            with patch('afterhours.performance_server.ROOT',self.root),patch('afterhours.performance_server.WEB',self.root/'web'):
+            with patch('hyphy_engine.performance_server.ROOT',self.root),patch('hyphy_engine.performance_server.WEB',self.root/'web'):
                 self.assertEqual(reference_file(self.performance.snapshot()['poster']).read_bytes(),character.encode())
                 with self.assertRaises(ValueError):reference_file('/assets/../secret.jpg')
 

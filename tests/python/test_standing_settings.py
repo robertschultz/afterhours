@@ -8,16 +8,16 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours import ai_mix
-from afterhours import cue_planner
-from afterhours import dj_settings
-from afterhours.dj_agent import DJAgent, context_key, planning_request, MAX_REQUEST_BYTES
-from afterhours.record_crate import RecordCrate
+from hyphy_engine import ai_mix
+from hyphy_engine import cue_planner
+from hyphy_engine import dj_settings
+from hyphy_engine.dj_agent import DJAgent, context_key, planning_request, MAX_REQUEST_BYTES
+from hyphy_engine.record_crate import RecordCrate
 from test_agent_scenarios import ScenarioSession
 from test_cue_planner import fixture
 from test_dj_agent import decision, settled
 import test_vdj_discovery
-from afterhours.vdj_session import DJSession
+from hyphy_engine.vdj_session import DJSession
 
 
 class StandingSettingsTests(unittest.TestCase):
@@ -239,7 +239,7 @@ class StylePlanningTests(unittest.TestCase):
         provider=Mock(return_value=io.BytesIO(json.dumps({'status':'completed','output':[{'type':'message',
             'content':[{'type':'output_text','text':json.dumps(response)}]}]}).encode()))
         style={**dj_settings.DEFAULT_STYLE,'blend':0,'energy':4}
-        with patch('afterhours.ai_mix.api_key',return_value='synthetic-test-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='synthetic-test-key'):
             result=ai_mix.plan(report,30,approved=True,opener=provider,standing_style=style)
         body=json.loads(provider.call_args.args[0].data)
         self.assertEqual(json.loads(body['input'])['standingStyle']['preferredBlendBeats'],8)
@@ -253,7 +253,7 @@ class StylePlanningTests(unittest.TestCase):
         before={**dj_settings.DEFAULT_STYLE,'blend':0}
         session.standing_style=copy.deepcopy(before)
         peer=Mock();peer.status.return_value={'automix':False,'decks':[{'playing':False},{'playing':False}]}
-        with patch.object(session,'_launch') as launch,patch('afterhours.cue_planner.verify_receipts'),patch('afterhours.ai_mix.plan',return_value={'decision':'hold'}) as planner:
+        with patch.object(session,'_launch') as launch,patch('hyphy_engine.cue_planner.verify_receipts'),patch('hyphy_engine.ai_mix.plan',return_value={'decision':'hold'}) as planner:
             session.review_mix(approved=True)
             session.standing_style={**before,'blend':4}
             launch.call_args.args[0](peer)

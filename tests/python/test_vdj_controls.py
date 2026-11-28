@@ -7,11 +7,11 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_catalog import identity
-from afterhours.vdj_controls import perform_control, read_controls, validate_control, bounded_controls
-from afterhours.vdj_session import DJSession
-from afterhours import server
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.vdj_controls import perform_control, read_controls, validate_control, bounded_controls
+from hyphy_engine.vdj_session import DJSession
+from hyphy_engine import server
 
 
 class Peer:
@@ -193,8 +193,8 @@ class ControlTests(unittest.TestCase):
         p = Peer()
         session = DJSession(threading.Lock())
         ordinary = session.telemetry(p)
-        with (patch('afterhours.vdj_controls.bounded_controls') as slow,
-              patch('afterhours.vdj_controls.live_controls') as live):
+        with (patch('hyphy_engine.vdj_controls.bounded_controls') as slow,
+              patch('hyphy_engine.vdj_controls.live_controls') as live):
             for phase, clock_only in (('playing', True), ('mixing', False)):
                 session.update(phase=phase)
                 result = session.telemetry(p, clock_only=clock_only)
@@ -221,7 +221,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(out['key'],'08A')
     def test_optional_read_budget_does_not_extend_parent_deadline(self):
         p=Peer();p.deadline=time.monotonic()+.01;deadline=p.deadline
-        with patch('afterhours.vdj_controls.read_controls',return_value={}) as read:
+        with patch('hyphy_engine.vdj_controls.read_controls',return_value={}) as read:
             bounded_controls(p,1,True);read.assert_called_once()
         self.assertEqual(p.deadline,deadline)
 

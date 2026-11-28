@@ -6,8 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from afterhours.dj_agent import DJAgent
-from afterhours.playback_requests import intent
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.playback_requests import intent
 from test_agent_scenarios import ScenarioSession
 from test_dj_agent import decision,settled
 
@@ -294,7 +294,7 @@ class PlaybackRequestTests(unittest.TestCase):
         s.start.assert_called_once();e.assert_not_called()
         self.assertEqual(a.playback_request['status'],'failed')
     def test_go_rechecks_opening_under_session_lock_before_dispatch(self):
-        from afterhours import playback_requests
+        from hyphy_engine import playback_requests
         s,a,e=self.ready_opening();original=playback_requests.ready_opening
         def takeover(snapshot):
             accepted=original(snapshot)
@@ -519,14 +519,14 @@ class PlaybackRequestTests(unittest.TestCase):
 class PauseWordTests(unittest.TestCase):
     """Live use, 11 Nov 2026: a typed "pause" went to the planner, which said "Pause requested" and paused nothing."""
     def test_plain_pause_and_stop_phrasings_stop_the_music(self):
-        from afterhours import playback_requests
+        from hyphy_engine import playback_requests
         for text in ('pause','Pause.','can you pause?','pause it','pause please','pause playback','pause the set','pause the track',
                      'stop it','stop the track','stop playback','hold the music','Stop the music now.', '. Stop the music now',
                      'Hey Dot, could you stop the music right now?', 'Dot, pause playback, please.'):
             self.assertEqual(playback_requests.intent(text),'stop',text)
 
     def test_pause_inside_a_longer_request_is_not_a_transport_command(self):
-        from afterhours import playback_requests
+        from hyphy_engine import playback_requests
         for text in ('pause after this track','do not pause','add a pause before the drop','something with a long pause in it'):
             self.assertIsNone(playback_requests.intent(text),text)
 

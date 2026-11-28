@@ -8,13 +8,13 @@ import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
-from afterhours import ai_mix
-from afterhours import copilot_commands
-from afterhours import cue_planner
-from afterhours.dj_bridge import BridgeError
+from hyphy_engine import ai_mix
+from hyphy_engine import copilot_commands
+from hyphy_engine import cue_planner
+from hyphy_engine.dj_bridge import BridgeError
 from test_cue_planner import fixture
-from afterhours.vdj_catalog import identity
-from afterhours.vdj_session import DJSession
+from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.vdj_session import DJSession
 
 
 class ProbeComplete(Exception):
@@ -23,10 +23,10 @@ class ProbeComplete(Exception):
 
 class HandbackTimingValidation(unittest.TestCase):
     def test_empty_crate_checkpoint_preserves_cleanup_without_restoring_a_set(self):
-        from afterhours.session_recovery import SessionRecovery
+        from hyphy_engine.session_recovery import SessionRecovery
         source = DJSession(threading.Lock())
         source.update(resumeBlocked=True,
-                      cleanupPending={'ramps': ['afterhours_out_low'], 'unknown': False})
+                      cleanupPending={'ramps': ['hyphy_engine_out_low'], 'unknown': False})
         with tempfile.TemporaryDirectory() as directory:
             store = SessionRecovery(Path(directory)/'queue.json')
             store.save(source)
@@ -46,20 +46,20 @@ class HandbackTimingValidation(unittest.TestCase):
             self.assertEqual(recovered.state['order'], [])
 
     def test_top_level_cleanup_merges_existing_ownership_and_never_clears_unknown(self):
-        from afterhours.session_recovery import SessionRecovery
+        from hyphy_engine.session_recovery import SessionRecovery
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'queue.json'
             path.write_text(json.dumps({'version': 1, 'session': None, 'cleanup': {
                 'resumeBlocked': True,
-                'cleanupPending': {'ramps': ['afterhours_tempo'], 'unknown': False}}}))
+                'cleanupPending': {'ramps': ['hyphy_engine_tempo'], 'unknown': False}}}))
             s = DJSession(threading.Lock())
             s.update(resumeBlocked=True,
-                     cleanupPending={'ramps': ['afterhours_out_low'], 'unknown': True})
+                     cleanupPending={'ramps': ['hyphy_engine_out_low'], 'unknown': True})
             with patch.object(s, 'factory') as native:
                 SessionRecovery(path).restore(s)
             native.assert_not_called()
             self.assertEqual(s.state['cleanupPending'], {
-                'ramps': ['afterhours_out_low', 'afterhours_tempo'], 'unknown': True})
+                'ramps': ['hyphy_engine_out_low', 'hyphy_engine_tempo'], 'unknown': True})
             self.assertTrue(s.state['resumeBlocked'])
             # A legacy empty checkpoint cannot clear current ownership either.
             path.write_text(json.dumps({'version': 1, 'session': None}))
@@ -72,7 +72,7 @@ class HandbackTimingValidation(unittest.TestCase):
             with self.subTest(outcome=outcome):
                 s = DJSession(threading.Lock())
                 s.update(phase='takeover', resumeBlocked=True,
-                         cleanupPending={'ramps': ['afterhours_out_low'],
+                         cleanupPending={'ramps': ['hyphy_engine_out_low'],
                                          'unknown': outcome == 'unknown'})
                 client = Mock()
                 sent = []
@@ -97,19 +97,19 @@ class HandbackTimingValidation(unittest.TestCase):
                     def start(self): self.target(*self.args)
                     def is_alive(self): return False
 
-                with patch('afterhours.vdj_session.threading.Thread', InlineThread):
+                with patch('hyphy_engine.vdj_session.threading.Thread', InlineThread):
                     s.stop(pause=True)
 
                 self.assertEqual(sent[0], 'deck 1 pause & deck 2 pause')
                 self.assertTrue(all(value == 'deck 1 pause & deck 2 pause' or
-                                    value == "repeat_stop 'afterhours_out_low'" for value in sent))
+                                    value == "repeat_stop 'hyphy_engine_out_low'" for value in sent))
                 self.assertEqual(sum(value.startswith('repeat_stop') for value in sent),
                                  0 if outcome == 'not-paused' else 1)
                 self.assertEqual(bool(s.snapshot().get('resumeBlocked')), outcome != 'confirmed')
                 self.assertFalse(s.active)
 
     def test_explicit_paused_cleanup_recovers_a_known_owned_loop(self):
-        from afterhours.vdj_catalog import identity
+        from hyphy_engine.vdj_catalog import identity
         s = DJSession(threading.Lock())
         path = '/fixture/outgoing.wav'
         active = [True]
@@ -127,7 +127,7 @@ class HandbackTimingValidation(unittest.TestCase):
     def test_recovered_cleanup_cannot_supply_an_arbitrary_engine_command(self):
         s = DJSession(threading.Lock())
         s.update(resumeBlocked=True,
-                 cleanupPending={'ramps': ["afterhours_out_low' & deck 1 play & repeat_stop 'x"],
+                 cleanupPending={'ramps': ["hyphy_engine_out_low' & deck 1 play & repeat_stop 'x"],
                                  'unknown': False})
         client = Mock()
         s.retry_paused_cleanup(client)
@@ -135,11 +135,11 @@ class HandbackTimingValidation(unittest.TestCase):
         self.assertTrue(s.snapshot()['resumeBlocked'])
 
     def test_cleanup_latch_and_owned_names_survive_durable_queue_checkpoint(self):
-        from afterhours.session_recovery import SessionRecovery
+        from hyphy_engine.session_recovery import SessionRecovery
         from test_session_recovery import session
         source = session()
         source.update(resumeBlocked=True,
-                      cleanupPending={'ramps': ['afterhours_out_low', 'afterhours_tempo'], 'unknown': False})
+                      cleanupPending={'ramps': ['hyphy_engine_out_low', 'hyphy_engine_tempo'], 'unknown': False})
         with tempfile.TemporaryDirectory() as directory:
             store = SessionRecovery(Path(directory)/'queue.json')
             self.assertTrue(store.save(source))
@@ -246,8 +246,8 @@ class HandbackTimingValidation(unittest.TestCase):
             def start(self): self.target(*self.args)
             def is_alive(self): return False
 
-        with patch('afterhours.vdj_session.CatalogSearch', FinishedSearch), \
-                patch('afterhours.vdj_session.threading.Thread', InlineThread):
+        with patch('hyphy_engine.vdj_session.CatalogSearch', FinishedSearch), \
+                patch('hyphy_engine.vdj_session.threading.Thread', InlineThread):
             result = s.discover_more('Daft Punk')
 
         client.send.assert_not_called()
@@ -324,7 +324,7 @@ class HandbackTimingValidation(unittest.TestCase):
             fn(Peer())
 
         with patch('time.time', side_effect=lambda: now[0]), \
-                patch('afterhours.cue_planner.verify_receipts'), \
+                patch('hyphy_engine.cue_planner.verify_receipts'), \
                 patch.object(s, '_launch', side_effect=launch), \
                 patch.object(s, 'telemetry', side_effect=telemetry), \
                 patch.object(s, 'prepare_deck', side_effect=prepare), \

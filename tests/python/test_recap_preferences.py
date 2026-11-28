@@ -6,11 +6,11 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from afterhours.dj_agent import DJAgent,recap_played_reply,recap_tracklist_request
-from afterhours import dj_settings
-from afterhours import learned_preferences
+from hyphy_engine.dj_agent import DJAgent,recap_played_reply,recap_tracklist_request
+from hyphy_engine import dj_settings
+from hyphy_engine import learned_preferences
 from test_run_archive import Clock,setup,emit
-from afterhours.run_archive import RunArchive
+from hyphy_engine.run_archive import RunArchive
 
 
 class RecapPreferencesTests(unittest.TestCase):

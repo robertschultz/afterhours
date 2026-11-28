@@ -15,13 +15,13 @@ if ! xcrun --find clang++ >/dev/null 2>&1; then
 fi
 . ./scripts/python-runtime.sh
 "$DJ_PYTHON" native/analysis-bridge/build.py "$@"
-bridge_source="$PWD/native/analysis-bridge/build/Afterhours Analysis.bundle"
-bridge_target="$HOME/Library/Application Support/VirtualDJ/PluginsMacArm/SoundEffect/Afterhours Analysis.bundle"
+bridge_source="$PWD/native/analysis-bridge/build/Hyphy Engine Analysis.bundle"
+bridge_target="$HOME/Library/Application Support/VirtualDJ/PluginsMacArm/SoundEffect/Hyphy Engine Analysis.bundle"
 codesign --verify --strict "$bridge_source"
 if [[ -e "$bridge_target" ]]; then
   bridge_backup="$PWD/backups/bridge-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$bridge_backup"
-  mv "$bridge_target" "$bridge_backup/Afterhours Analysis.bundle"
+  mv "$bridge_target" "$bridge_backup/Hyphy Engine Analysis.bundle"
   print "Previous bridge saved to: $bridge_backup"
 fi
 mkdir -p "${bridge_target:h}"

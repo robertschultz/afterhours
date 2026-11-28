@@ -1,10 +1,10 @@
 """Which deck a record plays on, and which side of the crossfader that is. Pure rules; no engine."""
 import unittest
 
-from afterhours import deck_rotation as rotation
-from afterhours.dj_bridge import BridgeError
+from hyphy_engine import deck_rotation as rotation
+from hyphy_engine.dj_bridge import BridgeError
 from test_native_handoff import Peer
-from afterhours.vdj_mixing import MixerControlChanged
+from hyphy_engine.vdj_mixing import MixerControlChanged
 
 
 class RotationRuleTests(unittest.TestCase):
@@ -110,7 +110,7 @@ class FourDeckHandoffTests(unittest.TestCase):
 class FourDeckMixerTests(unittest.TestCase):
     """Decks C and D join the automatic mixer when they first become the incoming deck."""
     def mixer(self):
-        from afterhours.vdj_mixing import CONTROLS, LEAD_CONTROLS, TransitionMixer
+        from hyphy_engine.vdj_mixing import CONTROLS, LEAD_CONTROLS, TransitionMixer
         neutral = dict.fromkeys(CONTROLS[:3] + LEAD_CONTROLS, .5)
         values = {deck: {**neutral, 'level': .8, 'play': False, 'stems': False, 'filter': .5} for deck in (1, 2, 3, 4)}
         state = {'crossfader': 0.0}; sent = []
@@ -130,7 +130,7 @@ class FourDeckMixerTests(unittest.TestCase):
         return m, values, sent, state
 
     def recipe(self):
-        from afterhours.vdj_mixing import transition_recipe
+        from hyphy_engine.vdj_mixing import transition_recipe
         return transition_recipe({'genre': 'House', 'camelot': '8A'}, {'genre': 'House', 'camelot': '8A'})
 
     def test_the_opening_pair_is_all_the_preflight_touches(self):
@@ -192,14 +192,14 @@ class TelemetryPeer:
 class FourDeckTelemetryTests(unittest.TestCase):
     def session(self, decks=rotation.FOUR):
         import threading
-        from afterhours.vdj_session import DJSession
+        from hyphy_engine.vdj_session import DJSession
         s = DJSession(threading.Lock()); s.decks = decks
         return s
 
     def read(self, s, peer, **kw):
         from unittest.mock import patch
-        with patch('afterhours.vdj_controls.bounded_controls', return_value={'sampledAt': 0}), patch('afterhours.vdj_controls.live_controls', side_effect=lambda c, d, v: v), \
-             patch('afterhours.vdj_controls.track_id', side_effect=lambda c, d: 'virtualdj:' + __import__('afterhours.vdj_catalog', fromlist=['identity']).identity(f'track-{d}')):
+        with patch('hyphy_engine.vdj_controls.bounded_controls', return_value={'sampledAt': 0}), patch('hyphy_engine.vdj_controls.live_controls', side_effect=lambda c, d, v: v), \
+             patch('hyphy_engine.vdj_controls.track_id', side_effect=lambda c, d: 'virtualdj:' + __import__('hyphy_engine.vdj_catalog', fromlist=['identity']).identity(f'track-{d}')):
             return s.telemetry(peer, observing=True, **kw)
 
     def test_a_two_deck_session_still_reads_only_a_and_b(self):
@@ -246,20 +246,20 @@ class FourDeckPairTests(unittest.TestCase):
                 'crossfader': rotation.crossfader_end(playing) if crossfader is None else crossfader}}
 
     def test_the_cued_deck_is_the_next_in_the_rotation(self):
-        from afterhours import copilot_commands
+        from hyphy_engine import copilot_commands
         for index in range(5):
             playing = rotation.deck_for(index, rotation.FOUR)
             current, incoming = copilot_commands.playing_pair(self.snapshot(playing, index))
             self.assertEqual((current['deck'], incoming['deck']), (playing, rotation.following(playing, rotation.FOUR)))
 
     def test_the_crossfader_must_rest_on_the_playing_decks_side(self):
-        from afterhours import copilot_commands
+        from hyphy_engine import copilot_commands
         with self.assertRaisesRegex(ValueError, 'not confirmed silent'):
             copilot_commands.playing_pair(self.snapshot(3, 2, crossfader=1.0))     # C is on the left
         copilot_commands.playing_pair(self.snapshot(4, 3, crossfader=1.0))
 
     def test_a_second_playing_deck_or_a_wrong_cued_record_is_refused(self):
-        from afterhours import copilot_commands
+        from hyphy_engine import copilot_commands
         s = self.snapshot(3, 2); s['telemetry']['decks'][0]['playing'] = True
         with self.assertRaises(ValueError): copilot_commands.playing_pair(s)
         s = self.snapshot(3, 2); s['telemetry']['decks'][3]['id'] = 'something-else'
@@ -268,7 +268,7 @@ class FourDeckPairTests(unittest.TestCase):
         with self.assertRaises(ValueError): copilot_commands.playing_pair(s)
 
     def test_a_paused_prepared_pair_can_be_handed_back_on_any_deck(self):
-        from afterhours import copilot_commands
+        from hyphy_engine import copilot_commands
         current, incoming = copilot_commands.resume_pair(self.snapshot(4, 3, paused=True), allow_paused=True)
         self.assertEqual((current['deck'], incoming['deck']), (4, 1))
 
@@ -279,7 +279,7 @@ class RotationChoiceTests(unittest.TestCase):
     def choose(self, tools=True, decks=4, alias=None, wrong_side=None, fail=False, enabled=True):
         import threading
         from unittest.mock import patch
-        from afterhours.vdj_session import DJSession
+        from hyphy_engine.vdj_session import DJSession
         s = DJSession(threading.Lock()); s.four_deck_enabled = enabled
         def query(client, script, kind=None):
             if fail: raise BridgeError('No answer')
@@ -291,7 +291,7 @@ class RotationChoiceTests(unittest.TestCase):
                 return key == f"cross_assign '{side}'"
             raise AssertionError(script)
         s.q = query
-        with patch('afterhours.background_analysis.four_deck_tools', return_value=tools):
+        with patch('hyphy_engine.background_analysis.four_deck_tools', return_value=tools):
             return s.choose_rotation(None)
 
     def test_four_decks_need_everything_in_place(self):
@@ -300,12 +300,12 @@ class RotationChoiceTests(unittest.TestCase):
     def test_four_decks_are_off_unless_switched_on(self):
         import os, threading
         from unittest.mock import patch
-        from afterhours.vdj_session import DJSession
+        from hyphy_engine.vdj_session import DJSession
         self.assertEqual(self.choose(enabled=False), rotation.TWO)        # everything in place, but not switched on
         with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop('AFTERHOURS_FOUR_DECK', None)
+            os.environ.pop('HYPHY_ENGINE_FOUR_DECK', None)
             self.assertFalse(DJSession(threading.Lock()).four_deck_enabled)
-        with patch.dict(os.environ, {'AFTERHOURS_FOUR_DECK': '1'}):
+        with patch.dict(os.environ, {'HYPHY_ENGINE_FOUR_DECK': '1'}):
             self.assertTrue(DJSession(threading.Lock()).four_deck_enabled)
 
     def test_anything_missing_keeps_the_two_deck_set(self):
@@ -318,7 +318,7 @@ class RotationChoiceTests(unittest.TestCase):
     def test_the_plugin_version_is_read_from_the_installed_bundle(self):
         import plistlib, tempfile
         from pathlib import Path
-        from afterhours.background_analysis import four_deck_tools
+        from hyphy_engine.background_analysis import four_deck_tools
         with tempfile.TemporaryDirectory() as folder:
             info = Path(folder) / 'Info.plist'
             for version, expected in (('0.2.1', False), ('0.3.0', True), ('1.0', True), ('nonsense', False)):

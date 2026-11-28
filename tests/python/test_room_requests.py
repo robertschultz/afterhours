@@ -5,8 +5,8 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 from unittest.mock import Mock
-from afterhours.room_requests import RoomRequests
-from afterhours.dj_agent import DJAgent
+from hyphy_engine.room_requests import RoomRequests
+from hyphy_engine.dj_agent import DJAgent
 from test_dj_agent import Session, decision, settled
 
 

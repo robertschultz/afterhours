@@ -1,10 +1,10 @@
 # DJ transition research
 
-Use this guide to decide when to overlap tracks, where to swap bass, and when a loop helps. It records techniques from DJ instructors and turns them into behaviors we can test in Afterhours.
+Use this guide to decide when to overlap tracks, where to swap bass, and when a loop helps. It records techniques from DJ instructors and turns them into behaviors we can test in Hyphy Engine.
 
 ## Choose a transition that fits the tracks
 
-| Technique | When to use it | What Afterhours should test |
+| Technique | When to use it | What Hyphy Engine should test |
 | --- | --- | --- |
 | Phrase-aligned blend | Both tracks have compatible rhythms and room for an overlap. | Start the incoming track on a verified downbeat. Align a musical change in the incoming track with the outgoing phrase ending. Give the incoming groove room before reducing the outgoing level. |
 | Bass swap | Both tracks carry kick and bass that compete for the low end. | Bring in the incoming rhythm with its lows reduced. Transfer the low end when the incoming bassline arrives, then fade the outgoing track. Verify that the incoming track is present before attenuating the outgoing groove. |
@@ -54,7 +54,7 @@ Use the same track pair and similar loudness across listening samples. Repeat on
 - Simulate a missed entry, stale clock while the loop wraps, unsupported loop mode, and a loop changed by the operator. Verify that the engine avoids duplicate transport and yields on takeover.
 - Keep simulator results and listening notes together. Use live audio to judge continuity and musical fit.
 
-Afterhours already uses an outgoing hold option and raises the incoming channel before its staggered EQ swap in phrase mode. The next experiment is a verified incoming loop with release timed to a musical landmark, followed by a comparison of fixed EQ timing with arrangement-aware bass swaps.
+Hyphy Engine already uses an outgoing hold option and raises the incoming channel before its staggered EQ swap in phrase mode. The next experiment is a verified incoming loop with release timed to a musical landmark, followed by a comparison of fixed EQ timing with arrangement-aware bass swaps.
 
 ## Add a tutorial
 

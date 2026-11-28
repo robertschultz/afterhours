@@ -2,8 +2,8 @@
 import json,threading,unittest
 from unittest.mock import Mock,patch
 from urllib.error import URLError
-from afterhours.live_voice import CLIENT_LEASE_SECONDS, LiveVoice, START_CONTEXT_BYTES, startup_history
-from afterhours.dj_agent import DJAgent
+from hyphy_engine.live_voice import CLIENT_LEASE_SECONDS, LiveVoice, START_CONTEXT_BYTES, startup_history
+from hyphy_engine.dj_agent import DJAgent
 from test_dj_agent import Session
 
 class Response:
@@ -14,7 +14,7 @@ class Response:
 
 class VoiceTests(unittest.TestCase):
     def setUp(self):
-        self.key=patch('afterhours.ai_mix.api_key',return_value='sk-fixture-not-a-real-key');self.key.start()
+        self.key=patch('hyphy_engine.ai_mix.api_key',return_value='sk-fixture-not-a-real-key');self.key.start()
         self.agent=DJAgent(Session(),evaluator=Mock(side_effect=AssertionError('No inference expected')))
         self.requests=[]
         def provider(request,**kwargs):

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Render an offline, matched Afterhours handoff benchmark."""
+"""Render an offline, matched Hyphy Engine handoff benchmark."""
 import argparse
 from pathlib import Path
 
-from afterhours.transition_benchmark import ARMS, run
+from hyphy_engine.transition_benchmark import ARMS, run
 
 
 def main():

@@ -8,7 +8,7 @@ import socket
 import tempfile
 from unittest.mock import patch
 
-from afterhours.paths import SHARED_WEB
+from hyphy_engine.paths import SHARED_WEB
 STATIC_FIXTURES = ('rivet-demo.mp4', 'nova-demo.mp4')
 PROTECTED_PORTS = {7474, 7475, 8765, 8768}
 LOOPBACK = {'127.0.0.1', 'localhost', '::1'}
@@ -22,7 +22,7 @@ def test_environment():
     Reserved test ports remain eligible for its synthetic child services.
     Installed native/service ports are always blocked, as is off-host traffic.
     """
-    with tempfile.TemporaryDirectory(prefix='afterhours-python-tests-') as directory, ExitStack() as stack:
+    with tempfile.TemporaryDirectory(prefix='hyphy-engine-python-tests-') as directory, ExitStack() as stack:
         root = Path(directory)
         media = root / 'web/media'
         media.mkdir(parents=True)
@@ -32,10 +32,10 @@ def test_environment():
         home.mkdir()
         env = {key: value for key, value in os.environ.items()
                if not key.upper().endswith(('_KEY', '_TOKEN', '_SECRET', '_PASSWORD', '_PROXY'))
-               and key not in {'AFTERHOURS_RECAP_FIXTURE', 'AFTERHOURS_TRACK_SECONDS', 'AFTERHOURS_CURATION_MINUTES'}
-               and not key.startswith('AFTERHOURS_PLANNER_')}
-        env.update(AFTERHOURS_DATA_ROOT=str(root),
-                   AFTERHOURS_ANALYSIS_REPORTS_DIR=str(root / '.runtime/audio-analysis'),
+               and key not in {'HYPHY_ENGINE_RECAP_FIXTURE', 'HYPHY_ENGINE_TRACK_SECONDS', 'HYPHY_ENGINE_CURATION_MINUTES'}
+               and not key.startswith('HYPHY_ENGINE_PLANNER_')}
+        env.update(HYPHY_ENGINE_DATA_ROOT=str(root),
+                   HYPHY_ENGINE_ANALYSIS_REPORTS_DIR=str(root / '.runtime/audio-analysis'),
                    PYTHONDONTWRITEBYTECODE='1')
         stack.enter_context(patch.dict(os.environ, env, clear=True))
         # Native metadata defaults are captured during import. They must point
@@ -77,6 +77,6 @@ def test_environment():
         stack.enter_context(patch.object(socket, 'socket', TestSocket))
         stack.enter_context(patch.object(socket, 'getaddrinfo', getaddrinfo))
         # Keep the key lookup in disposable state even if imported earlier.
-        from afterhours import ai_mix
+        from hyphy_engine import ai_mix
         stack.enter_context(patch.object(ai_mix, 'ROOT', root))
         yield root

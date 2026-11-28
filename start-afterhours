@@ -1,5 +1,2 @@
 #!/bin/sh
-set -eu
-cd "$(dirname "$0")"
-. ./scripts/python-runtime.sh
-exec "$DJ_PYTHON" -m afterhours.run_afterhours "$@"
+exec "$(dirname "$0")/start-hyphy-engine" "$@"

@@ -7,8 +7,8 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
 
-from afterhours import server
-from afterhours.vdj_session import DJSession
+from hyphy_engine import server
+from hyphy_engine.vdj_session import DJSession
 from test_queue_planning import track
 
 

@@ -9,9 +9,9 @@ import threading
 import unittest
 from unittest.mock import Mock,patch
 
-from afterhours import server
-from afterhours.dj_agent import DJAgent
-from afterhours.run_archive import RunArchive
+from hyphy_engine import server
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.run_archive import RunArchive
 from test_run_archive import Clock,setup,emit
 
 
@@ -104,7 +104,7 @@ class RecapHTTPTests(unittest.TestCase):
                         'surface':'recap','recapContext':context,'approveRequest':True})[0],409)
                 self.assertEqual(session.snapshot()['order'],baseline);self.assertEqual(agent.remaining,0)
                 native.assert_not_called();provider.assert_not_called()
-                destination=os.environ.get('AFTERHOURS_RECAP_FIXTURE')
+                destination=os.environ.get('HYPHY_ENGINE_RECAP_FIXTURE')
                 if destination:Path(destination).write_text(json.dumps(fixture,indent=2)+'\n')
         finally:
             httpd.shutdown();httpd.server_close();thread.join(2);store.close()

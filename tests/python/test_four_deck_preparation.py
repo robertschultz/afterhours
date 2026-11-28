@@ -3,11 +3,11 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours import deck_rotation as rotation
-from afterhours.background_analysis import BackgroundAnalysis, allowed, cleanup_descriptor, guard_deck, guard_isolation
-from afterhours.dj_bridge import BridgeError
-from afterhours.preparation_pool import PreparationPool
-from afterhours.vdj_session import DJSession
+from hyphy_engine import deck_rotation as rotation
+from hyphy_engine.background_analysis import BackgroundAnalysis, allowed, cleanup_descriptor, guard_deck, guard_isolation
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.preparation_pool import PreparationPool
+from hyphy_engine.vdj_session import DJSession
 
 
 class Peer:
@@ -63,7 +63,7 @@ class SpareDeckTests(unittest.TestCase):
 
     def test_the_pool_never_starts_on_the_playing_or_cued_deck(self):
         s = session((2, 3)); peer = Peer()
-        with patch('afterhours.preparation_pool.BackgroundAnalysis', Job):
+        with patch('hyphy_engine.preparation_pool.BackgroundAnalysis', Job):
             pool = PreparationPool(s, 'rev', self.tracks())
             pool.step(peer, 40); pool.jobs[0].loaded = '0'; pool.step(peer, 40)
         self.assertEqual([job.deck for job in pool.jobs], [1, 4])
@@ -71,7 +71,7 @@ class SpareDeckTests(unittest.TestCase):
 
     def test_a_deck_the_set_needs_is_released_and_its_record_goes_back_first_in_line(self):
         s = session((1, 2)); peer = Peer()
-        with patch('afterhours.preparation_pool.BackgroundAnalysis', Job):
+        with patch('hyphy_engine.preparation_pool.BackgroundAnalysis', Job):
             pool = PreparationPool(s, 'rev', self.tracks())
             pool.step(peer, 40); pool.jobs[0].loaded = '0'; pool.step(peer, 40)
             self.assertEqual([(job.deck, job.tracks[0]['id']) for job in pool.jobs], [(4, '0'), (3, '1')])
@@ -84,7 +84,7 @@ class SpareDeckTests(unittest.TestCase):
 
     def test_a_job_whose_deck_joined_the_playing_pair_is_released_on_the_next_pass(self):
         s = session((1, 2)); peer = Peer()
-        with patch('afterhours.preparation_pool.BackgroundAnalysis', Job):
+        with patch('hyphy_engine.preparation_pool.BackgroundAnalysis', Job):
             pool = PreparationPool(s, 'rev', self.tracks(1)); pool.step(peer, 40)
             self.assertEqual(pool.jobs[0].deck, 4)
             s.pair_decks = (3, 4); pool.step(peer, 40)
@@ -126,8 +126,8 @@ class IsolationTests(unittest.TestCase):
             with self.assertRaises(BridgeError): guard_isolation(peer, 1)
 
     def test_scans_accept_deck_b_only_as_an_isolated_spare(self):
-        from afterhours.audio_analysis import scan_track
-        from afterhours.waveform_analysis import scan_waveform
+        from hyphy_engine.audio_analysis import scan_track
+        from hyphy_engine.waveform_analysis import scan_waveform
         track = {'engine': {'selection_id': 'a' * 64}}
         for scan, arguments in ((scan_track, (Peer(), track, None)),):
             with self.assertRaisesRegex(ValueError, 'isolated spare deck'): scan(*arguments, deck=2)
@@ -151,7 +151,7 @@ class IsolationTests(unittest.TestCase):
 
 class LoaderTests(unittest.TestCase):
     def test_the_set_may_load_any_of_its_four_decks_and_nothing_else(self):
-        from afterhours.vdj_catalog import load_exact_recording, load_selected
+        from hyphy_engine.vdj_catalog import load_exact_recording, load_selected
         for loader, arguments in ((load_selected, ()), (load_exact_recording, ({}, 'x', 'y', {}))):
             for bad in (0, 5, '3', None):
                 with self.assertRaisesRegex(ValueError, '1 to 4'): loader(Mock(), bad, *arguments)

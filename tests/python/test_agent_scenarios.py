@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from afterhours.dj_agent import DJAgent
-from afterhours.vdj_session import DJSession
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.vdj_session import DJSession
 from test_dj_agent import decision, settled
 
 

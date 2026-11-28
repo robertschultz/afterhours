@@ -8,9 +8,9 @@ import time
 import unittest
 from unittest.mock import Mock,patch
 
-from afterhours.audio_analysis import read_scan,validate_scan
-from afterhours.run_archive import RunArchive,MAX_INTERVALS
-from afterhours.vdj_session import DJSession
+from hyphy_engine.audio_analysis import read_scan,validate_scan
+from hyphy_engine.run_archive import RunArchive,MAX_INTERVALS
+from hyphy_engine.vdj_session import DJSession
 from test_recording_availability import records
 from test_audio_analysis import report,SID
 

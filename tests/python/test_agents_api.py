@@ -3,8 +3,8 @@ import http.client,json,threading,unittest,tempfile,base64
 from pathlib import Path
 from unittest.mock import patch,Mock
 from http.server import ThreadingHTTPServer
-from afterhours import server
-from afterhours.agent_profiles import AgentProfiles
+from hyphy_engine import server
+from hyphy_engine.agent_profiles import AgentProfiles
 from test_agent_profiles import photo
 class AgentsHTTPTests(unittest.TestCase):
     def setUp(self):

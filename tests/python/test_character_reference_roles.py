@@ -2,8 +2,8 @@
 import copy
 import unittest
 
-from afterhours.agent_profiles import base_profile
-from afterhours.character_board import board_prompt, reference_inputs
+from hyphy_engine.agent_profiles import base_profile
+from hyphy_engine.character_board import board_prompt, reference_inputs
 import test_agent_profiles as fixtures
 
 

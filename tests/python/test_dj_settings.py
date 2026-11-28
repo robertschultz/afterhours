@@ -7,10 +7,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from afterhours import catalog_browser
-from afterhours import copilot_commands as cc
-from afterhours import dj_settings
-from afterhours.dj_agent import DJAgent, context_key
+from hyphy_engine import catalog_browser
+from hyphy_engine import copilot_commands as cc
+from hyphy_engine import dj_settings
+from hyphy_engine.dj_agent import DJAgent, context_key
 from test_agent_scenarios import ScenarioSession
 from test_copilot_commands import running
 from test_dj_agent import decision, settled
@@ -223,7 +223,7 @@ class SettingsTests(unittest.TestCase):
     def test_mix_keeps_hold_and_go_and_requires_an_explicit_catalog_pick(self):
         s, a, provider = self.make(running())
         before = copy.deepcopy(s.snapshot()['order'])
-        with patch('time.time',return_value=100), patch('afterhours.cue_planner.verify_receipts'), patch.object(s,'send') as send:
+        with patch('time.time',return_value=100), patch('hyphy_engine.cue_planner.verify_receipts'), patch.object(s,'send') as send:
             self.change(a, 'lead', 'mix')
             a.message('hold', message_id='hold')
             self.assertTrue(s.snapshot()['copilot']['held'])

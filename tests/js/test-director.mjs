@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {DirectorController} from '../../src/afterhours/web/director-controller.js';
-import {connectionFailure,connectionDiagnostic} from '../../src/afterhours/web/director-diagnostics.js';
+import {DirectorController} from '../../src/hyphy_engine/web/director-controller.js';
+import {connectionFailure,connectionDiagnostic} from '../../src/hyphy_engine/web/director-diagnostics.js';
 function fixture(){
   const sent=[],changes=[],media=[];let callbacks,closed=0,ended=0,throws=false;
   const controller=new DirectorController({open:o=>{callbacks=o;return{send:x=>{sent.push(x);if(throws)throw Error('uncertain');},close:async()=>{closed++;}};},onChange:s=>changes.push(s),onMedia:s=>media.push(s),onEnd:()=>ended++});

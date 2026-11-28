@@ -4,10 +4,10 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours import dj_agent, dj_discovery, queue_planning
-from afterhours.agent_loop import Lookups
-from afterhours.rolling_queue import RollingQueue
-from afterhours.vdj_session import DJSession
+from hyphy_engine import dj_agent, dj_discovery, queue_planning
+from hyphy_engine.agent_loop import Lookups
+from hyphy_engine.rolling_queue import RollingQueue
+from hyphy_engine.vdj_session import DJSession
 from test_dj_agent import decision, settled
 
 
@@ -49,7 +49,7 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual([t['id'] for t in staged['order']],['a','b'])
         self.assertEqual(staged['queuedUpdate']['status'],'ready')
         self.assertEqual(staged['queuedUpdate']['protectedIds'],['a','b'])
-        with patch('afterhours.cue_planner.verify_receipts',side_effect=AssertionError('No measured plan')):
+        with patch('hyphy_engine.cue_planner.verify_receipts',side_effect=AssertionError('No measured plan')):
             adopted,plan=self.session.adopt_queue(1)
         self.assertEqual([t['id'] for t in adopted],['a','b','x'])
         self.assertIsNone(plan)
@@ -104,7 +104,7 @@ class QueuePlanningTests(unittest.TestCase):
             {'title': 'Related Recording', 'artist': 'Related Artist', 'percentile': 90},
         ]}
         order = [{**track('a'), 'artist': 'Opening Artist', 'genre': 'House'}]
-        with patch('afterhours.rolling_queue.DISCOVERY', discovery):
+        with patch('hyphy_engine.rolling_queue.DISCOVERY', discovery):
             for direction, expected in (('', 'Related Artist Related Recording'), ('House only', 'House')):
                 with self.subTest(direction=direction):
                     roller = RollingQueue()
@@ -250,7 +250,7 @@ class QueuePlanningTests(unittest.TestCase):
         self.session.background_job = job
         prepared = {'analysis': {}, 'executionPlan': {'id':'verified-plan','transitions':[]}}
         with patch.object(self.session, 'fit_background_tracks', return_value=(original+[first], prepared)), \
-                patch('afterhours.cue_planner.verify_receipts'):
+                patch('hyphy_engine.cue_planner.verify_receipts'):
             self.session.publish_prepared_prefix(job)
             order, plan = self.session.adopt_queue(0)
         self.assertEqual([t['id'] for t in order], ['a','b',first['id']])
@@ -309,7 +309,7 @@ class QueuePlanningTests(unittest.TestCase):
         agent.evaluator.assert_not_called()
 
     def test_idle_voice_play_builds_new_queue_without_replenishing_talk_budget(self):
-        from afterhours import playback_requests
+        from hyphy_engine import playback_requests
         old=self.session.snapshot()['id']
         self.session.start=Mock()
         provider=Mock(return_value=({**decision(['c','d']), 'reply':'Opening pair selected.'}, {}))
@@ -403,9 +403,9 @@ class QueuePlanningTests(unittest.TestCase):
         send.assert_not_called()
 
     def test_configured_model_cannot_exceed_existing_approval(self):
-        env = {'AFTERHOURS_PLANNER_MODEL':'fixture-model',
-               'AFTERHOURS_PLANNER_INPUT_USD_PER_MILLION':'0.25',
-               'AFTERHOURS_PLANNER_OUTPUT_USD_PER_MILLION':'5'}
+        env = {'HYPHY_ENGINE_PLANNER_MODEL':'fixture-model',
+               'HYPHY_ENGINE_PLANNER_INPUT_USD_PER_MILLION':'0.25',
+               'HYPHY_ENGINE_PLANNER_OUTPUT_USD_PER_MILLION':'5'}
         with patch.dict('os.environ',env), patch.object(dj_agent.ai_mix,'api_key',return_value='fixture'), \
              patch.object(dj_agent,'provider_call') as provider:
             with self.assertRaisesRegex(ValueError,'pricing needs verification'):

@@ -8,12 +8,12 @@ import threading
 import unittest
 from unittest.mock import Mock,patch
 
-from afterhours.audio_analysis import validate_scan,verified_energy
-from afterhours.background_analysis import BackgroundAnalysis
-from afterhours.preparation_pool import PreparationPool
-from afterhours.recording_availability import RecordingAvailability,ProviderPreviewRestricted,PREVIEW_ONLY
-from afterhours.vdj_session import DJSession
-from afterhours.dj_agent import DJAgent,music_context
+from hyphy_engine.audio_analysis import validate_scan,verified_energy
+from hyphy_engine.background_analysis import BackgroundAnalysis
+from hyphy_engine.preparation_pool import PreparationPool
+from hyphy_engine.recording_availability import RecordingAvailability,ProviderPreviewRestricted,PREVIEW_ONLY
+from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.dj_agent import DJAgent,music_context
 from test_dj_agent import decision,settled
 from test_recording_availability import records
 
@@ -96,7 +96,7 @@ class ProviderEligibilityTests(unittest.TestCase):
     def test_background_helper_shares_restriction_and_cannot_reuse_old_cues(self):
         s=DJSession(threading.Lock());track=records()[0];s.update(candidates=[track]);restrict(s.availability,track['id'])
         cached={track['id']:{'cueCandidates':[{}],'preparationSeconds':s.snapshot()['secondsPerTrack']}}
-        with patch('afterhours.cue_planner.measured_rows',side_effect=AssertionError('Cached analysis reused')):
+        with patch('hyphy_engine.cue_planner.measured_rows',side_effect=AssertionError('Cached analysis reused')):
             job=BackgroundAnalysis(s,'rev',[track],cached);job.run()
             pool=PreparationPool(s,'rev',[track],cached)
         self.assertTrue(job.done);self.assertIn('preview',job.error);self.assertEqual(job.result,[])
@@ -112,7 +112,7 @@ class ProviderEligibilityTests(unittest.TestCase):
 
     def test_fast_start_rechecks_new_provider_evidence_immediately_before_play(self):
         from test_opening_playback import OpeningTests
-        from afterhours.opening_playback import start_and_prepare
+        from hyphy_engine.opening_playback import start_and_prepare
         s,report,trace,playing,beat=OpeningTests().setup_session()
         original=s.telemetry
         def telemetry(client):
@@ -121,7 +121,7 @@ class ProviderEligibilityTests(unittest.TestCase):
             trace.append('restriction-recorded-before-Play')
             return value
         s.telemetry=telemetry
-        with patch('afterhours.opening_playback.TransitionMixer') as mixer:
+        with patch('hyphy_engine.opening_playback.TransitionMixer') as mixer:
             mixer.return_value.baselines={}
             with self.assertRaises(ProviderPreviewRestricted):start_and_prepare(s,None,s.snapshot()['order'])
         self.assertIn('restriction-recorded-before-Play',trace)
@@ -129,7 +129,7 @@ class ProviderEligibilityTests(unittest.TestCase):
 
     def test_fast_start_checks_existing_loaded_recording_before_native_io(self):
         from test_opening_playback import OpeningTests
-        from afterhours.opening_playback import start_and_prepare
+        from hyphy_engine.opening_playback import start_and_prepare
         s,report,trace,playing,beat=OpeningTests().setup_session()
         restrict(s.availability,'virtualdj:'+s.snapshot()['order'][0]['engine']['selection_id'])
         s.q=Mock(side_effect=AssertionError('Native read before eligibility check'))

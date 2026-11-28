@@ -7,8 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock,patch
 
-from afterhours.dj_agent import DJAgent, validate_decision, evaluate, MAX_REQUEST_BYTES
-from afterhours.planner_journal import PlannerJournal, comparison
+from hyphy_engine.dj_agent import DJAgent, validate_decision, evaluate, MAX_REQUEST_BYTES
+from hyphy_engine.planner_journal import PlannerJournal, comparison
 from test_dj_agent import Session, decision, settled
 
 
@@ -87,7 +87,7 @@ class PlannerJournalTests(unittest.TestCase):
                 'output':[{'type':'message','content':[{'type':'output_text','text':json.dumps(decision())}]}]}).encode()
             context=Mock();context.__enter__=Mock(return_value=response);context.__exit__=Mock(return_value=False)
             return context
-        with patch('afterhours.ai_mix.api_key',return_value='local-test-placeholder'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='local-test-placeholder'):
             _,receipt=evaluate(packet,opener=opener)
         self.assertLessEqual(len(captured[0]),MAX_REQUEST_BYTES)
         body=json.loads(captured[0]);sent=json.loads(body['input'])['music']['catalog']

@@ -10,7 +10,7 @@ A saved set can be loaded for review without starting playback. A failed or unce
 
 ## Start a new queue or play the selected one
 
-**Play this queue** keeps the selected order. Use **Start a fresh queue** to plan and play a new set from the saved crate after playback has stopped. Afterhours favors different openers from the most recent sets when the recordings fit the new brief. The local provider must be configured and the client must approve the bounded planning request.
+**Play this queue** keeps the selected order. Use **Start a fresh queue** to plan and play a new set from the saved crate after playback has stopped. Hyphy Engine favors different openers from the most recent sets when the recordings fit the new brief. The local provider must be configured and the client must approve the bounded planning request.
 
 Clients can send `POST /api/dj-agent` with the local `X-DJ-Token` and a unique message ID.
 
@@ -51,19 +51,19 @@ For a measured phrase-mixing set, clients can send this start request to
 ```
 
 `entryCadence` repeats the requested number of seconds between track entries.
-Afterhours chooses the nearest replay-verified exit the decks can still reach
+Hyphy Engine chooses the nearest replay-verified exit the decks can still reach
 safely. The actual interval depends on cue spacing and preparation time. It
 selects blend length separately from the entry interval, using verified cue
 capacity, key compatibility and measured band levels. Rolling playback
 keeps room for a later verified exit if preparation misses the target.
 
-With `loopHandoffs` enabled, Afterhours verifies the outgoing beat loop before
+With `loopHandoffs` enabled, Hyphy Engine verifies the outgoing beat loop before
 starting the synced incoming deck. The incoming deck supplies the clock for
-the blend while the outgoing playhead wraps. Afterhours reads back its bass,
+the blend while the outgoing playhead wraps. Hyphy Engine reads back its bass,
 lead and high-band controls, then pauses the outgoing deck and verifies release
 of the loop it owns.
 
-After choosing at least two recordings in Afterhours, run
+After choosing at least two recordings in Hyphy Engine, run
 `python3 scripts/verify-timed-set.py --start --seconds 3600` from the checkout.
 It starts native playback and reports entry spacing, tempo and phase agreement,
 loop wraps and release, and mixer readbacks in JSON lines. Run it without

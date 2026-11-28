@@ -2,9 +2,9 @@
 
 The agent observes the current session, proposes a musical action, and passes it through the runtime's validators. The executor owns beat timing and verifies deck changes through the playback adapter. It records acknowledgements against exact recording identities.
 
-The Python runtime lives in [`src/afterhours/`](../src/afterhours). Both HTTP services load their bundled browser assets from the package. The SDK-dependent native bridge lives under [`native/`](../native), and the development suites and fixtures live under [`tests/`](../tests).
+The Python runtime lives in [`src/hyphy_engine/`](../src/hyphy_engine). Both HTTP services load their bundled browser assets from the package. The SDK-dependent native bridge lives under [`native/`](../native), and the development suites and fixtures live under [`tests/`](../tests).
 
-| Layer | Modules in `src/afterhours/` |
+| Layer | Modules in `src/hyphy_engine/` |
 | --- | --- |
 | Brief and set interpretation | `prompt_plan.py`, `dj_settings.py`, `set_plan.py` |
 | Agent decisions and queue curation | `dj_agent.py`, `agent_loop.py`, `session_curation.py`, `queue_planning.py` |
@@ -21,4 +21,4 @@ Starting a process leaves playback idle. Operator approval and session budgets g
 
 For a request to add one supplied recording, the planner delegates placement to the engine. The engine ranks viable slots and applies the result through the same queue and native preparation guards. Automatic lookup and decision work uses the remaining measured queue runway when a fresh deck clock is available.
 
-See [Embed Afterhours](adapters.md) for the session constructor and adapter responsibilities.
+See [Embed Hyphy Engine](adapters.md) for the session constructor and adapter responsibilities.

@@ -22,6 +22,8 @@ jobs:
         with:
           node-version: '24'
       - run: ./setup
+        env:
+          AFTERHOURS_HYPHY_CURATOR: "1"
       - run: .venv/bin/python scripts/test-python.py
       - run: npm test
 

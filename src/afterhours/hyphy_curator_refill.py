@@ -38,11 +38,11 @@ class SearchMemory:
 
 
 def propose(order, style, neighbors, *, memory, excluded):
-    """Translate the full existing queue into an Algorhythm continuation brief."""
-    from algorhythm.catalog import ArtistRadio, Recording
-    from algorhythm.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
-    from algorhythm.rolling import RollingCurator
-    from algorhythm.sources import public_catalog_search
+    """Translate the full existing queue into a Hyphy Curator continuation brief."""
+    from hyphy_curator.catalog import ArtistRadio, Recording
+    from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
+    from hyphy_curator.rolling import RollingCurator
+    from hyphy_curator.sources import public_catalog_search
 
     now = datetime.now(timezone.utc)
     seed_names = credited_names(order[0].get('artist'))
@@ -82,9 +82,9 @@ def propose(order, style, neighbors, *, memory, excluded):
                  for row in plan.selections[len(order):])
 
 
-class AlgorhythmRefill:
+class HyphyCuratorRefill:
     def __init__(self, lookup=propose, *, enabled=None, clock=monotonic, wall_clock=None):
-        self.enabled = os.getenv('AFTERHOURS_ALGORHYTHM') == '1' if enabled is None else enabled
+        self.enabled = os.getenv('AFTERHOURS_HYPHY_CURATOR', os.getenv('AFTERHOURS_ALGORHYTHM')) == '1' if enabled is None else enabled
         self.lookup = lookup
         self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
@@ -113,7 +113,7 @@ class AlgorhythmRefill:
                 except Exception:
                     if activity and not self.reported:
                         activity('Background catalog lookup is unavailable. Afterhours can continue searching its crate.',
-                                 'algorhythm-discovery', stage='unavailable')
+                                 'hyphy-curator-discovery', stage='unavailable')
                         self.reported = True
                     if (now - self.requested_at < RETRY_INTERVAL
                             or (self.memory.lookup_retry_after and not lookup_due)):
@@ -126,7 +126,7 @@ class AlgorhythmRefill:
                             f'Found {count} catalog {"lead" if count == 1 else "leads"} for Afterhours to verify.'
                             if count else 'No new matches from the background lookup. Afterhours can check other sources.'
                         )
-                        activity(message, 'algorhythm-discovery', stage='leads' if count else 'no-match')
+                        activity(message, 'hyphy-curator-discovery', stage='leads' if count else 'no-match')
                         self.reported = True
                     searched_more = self.memory.position() != self.search_position
                     if fresh or (not rows and not searched_more and not lookup_due) or now - self.requested_at < RETRY_INTERVAL:
@@ -146,10 +146,10 @@ class AlgorhythmRefill:
             try:
                 future.set_result(self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded))
             except Exception as exc:
-                LOG.debug('Algorhythm lookup unavailable: %s', type(exc).__name__)
+                LOG.debug('Hyphy Curator lookup unavailable: %s', type(exc).__name__)
                 future.set_exception(exc)
 
-        Thread(target=work, name='afterhours-algorhythm-refill', daemon=True).start()
+        Thread(target=work, name='afterhours-hyphy-curator-refill', daemon=True).start()
         if activity:
-            activity('Checking related tracks to refill the queue.', 'algorhythm-discovery', stage='searching')
+            activity('Checking related tracks to refill the queue.', 'hyphy-curator-discovery', stage='searching')
         return ()

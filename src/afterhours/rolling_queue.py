@@ -20,7 +20,7 @@ def discovery_style(state, order):
 
 class RollingQueue:
     def __init__(self, discovery: DiscoveryHints | None = None):
-        self.algorhythm = discovery if discovery is not None else NoDiscovery()
+        self.hyphy_curator = discovery if discovery is not None else NoDiscovery()
         self.searched = set()
         self.missed = set()
         self.live_matches = set()
@@ -105,8 +105,8 @@ class RollingQueue:
                           and song_identity(track)[0] not in titles
                           and finite(track.get('bpm')) and track['bpm'] > 0]
             style = style_for(state.get('agentDirection')) or style_for(tail.get('genre')) or 'house'
-            if self.algorhythm.enabled and len(order) - state['index'] - 1 <= 2:
-                self.algorhythm.hints(state, order, discovery_style(state, order), (),
+            if self.hyphy_curator.enabled and len(order) - state['index'] - 1 <= 2:
+                self.hyphy_curator.hints(state, order, discovery_style(state, order), (),
                                      activity=session.event, searched=self.searched)
             if timed_set and not any(t['id'] in self.live_matches for t in candidates):
                 if (slack >= 26 and len(order)-state['index'] >= 2
@@ -171,7 +171,7 @@ class RollingQueue:
     def search(self, session, state, order, style, timed_set, *, lookahead=False):
         tail = order[-1]
         terms = [str(track.get('artist') or '').strip() for track in reversed(order[-3:])]
-        leads = self.algorhythm.hints(state, order, discovery_style(state, order), (),
+        leads = self.hyphy_curator.hints(state, order, discovery_style(state, order), (),
                                      activity=session.event, searched=self.searched)
         identified = {f"{lead['artist']} {lead['title']}": lead for lead in leads}
         if timed_set:

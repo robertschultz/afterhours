@@ -126,6 +126,15 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(env['HYPHY_ENGINE_ANALYSIS_REPORTS_DIR'],str(self.root/'.runtime/audio-analysis'))
         self.assertNotIn('fixture-key',json.dumps(self.config))
 
+    def test_supervised_service_keeps_operator_analysis_directory(self):
+        legacy, current = str(self.root / 'old'), str(self.root / 'new')
+        with patch.dict(os.environ, {'AFTERHOURS_ANALYSIS_REPORTS_DIR': legacy}, clear=True):
+            self.assertEqual(runtime.child_environment(self.config)['HYPHY_ENGINE_ANALYSIS_REPORTS_DIR'], legacy)
+            with patch.dict(os.environ, {'HYPHY_ENGINE_ANALYSIS_REPORTS_DIR': current}):
+                env = runtime.child_environment(self.config)
+                self.assertEqual(env['HYPHY_ENGINE_ANALYSIS_REPORTS_DIR'], current)
+                self.assertEqual(env['AFTERHOURS_ANALYSIS_REPORTS_DIR'], current)
+
     def test_private_config_ignores_symlinks_and_shared_writable_files(self):
         path = self.root / '.env.local'
         target = self.root / 'settings'

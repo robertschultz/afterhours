@@ -16,7 +16,7 @@ import subprocess
 import time
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 
-from hyphy_engine.paths import provider_config_lines
+from hyphy_engine.paths import provider_config_lines, setting
 
 
 class StartupError(Exception):
@@ -77,7 +77,7 @@ def child_environment(config):
     env=os.environ.copy()
     env.update(PYTHONDONTWRITEBYTECODE='1',PYTHONUNBUFFERED='1',
                HYPHY_ENGINE_DATA_ROOT=config['dataRoot'],
-               HYPHY_ENGINE_ANALYSIS_REPORTS_DIR=str(Path(config['dataRoot'])/'.runtime/audio-analysis'))
+               HYPHY_ENGINE_ANALYSIS_REPORTS_DIR=setting('ANALYSIS_REPORTS_DIR') or str(Path(config['dataRoot'])/'.runtime/audio-analysis'))
     # Historical native bundles still launch their original modules.
     env['AFTERHOURS_DATA_ROOT'] = env['HYPHY_ENGINE_DATA_ROOT']
     env['AFTERHOURS_ANALYSIS_REPORTS_DIR'] = env['HYPHY_ENGINE_ANALYSIS_REPORTS_DIR']

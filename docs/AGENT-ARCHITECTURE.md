@@ -8,6 +8,7 @@ The Python runtime lives in [`src/afterhours/`](../src/afterhours). Both HTTP se
 | --- | --- |
 | Brief and set interpretation | `prompt_plan.py`, `dj_settings.py`, `set_plan.py` |
 | Agent decisions and queue curation | `dj_agent.py`, `agent_loop.py`, `session_curation.py`, `queue_planning.py` |
+| Optional discovery on queue refill | `algorhythm_refill.py` |
 | Cue and transition planning | `cue_planner.py`, `tempo_planner.py`, `vdj_mixing.py` |
 | Native observation and execution | `vdj_session.py`, `dj_bridge.py`, `vdj_controls.py` |
 | Session recovery and recaps | `session_recovery.py`, `run_archive.py` |

@@ -241,9 +241,17 @@ class CopilotControlTests(unittest.TestCase):
         self.assertEqual(s.state['copilot']['command']['status'],'failed');send.assert_not_called()
 
     def test_next_intents_advance_the_cued_record_instead_of_skipping_it(self):
-        for phrase in ('next','please play the next track','skip to the next track','transition now'):
+        for phrase in ('next','please play the next track','skip to the next track','transition now',
+                       'transition next','Please transition next!'):
             self.assertEqual(cc.intent(phrase),'go')
         self.assertEqual(cc.intent('skip the next track'),'skip')
+
+    def test_transition_next_only_accepts_an_immediate_instruction(self):
+        for phrase in ('transition next?', 'What does transition next mean?',
+                       'Please do not transition next', "Don't transition next",
+                       'transition next after the chorus'):
+            with self.subTest(phrase=phrase):
+                self.assertIsNone(cc.intent(phrase))
 
     def test_quick_go_uses_the_cued_native_grid_and_keeps_the_fade(self):
         s=running()
@@ -362,12 +370,16 @@ class CopilotControlTests(unittest.TestCase):
                 self.assertEqual(first['allowance']['remaining'],0)
 
     def test_agent_updates_the_same_reply_when_async_control_finishes(self):
-        s=running();agent=DJAgent(s,evaluator=Mock());agent.message('go',message_id='one',approved=True)
+        s=running();provider=Mock();agent=DJAgent(s,evaluator=provider)
+        result=agent.message('transition next',message_id='one')
+        self.assertEqual(result['copilotControl']['action'],'go')
+        self.assertEqual(result['copilotControl']['status'],'pending')
         s.service_copilot(None,s.state['telemetry']['decks'][0],2,Mock(),155,s.state['timing'])
         reply=agent.snapshot()
         self.assertEqual(reply['copilotControl']['status'],'confirmed')
         self.assertEqual(reply['messages'][-1]['id'],'one-reply')
         self.assertIn('verified cue',reply['messages'][-1]['text'])
+        provider.assert_not_called()
 
 
 class CopilotHTTPTests(unittest.TestCase):
@@ -397,8 +409,9 @@ class CopilotHTTPTests(unittest.TestCase):
                 self.assertEqual(status,202);self.assertTrue(result['copilot']['held'])
                 duplicate=call('/api/set-session',body)[1]
                 self.assertEqual(duplicate['copilot']['command']['id'],'native')
-                status,result=call('/api/dj-agent',{'action':'message','text':'go','messageId':'voice-control','source':'voice','sessionId':'voice-session'})
+                status,result=call('/api/dj-agent',{'action':'message','text':'transition next','messageId':'voice-control','source':'voice','sessionId':'voice-session'})
                 self.assertEqual(status,200);self.assertEqual(result['copilotControl']['status'],'pending')
+                self.assertEqual(result['copilotControl']['action'],'go')
                 voice.require.assert_called_once_with('voice-session')
                 provider.assert_not_called()
 

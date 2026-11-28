@@ -17,7 +17,8 @@ from afterhours import cue_planner
 def intent(text):
     if not isinstance(text, str):
         return None
-    value = re.sub(r"[.!?]+$", "", text.strip().casefold().replace('’', "'"))
+    request = text.strip().casefold().replace('’', "'")
+    value = re.sub(r"[.!?]+$", "", request)
     value = re.sub(r'\b(?:um|uh)\b|[,;]', ' ', value)
     value = ' '.join(value.split())
     # Speech commonly contains a repeated lead-in. Match the entire imperative,
@@ -27,6 +28,8 @@ def intent(text):
     value = re.sub(r'^(?:okay |ok |yes |just |please )+', '', value)
     value = re.sub(r"^please\s+|,?\s+please$", "", value).strip()
     value = re.sub(r'^go ahead and ', '', value)
+    if value == 'transition next':
+        return None if '?' in request else 'go'
     phrases = {
         'hold': {'hold', 'hold it', 'hold the mix', 'wait', 'wait a sec', 'not yet'},
         'go': {'go', 'go now', 'go for it', 'bring it in', 'mix now', 'resume the mix',

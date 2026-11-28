@@ -47,6 +47,8 @@ Tests use disposable state and simulated peers.
 
 See [Embed Afterhours](docs/adapters.md) for the wheel and the playback, catalog, and analysis contracts.
 
+See [DJ transition research](docs/dj-technique-research.md) for tutorial findings and listening tests.
+
 See [testing](docs/TESTING.md), [architecture](docs/AGENT-ARCHITECTURE.md), and [configuration](docs/CONFIGURATION.md).
 
 The project is licensed under the [MIT License](LICENSE). VirtualDJ and its SDK are separate dependencies. See [release checklist](docs/release-checklist.md) for the publication checklist.

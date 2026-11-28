@@ -30,6 +30,8 @@ For live mixing on a host with VirtualDJ, follow the [OSC setup guide](docs/VDJ-
 
 Runtime data defaults to `${XDG_DATA_HOME:-$HOME/.local/share}/afterhours`. To reuse data from the Crategent checkout, set `AFTERHOURS_DATA_ROOT` to its existing data directory. See the [upgrade notes](docs/CONFIGURATION.md#upgrading-from-crategent).
 
+For background discovery, install and enable [Algorhythm](https://github.com/robertschultz/algorhythm) using the [configuration guide](docs/CONFIGURATION.md). Afterhours resolves each proposal against the available catalog and prepares the playable recording in VirtualDJ.
+
 ## Connect a client
 
 ```sh
@@ -52,4 +54,4 @@ npm test
 
 Tests use disposable state and simulated peers. See [testing](docs/TESTING.md), [architecture](docs/AGENT-ARCHITECTURE.md), and [configuration](docs/CONFIGURATION.md).
 
-The project is licensed under the [MIT License](LICENSE). VirtualDJ and its SDK are separate dependencies. See [release notes for maintainers](RELEASE-REVIEW.md) for the publication checklist.
+The project is licensed under the [MIT License](LICENSE). VirtualDJ and its SDK are separate dependencies. See [release checklist](docs/release-checklist.md) for the publication checklist.

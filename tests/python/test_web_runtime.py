@@ -52,6 +52,15 @@ class RuntimeWebFilesTests(unittest.TestCase):
                 self.assertIsNone(web_file('/director-stage/'+name,root))
             self.assertIsNone(web_file('/director-stage/',root))
 
+    def test_media_alias_resolves_inside_approved_directory(self):
+        with tempfile.TemporaryDirectory() as work:
+            web = Path(work)
+            media = web / 'agent-media'
+            media.mkdir()
+            image = media / 'cover.png'
+            image.touch()
+            self.assertEqual(web_file('/engine/web/agent-media/cover.png', web), image.resolve())
+
     def test_symlink_outside_data_media_root_is_unavailable(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

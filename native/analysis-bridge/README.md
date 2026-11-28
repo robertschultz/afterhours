@@ -2,6 +2,8 @@
 
 This optional VirtualDJ plugin measures decoded audio on a paused, isolated deck. It writes numerical reports to the configured analysis directory. The plugin passes audio through unchanged and does not store PCM.
 
+## Build and install
+
 On an Apple Silicon Mac with Xcode Command Line Tools, obtain `VdjPlugin8.h` and `vdjDsp8.h` from the [official VirtualDJ SDK](https://virtualdj.com/wiki/Plugins_SDKv8.html). Keep the headers together and pass their directory explicitly:
 
 ```sh

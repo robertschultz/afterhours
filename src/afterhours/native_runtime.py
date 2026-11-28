@@ -16,6 +16,8 @@ import subprocess
 import time
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 
+from afterhours.paths import provider_config_lines
+
 
 class StartupError(Exception):
     pass
@@ -78,14 +80,12 @@ def child_environment(config):
                AFTERHOURS_ANALYSIS_REPORTS_DIR=str(Path(config['dataRoot'])/'.runtime/audio-analysis'))
     # The native app does not receive or persist credentials. Read only the
     # existing private configuration, into the child's environment, if needed.
-    source=Path(config['dataRoot'])/'.env.local'
-    if source.is_file() and not source.is_symlink() and source.stat().st_size<65_536:
-        for line in source.read_text().splitlines():
-            match=re.fullmatch(r'\s*(?:export\s+)?(OPENAI_API_KEY|FAL_KEY)\s*=\s*(.*?)\s*',line)
-            if match and not env.get(match[1]):
-                value=match[2]
-                if len(value)>1 and value[0]==value[-1] and value[0] in ('"',"'"):value=value[1:-1]
-                if value and not any(c.isspace() for c in value):env[match[1]]=value
+    for line in provider_config_lines(config['dataRoot']):
+        match=re.fullmatch(r'\s*(?:export\s+)?(OPENAI_API_KEY|FAL_KEY)\s*=\s*(.*?)\s*',line)
+        if match and not env.get(match[1]):
+            value=match[2]
+            if len(value)>1 and value[0]==value[-1] and value[0] in ('"',"'"):value=value[1:-1]
+            if value and not any(c.isspace() for c in value):env[match[1]]=value
     return env
 
 

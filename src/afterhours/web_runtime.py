@@ -48,7 +48,9 @@ def web_file(url, data_web):
     if media:
         root = Path(data_web).resolve()
         saved = (root / relative).resolve()
-        if saved.is_relative_to(root) and saved.is_file():
+        media_root = root / relative.split("/", 1)[0]
+        if (media_root.resolve() == media_root and saved.is_relative_to(media_root)
+                and saved.suffix.lower() in MEDIA_SUFFIXES and saved.is_file()):
             return saved
     if bundled.is_file() and (media or bundled.suffix in {'.js', '.css', '.html'}):
         return bundled

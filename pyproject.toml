@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["Pillow>=11.3,<13", "numpy>=2.3,<3"]
+dependencies = ["Pillow>=13.0,<14", "numpy>=2.3,<3"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}

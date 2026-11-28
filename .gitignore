@@ -1,7 +1,6 @@
 # Credentials and machine-local state.
 .env
 .env.*
-!.env.example
 *.pem
 *.key
 *.p8

@@ -1,7 +1,7 @@
 """Normalization fixtures only; no real Beatport, VirtualDJ or audio access."""
 import json
 import unittest
-from afterhours.track_metadata import FACT_FIELDS, WHEEL, finite_number, musical_key, vdj_track
+from hyphy_engine.track_metadata import FACT_FIELDS, WHEEL, finite_number, musical_key, vdj_track
 
 
 class TrackMetadataTests(unittest.TestCase):

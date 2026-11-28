@@ -6,10 +6,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock
 
-from afterhours.guest_requests import GuestLedger,GuestError,track_ref
-from afterhours.guest_protocol import GuestProtocol
-from afterhours.record_crate import RecordCrate
-from afterhours.recording_availability import RecordingAvailability
+from hyphy_engine.guest_requests import GuestLedger,GuestError,track_ref
+from hyphy_engine.guest_protocol import GuestProtocol
+from hyphy_engine.record_crate import RecordCrate
+from hyphy_engine.recording_availability import RecordingAvailability
 from test_provider_eligibility import restrict
 
 

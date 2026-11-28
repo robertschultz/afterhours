@@ -7,9 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
-from afterhours import ai_mix
-from afterhours.native_analysis import track_analysis
-from afterhours.vdj_catalog import identity
+from hyphy_engine import ai_mix
+from hyphy_engine.native_analysis import track_analysis
+from hyphy_engine.vdj_catalog import identity
 
 
 def evidence():
@@ -26,7 +26,7 @@ def answer():
 
 def dense_cue_report(count):
     """Native-shaped horizon: eight measured alternatives for every recording."""
-    from afterhours import cue_planner
+    from hyphy_engine import cue_planner
     from test_cue_planner import fixture
     rows,report,_=fixture(count,60)
     for index,track in enumerate(report['tracks']):
@@ -123,7 +123,7 @@ class AIReviewTests(unittest.TestCase):
                 self.assertIn('No automatic retry',result)
 
     def test_approval_required_before_reading_key_or_network(self):
-        with patch('afterhours.ai_mix.api_key') as key:
+        with patch('hyphy_engine.ai_mix.api_key') as key:
             with self.assertRaises(ValueError):ai_mix.review(evidence(),30)
             key.assert_not_called()
 
@@ -137,7 +137,7 @@ class AIReviewTests(unittest.TestCase):
         payload={'status':'completed','id':'fixture','output':[{'type':'message','content':[{'type':'output_text','text':json.dumps(answer())}]}],
                  'usage':{'input_tokens':10,'output_tokens':10,'total_tokens':20}}
         opener=Mock(return_value=io.BytesIO(json.dumps(payload).encode()))
-        with patch('afterhours.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'):
             result=ai_mix.review(evidence(),30,approved=True,opener=opener)
         opener.assert_called_once()
         request=opener.call_args.args[0];body=json.loads(request.data)
@@ -149,13 +149,13 @@ class AIReviewTests(unittest.TestCase):
 
     def test_http_failure_is_sanitized_and_not_retried(self):
         opener=Mock(side_effect=HTTPError('private',429,'secret error',{},None))
-        with patch('afterhours.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'),self.assertRaisesRegex(ValueError,'HTTP 429') as ctx:
+        with patch('hyphy_engine.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'),self.assertRaisesRegex(ValueError,'HTTP 429') as ctx:
             ai_mix.review(evidence(),30,approved=True,opener=opener)
         opener.assert_called_once();self.assertNotIn('secret',str(ctx.exception))
 
     def test_incomplete_or_invalid_output_never_becomes_a_plan(self):
         for payload in ({'status':'incomplete'},{'status':'completed','output':[]}):
-            with patch('afterhours.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'),self.assertRaises(ValueError):
+            with patch('hyphy_engine.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'),self.assertRaises(ValueError):
                 ai_mix.review(evidence(),30,approved=True,opener=lambda *a,**k:io.BytesIO(json.dumps(payload).encode()))
 
 
@@ -167,7 +167,7 @@ class CuePlanBudgetTests(unittest.TestCase):
                 payload={'status':'completed','output':[{'type':'message','content':[
                     {'type':'output_text','text':json.dumps(response)}]}]}
                 opener=Mock(return_value=io.BytesIO(json.dumps(payload).encode()))
-                with patch('afterhours.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'):
+                with patch('hyphy_engine.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'):
                     result=ai_mix.plan(report,60,approved=True,opener=opener,direction='Synthetic direction. '*80)
                 opener.assert_called_once()
                 wire=opener.call_args.args[0].data;body=json.loads(wire);packet=json.loads(body['input'])
@@ -204,12 +204,12 @@ class CuePlanBudgetTests(unittest.TestCase):
 
     def test_dense_plan_still_needs_approval_and_oversized_facts_never_send_or_retry(self):
         report,_=dense_cue_report(7);opener=Mock()
-        with patch('afterhours.ai_mix.api_key') as key:
+        with patch('hyphy_engine.ai_mix.api_key') as key:
             with self.assertRaises(ValueError):ai_mix.plan(report,60,opener=opener)
             key.assert_not_called();opener.assert_not_called()
         report['tracks'][0]['limitations']=['x'*ai_mix.MAX_BODY]
         before=copy.deepcopy(report)
-        with patch('afterhours.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'):
             with self.assertRaisesRegex(ValueError,'bounded AI request size'):
                 ai_mix.plan(report,60,approved=True,opener=opener)
         opener.assert_not_called();self.assertEqual(report,before)
@@ -220,7 +220,7 @@ class CuePlanBudgetTests(unittest.TestCase):
         payload={'status':'completed','output':[{'type':'message','content':[
             {'type':'output_text','text':json.dumps(response)}]}]}
         opener=Mock(return_value=io.BytesIO(json.dumps(payload).encode()))
-        with patch('afterhours.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='sk-fixture-not-a-real-key'):
             with self.assertRaisesRegex(ValueError,'native replay verification'):
                 ai_mix.plan(report,60,approved=True,opener=opener)
         opener.assert_called_once()

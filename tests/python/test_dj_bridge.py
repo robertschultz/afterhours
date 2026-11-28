@@ -4,7 +4,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from afterhours.dj_bridge import BridgeError, VirtualDJ, as_bool, decode_osc, doctor, encode_osc, perform
+from hyphy_engine.dj_bridge import BridgeError, VirtualDJ, as_bool, decode_osc, doctor, encode_osc, perform
 
 
 class FakeDJ:
@@ -27,7 +27,7 @@ class FakeDJ:
 
 class BridgeTests(unittest.TestCase):
     def test_doctor_checks_osc_without_probing_a_controller(self):
-        with patch("afterhours.dj_bridge.VirtualDJ") as adapter, patch(
+        with patch("hyphy_engine.dj_bridge.VirtualDJ") as adapter, patch(
             "subprocess.run", side_effect=AssertionError("Doctor must not enumerate hardware")
         ):
             client = adapter.return_value.__enter__.return_value
@@ -74,7 +74,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_action_not_retried_when_confirmation_is_lost(self):
         client = FakeDJ(reply=BridgeError("reply lost"))
-        with patch("afterhours.dj_bridge.time.sleep"):
+        with patch("hyphy_engine.dj_bridge.time.sleep"):
             result = perform(client, "play", 1, execute=True)
         self.assertTrue(result["sent"])
         self.assertFalse(result["verified"])
@@ -82,7 +82,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_takeover_only_disables_automix(self):
         client = FakeDJ(automix=True, reply=False)
-        with patch("afterhours.dj_bridge.time.sleep"):
+        with patch("hyphy_engine.dj_bridge.time.sleep"):
             result = perform(client, "takeover", 1, execute=True)
         self.assertTrue(result["verified"])
         self.assertEqual(client.sent, ["automix off"])
@@ -123,7 +123,7 @@ class BridgeTests(unittest.TestCase):
 
     def test_boolean_wire_query_uses_explicit_numeric_branches(self):
         for result in (0, 1):
-            with self.subTest(result=result), patch("afterhours.dj_bridge.socket.socket") as factory:
+            with self.subTest(result=result), patch("hyphy_engine.dj_bridge.socket.socket") as factory:
                 address = "/vdj/deck/1/play/?/get_constant/1/:/get_constant/0"
                 sock = factory.return_value
                 sock.recvfrom.return_value = (encode_osc(address, result), ("127.0.0.1",7474))
@@ -134,7 +134,7 @@ class BridgeTests(unittest.TestCase):
                 self.assertEqual(values, [])
 
     def test_empty_decks_do_not_expose_placeholder_titles_or_enable_play(self):
-        with patch("afterhours.dj_bridge.socket.socket"), VirtualDJ() as client:
+        with patch("hyphy_engine.dj_bridge.socket.socket"), VirtualDJ() as client:
             def read(script, kind=None):
                 if script == "get_bpm": return 120
                 if kind == "bool": return 0
@@ -148,7 +148,7 @@ class BridgeTests(unittest.TestCase):
                 send.assert_not_called()
 
     def test_busy_reply_port_closes_socket_without_dispatch(self):
-        with patch("afterhours.dj_bridge.socket.socket") as factory:
+        with patch("hyphy_engine.dj_bridge.socket.socket") as factory:
             sock = factory.return_value
             sock.bind.side_effect = OSError("already in use")
             with self.assertRaisesRegex(BridgeError, "No command was sent"):
@@ -157,7 +157,7 @@ class BridgeTests(unittest.TestCase):
             sock.sendto.assert_not_called()
 
     def test_reply_port_validation_happens_before_socket_creation(self):
-        with patch("afterhours.dj_bridge.socket.socket") as factory:
+        with patch("hyphy_engine.dj_bridge.socket.socket") as factory:
             for value in (-1, 80, 65536, True, 7474, "7475"):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     VirtualDJ(reply_port=value)
@@ -168,9 +168,9 @@ class DeadlineTests(unittest.TestCase):
     """A virtual clock makes slow replies deterministic without sleeping."""
     def setUp(self):
         self.now = 10.0
-        self.clock_patch = patch("afterhours.dj_bridge.time.monotonic", side_effect=lambda: self.now)
+        self.clock_patch = patch("hyphy_engine.dj_bridge.time.monotonic", side_effect=lambda: self.now)
         self.clock_patch.start()
-        self.socket_patch = patch("afterhours.dj_bridge.socket.socket")
+        self.socket_patch = patch("hyphy_engine.dj_bridge.socket.socket")
         self.socket_factory = self.socket_patch.start()
         self.sock = self.socket_factory.return_value
         self.addCleanup(self.clock_patch.stop)
@@ -204,7 +204,7 @@ class DeadlineTests(unittest.TestCase):
             with patch.object(client, "status", return_value={"decks":[{"title":"Test"}]*2, "automix":False}):
                 def expire(_seconds):
                     self.now += 1
-                with patch("afterhours.dj_bridge.time.sleep", side_effect=expire):
+                with patch("hyphy_engine.dj_bridge.time.sleep", side_effect=expire):
                     result = perform(client, "play", 1, execute=True)
         self.assertTrue(result["sent"])
         self.assertFalse(result["verified"])

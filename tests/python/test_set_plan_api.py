@@ -7,9 +7,9 @@ import threading
 import unittest
 from unittest.mock import Mock,patch
 
-from afterhours import server
-from afterhours.dj_agent import DJAgent
-from afterhours.vdj_session import DJSession
+from hyphy_engine import server
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.vdj_session import DJSession
 from test_recording_availability import records
 from test_set_plan import plan
 

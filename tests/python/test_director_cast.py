@@ -8,9 +8,9 @@ from pathlib import Path
 from unittest.mock import Mock
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
-from afterhours.director import DirectorGate,APP,REFERENCE_APP
-from afterhours.director_cast import DirectorCast
-from afterhours.performance_server import make_server
+from hyphy_engine.director import DirectorGate,APP,REFERENCE_APP
+from hyphy_engine.director_cast import DirectorCast
+from hyphy_engine.performance_server import make_server
 
 class CastTests(unittest.TestCase):
     def setUp(self):

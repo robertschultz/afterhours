@@ -4,10 +4,10 @@ import json
 import unittest
 from unittest.mock import Mock
 
-from afterhours import crowd_choice
-from afterhours.guest_protocol import GuestProtocol
-from afterhours.guest_polls import GuestPolls
-from afterhours.room_requests import RoomRequests
+from hyphy_engine import crowd_choice
+from hyphy_engine.guest_protocol import GuestProtocol
+from hyphy_engine.guest_polls import GuestPolls
+from hyphy_engine.room_requests import RoomRequests
 import test_crowd_choice
 import test_guest_http
 from test_dj_agent import decision,settled

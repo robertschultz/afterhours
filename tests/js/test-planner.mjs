@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {rankTracks,transitionPlan,fadeCurve,harmonicDistance} from '../../src/afterhours/web/planner.js';
-import {analyze} from '../../src/afterhours/web/analysis.js';
+import {rankTracks,transitionPlan,fadeCurve,harmonicDistance} from '../../src/hyphy_engine/web/planner.js';
+import {analyze} from '../../src/hyphy_engine/web/analysis.js';
 
 test('harmonic wheel wraps and distinguishes relative major/minor',()=>{
   assert.equal(harmonicDistance('12A','1A'),1);

@@ -4,11 +4,11 @@ import re
 import threading
 import unittest
 from unittest.mock import Mock, patch
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_session import DJSession, Cancelled, NativeStreamRejected, validate_order, number, search_terms, song_identity, segment_window
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_session import DJSession, Cancelled, NativeStreamRejected, validate_order, number, search_terms, song_identity, segment_window
 from test_vdj_catalog import CatalogPeer
-from afterhours.vdj_catalog import load_selected
-from afterhours.vdj_catalog import identity
+from hyphy_engine.vdj_catalog import load_selected
+from hyphy_engine.vdj_catalog import identity
 
 
 def tracks():
@@ -123,7 +123,7 @@ class SessionTests(unittest.TestCase):
             elif 'top' in script:state['row']=0
         def settle(seconds):
             if state['pending']:state.update(row=min(1,state['row']+1),pending=False)
-        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'folder'}),patch('afterhours.vdj_catalog.selection',side_effect=lambda c:{'id':rows[state['row']]}),patch.object(s,'q',return_value=2),patch.object(s,'send',side_effect=send),patch.object(s,'sleep',side_effect=settle),patch.object(s,'wait_observed'),patch.object(s,'service_telemetry'):
+        with patch('hyphy_engine.vdj_catalog.folder_state',return_value={'id':'folder'}),patch('hyphy_engine.vdj_catalog.selection',side_effect=lambda c:{'id':rows[state['row']]}),patch.object(s,'q',return_value=2),patch.object(s,'send',side_effect=send),patch.object(s,'sleep',side_effect=settle),patch.object(s,'wait_observed'),patch.object(s,'service_telemetry'):
             s.select(None,track)
         self.assertEqual(s.positions['record']['position'],1)
 
@@ -229,7 +229,7 @@ class SessionTests(unittest.TestCase):
         def sleep(seconds):now[0]+=seconds
         def telemetry(c,preloading=False):
             samples.append(now[0]);s.update(telemetry={'sampledAt':now[0]})
-        with patch('afterhours.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('afterhours.vdj_session.time.time',side_effect=lambda:now[0]),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),patch.object(s,'send') as send:
+        with patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),patch.object(s,'send') as send:
             s.wait_observed(None,5)
             self.assertGreaterEqual(len(samples),8)
             self.assertLessEqual(max(b-a for a,b in zip(samples,samples[1:])),.81)
@@ -329,7 +329,7 @@ class SessionTests(unittest.TestCase):
 
     def test_paid_plan_recovery_revalidates_receipts_without_network_or_transport(self):
         from test_cue_planner import fixture
-        from afterhours import ai_mix, cue_planner
+        from hyphy_engine import ai_mix, cue_planner
         _,report,answer=fixture()
         ids={t['id']:'virtualdj:'+identity('recover-'+t['id']) for t in report['tracks']}
         for track in report['tracks']:
@@ -344,7 +344,7 @@ class SessionTests(unittest.TestCase):
                'mixStyle':'phrase','analysis':report,'aiReview':{**review,'appliedToPlayback':True},
                'executionPlan':{'applied':True},'active':True}
         s=DJSession(threading.Lock())
-        with patch('afterhours.cue_planner.verify_receipts') as receipts,patch.object(s,'factory') as engine,patch('afterhours.ai_mix.plan') as paid:
+        with patch('hyphy_engine.cue_planner.verify_receipts') as receipts,patch.object(s,'factory') as engine,patch('hyphy_engine.ai_mix.plan') as paid:
             result=s.restore(saved)
             receipts.assert_called_once_with(report);engine.assert_not_called();paid.assert_not_called()
             self.assertEqual(result['aiReview']['selections'],review['selections'])
@@ -443,7 +443,7 @@ class SessionTests(unittest.TestCase):
         s=DJSession(threading.Lock());pool=[{'id':str(i),'title':str(i),'bpm':155,'genre':'Drum & Bass','camelot':'2A'} for i in range(4)]
         s.update(candidates=pool);s.plan([t['id'] for t in pool],seconds=seconds)
         from test_cue_planner import fixture
-        from afterhours import ai_mix, cue_planner
+        from hyphy_engine import ai_mix, cue_planner
         _,report,response=fixture(seconds=seconds)
         if control == 'hold-go' or late_background:
             extended=report['tracks'][1 if late_background else 0]
@@ -472,7 +472,7 @@ class SessionTests(unittest.TestCase):
         now=[0.0];cross=[0.0];fade=[None];sent=[];reads=[];ramps={};revised=[False];steered=[];loads=[]
         insertions=[]
         master=[selected_spare or 1];sync_sources=[]
-        from afterhours import deck_rotation
+        from hyphy_engine import deck_rotation
         numbers=deck_rotation.FOUR if four else deck_rotation.TWO
         controls={n:{'eq_low_freq':.5,'eq_mid_freq':.5,'eq_high_freq':.5,'level':1,'stem Vocal':.5,'stem Instru':.5} for n in numbers}
         decks=[{'deck':n,'loaded':True,'playing':False,'id':'','bpm':155,'beatPosition':64,'phase':0,'level':.2,'sync':True} for n in numbers]
@@ -517,7 +517,7 @@ class SessionTests(unittest.TestCase):
             t={'decks':copy.deepcopy(decks[:4 if four else 2]),'crossfader':cross[0],'sampledAt':now[0]}
             s.update(telemetry=t);reads.append(now[0])
             if control in ('hold-go','skip') and s.state['phase']=='playing' and s.state['index']==0:
-                from afterhours.copilot_commands import context
+                from hyphy_engine.copilot_commands import context
                 if not steered and decks[0]['beatPosition']>=80:
                     action='hold' if control=='hold-go' else 'skip'
                     s.copilot_command(action,action,context(s.snapshot()));steered.append(action)
@@ -546,7 +546,7 @@ class SessionTests(unittest.TestCase):
             return t
         def prepare(c,track,deck,target,cue=None,checked=None):
             if quick_insert and track['id']=='3' and checked is None:
-                from afterhours.vdj_session import TrackMetadataChanged
+                from hyphy_engine.vdj_session import TrackMetadataChanged
                 raise TrackMetadataChanged({**track,'camelot':'1A'})
             loads.append((track['id'],deck))
             s.wait_observed(c,5)
@@ -569,8 +569,8 @@ class SessionTests(unittest.TestCase):
             elif script.endswith(' pause'):decks[int(script.split()[1])-1]['playing']=False
             elif script.endswith(' unload'):
                 n=int(script.split()[1]);self.assertFalse(decks[n-1]['playing']);decks[n-1].update(id='')
-            elif "repeat_start_fade 'afterhours_crossfade'" in script:
-                clock_deck,a,b,beats=re.fullmatch(r"deck (\d) repeat_start_fade 'afterhours_crossfade' ([\d.]+) ([\d.]+) (\d+)bt & crossfader",script).groups()
+            elif "repeat_start_fade 'hyphy_engine_crossfade'" in script:
+                clock_deck,a,b,beats=re.fullmatch(r"deck (\d) repeat_start_fade 'hyphy_engine_crossfade' ([\d.]+) ([\d.]+) (\d+)bt & crossfader",script).groups()
                 fade[0]=(now[0],2 if float(b)==1 else 1,decks[int(clock_deck)-1]['bpm'],int(beats))
             elif 'repeat_start_fade' in script:
                 clock_deck,name,a,b,beats,deck,key=re.fullmatch(r"(?:deck (\d) )?repeat_start_fade '([^']+)' ([\d.]+) ([\d.]+) (\d+)bt & deck (\d) ([\w ]+)",script).groups()
@@ -579,7 +579,7 @@ class SessionTests(unittest.TestCase):
             elif 'repeat_stop ' in script:
                 for command in script.split(' & '):
                     name=command.split("'")[1]
-                    if name=='afterhours_crossfade':fade[0]=None
+                    if name=='hyphy_engine_crossfade':fade[0]=None
                     else:ramps.pop(name,None)
             else:
                 for command in script.split(' & '):
@@ -610,13 +610,13 @@ class SessionTests(unittest.TestCase):
                            and (not late_background or decks[1]['beatPosition']>mix_at+4))
             def close(self,c):pass
             def snapshot(self):return {'status':'analyzing','message':'Synthetic preparation','completed':0,'total':2}
-        from afterhours.background_analysis import BackgroundAnalysis
+        from hyphy_engine.background_analysis import BackgroundAnalysis
         def launch(fn,phase):
             s.update(active=True)
             fn(Peer())
-        with patch('afterhours.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('afterhours.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),patch.object(s,'send',side_effect=send),patch.object(s,'q',side_effect=query),patch('afterhours.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('afterhours.vdj_session.time.time',side_effect=lambda:now[0]):
+        with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),patch.object(s,'send',side_effect=send),patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
             if control in ('handback','paused-handback'):
-                from afterhours.dj_agent import DJAgent
+                from hyphy_engine.dj_agent import DJAgent
                 telemetry(Peer());provider=Mock();agent=DJAgent(s,evaluator=provider)
                 agent.message('take back over' if control=='paused-handback' else 'go ahead and beat match into the next track',message_id='handback')
                 self.assertEqual(s.state['copilot']['command']['status'],'confirmed')
@@ -638,7 +638,7 @@ class SessionTests(unittest.TestCase):
             self.assertEqual([(t['from'],t['to']) for t in result['transitions']],[('0','1'),('1','3'),('3','2')])
         self.assertEqual(len(result['transitions']),3)
         blends=[16]*3 if control=='skip' else [blend]*3
-        fades=[command for command,_,_ in sent if "repeat_start_fade 'afterhours_crossfade'" in command]
+        fades=[command for command,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in command]
         self.assertEqual(len(fades),3)
         self.assertEqual([int(command.split('bt')[0].rsplit(' ',1)[1]) for command in fades],blends)
         self.assertEqual(sync_sources,[(2,1),(3,2),(4,3)] if four else [(2,1),(1,2),(2,1)])
@@ -664,7 +664,7 @@ class SessionTests(unittest.TestCase):
             self.assertNotIn(('0',1),loads)
             self.assertEqual(result['startedAt'],-10)
         if bpms:
-            self.assertEqual(len([x for x in sent if "repeat_start_fade 'afterhours_tempo'" in x[0]]),3)
+            self.assertEqual(len([x for x in sent if "repeat_start_fade 'hyphy_engine_tempo'" in x[0]]),3)
             self.assertAlmostEqual(result['telemetry']['decks'][1]['bpm'],bpms[-1],delta=.15)
         if background:self.assertEqual([t['id'] for t in result['order']],['0','1','2','3'])
         if seconds==30 and not bpms and not control and not late_background:
@@ -864,9 +864,9 @@ class SessionTests(unittest.TestCase):
         s=DJSession(threading.Lock())
         deck={'id':'a','playing':True,'bpm':120,'beatPosition':20}
         s.update(order=tracks(),telemetry={'decks':[deck,deck], 'crossfader':0,'sampledAt':100})
-        with patch('afterhours.vdj_session.time.time',return_value=101):
+        with patch('hyphy_engine.vdj_session.time.time',return_value=101):
             p=s.program();self.assertTrue(p['connected']);self.assertTrue(p['playing']);self.assertEqual(p['clock']['beatPosition'],20)
-        with patch('afterhours.vdj_session.time.time',return_value=104):
+        with patch('hyphy_engine.vdj_session.time.time',return_value=104):
             p=s.program();self.assertFalse(p['connected']);self.assertFalse(p['playing'])
 
     def test_program_countdown_follows_go_without_applying_old_window_to_incoming(self):
@@ -876,7 +876,7 @@ class SessionTests(unittest.TestCase):
         s.update(order=tracks(),active=True,phase='playing',index=0,timing={'mixAtBeat':120},
                  executionPlan={'applied':True,'selections':[{'trackId':'a','exitBeat':160},{'trackId':'b','exitBeat':180}]},
                  telemetry={'decks':decks,'crossfader':0,'sampledAt':100})
-        with patch('afterhours.vdj_session.time.time',return_value=101):
+        with patch('hyphy_engine.vdj_session.time.time',return_value=101):
             self.assertEqual(s.program()['transitionInSeconds'],10)
             decks[1]['playing']=True
             s.update(phase='mixing',telemetry={'decks':decks,'crossfader':.75,'sampledAt':100})
@@ -887,7 +887,7 @@ class SessionTests(unittest.TestCase):
         s=DJSession(threading.Lock())
         decks=[{'id':'a','playing':False,'loaded':True},{'id':'b','playing':False,'loaded':True}]
         s.update(order=tracks()[:2],index=1,phase='completed',telemetry={'decks':decks,'crossfader':0,'sampledAt':100})
-        with patch('afterhours.vdj_session.time.time',return_value=101):
+        with patch('hyphy_engine.vdj_session.time.time',return_value=101):
             p=s.program();self.assertEqual(p['current'],'b');self.assertIsNone(p['nextTrack']);self.assertFalse(p['playing'])
             decks[0]['id']='manual-recording'
             s.update(telemetry={'decks':decks,'crossfader':0,'sampledAt':100})
@@ -900,7 +900,7 @@ class SessionTests(unittest.TestCase):
             if peer.sent and not failed:
                 failed=True;raise BridgeError('Stream is still preparing')
             return original(script,kind)
-        with patch.object(peer,'query',side_effect=query),patch('afterhours.vdj_catalog.time.sleep'):
+        with patch.object(peer,'query',side_effect=query),patch('hyphy_engine.vdj_catalog.time.sleep'):
             result=load_selected(peer,2,**peer.options())
         self.assertTrue(result['verified']);self.assertEqual(len(peer.sent),1)
         self.assertNotIn(' play',peer.sent[0].split(' : ')[-1])
@@ -918,7 +918,7 @@ class SessionTests(unittest.TestCase):
                             'deck 2 get_filepath':position,'deck 2 deck_has_error':True}
                 client.query.side_effect = lambda script, kind=None: readings[script]
                 with patch.object(session,'locate_for_load',return_value=None),patch.object(session,'wait_observed'), \
-                        patch('afterhours.vdj_catalog.load_selected',return_value={'sent':True,'verified':False}) as load:
+                        patch('hyphy_engine.vdj_catalog.load_selected',return_value={'sent':True,'verified':False}) as load:
                     with self.assertRaises(expected) as result:
                         session.load(client,track,2)
                 self.assertIs(type(result.exception),expected)

@@ -2,7 +2,7 @@
 import copy,json,tempfile,threading,unittest
 from pathlib import Path
 from unittest.mock import Mock,patch
-from afterhours.dj_agent import DJAgent,context_key,music_context,validate_decision,evaluate,TEXT_REQUESTS,TEXT_REQUEST_RESERVE,TEXT_TURN_CEILING
+from hyphy_engine.dj_agent import DJAgent,context_key,music_context,validate_decision,evaluate,TEXT_REQUESTS,TEXT_REQUEST_RESERVE,TEXT_TURN_CEILING
 
 class Session:
     def __init__(self):
@@ -37,12 +37,12 @@ def settled(a):
 class StandingBriefTests(unittest.TestCase):
     """Owner direction, 11 Nov 2026: a requested set starts at once and is not capped at four records."""
     def test_asking_for_a_set_to_be_built_is_a_request_to_hear_it(self):
-        from afterhours import dj_agent
+        from hyphy_engine import dj_agent
         self.assertIn('built, made, put together, started or played',dj_agent.START_INSTRUCTIONS)
         self.assertIn('prepare only, wait or not start yet',dj_agent.START_INSTRUCTIONS)
 
     def test_a_new_set_opens_deeper_than_four_records(self):
-        from afterhours import dj_agent
+        from hyphy_engine import dj_agent
         import inspect
         self.assertIn("'openingTarget':6",inspect.getsource(dj_agent.DJAgent.tick))
         self.assertIn('6-8 fitting recordings',dj_agent.INSTRUCTIONS)
@@ -269,7 +269,7 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(a.snapshot(),before);e.assert_not_called()
 
     def test_native_playback_blocks_fresh_even_if_client_claims_it_is_stopped(self):
-        from afterhours.vdj_session import DJSession
+        from hyphy_engine.vdj_session import DJSession
         for active,playing in [(True,False),(False,True)]:
             session=DJSession(threading.Lock())
             session.update(active=active,telemetry={'decks':[{'playing':playing}]})
@@ -308,7 +308,7 @@ class AgentTests(unittest.TestCase):
 
     def test_text_budget_requires_the_verified_model_before_provider_call(self):
         opener=Mock(side_effect=AssertionError('No provider call expected'))
-        with patch('afterhours.ai_mix.api_key',return_value='test-key'),patch('afterhours.ai_mix.MODEL','different-model'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='test-key'),patch('hyphy_engine.ai_mix.MODEL','different-model'):
             with self.assertRaisesRegex(ValueError,'pricing needs verification'):evaluate({'typedTurn':True},opener)
         opener.assert_not_called()
 

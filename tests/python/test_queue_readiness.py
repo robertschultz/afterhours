@@ -2,7 +2,7 @@
 import copy,json,unittest,tempfile
 from pathlib import Path
 from unittest.mock import Mock,patch
-from afterhours.dj_agent import DJAgent,music_context,validate_decision,evaluate,MAX_REQUEST_BYTES
+from hyphy_engine.dj_agent import DJAgent,music_context,validate_decision,evaluate,MAX_REQUEST_BYTES
 from test_dj_agent import Session,decision,settled
 
 class PreparationTests(unittest.TestCase):
@@ -95,7 +95,7 @@ class MusicalJudgmentTests(unittest.TestCase):
             def __exit__(self,*args):pass
             def read(self,n):return json.dumps({'status':'completed','output':[{'type':'message','content':[{'type':'output_text','text':json.dumps(decision())}]}]}).encode()
         def opener(request,**kwargs):seen.append(request.data);return Response()
-        with patch('afterhours.ai_mix.api_key',return_value='fake-key'):evaluate(packet,opener)
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fake-key'):evaluate(packet,opener)
         self.assertEqual(len(seen),1);self.assertLessEqual(len(seen[0]),MAX_REQUEST_BYTES)
         bounded=json.loads(json.loads(seen[0])['input']);self.assertEqual(bounded['messages'][-1]['text'],'Keep this house groove')
         self.assertTrue(set(bounded['music']['currentOrder']) <= {t['id'] for t in bounded['music']['catalog']})

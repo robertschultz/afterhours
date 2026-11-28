@@ -5,11 +5,11 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from afterhours.audio_analysis import (
+from hyphy_engine.audio_analysis import (
     AudioAnalysisTimeout, PLUGIN, read_scan, restore_effect, scan_track, validate_scan, verified_energy,
 )
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_catalog import identity
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_catalog import identity
 
 LOCATOR = 'fixture-local-recording'
 SID = identity(LOCATOR)
@@ -36,7 +36,7 @@ class Peer:
         if q == 'deck 1 get_filepath': return 'changed' if self.changed else LOCATOR
         if q == 'deck 1 get_effect_name 1': return self.effect
         if q == 'deck 1 effect_active 1': return self.active
-        if q == 'deck 1 get_effect_string 1 1': return 'Buffer read finished. Afterhours must verify decoding.'
+        if q == 'deck 1 get_effect_string 1 1': return 'Buffer read finished. Hyphy Engine must verify decoding.'
         raise AssertionError(q)
     def send(self, q):
         self.commands.append(q)

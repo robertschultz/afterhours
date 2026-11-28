@@ -2,10 +2,10 @@
 import copy,json,stat,tempfile,threading,unittest
 from pathlib import Path
 from unittest.mock import patch
-from afterhours.dj_bridge import BridgeError
-from afterhours.session_recovery import SessionRecovery,recovery_state
-from afterhours.vdj_catalog import identity
-from afterhours.vdj_session import DJSession
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.session_recovery import SessionRecovery,recovery_state
+from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.vdj_session import DJSession
 
 
 def session():
@@ -57,7 +57,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse(restored['active']);self.assertEqual(restored['phase'],'stopped')
             self.assertEqual(restored['index'],-1);self.assertIsNone(restored['telemetry']);self.assertIsNone(restored['executionPlan'])
             self.assertIsNone(restored['analysis']);self.assertIsNone(restored['aiReview'])
-            from afterhours.dj_agent import DJAgent
+            from hyphy_engine.dj_agent import DJAgent
             agent=DJAgent(target);self.assertIsNone(agent.snapshot()['curation']);self.assertEqual(agent.remaining,0)
             # A subsequent checkpoint preserves the audit metadata too.
             store.save(target);again=session();store.restore(again)
@@ -118,7 +118,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_short_prepared_checkpoint_preserves_verified_plan_identity(self):
         from test_cue_planner import fixture
-        from afterhours import ai_mix, cue_planner
+        from hyphy_engine import ai_mix, cue_planner
         _,report,answer=fixture(3)
         ids={t['id']:'virtualdj:'+identity('short-prepared-'+t['id']) for t in report['tracks']}
         for track in report['tracks']:
@@ -131,7 +131,7 @@ class RecoveryTests(unittest.TestCase):
         source=session();source.update(candidates=report['tracks'],order=report['tracks'],analysis=report,aiReview=review,
                                        executionPlan={**plan,'applied':True},mixStyle='phrase',secondsPerTrack=30)
         source.state['setlist']['lockedIds']=[];source.state['setlist']['sourceById']={}
-        with tempfile.TemporaryDirectory() as directory,patch('afterhours.cue_planner.verify_receipts') as verify:
+        with tempfile.TemporaryDirectory() as directory,patch('hyphy_engine.cue_planner.verify_receipts') as verify:
             store=SessionRecovery(Path(directory)/'queue.json');store.save(source);target=session();receipt=store.restore(target)
             self.assertTrue(receipt['analysisPreserved']);verify.assert_called_once_with(report)
             rebuilt=cue_planner.compile_plan(target.state['aiReview'],target.state['analysis'],target.state['order'],30)
@@ -210,7 +210,7 @@ class RecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store=SessionRecovery(Path(directory)/'queue.json');store.save(s)
             before=store.path.read_bytes();s.state['setlist']['allowReorder']=False
-            with patch('afterhours.session_recovery.os.replace',side_effect=OSError('disk failure')):
+            with patch('hyphy_engine.session_recovery.os.replace',side_effect=OSError('disk failure')):
                 with self.assertRaises(OSError):store.save(s)
             self.assertEqual(store.path.read_bytes(),before)
             self.assertEqual(list(Path(directory).glob('*.tmp')),[])

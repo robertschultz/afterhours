@@ -4,11 +4,11 @@ import unittest
 from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
-from afterhours import copilot_commands as cc
-from afterhours.dj_agent import DJAgent
-from afterhours.dj_bridge import BridgeError
+from hyphy_engine import copilot_commands as cc
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.dj_bridge import BridgeError
 from test_copilot_commands import running
-from afterhours.vdj_mixing import MixerControlChanged
+from hyphy_engine.vdj_mixing import MixerControlChanged
 
 
 class ManualHandbackTests(unittest.TestCase):
@@ -70,7 +70,7 @@ class ManualHandbackTests(unittest.TestCase):
             s.copilot_command('resume','resume',cc.context(s.snapshot()))
         self.assertTrue(s.state['copilot']['held'])
         self.assertEqual(s.state['copilot']['command']['status'],'pending')
-        with patch('afterhours.cue_planner.verify_receipts'):
+        with patch('hyphy_engine.cue_planner.verify_receipts'):
             change=s.service_copilot(None,s.state['telemetry']['decks'][0],2,Mock(),155,s.state['timing'])
         self.assertIsNotNone(change);self.assertFalse(s.state['copilot']['held'])
         self.assertEqual(s.state['copilot']['command']['status'],'confirmed');start.assert_not_called()

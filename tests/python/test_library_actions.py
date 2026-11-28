@@ -1,9 +1,9 @@
 """Library routes use protected queue/load paths; synthetic deck only."""
 import threading,unittest
 from unittest.mock import Mock,patch
-from afterhours.library_actions import library_action
-from afterhours.vdj_session import DJSession
-from afterhours.dj_bridge import BridgeError
+from hyphy_engine.library_actions import library_action
+from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.dj_bridge import BridgeError
 
 class LibraryTests(unittest.TestCase):
     def setUp(self):

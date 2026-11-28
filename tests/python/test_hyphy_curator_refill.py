@@ -6,10 +6,10 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours.hyphy_curator_refill import HyphyCuratorRefill, SearchMemory, propose
-from afterhours.native_sources import linked_apple_recording
-from afterhours.vdj_catalog import VirtualDJCatalog
-from afterhours.rolling_queue import RollingQueue, discovery_style
+from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill, SearchMemory, propose
+from hyphy_engine.native_sources import linked_apple_recording
+from hyphy_engine.vdj_catalog import VirtualDJCatalog
+from hyphy_engine.rolling_queue import RollingQueue, discovery_style
 
 
 class HyphyCuratorRefillTests(unittest.TestCase):
@@ -17,8 +17,9 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         for flags, expected in [
             ({}, False),
             ({"AFTERHOURS_ALGORHYTHM": "1"}, True),
+            ({"HYPHY_ENGINE_HYPHY_CURATOR": "1"}, True),
             ({"AFTERHOURS_HYPHY_CURATOR": "1"}, True),
-            ({"AFTERHOURS_HYPHY_CURATOR": "0", "AFTERHOURS_ALGORHYTHM": "1"}, False),
+            ({"HYPHY_ENGINE_HYPHY_CURATOR": "0", "AFTERHOURS_ALGORHYTHM": "1"}, False),
         ]:
             with self.subTest(flags=flags), patch.dict("os.environ", flags, clear=True):
                 self.assertEqual(HyphyCuratorRefill().enabled, expected)
@@ -47,7 +48,7 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         for _ in range(3):
             self.assertTrue(worker.hints(state, order, 'house', (), activity=activity))
         self.assertEqual([call.kwargs['stage'] for call in activity.call_args_list], ['searching','leads'])
-        self.assertIn('lead for Afterhours to verify', activity.call_args.args[0])
+        self.assertIn('lead for Hyphy Engine to verify', activity.call_args.args[0])
 
     def test_apple_reference_requires_the_same_id_on_the_public_track_link(self):
         ref = ('itunes-store','1771106780')
@@ -121,7 +122,7 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         session = Mock()
         session.catalog = VirtualDJCatalog()
         order = [{'id':'opener', 'artist':'Artist One', 'title':'Opener', 'bpm':124, 'genre':'house'}]
-        with patch('afterhours.rolling_queue.DISCOVERY') as discovery:
+        with patch('hyphy_engine.rolling_queue.DISCOVERY') as discovery:
             discovery.hints.return_value = []
             self.assertTrue(queue.search(session, {}, order, 'house', True))
         session.discover_more.assert_called_once_with('Artist Two New Track', bpm_min=124*.90, bpm_max=124*1.11)

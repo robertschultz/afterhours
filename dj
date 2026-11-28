@@ -2,4 +2,4 @@
 set -eu
 cd "$(dirname "$0")"
 . ./scripts/python-runtime.sh
-exec "$DJ_PYTHON" -m afterhours.dj_bridge "$@"
+exec "$DJ_PYTHON" -m hyphy_engine.dj_bridge "$@"

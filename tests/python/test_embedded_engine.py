@@ -3,8 +3,8 @@ from contextlib import contextmanager
 import unittest
 from unittest.mock import patch
 
-from afterhours.catalog import locator_digest, recording_id
-from afterhours.engine import create_session
+from hyphy_engine.catalog import locator_digest, recording_id
+from hyphy_engine.engine import create_session
 
 
 class SimulatedLibrary:
@@ -126,7 +126,7 @@ class SimulatedLibrary:
 class EmbeddedEngineTests(unittest.TestCase):
     def test_discover_plan_and_prepare_with_independent_adapters(self):
         simulated = SimulatedLibrary()
-        with patch('afterhours.dj_bridge.VirtualDJ', side_effect=AssertionError('VirtualDJ opened')):
+        with patch('hyphy_engine.dj_bridge.VirtualDJ', side_effect=AssertionError('VirtualDJ opened')):
             session = create_session(playback=simulated, catalog=simulated, loader=simulated)
             self.addCleanup(session.crate.close)
             self.assertFalse(session.snapshot()['active'])
@@ -190,7 +190,7 @@ class EmbeddedEngineTests(unittest.TestCase):
         session = create_session(playback=simulated, catalog=simulated, loader=simulated,
                                  analysis=MeasuredFeatures())
         self.addCleanup(session.crate.close)
-        with patch('afterhours.cue_planner.read_scan', side_effect=AssertionError('Native receipt opened')):
+        with patch('hyphy_engine.cue_planner.read_scan', side_effect=AssertionError('Native receipt opened')):
             session.verify_analysis_receipts(report)
             report['tracks'][0]['energyMap']['reportDigest'] = 'old-digest'
             with self.assertRaisesRegex(ValueError, 'Verified audio changed'):

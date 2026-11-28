@@ -3,9 +3,9 @@ import copy
 import unittest
 from unittest.mock import Mock
 
-from afterhours.guest_requests import GuestLedger
-from afterhours.guest_polls import GuestPolls
-from afterhours.guest_poll_coordinator import PollCoordinator
+from hyphy_engine.guest_requests import GuestLedger
+from hyphy_engine.guest_polls import GuestPolls
+from hyphy_engine.guest_poll_coordinator import PollCoordinator
 
 
 def track(n):return {'id':'virtualdj:'+format(n,'064x'),'title':f'Worker fixture {n}','artist':'Fixture Artist'}

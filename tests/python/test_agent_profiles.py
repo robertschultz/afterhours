@@ -3,10 +3,10 @@ import base64,copy,io,json,tempfile,threading,unittest
 from pathlib import Path
 from unittest.mock import Mock,patch
 from PIL import Image
-from afterhours.agent_profiles import AgentProfiles,clean_profile
-from afterhours.character_board import CharacterBoards,board_prompt
-from afterhours.director import DirectorGate
-from afterhours.performance import Performance,CHARACTERS
+from hyphy_engine.agent_profiles import AgentProfiles,clean_profile
+from hyphy_engine.character_board import CharacterBoards,board_prompt
+from hyphy_engine.director import DirectorGate
+from hyphy_engine.performance import Performance,CHARACTERS
 
 def photo():
     out=io.BytesIO();Image.new('RGB',(400,300),(80,90,100)).save(out,'PNG');return out.getvalue()
@@ -65,7 +65,7 @@ class ProfilesTests(unittest.TestCase):
     def test_assigned_profile_uses_reviewed_image_without_starting_video(self):
         a=self.upload('frame');self.profiles.mutate('approve',{'id':self.p['id'],'kind':'frame','assetId':a['id']})
         visual=self.profiles.visual(self.p['id']);performance=Performance()
-        with patch('afterhours.agent_profiles.AgentProfiles',return_value=self.profiles):
+        with patch('hyphy_engine.agent_profiles.AgentProfiles',return_value=self.profiles):
             result=performance.command({'action':'profile','profile':visual})
             self.assertEqual(result['character'],self.p['id']);self.assertEqual(result['poster'],a['url']);self.assertEqual(result['mode'],'paused');self.assertEqual(result['segments'],[])
             with self.assertRaisesRegex(ValueError,'still reference'):performance.command({'action':'rehearse'})
@@ -88,7 +88,7 @@ class ProfilesTests(unittest.TestCase):
         old=self.profiles.visual(self.p['id']);old['prompt']='Prompt from an earlier music service.'
         performance=Performance()
         try:
-            with patch('afterhours.agent_profiles.AgentProfiles',return_value=self.profiles):
+            with patch('hyphy_engine.agent_profiles.AgentProfiles',return_value=self.profiles):
                 with self.assertRaisesRegex(ValueError,'profile changed'):
                     performance.command({'action':'profile','profile':old})
                 result=performance.command({'action':'profile','profileId':self.p['id']})
@@ -131,7 +131,7 @@ if __name__=='__main__':unittest.main()
 
 class ProfileContextTests(unittest.TestCase):
     def test_assigned_taste_is_sent_with_next_decision(self):
-        from afterhours.dj_agent import DJAgent
+        from hyphy_engine.dj_agent import DJAgent
         from test_dj_agent import Session,decision,settled
         evaluator=Mock(return_value=(decision(),{'responseId':'profile-fixture'}));agent=DJAgent(Session(),evaluator=evaluator)
         agent.profile_context=lambda:{'id':'sample','name':'Sample DJ','genres':['Disco'],'bpmMin':118,'bpmMax':126}

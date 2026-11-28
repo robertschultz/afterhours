@@ -9,11 +9,11 @@ carry the planned blend. Otherwise it keeps its own choice and says why.
 import copy,json,unittest
 from unittest.mock import patch
 
-from afterhours import agent_loop
-from afterhours import cue_planner
-from afterhours import dj_agent
+from hyphy_engine import agent_loop
+from hyphy_engine import cue_planner
+from hyphy_engine import dj_agent
 import test_vdj_discovery
-from afterhours.dj_agent import DJAgent,planning_request,validate_decision,music_context
+from hyphy_engine.dj_agent import DJAgent,planning_request,validate_decision,music_context
 from test_agent_loop import Provider,asks,call,ready,decides,full_decision,settled
 from test_dj_agent import Session,decision
 
@@ -228,7 +228,7 @@ class EndToEndTests(unittest.TestCase):
             value=full_decision(order);value['cueChoices']=[pick(order[2],'window-late-2')]
             reply=decides();reply['output'][0]['content'][0]['text']=json.dumps(value);return reply
         provider=Provider(asks(call('inspect_track',{'why':'Where does this one breathe','trackId':order[2]})),ready(),decide)
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             raw,receipt=dj_agent.evaluate(packet,provider,book,allowed=5)
         self.assertEqual(receipt['lookups'],1)
         offered=seen['windows'][order[2]]
@@ -302,7 +302,7 @@ class AgentTests(unittest.TestCase):
             value=full_decision(['a','b','c']);value['cueChoices']=choice
             reply=decides();reply['output'][0]['content'][0]['text']=json.dumps(value);return reply
         provider=Provider(choose);agent=DJAgent(session);agent.opener=provider
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('keep the order but bring C in later',message_id='m1',approved=True);state=settled(agent)
             if not calls:agent.tick(force=True);state=settled(agent)
         self.assertEqual(state['proposal']['cueChoices'],choice)
@@ -312,7 +312,7 @@ class AgentTests(unittest.TestCase):
     def test_no_choice_and_an_unchanged_order_still_changes_nothing(self):
         session=Session();calls=[];session.revise_queue=lambda ids,**kwargs:calls.append(ids)
         provider=Provider(decides(['a','b','c']));agent=DJAgent(session);agent.opener=provider
-        with patch('afterhours.ai_mix.api_key',return_value='fixture-key'):
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
             agent.message('keep it steady',message_id='m1',approved=True);settled(agent);agent.tick(force=True);state=settled(agent)
         self.assertGreaterEqual(len(provider.requests),1)
         self.assertEqual(calls,[])

@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {MusicDirector,characterDirection} from '../../src/afterhours/web/director-cues.js';
+import {MusicDirector,characterDirection} from '../../src/hyphy_engine/web/director-cues.js';
 const program=(now,patch={})=>({connected:true,playing:true,current:'track-a',positionSeconds:10,clock:{bpm:125,sampledAtUnixMs:now},...patch});
 test('stale and paused music gets one quiet direction and resumes when telemetry returns',()=>{let now=10000;const d=new MusicDirector({now:()=>now});const cue=d.next(program(0));assert.equal(cue.signature,'idle');assert.doesNotMatch(cue.prompt,/125|crowd is|audience is/);now+=9000;assert.equal(d.next(program(now,{playing:false})),null);now+=9000;assert.equal(d.next(program(now)).source,'music');});
 test('cue updates are coalesced and a manual reaction is retained until cooldown',()=>{let now=10000;const d=new MusicDirector({now:()=>now});assert.equal(d.next(program(now)).source,'music');d.manual('look');now+=500;assert.equal(d.next(program(now)),null);now+=500;assert.equal(d.next(program(now)).source,'operator');assert.equal(d.pending,null);});

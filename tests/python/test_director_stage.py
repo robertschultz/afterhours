@@ -13,11 +13,11 @@ from urllib.request import Request,urlopen
 
 from PIL import Image
 
-from afterhours.agent_profiles import AgentProfiles
-from afterhours.director import DirectorGate
-from afterhours.director_stage import DirectorStages
-from afterhours.performance_server import make_server
-from afterhours import performance_server
+from hyphy_engine.agent_profiles import AgentProfiles
+from hyphy_engine.director import DirectorGate
+from hyphy_engine.director_stage import DirectorStages
+from hyphy_engine.performance_server import make_server
+from hyphy_engine import performance_server
 
 
 class StageFixture:

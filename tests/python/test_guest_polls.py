@@ -5,8 +5,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from afterhours.guest_requests import GuestError,GuestLedger
-from afterhours.guest_polls import GuestPolls,MAX_POLLS,MAX_RECEIPTS
+from hyphy_engine.guest_requests import GuestError,GuestLedger
+from hyphy_engine.guest_polls import GuestPolls,MAX_POLLS,MAX_RECEIPTS
 
 
 def track(number):

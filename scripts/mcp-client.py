@@ -6,8 +6,8 @@ from pathlib import Path
 import sys
 import time
 
-from afterhours.mcp_auth import private_json, local_url, write_credentials
-from afterhours.mcp_client import request
+from hyphy_engine.mcp_auth import private_json, local_url, write_credentials
+from hyphy_engine.mcp_client import request
 
 
 def main():

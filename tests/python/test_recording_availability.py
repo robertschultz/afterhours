@@ -8,12 +8,12 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch,Mock
-from afterhours.recording_availability import RecordingAvailability,LEGACY_BOUNDED_SEARCH_REASON
-from afterhours.dj_agent import DJAgent,music_context,validate_decision,context_key
-from afterhours.vdj_session import DJSession,RecordingUnavailable
-from afterhours.vdj_discovery import CatalogSearch
-from afterhours.background_analysis import BackgroundAnalysis
-from afterhours.dj_bridge import BridgeError
+from hyphy_engine.recording_availability import RecordingAvailability,LEGACY_BOUNDED_SEARCH_REASON
+from hyphy_engine.dj_agent import DJAgent,music_context,validate_decision,context_key
+from hyphy_engine.vdj_session import DJSession,RecordingUnavailable
+from hyphy_engine.vdj_discovery import CatalogSearch
+from hyphy_engine.background_analysis import BackgroundAnalysis
+from hyphy_engine.dj_bridge import BridgeError
 from test_dj_agent import decision,settled
 
 
@@ -77,7 +77,7 @@ class AvailabilityTests(unittest.TestCase):
         s.availability.record(tracks[0]['id'],'recording-unavailable','Exact recording absent.')
         job=CatalogSearch(s,['Reference'],'','',40,300,clock=lambda:now[0])
         rows=iter({'id':t['id'],'artist':t['artist'],'metadata':t} for t in tracks)
-        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'f'*64}),patch.object(s,'send'),patch('afterhours.vdj_catalog.selection',side_effect=lambda *a:next(rows)):
+        with patch('hyphy_engine.vdj_catalog.folder_state',return_value={'id':'f'*64}),patch.object(s,'send'),patch('hyphy_engine.vdj_catalog.selection',side_effect=lambda *a:next(rows)):
             for _ in range(12):
                 job.step(None);now[0]+=1
                 if job.done:break

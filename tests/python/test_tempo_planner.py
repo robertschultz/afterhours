@@ -1,12 +1,12 @@
 """Synthetic tempo routing/native command checks. No real music or model use."""
 import copy,threading,unittest
 from unittest.mock import Mock,patch
-from afterhours.tempo_planner import schedule,estimate,TempoRouteError,TempoRamp
-from afterhours.vdj_catalog import identity
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_session import DJSession,validate_order,TempoFitError
+from hyphy_engine.tempo_planner import schedule,estimate,TempoRouteError,TempoRamp
+from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_session import DJSession,validate_order,TempoFitError
 from test_cue_planner import fixture
-from afterhours import ai_mix, cue_planner
+from hyphy_engine import ai_mix, cue_planner
 
 def tracks(bpms):
     return [{'id':str(i),'title':f'Track {i}','bpm':b,'engine':{'selection_id':identity(str(i))}} for i,b in enumerate(bpms)]
@@ -76,7 +76,7 @@ class Routes(unittest.TestCase):
         saved={'candidates':report['tracks'],'order':report['tracks'],'secondsPerTrack':30,
                'mixStyle':'phrase','analysis':report,'aiReview':review,'executionPlan':plan,'tempoTargets':targets}
         session=DJSession(threading.Lock())
-        with patch('afterhours.cue_planner.verify_receipts'),patch.object(session,'factory') as native:
+        with patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(session,'factory') as native:
             restored=session.restore(saved)
         native.assert_not_called();self.assertFalse(restored['active']);self.assertIsNone(restored['executionPlan'])
         self.assertEqual(restored['tempoTargets'],targets)

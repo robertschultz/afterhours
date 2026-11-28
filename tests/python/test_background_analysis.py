@@ -1,10 +1,10 @@
 """Mailbox scheduling and deck isolation with simulated native replies only."""
 import queue,threading,time,unittest
 from unittest.mock import Mock,patch
-from afterhours.background_analysis import BackgroundAnalysis,MailboxClient,AnalysisCancelled,SpareStreamRejected,guard_deck,guard_isolation,allowed
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_catalog import identity
-from afterhours.vdj_session import DJSession
+from hyphy_engine.background_analysis import BackgroundAnalysis,MailboxClient,AnalysisCancelled,SpareStreamRejected,guard_deck,guard_isolation,allowed
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.vdj_session import DJSession
 
 class Peer:
     def __init__(self):
@@ -34,7 +34,7 @@ class BackgroundTests(unittest.TestCase):
         self.assertTrue(all('deck 3' in c and 'deck 1' not in c and 'deck 2' not in c for c in peer.commands))
         self.assertFalse(peer.values['deck 3 loaded']);self.assertEqual(peer.values['deck 3 volume'],1)
     def test_cold_start_empty_spare_slot_initializes_inactive_analyzer(self):
-        from afterhours.audio_analysis import PLUGIN
+        from hyphy_engine.audio_analysis import PLUGIN
         peer=Peer();peer.values['deck 3 get_effect_name 1']='';job=self.job()
         job.acquire(peer)
         self.assertTrue(job.owned);guard_isolation(peer)
@@ -84,7 +84,7 @@ class BackgroundTests(unittest.TestCase):
         def request(kind,script,arg):
             if kind=='isolate-loaded':return
             if arg['browserEpoch']!=job.browser_epoch:
-                from afterhours.background_analysis import CatalogInterrupted
+                from hyphy_engine.background_analysis import CatalogInterrupted
                 raise CatalogInterrupted('Yielded')
             sent.append(arg)
         job.request=request;job.wait=lambda seconds:None;peer.values.update({'deck 3 loaded':True,'deck 3 deck_has_error':False})
@@ -94,7 +94,7 @@ class BackgroundTests(unittest.TestCase):
         peer=Peer();job=self.job();job.acquire(peer);job.thread=Mock()
         track={'engine':{'selection_id':identity('test'),'folder_id':'old-origin'}}
         response=queue.Queue();job.pending.put(('load','',{'track':track,'browserEpoch':0,'folderId':'current-scope'},response))
-        with patch('afterhours.vdj_catalog.require_selection') as guard:
+        with patch('hyphy_engine.vdj_catalog.require_selection') as guard:
             job.step(peer,40)
         self.assertIsNone(response.get_nowait())
         guard.assert_called_once_with(peer,identity('test'),'current-scope')
@@ -152,7 +152,7 @@ class BackgroundTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from test_audio_analysis import Peer as AudioPeer,TRACK
-        from afterhours.audio_analysis import scan_track,verified_energy
+        from hyphy_engine.audio_analysis import scan_track,verified_energy
         class IsolatedPeer(AudioPeer):
             def query(self,script,kind=None):
                 if script=='get_decks':return 4
@@ -186,10 +186,10 @@ class BackgroundTests(unittest.TestCase):
             self.assertEqual(evidence['energyMap']['reportDigest'],'fresh');self.assertEqual(kwargs['deck'],3);sequence.append('cues');return [{'verified':True}]
         with patch.object(DJSession,'analyze_deck',return_value=track), \
              patch.object(DJSession,'measure_cues',side_effect=cues), \
-             patch('afterhours.background_analysis.track_analysis',side_effect=[{'tracks':[old]},{'tracks':[fresh]}]), \
-             patch('afterhours.background_analysis.verified_waveform',return_value=None), \
-             patch('afterhours.background_analysis.scan_track',side_effect=scan), \
-             patch('afterhours.background_analysis.scan_waveform',side_effect=waveform):
+             patch('hyphy_engine.background_analysis.track_analysis',side_effect=[{'tracks':[old]},{'tracks':[fresh]}]), \
+             patch('hyphy_engine.background_analysis.verified_waveform',return_value=None), \
+             patch('hyphy_engine.background_analysis.scan_track',side_effect=scan), \
+             patch('hyphy_engine.background_analysis.scan_waveform',side_effect=waveform):
             job.run()
         self.assertIsNone(job.error);self.assertEqual(job.status,'complete')
         self.assertEqual(sequence,['features','waveform','cues'])
@@ -204,9 +204,9 @@ class BackgroundTests(unittest.TestCase):
         job = BackgroundAnalysis(session,'revision',[track])
         with patch.object(DJSession,'analyze_deck',return_value=track), \
              patch.object(DJSession,'measure_cues',return_value=[{'replayVerified':True}]) as cues, \
-             patch('afterhours.background_analysis.track_analysis',side_effect=[{'tracks':[cold]},{'tracks':[verified]}]), \
-             patch('afterhours.background_analysis.scan_track') as features, \
-             patch('afterhours.background_analysis.scan_waveform') as waveform:
+             patch('hyphy_engine.background_analysis.track_analysis',side_effect=[{'tracks':[cold]},{'tracks':[verified]}]), \
+             patch('hyphy_engine.background_analysis.scan_track') as features, \
+             patch('hyphy_engine.background_analysis.scan_waveform') as waveform:
             job.run()
         features.assert_called_once()
         waveform.assert_not_called()

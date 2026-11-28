@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Observe a real Afterhours set. Optionally start an approved native rehearsal."""
+"""Observe a real Hyphy Engine set. Optionally start an approved native rehearsal."""
 import argparse
 import json
 import sys

@@ -5,9 +5,9 @@ from threading import Lock
 import time
 import unittest
 
-from afterhours.playback import Action, PlaybackError, Reading
-from afterhours.vdj_mixing import NativeHandoff
-from afterhours.vdj_session import DJSession
+from hyphy_engine.playback import Action, PlaybackError, Reading
+from hyphy_engine.vdj_mixing import NativeHandoff
+from hyphy_engine.vdj_session import DJSession
 
 
 class TestPlaybackBackend:
@@ -99,5 +99,5 @@ class PlaybackAdapterTests(unittest.TestCase):
                 handoff.dispatch(connection, 1, 2, 8)
         self.assertEqual(playback.actions, [
             Action('set_master_deck', 1), Action('start_synced', 2),
-            Action('ramp', 1, ('afterhours_crossfade', 'crossfader', None, 0, 1, 8)),
+            Action('ramp', 1, ('hyphy_engine_crossfade', 'crossfader', None, 0, 1, 8)),
         ])

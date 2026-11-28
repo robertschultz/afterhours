@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import Mock
 from zoneinfo import ZoneInfo
 
-from afterhours import dj_settings as settings
-from afterhours.dj_agent import DJAgent
+from hyphy_engine import dj_settings as settings
+from hyphy_engine.dj_agent import DJAgent
 from test_agent_scenarios import ScenarioSession
 from test_dj_agent import decision,settled
 

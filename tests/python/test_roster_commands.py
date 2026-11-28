@@ -4,9 +4,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
-from afterhours.agent_mentions import resolve_mentions, roster_command
-from afterhours.agent_profiles import AgentProfiles
-from afterhours.dj_agent import DJAgent
+from hyphy_engine.agent_mentions import resolve_mentions, roster_command
+from hyphy_engine.agent_profiles import AgentProfiles
+from hyphy_engine.dj_agent import DJAgent
 from test_dj_agent import Session
 from test_agent_profiles import photo
 

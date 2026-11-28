@@ -3,7 +3,7 @@ import copy
 import threading
 import unittest
 
-from afterhours.vdj_session import DJSession
+from hyphy_engine.vdj_session import DJSession
 
 
 class BackgroundProgressTests(unittest.TestCase):

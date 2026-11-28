@@ -5,7 +5,7 @@ import threading
 import time
 import unittest
 from http.server import ThreadingHTTPServer
-from afterhours import server
+from hyphy_engine import server
 
 class SetPlaybackHTTP(unittest.TestCase):
     @classmethod

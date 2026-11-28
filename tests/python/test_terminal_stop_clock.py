@@ -4,10 +4,10 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours.dj_bridge import BridgeError
-from afterhours.opening_playback import start_and_prepare
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.opening_playback import start_and_prepare
 import test_opening_playback as opening_fixture
-from afterhours.vdj_session import DJSession
+from hyphy_engine.vdj_session import DJSession
 
 
 class InlineThread:
@@ -38,7 +38,7 @@ class TerminalStopClockTests(unittest.TestCase):
             with self.subTest(phase=phase):
                 session, peer = self.session(phase)
                 for now in (250.0, 300.0):
-                    with patch('afterhours.vdj_session.threading.Thread', InlineThread), patch('afterhours.vdj_session.time.time', return_value=now):
+                    with patch('hyphy_engine.vdj_session.threading.Thread', InlineThread), patch('hyphy_engine.vdj_session.time.time', return_value=now):
                         session.stop()
                         self.assertEqual(session.snapshot()['endedAt'], 200.0)
                         self.assertEqual(session.program()['setElapsedSeconds'], 100.0)
@@ -50,10 +50,10 @@ class TerminalStopClockTests(unittest.TestCase):
         def stop_active(client):
             session.stop()
             session.check()
-        with patch('afterhours.vdj_session.threading.Thread', InlineThread), patch('afterhours.vdj_session.time.time', return_value=250.0):
+        with patch('hyphy_engine.vdj_session.threading.Thread', InlineThread), patch('hyphy_engine.vdj_session.time.time', return_value=250.0):
             session._launch(stop_active, 'playing')
             self.assertEqual(session.snapshot()['endedAt'], 250.0)
-        with patch('afterhours.vdj_session.threading.Thread', InlineThread), patch('afterhours.vdj_session.time.time', return_value=300.0):
+        with patch('hyphy_engine.vdj_session.threading.Thread', InlineThread), patch('hyphy_engine.vdj_session.time.time', return_value=300.0):
             session.stop()
             self.assertEqual(session.snapshot()['endedAt'], 250.0)
             self.assertEqual(session.program()['setElapsedSeconds'], 150.0)
@@ -62,7 +62,7 @@ class TerminalStopClockTests(unittest.TestCase):
     def test_stop_before_any_playback_does_not_create_a_session_clock(self):
         session, _ = self.session('ready', ended=None)
         session.update(startedAt=None)
-        with patch('afterhours.vdj_session.threading.Thread', InlineThread), patch('afterhours.vdj_session.time.time', return_value=250.0):
+        with patch('hyphy_engine.vdj_session.threading.Thread', InlineThread), patch('hyphy_engine.vdj_session.time.time', return_value=250.0):
             session.stop()
             self.assertIsNone(session.snapshot().get('endedAt'))
             self.assertEqual(session.program()['setElapsedSeconds'], 0)
@@ -73,7 +73,7 @@ class TerminalStopClockTests(unittest.TestCase):
                 session, peer = self.session('ready', ended=prior_end)
                 def fail(client):
                     raise BridgeError('Synthetic new operation failure')
-                with patch('afterhours.vdj_session.threading.Thread', InlineThread), patch('afterhours.vdj_session.time.time', return_value=250.0):
+                with patch('hyphy_engine.vdj_session.threading.Thread', InlineThread), patch('hyphy_engine.vdj_session.time.time', return_value=250.0):
                     session._launch(fail, 'loading')
                 self.assertEqual(session.snapshot()['phase'], 'error')
                 self.assertEqual(session.snapshot()['endedAt'], 250.0)
@@ -84,7 +84,7 @@ class TerminalStopClockTests(unittest.TestCase):
         def hand_over(client):
             session.stop(pause=False)
             session.check()
-        with patch('afterhours.vdj_session.threading.Thread', InlineThread), patch('afterhours.vdj_session.time.time', return_value=250.0):
+        with patch('hyphy_engine.vdj_session.threading.Thread', InlineThread), patch('hyphy_engine.vdj_session.time.time', return_value=250.0):
             session._launch(hand_over, 'playing')
         self.assertEqual(session.snapshot()['phase'], 'takeover')
         self.assertEqual(session.snapshot()['startedAt'], 100.0)
@@ -96,9 +96,9 @@ class TerminalStopClockTests(unittest.TestCase):
         session.update(startedAt=100.0, endedAt=200.0)
         class OpeningConfirmed(Exception):
             pass
-        with patch('afterhours.opening_playback.time.time', return_value=300.0), \
-             patch('afterhours.opening_playback.TransitionMixer') as mixer, \
-             patch('afterhours.opening_playback.BackgroundAnalysis', side_effect=OpeningConfirmed):
+        with patch('hyphy_engine.opening_playback.time.time', return_value=300.0), \
+             patch('hyphy_engine.opening_playback.TransitionMixer') as mixer, \
+             patch('hyphy_engine.opening_playback.BackgroundAnalysis', side_effect=OpeningConfirmed):
             mixer.return_value.baselines = {}
             with self.assertRaises(OpeningConfirmed):
                 start_and_prepare(session, None, session.snapshot()['order'])

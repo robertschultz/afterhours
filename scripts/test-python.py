@@ -33,7 +33,7 @@ def hashes():
 
 
 def close_test_resources():
-    server = sys.modules.get('afterhours.server')
+    server = sys.modules.get('hyphy_engine.server')
     if server is None:
         return
     for resource in (server.ROOM_REQUESTS, server.GUEST_COORDINATOR, server.TRACK_ARTWORK,
@@ -60,7 +60,7 @@ def main():
     manifest = {'modules': modules, 'moduleCount': len(modules),
                 'excludedNonUnittestHarnesses': excluded, 'python': sys.version.split()[0],
                 'sourceFileSHA256': before,
-                'staticMediaFixtures': {name: hashlib.sha256((ROOT / 'src/afterhours/web/media' / name).read_bytes()).hexdigest()
+                'staticMediaFixtures': {name: hashlib.sha256((ROOT / 'src/hyphy_engine/web/media' / name).read_bytes()).hexdigest()
                                         for name in STATIC_FIXTURES},
                 'scope': 'Disposable data and native metadata roots; only test-owned loopback peers; no live native/provider actions'}
     with test_environment():

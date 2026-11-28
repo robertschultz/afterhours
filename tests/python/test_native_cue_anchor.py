@@ -3,10 +3,10 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from afterhours.dj_bridge import BridgeError
+from hyphy_engine.dj_bridge import BridgeError
 from test_cue_planner import fixture
-from afterhours.vdj_catalog import identity
-from afterhours.vdj_session import DJSession
+from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.vdj_session import DJSession
 
 
 class PausedGridPeer:
@@ -69,7 +69,7 @@ class NativeCueAnchorTests(unittest.TestCase):
         report['tracks'][0]['duration'] = peer.duration
         track = {**report['tracks'][0], 'engine': {'selection_id': identity(peer.locator)}}
         session = DJSession(threading.Lock())
-        with patch('afterhours.cue_planner.measured_rows', return_value=rows), patch.object(session, 'sleep'):
+        with patch('hyphy_engine.cue_planner.measured_rows', return_value=rows), patch.object(session, 'sleep'):
             return session.measure_cues(peer, track, report['tracks'][0], 155, seconds, deck=3)
 
     def test_negative_native_anchor_keeps_actual_grid_and_all_cues_in_audio(self):

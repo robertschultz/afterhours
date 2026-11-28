@@ -3,9 +3,9 @@ import threading
 import unittest
 from contextlib import ExitStack
 from unittest.mock import Mock,patch
-from afterhours.cue_planner import LimitedAudio
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_session import DJSession,NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged
+from hyphy_engine.cue_planner import LimitedAudio
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_session import DJSession,NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged
 
 
 class LimitedPreparationTests(unittest.TestCase):
@@ -27,10 +27,10 @@ class LimitedPreparationTests(unittest.TestCase):
                 raise NativeStreamRejected('Native stream rejected while paused.')
             return track
         with ExitStack() as stack:
-            stack.enter_context(patch('afterhours.vdj_session.track_analysis',
+            stack.enter_context(patch('hyphy_engine.vdj_session.track_analysis',
                 side_effect=lambda values: {'tracks': list(values)}))
-            stack.enter_context(patch('afterhours.vdj_session.verified_waveform', return_value=True))
-            stack.enter_context(patch('afterhours.cue_planner.verify_receipts'))
+            stack.enter_context(patch('hyphy_engine.vdj_session.verified_waveform', return_value=True))
+            stack.enter_context(patch('hyphy_engine.cue_planner.verify_receipts'))
             stack.enter_context(patch.object(session, 'analyze_deck', side_effect=analyze_track))
             stack.enter_context(patch.object(session, 'measure_cues', side_effect=lambda c,t,*a,**kw: t['cueCandidates']))
             prepare = stack.enter_context(patch.object(session, 'prepare_deck', side_effect=prepare_track))
@@ -64,8 +64,8 @@ class LimitedPreparationTests(unittest.TestCase):
                 if missing and t['id']=='b':raise RecordingUnavailable('Exact recording is unavailable.')
                 return {**t,'camelot':'9A'} if t['id']=='c' else t
             with ExitStack() as stack:
-                stack.enter_context(patch('afterhours.vdj_session.track_analysis',side_effect=report))
-                stack.enter_context(patch('afterhours.vdj_session.verified_waveform',return_value=True))
+                stack.enter_context(patch('hyphy_engine.vdj_session.track_analysis',side_effect=report))
+                stack.enter_context(patch('hyphy_engine.vdj_session.verified_waveform',return_value=True))
                 stack.enter_context(patch.object(s,'analyze_deck',side_effect=analyze))
                 stack.enter_context(patch.object(s,'measure_cues',side_effect=measure))
                 stack.enter_context(patch.object(s,'prepare_deck'))

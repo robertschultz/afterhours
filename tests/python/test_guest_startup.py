@@ -17,14 +17,14 @@ import json
 from pathlib import Path
 import sqlite3
 from unittest.mock import Mock,patch
-from afterhours import server
+from hyphy_engine import server
 
 if MODE == 'coordinator':
     server.GUEST_COORDINATOR.start=Mock(side_effect=sqlite3.OperationalError('fixture storage failure'))
 server.start_guest_requests()
 snapshot=server.ROOM_REQUESTS.snapshot()
 with patch.object(server.ROOM_REQUESTS,'resolve_host',side_effect=AssertionError('No venue resolution')) as resolve, \
-     patch('afterhours.room_requests.ThreadingHTTPServer',side_effect=AssertionError('No venue listener')) as listener:
+     patch('hyphy_engine.room_requests.ThreadingHTTPServer',side_effect=AssertionError('No venue listener')) as listener:
     try:server.ROOM_REQUESTS.configure(True)
     except ValueError as exc:enable={'rejected':True,'message':str(exc)}
     else:enable={'rejected':False}
@@ -57,7 +57,7 @@ class GuestStartupTests(unittest.TestCase):
             elif mode=='symlink':
                 (root/'saved-guest-data').write_bytes(saved);path.symlink_to(root/'saved-guest-data')
             process=subprocess.run([sys.executable,'-c','MODE='+repr(mode)+'\n'+SCRIPT],
-                cwd=Path(__file__).resolve().parent,env={**os.environ,'AFTERHOURS_DATA_ROOT':folder,
+                cwd=Path(__file__).resolve().parent,env={**os.environ,'HYPHY_ENGINE_DATA_ROOT':folder,
                     'PYTHONDONTWRITEBYTECODE':'1'},capture_output=True,text=True,timeout=15)
             self.assertEqual(process.returncode,0,process.stderr)
             result=json.loads(process.stdout)

@@ -4,10 +4,10 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours.dj_agent import DJAgent, MAX_REQUEST_BYTES, planning_request, validate_decision
-from afterhours.session_curation import planning_view, expand_decision
+from hyphy_engine.dj_agent import DJAgent, MAX_REQUEST_BYTES, planning_request, validate_decision
+from hyphy_engine.session_curation import planning_view, expand_decision
 from test_dj_agent import Session, decision, settled
-from afterhours.vdj_session import validate_order, DJSession
+from hyphy_engine.vdj_session import validate_order, DJSession
 
 
 class RunSession(Session):
@@ -65,8 +65,8 @@ class SessionCurationTests(unittest.TestCase):
         self.assertTrue(s.state['active'], 'budget expiry does not interrupt prepared audio')
 
     def test_night_extension_is_bounded_and_future_plan_cannot_extend_today(self):
-        from afterhours.dj_agent import night_end
-        from afterhours.session_curation import RunCuration
+        from hyphy_engine.dj_agent import night_end
+        from hyphy_engine.session_curation import RunCuration
         c=RunCuration(lambda:1000.)
         self.assertEqual(c.expiry(1000.+7200),8200.)
         self.assertEqual(c.expiry(1000.+86400),22600.)
@@ -374,7 +374,7 @@ class RollingQueueTests(unittest.TestCase):
                 session=running();last=len(session.state['order'])-1
                 session.update(phase='takeover',active=False,index=last)
                 session.state['telemetry']['decks'][0].update(id=session.state['order'][last]['id'],playing=not paused)
-                with patch('afterhours.cue_planner.verify_receipts'),patch.object(session,'_launch') as launch:
+                with patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(session,'_launch') as launch:
                     session.start(resume=True,resume_paused=paused)
                 launch.assert_called_once();self.assertEqual(launch.call_args.args[1],'loading')
                 # The exception is only for the exact retained applied plan.

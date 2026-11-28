@@ -9,11 +9,11 @@ from urllib.parse import urlencode,urlsplit
 from urllib.request import Request,urlopen
 from unittest.mock import Mock
 
-from afterhours.guest_requests import GuestLedger
-from afterhours.guest_protocol import GuestProtocol
-from afterhours.record_crate import RecordCrate
-from afterhours.recording_availability import RecordingAvailability
-from afterhours.room_requests import RoomRequests
+from hyphy_engine.guest_requests import GuestLedger
+from hyphy_engine.guest_protocol import GuestProtocol
+from hyphy_engine.record_crate import RecordCrate
+from hyphy_engine.recording_availability import RecordingAvailability
+from hyphy_engine.room_requests import RoomRequests
 from test_guest_requests import records
 
 

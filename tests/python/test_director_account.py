@@ -2,8 +2,8 @@ import io
 import json
 import unittest
 from urllib.error import HTTPError
-from afterhours.director import DirectorGate
-from afterhours.director_account import check_account
+from hyphy_engine.director import DirectorGate
+from hyphy_engine.director_account import check_account
 
 
 class FakeAccount:

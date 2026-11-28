@@ -4,8 +4,8 @@ import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import Mock
-from afterhours.agent_mentions import resolve_mentions, validate_handoff
-from afterhours.dj_agent import DJAgent
+from hyphy_engine.agent_mentions import resolve_mentions, validate_handoff
+from hyphy_engine.dj_agent import DJAgent
 from test_dj_agent import Session, decision, settled
 
 ROSTER=[{'id':'nova','name':'Nova','approvedFrame':'a'},

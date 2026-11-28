@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {AudioBridge} from '../../src/afterhours/web/audio-bridge.js';
+import {AudioBridge} from '../../src/hyphy_engine/web/audio-bridge.js';
 
 function fixture(options={}) {
   const peer={token:'test-session-one',seq:0,commands:[],calls:[],posts:[],offline:false,occupied:false,failState:false};

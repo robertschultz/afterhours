@@ -15,25 +15,25 @@ See [VirtualDJ's native control reference](https://virtualdj.com/manuals/virtual
 
 A cue preview starts with the selected incoming window. A two-track preview adds the outgoing window on the same clock so a DJ can hear kick alignment, low-end overlap, and vocal competition before the handoff. A local player can use a headphone cue or another isolated output for this preview. [VirtualDJ master and headphones](https://virtualdj.com/manuals/virtualdj/settings/audiosetup/masterheadphones.html)
 
-Use any model feedback during preparation to choose between candidate windows, shorten the blend, or ask for another recording. Afterhours still checks exact recording identity, observed deck phase, and incoming signal at execution. The deck clock controls when the handoff starts and when a loop releases.
+Use any model feedback during preparation to choose between candidate windows, shorten the blend, or ask for another recording. Hyphy Engine still checks exact recording identity, observed deck phase, and incoming signal at execution. The deck clock controls when the handoff starts and when a loop releases.
 
 ## Run the benchmark
 
-Run from the checkout with Afterhours installed in a virtual environment.
+Run from the checkout with Hyphy Engine installed in a virtual environment.
 
 ```sh
-.venv/bin/python scripts/benchmark-transitions.py /tmp/afterhours-transition-trial
+.venv/bin/python scripts/benchmark-transitions.py /tmp/hyphy-engine-transition-trial
 ```
 
-Choose a new output directory for each run. The benchmark replays Afterhours mixer commands into simulated decks and renders original house and short-intro audio. The report includes the action trace, fixture cue timing, signal gaps, low-end continuity, and estimated alignment. The WAVs are matched by integrated RMS. The cue preview plays four labeled sections in order. It gives the outgoing reference, incoming cue, aligned overlap, and the same overlap with the incoming cue delayed by one-eighth beat.
+Choose a new output directory for each run. The benchmark replays Hyphy Engine mixer commands into simulated decks and renders original house and short-intro audio. The report includes the action trace, fixture cue timing, signal gaps, low-end continuity, and estimated alignment. The WAVs are matched by integrated RMS. The cue preview plays four labeled sections in order. It gives the outgoing reference, incoming cue, aligned overlap, and the same overlap with the incoming cue delayed by one-eighth beat.
 
 Use the rendered files to compare how the techniques sound at similar levels. The simulated clock measures the timing logic with known source grids. A live rehearsal also needs native clock, routing, and listening checks. The benchmark uses original audio fixtures and does not route or analyze a live headphone feed.
 
 ## Try the incoming loop
 
-Start an analyzed phrase set with `loopStrategy: "incoming"` in the set-session start request. Existing callers can continue to use `loopHandoffs: true` for the outgoing loop. An incoming loop needs a measured intro, a verified paused deck and a loop phase that can land at the chosen point. Afterhours holds more of the outgoing mix during the loop and checks that the incoming bass can take over before completing the fade. The handoff report includes observed wraps, release and landing error when the loop completes.
+Start an analyzed phrase set with `loopStrategy: "incoming"` in the set-session start request. Existing callers can continue to use `loopHandoffs: true` for the outgoing loop. An incoming loop needs a measured intro, a verified paused deck and a loop phase that can land at the chosen point. Hyphy Engine holds more of the outgoing mix during the loop and checks that the incoming bass can take over before completing the fade. The handoff report includes observed wraps, release and landing error when the loop completes.
 
-For a controlled native rehearsal, start the music service with `AFTERHOURS_MEASURED_TRANSITIONS=1 ./start-dj`. The bundled VirtualDJ adapter otherwise leaves the new source-meter-dependent path off. The rehearsal script accepts the same loop strategy.
+For a controlled native rehearsal, start the music service with `HYPHY_ENGINE_MEASURED_TRANSITIONS=1 ./start-dj`. The bundled VirtualDJ adapter otherwise leaves the new source-meter-dependent path off. The rehearsal script accepts the same loop strategy.
 
 ```sh
 .venv/bin/python scripts/verify-timed-set.py --start --prepare --loop-strategy incoming --seconds 120
@@ -43,6 +43,6 @@ The rehearsal uses the selected live queue. Start it with the intended recording
 
 ## Measure the bass swap
 
-An analyzed phrase mix can place the bass swap at a sustained incoming bass entrance when the outgoing bass can support the overlap. Afterhours checks the exact pair, phase, and incoming signal before it fades or cuts the outgoing lows. The playback adapter must provide the source signal reading. An older analyzed plan or insufficient arrangement evidence uses the existing fixed EQ timing. Verify the source meter while the incoming deck is playing and the crossfader is still on the outgoing side. If the meter or beat phase cannot be confirmed, Afterhours holds the measured move.
+An analyzed phrase mix can place the bass swap at a sustained incoming bass entrance when the outgoing bass can support the overlap. Hyphy Engine checks the exact pair, phase, and incoming signal before it fades or cuts the outgoing lows. The playback adapter must provide the source signal reading. An older analyzed plan or insufficient arrangement evidence uses the existing fixed EQ timing. Verify the source meter while the incoming deck is playing and the crossfader is still on the outgoing side. If the meter or beat phase cannot be confirmed, Hyphy Engine holds the measured move.
 
-The [cue audition work item](https://github.com/robertschultz/afterhours/issues/61) tracks connecting the preview to a model and verifying isolated audio routing.
+The [cue audition work item](https://github.com/robertschultz/hyphy-engine/issues/61) tracks connecting the preview to a model and verifying isolated audio routing.

@@ -1,8 +1,8 @@
 """Synthetic Automix metadata, not real VirtualDJ or provider validation."""
 import unittest
 
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_queue import queue_status
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_queue import queue_status
 
 
 class QueuePeer:

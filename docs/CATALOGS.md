@@ -9,13 +9,13 @@ Use `./dj catalog-status` to inspect the selected catalog. See [VirtualDJ setup]
 ### VirtualDJ music sources
 
 VirtualDJ manages account access and playback for Beatport and Apple Music.
-Select the source in VirtualDJ before searching or preparing a set. Afterhours
+Select the source in VirtualDJ before searching or preparing a set. Hyphy Engine
 keeps recording identities tied to the exact native catalog entry. Its verified
 transport and cue APIs are shared by both sources.
 
 Clients can read `GET /api/set-session?view=live` for the queue, deck readings
-and current mix state. When Afterhours has artwork for an exact recording, it
+and current mix state. When Hyphy Engine has artwork for an exact recording, it
 supplies an opaque `artworkPath` in the live state and program. Fetch it from
-the local Afterhours service for an image. For a client served from a separate
+the local Hyphy Engine service for an image. For a client served from a separate
 local origin, forward that path through the client’s server. The same contract
 covers both catalogs.

@@ -10,11 +10,11 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from afterhours.dj_agent import DJAgent
-from afterhours.record_crate import RecordCrate
-from afterhours.recording_availability import RecordingAvailability
-from afterhours.vdj_session import DJSession
-from afterhours.music_programmes import MusicProgrammeRegistry, ProgrammeError, ProgrammeHandle, STOCK_OUTPUT
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.record_crate import RecordCrate
+from hyphy_engine.recording_availability import RecordingAvailability
+from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.music_programmes import MusicProgrammeRegistry, ProgrammeError, ProgrammeHandle, STOCK_OUTPUT
 
 
 class Forbidden:
@@ -29,7 +29,7 @@ class MusicProgrammeTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.path = Path(self.directory.name) / "programmes.json"
         self.created, self.registries = [], []
-        self.forbidden = [patch("socket.socket", Forbidden()), patch("afterhours.ai_mix.api_key", Forbidden())]
+        self.forbidden = [patch("socket.socket", Forbidden()), patch("hyphy_engine.ai_mix.api_key", Forbidden())]
         for guard in self.forbidden:
             guard.start()
 
@@ -251,7 +251,7 @@ class MusicProgrammeTests(unittest.TestCase):
             if len(calls) == 2:
                 raise OSError("synthetic disk failure after local effect")
             return original_replace(source, target)
-        with patch("afterhours.music_programmes.os.replace", side_effect=replace):
+        with patch("hyphy_engine.music_programmes.os.replace", side_effect=replace):
             with self.assertRaises(OSError):
                 self.act(registry, "ember", "set_brief", {"text": "Applied but receipt save failed"}, expected=expected)
         self.assertEqual(json.loads(self.path.read_text())["commands"][-1]["status"], "dispatching")
@@ -332,12 +332,12 @@ class MusicProgrammeTests(unittest.TestCase):
 
     def test_limits_never_evict_receipt_ids_or_create_handles_implicitly(self):
         registry, ember, _ = self.pair()
-        with patch("afterhours.music_programmes.MAX_COMMANDS", 1):
+        with patch("hyphy_engine.music_programmes.MAX_COMMANDS", 1):
             expected = registry.expected_context("ember")
             first = self.act(registry, "ember", "set_brief", {"text": "One"}, expected=expected)
             self.error("command_limit", lambda: self.act(registry, "ember", "set_brief", {"text": "Two"}, cid="next"))
             self.assertEqual(self.act(registry, "ember", "set_brief", {"text": "One"}, expected=expected), first)
-        with patch("afterhours.music_programmes.MAX_PROGRAMMES", 2), patch.object(registry, "factory", Forbidden()):
+        with patch("hyphy_engine.music_programmes.MAX_PROGRAMMES", 2), patch.object(registry, "factory", Forbidden()):
             self.error("programme_limit", lambda: registry.add_programme("third"))
         plain = MusicProgrammeRegistry()
         self.registries.append(plain)

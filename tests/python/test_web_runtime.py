@@ -8,9 +8,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from afterhours import server
-from afterhours import performance_server
-from afterhours.web_runtime import SHARED_WEB, web_file
+from hyphy_engine import server
+from hyphy_engine import performance_server
+from hyphy_engine.web_runtime import SHARED_WEB, web_file
 
 
 class RuntimeWebFilesTests(unittest.TestCase):
@@ -131,8 +131,8 @@ class RuntimeWebHTTPTests(unittest.TestCase):
             try:
                 with urlopen(base + '/', timeout=2) as response:
                     page = response.read()
-                    self.assertIn(b'<title>Afterhours</title>', page)
-                    self.assertIn(b'Afterhours is running', page)
+                    self.assertIn(b'<title>Hyphy Engine</title>', page)
+                    self.assertIn(b'Hyphy Engine is running', page)
                 with self.assertRaises(HTTPError) as missing:
                     urlopen(base + '/live.html', timeout=2)
                 self.assertEqual(missing.exception.code, 404)

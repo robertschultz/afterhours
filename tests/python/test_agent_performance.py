@@ -2,7 +2,7 @@
 import copy,tempfile,unittest
 from pathlib import Path
 from unittest.mock import Mock
-from afterhours.dj_agent import DJAgent,validate_decision
+from hyphy_engine.dj_agent import DJAgent,validate_decision
 from test_dj_agent import Session,decision,settled
 
 CTX={'ready':True,'runId':'a'*32,'ownerId':'browser-1','character':'nova'}

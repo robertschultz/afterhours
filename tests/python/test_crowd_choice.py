@@ -4,12 +4,12 @@ import json
 import unittest
 from unittest.mock import Mock
 
-from afterhours import crowd_choice
-from afterhours.dj_agent import DJAgent,MAX_REQUEST_BYTES,SCHEMA,planning_request,validate_decision
-from afterhours.guest_requests import GuestLedger
-from afterhours.guest_polls import GuestPolls
-from afterhours.guest_poll_coordinator import PollCoordinator
-from afterhours.guest_coordinator import GuestCoordinator
+from hyphy_engine import crowd_choice
+from hyphy_engine.dj_agent import DJAgent,MAX_REQUEST_BYTES,SCHEMA,planning_request,validate_decision
+from hyphy_engine.guest_requests import GuestLedger
+from hyphy_engine.guest_polls import GuestPolls
+from hyphy_engine.guest_poll_coordinator import PollCoordinator
+from hyphy_engine.guest_coordinator import GuestCoordinator
 from test_dj_agent import decision,settled
 from test_dj_request import populated_packet
 from test_preview_continuation import measured_session

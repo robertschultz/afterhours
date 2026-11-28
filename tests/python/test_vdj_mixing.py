@@ -1,8 +1,8 @@
 """Synthetic recipe and EQ safety tests; no audio or native connections."""
 import unittest
 from unittest.mock import Mock
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_mixing import CONTROLS, LEAD_CONTROLS, TransitionMixer, transition_recipe
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_mixing import CONTROLS, LEAD_CONTROLS, TransitionMixer, transition_recipe
 
 
 def track(genre='Drum & Bass',key='2A'):
@@ -95,11 +95,11 @@ class MixerTests(unittest.TestCase):
     def test_bass_is_removed_before_other_bass_is_raised(self):
         m,v,sent=self.mixer();m.arm(None,1,2,transition_recipe(track(),track()));m.begin(None)
         m.tick(None,16)
-        self.assertTrue(any('afterhours_out_low' in s for s in sent))
+        self.assertTrue(any('hyphy_engine_out_low' in s for s in sent))
         m.tick(None,24)
-        self.assertFalse(any('afterhours_in_low' in s for s in sent))
+        self.assertFalse(any('hyphy_engine_in_low' in s for s in sent))
         v[1]['eq_low_freq']=0;m.tick(None,24.5)
-        self.assertTrue(any('afterhours_in_low' in s for s in sent))
+        self.assertTrue(any('hyphy_engine_in_low' in s for s in sent))
         count=len(sent);m.tick(None,25)
         self.assertEqual(len(sent),count)
 
@@ -116,11 +116,11 @@ class MixerTests(unittest.TestCase):
         m.tick(None,2.2)
         # Measured native regression: bass still above threshold at 3.64 beats.
         v[2]['eq_low_freq']=.076923;m.tick(None,3.64)
-        self.assertFalse(any('afterhours_in_low' in script for script in sent))
+        self.assertFalse(any('hyphy_engine_in_low' in script for script in sent))
         v[2]['eq_low_freq']=0;m.tick(None,4.77)
-        self.assertEqual(sum('afterhours_in_low' in script for script in sent),1)
+        self.assertEqual(sum('hyphy_engine_in_low' in script for script in sent),1)
         m.tick(None,4.9)
-        self.assertEqual(sum('afterhours_in_low' in script for script in sent),1)
+        self.assertEqual(sum('hyphy_engine_in_low' in script for script in sent),1)
 
     def test_short_handoff_starts_treble_early_enough_to_settle(self):
         mixer, values, commands = self.mixer(stems=False)
@@ -130,9 +130,9 @@ class MixerTests(unittest.TestCase):
         mixer.tick(None, 2.2)
         values[1].update(eq_low_freq=0, eq_mid_freq=0)
         mixer.tick(None, 4.7)
-        self.assertFalse(any('afterhours_out_high' in command for command in commands))
+        self.assertFalse(any('hyphy_engine_out_high' in command for command in commands))
         mixer.tick(None, 5.4)
-        high = [command for command in commands if 'afterhours_out_high' in command]
+        high = [command for command in commands if 'hyphy_engine_out_high' in command]
         self.assertEqual(len(high), 1)
         self.assertIn('2bt & deck 1 eq_high_freq', high[0])
 
@@ -149,7 +149,7 @@ class MixerTests(unittest.TestCase):
         m,v,sent=self.mixer();m.arm(None,1,2,transition_recipe(track(),track()));m.begin(None)
         client=Mock();m.cancel_ramps(client)
         script=client.send.call_args.args[0]
-        self.assertIn("deck 2 repeat_stop 'afterhours_in_level'",script)
+        self.assertIn("deck 2 repeat_stop 'hyphy_engine_in_level'",script)
         self.assertNotIn('eq_',script);self.assertNotIn(' play',script)
         m.cancel_ramps(client);client.send.assert_called_once()
 
@@ -187,12 +187,12 @@ class MixerTests(unittest.TestCase):
             m.arm(None,1,2,recipe);m.validate_armed(None)
             self.assertEqual(m.read(None,1),actual)
             m.tick(None,recipe['fadeBeats']/4)
-            self.assertTrue(any("'afterhours_out_low' 0.770000 0.000000" in command for command in sent))
+            self.assertTrue(any("'hyphy_engine_out_low' 0.770000 0.000000" in command for command in sent))
             if stems:
-                self.assertTrue(any("'afterhours_out_vocal' 0.400000 0.000000" in command for command in sent))
-                self.assertTrue(any("'afterhours_out_instru' 0.300000 0.000000" in command for command in sent))
+                self.assertTrue(any("'hyphy_engine_out_vocal' 0.400000 0.000000" in command for command in sent))
+                self.assertTrue(any("'hyphy_engine_out_instru' 0.300000 0.000000" in command for command in sent))
             else:
-                self.assertTrue(any("'afterhours_out_mid' 0.860000 0.000000" in command for command in sent))
+                self.assertTrue(any("'hyphy_engine_out_mid' 0.860000 0.000000" in command for command in sent))
 
     def test_explicit_handback_rechecks_new_movements_and_never_raises_a_muted_fader(self):
         m,v,sent=self.mixer();v[1].update(play=True,level=0)
@@ -225,18 +225,18 @@ class MixerTests(unittest.TestCase):
         m.arm(None,1,2,recipe);m.validate_armed(None);m.begin(None)
         m.tick(None,8);v[1]['eq_low_freq']=0;m.tick(None,12)
         v[1]['stem Vocal']=0;v[1]['stem Instru']=.1;m.tick(None,16)
-        self.assertFalse(any('afterhours_in_vocal' in script for script in sent))
+        self.assertFalse(any('hyphy_engine_in_vocal' in script for script in sent))
         v[1]['stem Instru']=0;m.tick(None,16.4)
-        self.assertEqual(sum('afterhours_in_vocal' in script for script in sent),1)
-        self.assertEqual(sum('afterhours_in_instru' in script for script in sent),1)
+        self.assertEqual(sum('hyphy_engine_in_vocal' in script for script in sent),1)
+        self.assertEqual(sum('hyphy_engine_in_instru' in script for script in sent),1)
 
     def test_unavailable_stems_use_explicit_eq_guard_without_stem_mutation(self):
         m,v,sent=self.mixer(stems=False);recipe=transition_recipe(track(),track());m.arm(None,1,2,recipe);m.begin(None)
         self.assertEqual(recipe['leadControl'],'frequency-eq');self.assertEqual(v[2]['eq_mid_freq'],0)
         m.tick(None,16);v[1]['eq_low_freq']=0;m.tick(None,24);m.tick(None,32)
-        self.assertFalse(any('afterhours_in_mid' in script for script in sent))
+        self.assertFalse(any('hyphy_engine_in_mid' in script for script in sent))
         v[1]['eq_mid_freq']=0;m.tick(None,32.5)
-        self.assertTrue(any('afterhours_in_mid' in script for script in sent))
+        self.assertTrue(any('hyphy_engine_in_mid' in script for script in sent))
         self.assertFalse(any('stem ' in script for script in sent))
 
     def test_stem_loss_before_play_rearms_only_the_silent_deck_for_eq(self):

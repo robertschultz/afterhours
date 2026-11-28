@@ -13,13 +13,13 @@ from unittest.mock import Mock,patch
 from mcp import Client
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from afterhours.dj_agent import DJAgent
-from afterhours.mcp_auth import write_credentials
-from afterhours.mcp_control import MCPControl
-from afterhours.mcp_receipts import ReceiptStore
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.mcp_auth import write_credentials
+from hyphy_engine.mcp_control import MCPControl
+from hyphy_engine.mcp_receipts import ReceiptStore
 from test_dj_agent import decision,settled
 from test_mcp_control import FakeSession
-from afterhours import server
+from hyphy_engine import server
 
 ROOT=Path(__file__).resolve().parents[2]
 SENTINELS=['PRIVATE_PROVIDER_BODY','/private/SECRET_MEDIA_PATH','PRIVATE_OPERATOR_CHAT','PRIVATE_RUNTIME_TOKEN']
@@ -46,7 +46,7 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         write_credentials(self.config,{'version':1,'url':self.url,'clientId':self.client['clientId'],'credential':self.client['credential']})
         self.env={'PATH':str(Path(sys.executable).parent)+':/usr/bin:/bin','HOME':str(self.root),
                   'TMPDIR':str(self.root),'PYTHONDONTWRITEBYTECODE':'1',
-                  'AFTERHOURS_TEST_PEER_PORT':str(self.httpd.server_port)}
+                  'HYPHY_ENGINE_TEST_PEER_PORT':str(self.httpd.server_port)}
         self.params=StdioServerParameters(command=sys.executable,args=[str(ROOT/'tests'/'mcp'/'stdio_fixture.py'),'--config',str(self.config)],env=self.env,cwd=self.root)
 
     def stop_http(self):
@@ -61,17 +61,17 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_pipe_catalog_state_direction_duplicate_conflict_and_receipt(self):
         async with self.connect() as client:
             tools=await client.list_tools()
-            self.assertEqual({t.name for t in tools.tools},{'afterhours_state','afterhours_direct','afterhours_receipt'})
-            state=await client.call_tool('afterhours_state',{})
+            self.assertEqual({t.name for t in tools.tools},{'hyphy_engine_state','hyphy_engine_direct','hyphy_engine_receipt'})
+            state=await client.call_tool('hyphy_engine_state',{})
             self.assertFalse(state.is_error);data=state.structured_content
             payload={'requestId':'pipe-control','text':'copilot on','context':data['context']}
-            first=await client.call_tool('afterhours_direct',payload)
+            first=await client.call_tool('hyphy_engine_direct',payload)
             self.assertFalse(first.is_error);self.assertEqual(first.structured_content['status'],'confirmed')
-            duplicate=await client.call_tool('afterhours_direct',payload)
+            duplicate=await client.call_tool('hyphy_engine_direct',payload)
             self.assertEqual(first.structured_content,duplicate.structured_content)
-            conflict=await client.call_tool('afterhours_direct',{**payload,'text':'copilot off'})
+            conflict=await client.call_tool('hyphy_engine_direct',{**payload,'text':'copilot off'})
             self.assertTrue(conflict.is_error);self.assertIn('request-conflict',conflict.content[0].text)
-            receipt=await client.call_tool('afterhours_receipt',{'requestId':'pipe-control'})
+            receipt=await client.call_tool('hyphy_engine_receipt',{'requestId':'pipe-control'})
             self.assertEqual(receipt.structured_content['commandId'],first.structured_content['commandId'])
         self.assertEqual(self.session.calls,[('control','on')]);self.provider.assert_not_called()
 
@@ -81,7 +81,7 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                 for arguments in ({'requestId':[], 'text':'x','context':'x'},
                                   {'requestId':'large','text':'x'*1601,'context':'x'},
                                   {'requestId':'spoof','text':'x','context':'x','sourceIdentity':{'name':'You'}}):
-                    result=await client.call_tool('afterhours_direct',arguments)
+                    result=await client.call_tool('hyphy_engine_direct',arguments)
                     self.assertTrue(result.is_error)
                 direct.assert_not_called()
         for raw in (b'{invalid PRIVATE_OPERATOR_CHAT\n',b'x'*65537+b'\n'):
@@ -98,9 +98,9 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         self.agent.state['messages']=[{'id':'old','role':'user','source':'typed','text':SENTINELS[2],'at':100}]
         wire=[]
         async with self.connect() as client:
-            wire.append((await client.call_tool('afterhours_state',{})).model_dump_json())
+            wire.append((await client.call_tool('hyphy_engine_state',{})).model_dump_json())
             with patch.object(self.control,'state',side_effect=ValueError(' '.join(SENTINELS))):
-                error=await client.call_tool('afterhours_state',{})
+                error=await client.call_tool('hyphy_engine_state',{})
                 self.assertTrue(error.is_error);wire.append(error.model_dump_json())
         encoded='\n'.join(wire)+(self.root/'stderr.log').read_text()
         for sentinel in SENTINELS+[self.client['credential'],self.operator]:self.assertNotIn(sentinel,encoded)
@@ -114,8 +114,8 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
         provider=Mock(side_effect=evaluate);self.agent.evaluator=provider
         try:
             async with self.connect() as client:
-                state=await client.call_tool('afterhours_state',{})
-                result=await client.call_tool('afterhours_direct',{'requestId':'disconnect','text':'Find a house groove','context':state.structured_content['context']})
+                state=await client.call_tool('hyphy_engine_state',{})
+                result=await client.call_tool('hyphy_engine_direct',{'requestId':'disconnect','text':'Find a house groove','context':state.structured_content['context']})
                 self.assertEqual(result.structured_content['status'],'pending')
                 # Admission can reply before the background worker is scheduled.
                 # Observe dispatch before disconnecting, without blocking the
@@ -123,7 +123,7 @@ class StdioTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await asyncio.to_thread(entered.wait,5), 'The fake provider must dispatch before disconnect')
             release.set();settled(self.agent)
             async with self.connect() as client:
-                result=await client.call_tool('afterhours_receipt',{'requestId':'disconnect'})
+                result=await client.call_tool('hyphy_engine_receipt',{'requestId':'disconnect'})
                 self.assertEqual(result.structured_content['status'],'confirmed')
             self.assertEqual(provider.call_count,1)
         finally:release.set();settled(self.agent)

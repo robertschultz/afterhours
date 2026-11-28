@@ -7,11 +7,11 @@ import tempfile
 import unittest
 import threading
 from unittest.mock import patch,MagicMock
-from afterhours.audio_analysis import scan_track
-from afterhours.waveform_analysis import read_waveform,scan_waveform,validate_waveform,verified_waveform
+from hyphy_engine.audio_analysis import scan_track
+from hyphy_engine.waveform_analysis import read_waveform,scan_waveform,validate_waveform,verified_waveform
 from test_audio_analysis import Peer,TRACK,SID,report
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_session import DJSession
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_session import DJSession
 
 
 def wave_report():
@@ -88,7 +88,7 @@ class WaveformTests(unittest.TestCase):
 
     def test_session_waveform_lookup_cannot_read_unrelated_recordings(self):
         session=DJSession(threading.Lock());session.state['analysis']={'tracks':[{'id':'virtualdj:'+SID,'duration':10,'energyMap':{'reportDigest':'known'}}]}
-        with patch('afterhours.vdj_session.verified_waveform',return_value={'ok':True}) as read:
+        with patch('hyphy_engine.vdj_session.verified_waveform',return_value={'ok':True}) as read:
             self.assertIsNone(session.waveform('virtualdj:'+'f'*64));self.assertIsNone(session.waveform('../arbitrary'))
             read.assert_not_called();self.assertEqual(session.waveform('virtualdj:'+SID),{'ok':True})
             read.assert_called_once_with(SID,10,'known')
@@ -110,12 +110,12 @@ class WaveformTests(unittest.TestCase):
                 def cues(client,t,evidence,*args,**kwargs):
                     self.assertEqual(evidence['energyMap']['reportDigest'],'old' if cached else 'fresh');sequence.append('cues');return []
                 client=MagicMock();client.status.return_value={'automix':False,'decks':[{'playing':False}]}
-                with patch('afterhours.vdj_session.validate_order',return_value=order), \
-                     patch('afterhours.vdj_session.track_analysis',side_effect=report_for), \
-                     patch('afterhours.vdj_session.verified_waveform',return_value={'verified':True} if cached else None), \
-                     patch('afterhours.vdj_session.scan_track',side_effect=rescan), \
-                     patch('afterhours.vdj_session.scan_waveform',side_effect=waveform), \
-                     patch('afterhours.vdj_session.cue_planner.attach_candidates',side_effect=lambda report,*args:report), \
+                with patch('hyphy_engine.vdj_session.validate_order',return_value=order), \
+                     patch('hyphy_engine.vdj_session.track_analysis',side_effect=report_for), \
+                     patch('hyphy_engine.vdj_session.verified_waveform',return_value={'verified':True} if cached else None), \
+                     patch('hyphy_engine.vdj_session.scan_track',side_effect=rescan), \
+                     patch('hyphy_engine.vdj_session.scan_waveform',side_effect=waveform), \
+                     patch('hyphy_engine.vdj_session.cue_planner.attach_candidates',side_effect=lambda report,*args:report), \
                      patch.object(session,'analyze_deck',side_effect=lambda c,t,d:t), \
                      patch.object(session,'measure_cues',side_effect=cues), \
                      patch.object(session,'prepare_deck'),patch.object(session,'send'),patch.object(session,'telemetry'), \
@@ -131,7 +131,7 @@ class WaveformTests(unittest.TestCase):
             review={'approval':'existing-only'};plan={'targetBpm':125,'selections':[{},{}],'transitions':[]}
             session.state.update(order=order,analysis=copy.deepcopy(report),aiReview=copy.deepcopy(review))
             client=MagicMock();client.status.return_value={'automix':False,'decks':[{'playing':playing},{'playing':False}]}
-            with patch('afterhours.vdj_session.cue_planner.verify_receipts'),patch('afterhours.vdj_session.cue_planner.compile_plan',return_value=plan),patch('afterhours.vdj_session.scan_waveform') as scan,patch.object(session,'waveform',return_value=None),patch.object(session,'analyze_deck',side_effect=lambda c,t,d:t),patch.object(session,'prepare_deck') as prepare,patch.object(session,'send') as send,patch.object(session,'telemetry'),patch.object(session,'_launch',side_effect=lambda fn,phase:fn(client)):
+            with patch('hyphy_engine.vdj_session.cue_planner.verify_receipts'),patch('hyphy_engine.vdj_session.cue_planner.compile_plan',return_value=plan),patch('hyphy_engine.vdj_session.scan_waveform') as scan,patch.object(session,'waveform',return_value=None),patch.object(session,'analyze_deck',side_effect=lambda c,t,d:t),patch.object(session,'prepare_deck') as prepare,patch.object(session,'send') as send,patch.object(session,'telemetry'),patch.object(session,'_launch',side_effect=lambda fn,phase:fn(client)):
                 if playing:
                     with self.assertRaisesRegex(BridgeError,'Pause both'):session.prepare_waveforms()
                     scan.assert_not_called();prepare.assert_not_called();send.assert_not_called()

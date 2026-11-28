@@ -1,7 +1,7 @@
 import threading
 import unittest
 from unittest.mock import patch
-from afterhours.performance import Performance, checked_url, OVERLAP
+from hyphy_engine.performance import Performance, checked_url, OVERLAP
 
 class FixtureProvider:
     def __init__(self,fail=False):self.calls=[];self.fail=fail
@@ -13,7 +13,7 @@ class FixtureProvider:
 class PerformanceTests(unittest.TestCase):
     def test_performer_switch_changes_every_segment_and_blocks_wrong_cloud_reference(self):
         p=Performance(FixtureProvider(),1)
-        with patch('afterhours.performance.Path.is_file', return_value=True):
+        with patch('hyphy_engine.performance.Path.is_file', return_value=True):
             result=p.command({'action':'character','character':'nova'})
         self.assertEqual(result['performer'],'Nova')
         self.assertTrue(all('nova-' in s['url'] for s in result['segments']))
@@ -25,7 +25,7 @@ class PerformanceTests(unittest.TestCase):
 
     def test_unavailable_performer_does_not_replace_current_picture(self):
         p=Performance();before=p.snapshot()
-        with patch('afterhours.performance.Path.is_file', return_value=False):
+        with patch('hyphy_engine.performance.Path.is_file', return_value=False):
             with self.assertRaises(ValueError):p.command({'action':'character','character':'nova'})
         self.assertEqual(p.snapshot()['session'],before['session'])
 

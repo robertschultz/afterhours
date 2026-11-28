@@ -1,6 +1,6 @@
 import copy
 import unittest
-from afterhours import music_facts
+from hyphy_engine import music_facts
 
 
 class MusicFactsTests(unittest.TestCase):

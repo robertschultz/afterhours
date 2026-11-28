@@ -2,9 +2,9 @@
 import threading
 import unittest
 from unittest.mock import Mock, patch
-from afterhours.preparation_pool import PreparationPool
-from afterhours.background_analysis import BackgroundAnalysis,allowed
-from afterhours.vdj_session import DJSession
+from hyphy_engine.preparation_pool import PreparationPool
+from hyphy_engine.background_analysis import BackgroundAnalysis,allowed
+from hyphy_engine.vdj_session import DJSession
 from test_background_analysis import Peer
 
 
@@ -55,7 +55,7 @@ class PoolTests(unittest.TestCase):
             def step(j,c,seconds):calls.append((j.tracks[0]['id'],j.deck));j.serviced+=1
             def close(j,c):j.owned=False
             def invalidate_catalog(j):pass
-        with patch('afterhours.preparation_pool.BackgroundAnalysis',Job):
+        with patch('hyphy_engine.preparation_pool.BackgroundAnalysis',Job):
             pool=PreparationPool(s,'rev',tracks)
             pool.step(peer,40);pool.step(peer,40)
             self.assertEqual(calls,[('0',3),('0',3)]);self.assertEqual(len(pool.jobs),1)

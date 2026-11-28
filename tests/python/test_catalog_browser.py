@@ -3,9 +3,9 @@ import copy
 import threading
 import unittest
 from unittest.mock import Mock, patch
-from afterhours.catalog_browser import CatalogBrowser, context, search, intent, browse_request, import_query
-from afterhours.vdj_session import DJSession
-from afterhours.dj_agent import DJAgent
+from hyphy_engine.catalog_browser import CatalogBrowser, context, search, intent, browse_request, import_query
+from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.dj_agent import DJAgent
 
 
 class CatalogBrowserTests(unittest.TestCase):

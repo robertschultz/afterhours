@@ -3,10 +3,10 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from afterhours.background_analysis import BackgroundAnalysis
-from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_catalog import identity
-from afterhours.vdj_session import DJSession,RecordingLookupIncomplete,RecordingUnavailable
+from hyphy_engine.background_analysis import BackgroundAnalysis
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.vdj_session import DJSession,RecordingLookupIncomplete,RecordingUnavailable
 
 
 TRACK={'id':'virtualdj:'+identity('saved-house-dawgs'),'title':'House Dawgs','artist':'CamelPhat','bpm':126,
@@ -48,16 +48,16 @@ class RecordingLookupTests(unittest.TestCase):
         return session,browser
 
     def run_lookup(self,session,browser,method='select'):
-        with patch('afterhours.vdj_catalog.folder_state',side_effect=lambda c:browser.folder.copy()), \
-             patch('afterhours.vdj_catalog.selection',side_effect=browser.selected), \
+        with patch('hyphy_engine.vdj_catalog.folder_state',side_effect=lambda c:browser.folder.copy()), \
+             patch('hyphy_engine.vdj_catalog.selection',side_effect=browser.selected), \
              patch.object(session,'send',side_effect=browser.send), \
              patch.object(session,'q',side_effect=browser.count), \
              patch.object(session,'sleep',side_effect=browser.wait), \
              patch.object(session,'wait_observed',side_effect=lambda c,s:browser.wait(s)), \
              patch.object(session,'service_telemetry'), \
-             patch('afterhours.vdj_catalog.paused_load_target',return_value={}), \
+             patch('hyphy_engine.vdj_catalog.paused_load_target',return_value={}), \
              patch.object(session.recordings,'find',return_value=None), \
-             patch('afterhours.vdj_catalog.load_selected',return_value={'verified':True}) as load:
+             patch('hyphy_engine.vdj_catalog.load_selected',return_value={'verified':True}) as load:
             getattr(session,method)(None,TRACK,*([2] if method=='load' else []))
             return load
 

@@ -7,16 +7,16 @@ import unittest
 from unittest.mock import MagicMock, patch
 from http.server import ThreadingHTTPServer
 
-from afterhours import server
-from afterhours.dj_bridge import VirtualDJ, BridgeError, decode_osc, encode_osc
-from afterhours.vdj_api import request
+from hyphy_engine import server
+from hyphy_engine.dj_bridge import VirtualDJ, BridgeError, decode_osc, encode_osc
+from hyphy_engine.vdj_api import request
 from test_vdj_queue import QueuePeer
 from test_vdj_catalog import CatalogPeer
 
 
 class APIValidationTests(unittest.TestCase):
     def test_preview_uses_no_socket(self):
-        with patch("afterhours.vdj_api.VirtualDJ", side_effect=AssertionError("Unexpected connection")):
+        with patch("hyphy_engine.vdj_api.VirtualDJ", side_effect=AssertionError("Unexpected connection")):
             result = request({"action":"load-selected", "deck":2})
         self.assertEqual(result["mode"], "preview")
         self.assertFalse(result["sent"])
@@ -34,7 +34,7 @@ class APIValidationTests(unittest.TestCase):
         for action, budget in (("status", 2.5), ("catalog-status", 4), ("queue-status", 4), ("takeover", 6)):
             with self.subTest(action=action):
                 factory = MagicMock()
-                with patch("afterhours.vdj_api.catalog_status"), patch("afterhours.vdj_api.queue_status"), patch("afterhours.vdj_api.perform"):
+                with patch("hyphy_engine.vdj_api.catalog_status"), patch("hyphy_engine.vdj_api.queue_status"), patch("hyphy_engine.vdj_api.perform"):
                     request({"action":action, "execute":True}, client_factory=factory)
                 factory.assert_called_once_with(7474, timeout=.8, budget_seconds=budget)
 
@@ -44,7 +44,7 @@ class HTTPTests(unittest.TestCase):
     def setUpClass(cls):
         # Fixtures reply to the sender. Never contend with a live DJ's fixed
         # 7475 reply port while testing the HTTP adapter.
-        cls.adapter = patch('afterhours.server.vdj_request', side_effect=lambda data,port: request(
+        cls.adapter = patch('hyphy_engine.server.vdj_request', side_effect=lambda data,port: request(
             data,port,client_factory=lambda *args,**kwargs: VirtualDJ(*args,**kwargs,reply_port=0)))
         cls.adapter.start()
         cls.httpd = ThreadingHTTPServer(("127.0.0.1",0),server.Handler)
@@ -73,7 +73,7 @@ class HTTPTests(unittest.TestCase):
         return response.status, body
 
     def test_reads_require_local_session_token(self):
-        with patch("afterhours.server.vdj_request") as operation:
+        with patch("hyphy_engine.server.vdj_request") as operation:
             for path in ("status", "catalog", "queue"):
                 self.assertEqual(self.call("GET", f"/api/vdj/{path}", token=False)[0],403)
             operation.assert_not_called()
@@ -129,7 +129,7 @@ class HTTPTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
 
     def test_failed_queue_read_returns_no_partial_rows_and_releases_lock(self):
-        with patch("afterhours.server.vdj_request", side_effect=BridgeError("Synthetic changed queue")):
+        with patch("hyphy_engine.server.vdj_request", side_effect=BridgeError("Synthetic changed queue")):
             status, body = self.call("GET", "/api/vdj/queue")
         self.assertEqual(status, 503)
         self.assertNotIn("upcoming", body)
@@ -186,7 +186,7 @@ class HTTPTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
 
     def test_foreign_origins_cannot_dispatch(self):
-        with patch("afterhours.server.vdj_request") as operation:
+        with patch("hyphy_engine.server.vdj_request") as operation:
             status, _ = self.call("POST", "/api/vdj/command", {"action":"play","execute":True}, origin="https://example.invalid")
             self.assertEqual(status,403)
             operation.assert_not_called()
@@ -199,13 +199,13 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(server.COMMANDS, before)
 
     def test_connection_failures_are_visible(self):
-        with patch("afterhours.server.vdj_request", side_effect=BridgeError("Simulated offline engine")):
+        with patch("hyphy_engine.server.vdj_request", side_effect=BridgeError("Simulated offline engine")):
             status, body = self.call("GET", "/api/vdj/status")
         self.assertEqual(status,503)
         self.assertFalse(body["connected"])
 
     def test_simultaneous_requests_are_rejected_instead_of_queued(self):
-        with server.VDJ_LOCK, patch("afterhours.server.vdj_request") as operation:
+        with server.VDJ_LOCK, patch("hyphy_engine.server.vdj_request") as operation:
             status, _ = self.call("POST", "/api/vdj/command", {"action":"play"})
             self.assertEqual(status,409)
             operation.assert_not_called()
@@ -216,7 +216,7 @@ class HTTPTests(unittest.TestCase):
         self.assertIn("error", body)
 
     def test_individual_transport_cannot_compete_with_scheduled_set(self):
-        with patch.object(server.DJ_SESSION, 'state', {'active': True}), patch('afterhours.server.vdj_request') as operation:
+        with patch.object(server.DJ_SESSION, 'state', {'active': True}), patch('hyphy_engine.server.vdj_request') as operation:
             for action in ('play', 'pause'):
                 status, body = self.call('POST', '/api/vdj/command', {'action':action,'deck':1,'execute':True})
                 self.assertEqual(status,409)

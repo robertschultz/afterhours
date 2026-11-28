@@ -1,5 +1,5 @@
 import test from 'node:test';import assert from 'node:assert/strict';
-import {presentProgram,contourBars,energyAt} from '../../src/afterhours/web/broadcast-data.js';
+import {presentProgram,contourBars,energyAt} from '../../src/hyphy_engine/web/broadcast-data.js';
 const now=1700000000000;
 const map={coverage:1,duration:100,contour:[[0,50,-20,-25,-30],[50,50,-10,-18,-20]]};
 const program={connected:true,playing:true,current:'a',library:[{id:'a',title:'Music',camelot:'2B'}],clock:{sampledAtUnixMs:now-1000,bpm:155},positionSeconds:20,durationSeconds:100,transitionInSeconds:8,energyMap:map,nextTrack:{title:'KJZ'},setElapsedSeconds:10};

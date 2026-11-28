@@ -4,15 +4,15 @@ import threading
 import unittest
 from unittest.mock import Mock,patch
 
-from afterhours import ai_mix
-from afterhours import cue_planner
-from afterhours.dj_agent import DJAgent
-from afterhours.dj_bridge import BridgeError
-from afterhours.queue_eligibility import preview_tail,QueueEligibilityHeld
-from afterhours.vdj_session import DJSession
+from hyphy_engine import ai_mix
+from hyphy_engine import cue_planner
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.queue_eligibility import preview_tail,QueueEligibilityHeld
+from hyphy_engine.vdj_session import DJSession
 from test_cue_planner import fixture
 from test_provider_eligibility import restrict
-from afterhours import conversation_feed
+from hyphy_engine import conversation_feed
 
 
 def measured_session():
@@ -67,7 +67,7 @@ class PreviewContinuationTests(unittest.TestCase):
             def step(job,client,available):job.done=True
             def close(job,client):pass
             def snapshot(job):return {'revision':job.revision,'status':'complete','message':'Measured fixture.','decks':[]}
-        with patch('afterhours.vdj_session.BackgroundAnalysis',ReadyPool),patch('afterhours.cue_planner.verify_receipts'):
+        with patch('hyphy_engine.vdj_session.BackgroundAnalysis',ReadyPool),patch('hyphy_engine.cue_planner.verify_receipts'):
             s.service_background(peer,40)
             self.assertEqual(s.snapshot()['queuedUpdate']['status'],'ready')
             adopted=s.adopt_queue(0)
@@ -193,7 +193,7 @@ class PreviewContinuationTests(unittest.TestCase):
         s.start.assert_not_called();provider.assert_not_called()
 
     def test_explicit_fast_start_skips_only_known_future_preview_and_receipts_start_without_another_request(self):
-        from afterhours.opening_playback import start_and_prepare
+        from hyphy_engine.opening_playback import start_and_prepare
         s,tracks=measured_session();ids=[t['id'] for t in tracks]
         s.update(order=copy.deepcopy(tracks),phase='ready',analysis=None,aiReview=None,executionPlan=None,queuedUpdate=None)
         restrict(s.availability,ids[3]);agent=DJAgent(s,evaluator=Mock())
@@ -223,7 +223,7 @@ class PreviewContinuationTests(unittest.TestCase):
             def snapshot(job):return {'message':'Measured fixture.','status':'complete','decks':[]}
         s.q=q;s.send=send;s.telemetry=telemetry;s.sleep=lambda _:None;s.match_tempo=Mock();s.prepare_deck=prepare
         s.load=Mock(side_effect=lambda client,track,deck:trace.append('load '+track['id']))
-        with patch('afterhours.opening_playback.BackgroundAnalysis',OpeningPool),patch('afterhours.opening_playback.TransitionMixer') as mixer,patch('afterhours.cue_planner.verify_receipts'):
+        with patch('hyphy_engine.opening_playback.BackgroundAnalysis',OpeningPool),patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,patch('hyphy_engine.cue_planner.verify_receipts'):
             mixer.return_value.baselines={}
             start_and_prepare(s,None,tracks)
         self.assertEqual(trace.count('deck 1 play'),1)
@@ -236,7 +236,7 @@ class PreviewContinuationTests(unittest.TestCase):
         agent.evaluator.assert_not_called();self.assertEqual(agent.remaining,0)
 
     def test_opening_preview_discovered_after_preflight_holds_without_loading_the_next_record(self):
-        from afterhours.opening_playback import start_and_prepare
+        from hyphy_engine.opening_playback import start_and_prepare
         s,tracks=measured_session();ids=[t['id'] for t in tracks]
         s.update(order=copy.deepcopy(tracks),active=False,phase='ready',analysis=None,
             aiReview=None,executionPlan=None,queuedUpdate=None)
@@ -261,7 +261,7 @@ class PreviewContinuationTests(unittest.TestCase):
         self.assertIsNone(s.snapshot()['lastQueueRepair']);self.assertEqual(s.crate.summary()['count'],6)
 
     def test_first_pair_preview_discovered_during_analysis_holds_without_replacing_pair_or_replaying_uncertain_work(self):
-        from afterhours.opening_playback import start_and_prepare
+        from hyphy_engine.opening_playback import start_and_prepare
         from test_opening_playback import OpeningTests
         for mode,uncertain in (('mix',False),('leading',False),('leading',True)):
             s,report,trace,playing,beat=OpeningTests().setup_session()
@@ -280,7 +280,7 @@ class PreviewContinuationTests(unittest.TestCase):
                     job.done=True
                 def close(job,client):pass
                 def snapshot(job):return {'message':job.error or 'Measuring fixture.','status':'blocked','decks':[]}
-            with patch('afterhours.opening_playback.BackgroundAnalysis',FailingPool),patch('afterhours.opening_playback.TransitionMixer') as mixer:
+            with patch('hyphy_engine.opening_playback.BackgroundAnalysis',FailingPool),patch('hyphy_engine.opening_playback.TransitionMixer') as mixer:
                 mixer.return_value.baselines={}
                 with self.assertRaises(BridgeError):start_and_prepare(s,None,s.snapshot()['order'])
             self.assertEqual(len(pools),1,(mode,uncertain))

@@ -6,9 +6,9 @@ import unittest
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
-from afterhours.dj_bridge import BridgeError, VirtualDJ, decode_osc
-from afterhours.native_recording import ExactRecording, NativeRecordings
-from afterhours.vdj_catalog import identity
+from hyphy_engine.dj_bridge import BridgeError, VirtualDJ, decode_osc
+from hyphy_engine.native_recording import ExactRecording, NativeRecordings
+from hyphy_engine.vdj_catalog import identity
 
 
 def database(path, locators):
@@ -47,7 +47,7 @@ class NativeRecordingTests(unittest.TestCase):
         database(self.path, ['netsearch://bp1'])
         self.index.cache_size = 2
         first = self.index.find(identity('netsearch://bp1'))
-        with patch('afterhours.native_recording.ET.iterparse', side_effect=AssertionError('Unexpected database reparse')):
+        with patch('hyphy_engine.native_recording.ET.iterparse', side_effect=AssertionError('Unexpected database reparse')):
             self.assertIs(self.index.find(identity('netsearch://bp1')), first)
         for value in ('missing-a', 'missing-b', 'missing-c'):
             self.assertIsNone(self.index.find(identity(value)))
@@ -79,9 +79,9 @@ class NativeRecordingTests(unittest.TestCase):
 
     def test_database_size_and_concurrent_rewrite_are_bounded(self):
         database(self.path, ['netsearch://va1'])
-        with patch('afterhours.native_recording.MAX_DATABASE_BYTES', 20), self.assertRaisesRegex(BridgeError, 'bounded'):
+        with patch('hyphy_engine.native_recording.MAX_DATABASE_BYTES', 20), self.assertRaisesRegex(BridgeError, 'bounded'):
             self.index.find(identity('netsearch://va1'))
-        with patch('afterhours.native_recording._signature', side_effect=[('before',), ('after',)]), \
+        with patch('hyphy_engine.native_recording._signature', side_effect=[('before',), ('after',)]), \
                 self.assertRaisesRegex(BridgeError, 'changed during lookup'):
             self.index.find(identity('netsearch://va1'))
         self.assertFalse(self.index.cache)
@@ -92,14 +92,14 @@ class NativeRecordingTests(unittest.TestCase):
                 ExactRecording(identity('other'), locator).value_for(identity('other'))
 
     def test_osc_text_is_a_separate_data_argument_never_script_interpolation(self):
-        script = "set_var '$afterhours_restore_2'"
+        script = "set_var '$hyphy_engine_restore_2'"
         for value in ('netsearch://va347920', '/Users/fixture/Music/Quoted "Live".mp3',
                       '/Users/fixture/`play` & pause/song with spaces.flac'):
-            with self.subTest(value=value), patch('afterhours.dj_bridge.socket.socket') as factory:
+            with self.subTest(value=value), patch('hyphy_engine.dj_bridge.socket.socket') as factory:
                 with VirtualDJ() as client:
                     address = client.send_text(script, value)
                 wire, arguments = decode_osc(factory.return_value.sendto.call_args.args[0])
-                self.assertEqual(wire, "/vdj/set_var/'$afterhours_restore_2'")
+                self.assertEqual(wire, "/vdj/set_var/'$hyphy_engine_restore_2'")
                 self.assertEqual(arguments, [value])
                 self.assertEqual(address, wire)
                 self.assertNotIn(value, wire)

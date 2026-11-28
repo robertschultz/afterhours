@@ -4,11 +4,11 @@ from threading import Lock
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours.bass_swap import arrangement_swap, loop_arrangement_swap, swap_for_cues
-from afterhours.cue_planner import bass_bars
-from afterhours.vdj_mixing import MixerControlChanged, TransitionMixer
-from afterhours.vdj_session import DJSession
-from afterhours.virtualdj_playback import VirtualDJConnection
+from hyphy_engine.bass_swap import arrangement_swap, loop_arrangement_swap, swap_for_cues
+from hyphy_engine.cue_planner import bass_bars
+from hyphy_engine.vdj_mixing import MixerControlChanged, TransitionMixer
+from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.virtualdj_playback import VirtualDJConnection
 
 
 def bar(bass):
@@ -214,5 +214,5 @@ class BassSwapTests(unittest.TestCase):
     def test_bundled_meter_requires_explicit_measured_transition_opt_in(self):
         with patch.dict(os.environ, clear=True):
             self.assertFalse(VirtualDJConnection(Mock()).supports_source_signal)
-        with patch.dict(os.environ, {'AFTERHOURS_MEASURED_TRANSITIONS': '1'}, clear=True):
+        with patch.dict(os.environ, {'HYPHY_ENGINE_MEASURED_TRANSITIONS': '1'}, clear=True):
             self.assertTrue(VirtualDJConnection(Mock()).supports_source_signal)

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {AudioBridge} from '../../src/afterhours/web/audio-bridge.js';
+import {AudioBridge} from '../../src/hyphy_engine/web/audio-bridge.js';
 
 // Import-time state is disposable, and the fixture only serves HTTP: it never
 // starts server.main's native observer, agent, recovery, or artwork workers.
@@ -12,8 +12,8 @@ import signal, sys
 sys.path.insert(0, str(Path.cwd() / 'scripts'))
 from test_isolation import test_environment
 with test_environment():
-    from afterhours import server
-    from afterhours.web_runtime import LoopbackHTTPServer
+    from hyphy_engine import server
+    from hyphy_engine.web_runtime import LoopbackHTTPServer
     httpd = LoopbackHTTPServer(('127.0.0.1', int(sys.argv[1])), server.Handler)
     def stop(*_): raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)
@@ -29,7 +29,7 @@ with test_environment():
 `;
 
 test('real HTTP process restart renews token and accepts sequence one again',{timeout:15000},async()=>{
-  const python=process.env.AFTERHOURS_TEST_PYTHON||'python3';
+  const python=process.env.HYPHY_ENGINE_TEST_PYTHON||'python3';
   let child,base;
   async function launch(port){
     child=spawn(python,['-u','-c',fixture,String(port)],{cwd:new URL("../../", import.meta.url),stdio:['ignore','pipe','pipe']});

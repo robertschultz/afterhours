@@ -4,13 +4,13 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours import ai_mix
-from afterhours import copilot_commands as cc
-from afterhours import cue_planner
-from afterhours.dj_agent import DJAgent
-from afterhours.dj_bridge import BridgeError
+from hyphy_engine import ai_mix
+from hyphy_engine import copilot_commands as cc
+from hyphy_engine import cue_planner
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.dj_bridge import BridgeError
 from test_cue_planner import fixture
-from afterhours.vdj_session import DJSession, Cancelled
+from hyphy_engine.vdj_session import DJSession, Cancelled
 
 
 def running():
@@ -34,7 +34,7 @@ class CopilotControlTests(unittest.TestCase):
         self.clock = patch('time.time', return_value=100)
         self.clock.start()
         self.addCleanup(self.clock.stop)
-        self.receipts = patch('afterhours.cue_planner.verify_receipts')
+        self.receipts = patch('hyphy_engine.cue_planner.verify_receipts')
         self.receipts.start()
         self.addCleanup(self.receipts.stop)
 
@@ -123,7 +123,7 @@ class CopilotControlTests(unittest.TestCase):
         self.assertEqual(result['copilotControl']['status'],'blocked')
         self.assertIn('Incoming cue moved.',result['messages'][-1]['text'])
         self.assertNotIn('confirmation',result['messages'][-1]['text']);provider.assert_not_called()
-        from afterhours.dj_agent import music_context,playback_policy
+        from hyphy_engine.dj_agent import music_context,playback_policy
         self.assertEqual(music_context(s.snapshot())['executionError'],'Incoming cue moved.')
         self.assertIn('no confirmation is missing',playback_policy(s.snapshot(),None))
 
@@ -290,7 +290,7 @@ class CopilotControlTests(unittest.TestCase):
             self.assertEqual(args[1]['id'],'2')
         ready.side_effect=load
         reading=copy.deepcopy(s.state['telemetry']);reading['decks'][1]['id']='2'
-        with patch('afterhours.cue_planner.verify_receipts'),patch.object(s,'telemetry',return_value=reading):
+        with patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'telemetry',return_value=reading):
             change=s.service_copilot(None,s.state['telemetry']['decks'][0],2,ready,155,s.state['timing'])
         self.assertEqual([t['id'] for t in s.state['order']],['0','2','1','3'])
         self.assertEqual(change['plan']['orderIds'],['0','2','1','3'])
@@ -300,7 +300,7 @@ class CopilotControlTests(unittest.TestCase):
     def test_uncertain_skip_is_never_retried_or_published_as_a_queue_change(self):
         s=running(); self.command(s,'skip');expected=cc.context(s.snapshot())
         ready=Mock(side_effect=BridgeError('Native load unconfirmed'))
-        with patch('afterhours.cue_planner.verify_receipts'), self.assertRaises(BridgeError):
+        with patch('hyphy_engine.cue_planner.verify_receipts'), self.assertRaises(BridgeError):
             s.service_copilot(None,s.state['telemetry']['decks'][0],2,ready,155,s.state['timing'])
         self.assertEqual([t['id'] for t in s.state['order']],['0','1','2','3'])
         self.assertEqual(s.state['copilot']['command']['status'],'unconfirmed')
@@ -311,7 +311,7 @@ class CopilotControlTests(unittest.TestCase):
     def test_changed_current_during_skip_cannot_be_retimed(self):
         s=running(); self.command(s,'skip');reading=copy.deepcopy(s.state['telemetry'])
         reading['decks'][0]['id']='3';reading['decks'][1]['id']='2'
-        with patch('afterhours.cue_planner.verify_receipts'),patch.object(s,'telemetry',return_value=reading),self.assertRaises(ValueError):
+        with patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'telemetry',return_value=reading),self.assertRaises(ValueError):
             s.service_copilot(None,s.state['telemetry']['decks'][0],2,Mock(),155,s.state['timing'])
         self.assertEqual([t['id'] for t in s.state['order']],['0','1','2','3'])
 
@@ -346,7 +346,7 @@ class CopilotControlTests(unittest.TestCase):
     def test_takeover_during_skip_never_commits_a_late_revision(self):
         s=running();self.command(s,'skip');reading=copy.deepcopy(s.state['telemetry']);reading['decks'][1]['id']='2'
         def load(*args):self.command(s,'off')
-        with patch('afterhours.cue_planner.verify_receipts'),patch.object(s,'telemetry',return_value=reading),self.assertRaises(Cancelled):
+        with patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'telemetry',return_value=reading),self.assertRaises(Cancelled):
             s.service_copilot(None,s.state['telemetry']['decks'][0],2,load,155,s.state['timing'])
         self.assertEqual([t['id'] for t in s.state['order']],['0','1','2','3'])
         self.assertEqual(s.state['copilot']['command']['action'],'off')
@@ -387,7 +387,7 @@ class CopilotHTTPTests(unittest.TestCase):
         import http.client
         import json
         from http.server import ThreadingHTTPServer
-        from afterhours import server
+        from hyphy_engine import server
         s=running();provider=Mock();agent=DJAgent(s,evaluator=provider)
         httpd=ThreadingHTTPServer(('127.0.0.1',0),server.Handler)
         thread=threading.Thread(target=httpd.serve_forever,daemon=True);thread.start()

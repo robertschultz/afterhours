@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {cleanTracks,readCrate,energyTargets,buildDraft,draftRows,editDraft,parseDraft} from '../../src/afterhours/web/set-plan.js';
+import {cleanTracks,readCrate,energyTargets,buildDraft,draftRows,editDraft,parseDraft} from '../../src/hyphy_engine/web/set-plan.js';
 const tracks=[
   {id:'a',title:'Opening',bpm:120,camelot:'8A',energy:.3,duration:180},
   {id:'b',title:'Lift',bpm:121,camelot:'9A',energy:.5,duration:180},
@@ -46,9 +46,9 @@ test('unknown or malformed analysis stays unknown instead of becoming fabricated
   assert.equal(row.warning,null);
 });
 test('only crate metadata is retained: paths, tokens and unrelated server fields are discarded',()=>{
-  const c=readCrate({app:'Afterhours',backend:'Web Audio',library:tracks.map(t=>({...t,url:'/private/path',token:'never-keep'})),current:'a',connected:true,updated:10},10000);
+  const c=readCrate({app:'Hyphy Engine',backend:'Web Audio',library:tracks.map(t=>({...t,url:'/private/path',token:'never-keep'})),current:'a',connected:true,updated:10},10000);
   assert.equal(c.live,true);assert.doesNotMatch(JSON.stringify(c),/private|never-keep|token/);
-  assert.equal(readCrate({app:'Afterhours',backend:'Web Audio',library:tracks,connected:true,updated:1},20000).live,false);
+  assert.equal(readCrate({app:'Hyphy Engine',backend:'Web Audio',library:tracks,connected:true,updated:1},20000).live,false);
 });
 test('read refuses missing audio sessions and malformed or oversized libraries',()=>{
   assert.throws(()=>readCrate({connected:false}),/Open the local audio console/);

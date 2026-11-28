@@ -8,13 +8,13 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours.background_analysis import BackgroundAnalysis
-from afterhours.dj_bridge import BridgeError, VirtualDJ
-from afterhours.native_recording import ExactRecording, NativeRecordings
+from hyphy_engine.background_analysis import BackgroundAnalysis
+from hyphy_engine.dj_bridge import BridgeError, VirtualDJ
+from hyphy_engine.native_recording import ExactRecording, NativeRecordings
 from test_native_recording import database
-from afterhours.vdj_catalog import (identity, paused_load_target, load_exact_recording, dispatch_exact_load,
+from hyphy_engine.vdj_catalog import (identity, paused_load_target, load_exact_recording, dispatch_exact_load,
                          ExactRestoreCleanupUnconfirmed)
-from afterhours.vdj_session import DJSession, Cancelled, RecordingLookupIncomplete
+from hyphy_engine.vdj_session import DJSession, Cancelled, RecordingLookupIncomplete
 
 
 LOCATOR = 'netsearch://va347920'
@@ -60,7 +60,7 @@ class Peer:
             if not self.clear_failure:
                 self.variables[name] = '0.0'
         elif " & param_cast 'text' & " in script and ' load ) & ' in script:
-            name = f'$afterhours_restore_{self.deck}'
+            name = f'$hyphy_engine_restore_{self.deck}'
             clear = f"set_var '{name}' 0"
             expected = (f"deck {self.deck} play ? {clear} : "
                         f"( get_var '{name}' & param_cast 'text' & deck {self.deck} load ) & {clear}")
@@ -82,7 +82,7 @@ class Peer:
         return '/vdj/' + VirtualDJ.path(script)
 
     def send_text(self, script, value):
-        if script != f"set_var '$afterhours_restore_{self.deck}'":
+        if script != f"set_var '$hyphy_engine_restore_{self.deck}'":
             raise AssertionError('Text data must only be staged with set_var')
         self.stages.append((script, value))
         self.variables[script.split("'")[1]] = 'different' if self.bad_stage else value
@@ -112,7 +112,7 @@ class ExactRestoreTests(unittest.TestCase):
             session.load(peer, TRACK, 2)
         self.assertEqual(len(peer.sent), 1)
         self.assertEqual(peer.sent[0][1], LOCATOR)
-        self.assertEqual(peer.variables['$afterhours_restore_2'], '0.0')
+        self.assertEqual(peer.variables['$hyphy_engine_restore_2'], '0.0')
         self.assertNotIn(LOCATOR, peer.sent[0][0])
         self.assertFalse(peer.values['deck 2 play'])
         self.assertEqual(session.snapshot(), before)
@@ -169,7 +169,7 @@ class ExactRestoreTests(unittest.TestCase):
                 setattr(peer, failure, True)
                 now = [100.0]
                 session.wait_observed = lambda _client, seconds: now.__setitem__(0, now[0] + seconds)
-                with patch('afterhours.vdj_session.time.monotonic', side_effect=lambda: now[0]), \
+                with patch('hyphy_engine.vdj_session.time.monotonic', side_effect=lambda: now[0]), \
                      patch.object(session, 'select', side_effect=AssertionError('Load cannot fall back after dispatch')), \
                      self.assertRaisesRegex(BridgeError, 'unconfirmed'):
                     session.load(peer, TRACK, 2)
@@ -200,7 +200,7 @@ class ExactRestoreTests(unittest.TestCase):
         self.assertNotIn(locator, str(result))
         self.assertNotIn('`', peer.sent[0][0])
         self.assertFalse(peer.values['deck 2 play'])
-        self.assertEqual(peer.variables['$afterhours_restore_2'], '0.0')
+        self.assertEqual(peer.variables['$hyphy_engine_restore_2'], '0.0')
 
     def background(self):
         session = self.session()
@@ -225,11 +225,11 @@ class ExactRestoreTests(unittest.TestCase):
 
     def test_spare_deck_restoration_retains_exact_cleanup_ownership_without_browser_selection(self):
         peer, job, helper = self.background()
-        with patch('afterhours.vdj_catalog.require_selection', side_effect=AssertionError('Unrelated selected row')):
+        with patch('hyphy_engine.vdj_catalog.require_selection', side_effect=AssertionError('Unrelated selected row')):
             job.load(helper, peer, TRACK, 3)
         self.assertEqual(len(peer.sent), 1)
         self.assertEqual(peer.sent[0][1], LOCATOR)
-        self.assertEqual(peer.variables['$afterhours_restore_3'], '0.0')
+        self.assertEqual(peer.variables['$hyphy_engine_restore_3'], '0.0')
         self.assertEqual(job.loaded, TRACK['engine']['selection_id'])
         descriptor = job.cleanup_descriptors()[0]
         self.assertEqual(descriptor['selectionId'], TRACK['engine']['selection_id'])
@@ -273,7 +273,7 @@ class ExactRestoreTests(unittest.TestCase):
             self.dispatch(peer, latch)
         latch.assert_not_called()
         self.assertFalse(peer.sent)
-        self.assertEqual(peer.variables['$afterhours_restore_2'], '0.0')
+        self.assertEqual(peer.variables['$hyphy_engine_restore_2'], '0.0')
 
     def test_target_change_after_staging_clears_data_without_load(self):
         peer = Peer()
@@ -281,7 +281,7 @@ class ExactRestoreTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeError, 'controls changed'):
             self.dispatch(peer)
         self.assertFalse(peer.sent)
-        self.assertEqual(peer.variables['$afterhours_restore_2'], '0.0')
+        self.assertEqual(peer.variables['$hyphy_engine_restore_2'], '0.0')
 
     def test_atomic_native_guard_blocks_physical_play_after_host_checks(self):
         peer = Peer()
@@ -290,14 +290,14 @@ class ExactRestoreTests(unittest.TestCase):
         self.assertEqual(len(peer.sent), 1)
         self.assertFalse(peer.values['deck 2 loaded'])
         self.assertTrue(peer.values['deck 2 play'])
-        self.assertEqual(peer.variables['$afterhours_restore_2'], '0.0')
+        self.assertEqual(peer.variables['$hyphy_engine_restore_2'], '0.0')
 
     def test_cancellation_immediately_before_dispatch_clears_staged_data(self):
         peer = Peer()
         with self.assertRaises(Cancelled):
             self.dispatch(peer, Mock(side_effect=Cancelled()))
         self.assertFalse(peer.sent)
-        self.assertEqual(peer.variables['$afterhours_restore_2'], '0.0')
+        self.assertEqual(peer.variables['$hyphy_engine_restore_2'], '0.0')
 
     def test_clear_failure_is_explicit_and_does_not_replay_dispatched_load(self):
         peer, job, helper = self.background()

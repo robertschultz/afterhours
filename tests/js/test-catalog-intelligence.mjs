@@ -4,14 +4,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {readCatalogCrate,planCatalogSet,collectCatalogTrack,catalogSnapshotFresh} from '../../src/afterhours/web/catalog-intelligence.js';
-import {parseDraft} from '../../src/afterhours/web/set-plan.js';
+import {readCatalogCrate,planCatalogSet,collectCatalogTrack,catalogSnapshotFresh} from '../../src/hyphy_engine/web/catalog-intelligence.js';
+import {parseDraft} from '../../src/hyphy_engine/web/set-plan.js';
 
 const python=process.env.DJ_PYTHON||'python3';
 const now=Date.parse('2026-10-25T12:00:00Z');
 const records=JSON.parse(execFileSync(python,['-c',`
 import json
-from afterhours.track_metadata import vdj_track
+from hyphy_engine.track_metadata import vdj_track
 rows = [
   ('a', 'Fixture opening', 120, 'A minor', 'Original Mix'),
   ('b', 'Fixture lift', 122, 'E minor', 'Extended Mix'),

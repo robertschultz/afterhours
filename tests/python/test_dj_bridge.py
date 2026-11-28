@@ -4,7 +4,7 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from afterhours.dj_bridge import BridgeError, VirtualDJ, as_bool, decode_osc, encode_osc, perform
+from afterhours.dj_bridge import BridgeError, VirtualDJ, as_bool, decode_osc, doctor, encode_osc, perform
 
 
 class FakeDJ:
@@ -26,6 +26,18 @@ class FakeDJ:
 
 
 class BridgeTests(unittest.TestCase):
+    def test_doctor_checks_osc_without_probing_a_controller(self):
+        with patch("afterhours.dj_bridge.VirtualDJ") as adapter, patch(
+            "subprocess.run", side_effect=AssertionError("Doctor must not enumerate hardware")
+        ):
+            client = adapter.return_value.__enter__.return_value
+            client.query.return_value = 124.0
+            diagnostics = doctor(7474, 7475)
+        client.query.assert_called_once_with("get_bpm")
+        client.send.assert_not_called()
+        self.assertEqual(diagnostics["osc"], {"responding": True, "reported_bpm": 124.0})
+        self.assertFalse(diagnostics["hardware_playback_verified"])
+
     def test_osc_wire_encoding(self):
         self.assertEqual(encode_osc("/x", 1), b"/x\0\0,i\0\0\0\0\0\1")
 

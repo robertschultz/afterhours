@@ -8,8 +8,9 @@ from afterhours import deck_rotation
 import math
 import re
 import time
-from afterhours.dj_bridge import BridgeError, as_bool
-from afterhours.vdj_catalog import identity
+from afterhours.playback import (
+    Action, PlaybackError as BridgeError, Reading, as_bool, execute_playback, read_playback,
+)
 
 
 CONTROLS = ('eq_low_freq', 'eq_mid_freq', 'eq_high_freq', 'level')
@@ -94,7 +95,15 @@ def loop_cleanup_descriptor(value):
     return {key: value.get(key) for key in ('deck', 'recording', 'beats', 'startMs')}
 
 
-class NativeHandoff:
+class PlaybackAutomation:
+    def read_field(self, client, field, deck=None, argument=None):
+        return read_playback(client, Reading(field, deck, argument), query=self.q)
+
+    def execute(self, client, *actions):
+        return execute_playback(client, *actions, send=self.send)
+
+
+class NativeHandoff(PlaybackAutomation):
     """One explicitly addressed start and one owned native crossfade.
 
     The pair is one step of the set's deck rotation: A/B alternating, or
@@ -119,54 +128,53 @@ class NativeHandoff:
         if (decks not in (deck_rotation.TWO,deck_rotation.FOUR) or not deck_rotation.pair(outgoing,incoming,decks)
                 or type(beats) is not int or not 1 <= beats <= 256):
             raise BridgeError('Invalid addressed transition.')
-        start=value(self.q(client,'crossfader'))
+        start=value(self.read_field(client, 'crossfader'))
         end=deck_rotation.crossfader_end(incoming)
         if abs(start-(1-end))>.02:
             raise MixerControlChanged('Crossfader moved before the transition. No playback was started.')
-        if (not as_bool(self.q(client,f'deck {outgoing} play','bool')) or
-                as_bool(self.q(client,f'deck {incoming} play','bool'))):
+        if (not as_bool(self.read_field(client, 'playing', outgoing)) or
+                as_bool(self.read_field(client, 'playing', incoming))):
             raise MixerControlChanged('Deck playback changed before the transition. No playback was started.')
-        if not all(as_bool(self.q(client,f"deck {deck} cross_assign '{deck_rotation.side(deck)}'",'bool'))
+        if not all(as_bool(self.read_field(client, 'crossfader_side', deck, deck_rotation.side(deck)))
                    for deck in sorted((outgoing,incoming))):
             raise MixerControlChanged('Deck crossfader assignments changed. No playback was started.')
-        if any(as_bool(self.q(client,f'deck {deck} play','bool')) for deck in decks if deck not in (outgoing,incoming)):
+        if any(as_bool(self.read_field(client, 'playing', deck)) for deck in decks if deck not in (outgoing,incoming)):
             raise MixerControlChanged('Another deck is playing. No playback was started.')
         # play_sync uses the selected master as reference on four-deck skins.
         # Setting it does not seek or restart the outgoing recording.
-        self.send(client,f'deck {outgoing} masterdeck on')
-        if not as_bool(self.q(client,f'deck {outgoing} masterdeck','bool')):
+        self.execute(client, Action('set_master_deck', outgoing))
+        if not as_bool(self.read_field(client, 'master_deck', outgoing)):
             raise BridgeError('The outgoing sync reference was not confirmed. Playback was not started.')
         if loop_recording is not None:
             self.engage_loop(client, outgoing, loop_recording, 8 if beats >= 16 else 4)
         self.dispatched=True
-        self.send(client,f'deck {incoming} play_sync')
+        self.execute(client, Action('start_synced', incoming))
         for attempt in range(4):
-            if as_bool(self.q(client,f'deck {incoming} play','bool')):
+            if as_bool(self.read_field(client, 'playing', incoming)):
                 break
             if attempt<3:self.sleep(.05)
         else:
             raise BridgeError('Incoming playback was not confirmed. No fade or repeat Play was sent.')
         # Do not make a silent or changed pair audible after an uncertain start.
-        if (not as_bool(self.q(client,f'deck {outgoing} play','bool')) or
-                not as_bool(self.q(client,f'deck {outgoing} masterdeck','bool')) or
-                abs(value(self.q(client,'crossfader'))-start)>.02):
+        if (not as_bool(self.read_field(client, 'playing', outgoing)) or
+                not as_bool(self.read_field(client, 'master_deck', outgoing)) or
+                abs(value(self.read_field(client, 'crossfader'))-start)>.02):
             raise MixerControlChanged('The playing pair changed after start. No crossfade was sent.')
         clock = incoming if self.loop else outgoing
         self.ramps['crossfade']=clock
-        self.send(client,f"deck {clock} repeat_start_fade 'afterhours_crossfade' {start:.6f} {end:.6f} {beats}bt & crossfader")
+        self.execute(client, Action('ramp', clock, ('afterhours_crossfade', 'crossfader', None, start, end, beats)))
 
     def engage_loop(self, client, deck, recording, beats):
-        prefix = f'deck {deck} '
-        if identity(str(self.q(client, prefix+'get_filepath', 'text'))) != recording:
+        if self.read_field(client, 'selection_id', deck) != recording:
             raise MixerControlChanged('The outgoing recording changed before loop entry.')
-        if as_bool(self.q(client, prefix+'loop', 'bool')):
+        if as_bool(self.read_field(client, 'loop_active', deck)):
             raise MixerControlChanged('The outgoing deck already has a loop. No loop or Play was sent.')
         self.loop = {'deck': deck, 'recording': recording, 'beats': beats, 'startMs': None}
-        self.send(client, prefix+f'loop {beats}')
-        if (not as_bool(self.q(client, prefix+'loop', 'bool'))
-                or float(self.q(client, prefix+'get_active_loop')) != beats):
+        self.execute(client, Action('enter_loop', deck, (beats,)))
+        if (not as_bool(self.read_field(client, 'loop_active', deck))
+                or float(self.read_field(client, 'loop_beats', deck)) != beats):
             raise BridgeError('The outgoing beat loop was not confirmed. Incoming playback was not started.')
-        start = float(self.q(client, prefix+'get_loop_in_time'))
+        start = float(self.read_field(client, 'loop_start_ms', deck))
         if not math.isfinite(start) or not 0 <= start <= 86_400_000:
             raise BridgeError('The outgoing loop marker was not confirmed.')
         self.loop['startMs'] = start
@@ -175,19 +183,19 @@ class NativeHandoff:
         if self.loop is None:
             return None
         loop = self.loop
-        prefix = f"deck {loop['deck']} "
-        if (identity(str(client.query(prefix+'get_filepath', 'text'))) != loop['recording']
-                or not as_bool(client.query(prefix+'loop', 'bool'))):
+        deck = loop['deck']
+        if (read_playback(client, Reading('selection_id', deck)) != loop['recording']
+                or not as_bool(read_playback(client, Reading('loop_active', deck)))):
             self.loop = None
             return 'already-inactive'
         if loop['startMs'] is None:
             raise BridgeError('Outgoing loop ownership is unconfirmed. Inspect the deck.')
-        if (float(client.query(prefix+'get_active_loop')) != loop['beats']
-                or abs(float(client.query(prefix+'get_loop_in_time'))-loop['startMs']) > 3):
+        if (float(read_playback(client, Reading('loop_beats', deck))) != loop['beats']
+                or abs(float(read_playback(client, Reading('loop_start_ms', deck)))-loop['startMs']) > 3):
             self.loop = None
             return 'ownership-changed'
-        client.send(prefix+'loop_exit')
-        if as_bool(client.query(prefix+'loop', 'bool')):
+        execute_playback(client, Action('exit_loop', deck))
+        if as_bool(read_playback(client, Reading('loop_active', deck))):
             raise BridgeError('Outgoing loop release was not confirmed.')
         self.loop = None
         return 'released'
@@ -195,11 +203,11 @@ class NativeHandoff:
     def cancel_ramps(self, client):
         if self.ramps:
             # Bypass a cancelled worker's send guard, exactly as owned EQ ramps.
-            client.send(f"deck {self.ramps['crossfade']} repeat_stop 'afterhours_crossfade'")
+            execute_playback(client, Action('cancel_ramp', self.ramps['crossfade'], ('afterhours_crossfade',)))
             self.ramps.clear()
 
 
-class TransitionMixer:
+class TransitionMixer(PlaybackAutomation):
     def __init__(self, query, send):
         self.q, self.send = query, send
         self.baselines = {}
@@ -212,24 +220,33 @@ class TransitionMixer:
         self.armed = None
         self.resume_controls = {}
 
+    @staticmethod
+    def lead_controls(client):
+        # Older raw transports had stems before an explicit capability flag.
+        supported = getattr(client, 'supports_stems', None)
+        if supported is None:
+            supported = not callable(getattr(type(client), 'read', None))
+        return LEAD_CONTROLS if supported is True else ()
+
     def read(self, client, deck):
-        return {name:value(self.q(client,f'deck {deck} {name}')) for name in CONTROLS+LEAD_CONTROLS}
+        return {name:value(self.read_field(client, 'control', deck, name)) for name in CONTROLS+self.lead_controls(client)}
 
     def stems_ready(self, client, deck):
         # Readiness is for the current playhead, not the whole recording.
-        return (as_bool(self.q(client,f'deck {deck} has_stems "2.0"','bool')) and
-                as_bool(self.q(client,f'deck {deck} has_stems "ready"','bool')))
+        return (bool(self.lead_controls(client))
+                and as_bool(self.read_field(client, 'stem_quality', deck)) and
+                as_bool(self.read_field(client, 'stems_ready', deck)))
 
     def preflight(self, client):
-        if not as_bool(self.q(client,'mixermode','bool')):
-            raise BridgeError('EQ mixing needs VirtualDJ internal mixer mode.')
-        if as_bool(self.q(client,'fake_eq','bool')) or as_bool(self.q(client,'fake_mixer','bool')):
-            raise BridgeError('VirtualDJ EQ/mixer processing is bypassed. Restore internal processing before EQ mixing.')
+        if not as_bool(self.read_field(client, 'internal_mixer')):
+            raise BridgeError('EQ mixing needs internal mixer mode.')
+        if as_bool(self.read_field(client, 'eq_bypassed')) or as_bool(self.read_field(client, 'mixer_bypassed')):
+            raise BridgeError('EQ/mixer processing is bypassed. Restore internal processing before EQ mixing.')
         for deck in (1,2):
-            if as_bool(self.q(client,f'deck {deck} play','bool')):
+            if as_bool(self.read_field(client, 'playing', deck)):
                 raise BridgeError('Pause both decks before initializing EQ mixing.')
             controls = self.read(client,deck)
-            if any(abs(controls[k]-.5)>.025 for k in CONTROLS[:3]+LEAD_CONTROLS) or controls['level']<.1:
+            if any(abs(controls[k]-.5)>.025 for k in CONTROLS[:3]+self.lead_controls(client)) or controls['level']<.1:
                 raise BridgeError('Restore both decks’ frequency EQ and vocal/instrument stems to neutral, and raise their channel faders before mixing.')
             self.baselines[deck] = controls
 
@@ -240,17 +257,17 @@ class TransitionMixer:
         Reset frequency EQ/stems/filter, and give the cued channel the same level
         behind the already-confirmed closed crossfader. Never normalize live audio.
         """
-        if not as_bool(self.q(client,'mixermode','bool')) or as_bool(self.q(client,'fake_eq','bool')) or as_bool(self.q(client,'fake_mixer','bool')):
+        if not as_bool(self.read_field(client, 'internal_mixer')) or as_bool(self.read_field(client, 'eq_bypassed')) or as_bool(self.read_field(client, 'mixer_bypassed')):
             raise BridgeError('Internal mixer processing is required before starting music.')
-        if value(self.q(client,'crossfader'))>.02:
+        if value(self.read_field(client, 'crossfader'))>.02:
             raise BridgeError('The opening crossfader was not confirmed. Playback remains stopped.')
         level=self.read(client,1)['level'];level=level if level>=.1 else .5
         for deck in (1,2):
-            if any(as_bool(self.q(client,f'deck {d} play','bool')) for d in (1,2)):
+            if any(as_bool(self.read_field(client, 'playing', d)) for d in (1,2)):
                 raise BridgeError('A deck started manually. Opening mixer setup stopped.')
-            self.set_controls(client,deck,{**{k:.5 for k in CONTROLS[:3]+LEAD_CONTROLS},'level':level})
-            self.send(client,f'deck {deck} filter 50%')
-            if abs(value(self.q(client,f'deck {deck} filter'))-.5)>.025:
+            self.set_controls(client,deck,{**{k:.5 for k in CONTROLS[:3]+self.lead_controls(client)},'level':level})
+            self.execute(client, Action('set_control', deck, ('filter', .5)))
+            if abs(value(self.read_field(client, 'control', deck, 'filter'))-.5)>.025:
                 raise BridgeError('The opening filter was not confirmed. Playback remains stopped.')
         self.preflight(client)
 
@@ -262,12 +279,12 @@ class TransitionMixer:
         must be paused and closed off by the crossfader, so nothing here can be
         heard: it gets neutral EQ, stems and filter, and the playing level.
         """
-        cross=value(self.q(client,'crossfader'))
-        if as_bool(self.q(client,f'deck {deck} play','bool')) or abs(cross-deck_rotation.crossfader_end(audible))>.02:
+        cross=value(self.read_field(client, 'crossfader'))
+        if as_bool(self.read_field(client, 'playing', deck)) or abs(cross-deck_rotation.crossfader_end(audible))>.02:
             raise BridgeError(f'Deck {deck_rotation.letter(deck)} is not confirmed silent; its mixer controls were not changed.')
-        controls=self.set_controls(client,deck,{**{k:.5 for k in CONTROLS[:3]+LEAD_CONTROLS},'level':level if level>=.1 else .5})
-        self.send(client,f'deck {deck} filter 50%')
-        if abs(value(self.q(client,f'deck {deck} filter'))-.5)>.025:
+        controls=self.set_controls(client,deck,{**{k:.5 for k in CONTROLS[:3]+self.lead_controls(client)},'level':level if level>=.1 else .5})
+        self.execute(client, Action('set_control', deck, ('filter', .5)))
+        if abs(value(self.read_field(client, 'control', deck, 'filter'))-.5)>.025:
             raise BridgeError(f'Deck {deck_rotation.letter(deck)} filter was not confirmed.')
         self.baselines[deck]=controls
 
@@ -281,7 +298,7 @@ class TransitionMixer:
         """
         if playing not in decks or not isinstance(baselines,dict):
             raise BridgeError('The original mixer baselines are unavailable. Prepare a new stopped set.')
-        if not as_bool(self.q(client,'mixermode','bool')) or as_bool(self.q(client,'fake_eq','bool')) or as_bool(self.q(client,'fake_mixer','bool')):
+        if not as_bool(self.read_field(client, 'internal_mixer')) or as_bool(self.read_field(client, 'eq_bypassed')) or as_bool(self.read_field(client, 'mixer_bypassed')):
             raise BridgeError('Internal mixer processing is required to resume.')
         checked={}
         paused=deck_rotation.following(playing,decks)
@@ -290,20 +307,20 @@ class TransitionMixer:
             # The opening pair always has baselines; C and D only once used.
             if saved is None and deck not in (1,2,playing):continue
             saved=saved or {}
-            checked[deck]={name:value(saved.get(name)) for name in CONTROLS+LEAD_CONTROLS}
-            if any(abs(checked[deck][k]-.5)>.025 for k in CONTROLS[:3]+LEAD_CONTROLS) or checked[deck]['level']<.1:
+            checked[deck]={name:value(saved.get(name)) for name in CONTROLS+self.lead_controls(client)}
+            if any(abs(checked[deck][k]-.5)>.025 for k in CONTROLS[:3]+self.lead_controls(client)) or checked[deck]['level']<.1:
                 raise BridgeError('The original neutral mixer baseline is invalid.')
         actual=self.read(client,playing)
         if adopt_playing and actual['level'] < .1:
             raise BridgeError('The playing channel fader is down. Raise it before handing the mix back.')
         if not adopt_playing and any(abs(actual[k]-v)>.03 for k,v in checked[playing].items()):
             raise BridgeError('The playing mixer controls changed. Restore them before resuming Copilot.')
-        cross=value(self.q(client,'crossfader'))
+        cross=value(self.read_field(client, 'crossfader'))
         if abs(cross-deck_rotation.crossfader_end(playing))>.02:
             raise BridgeError('The incoming channel is not confirmed silent.')
-        if any(as_bool(self.q(client,f'deck {deck} play','bool')) for deck in decks if deck not in (playing,paused)):
+        if any(as_bool(self.read_field(client, 'playing', deck)) for deck in decks if deck not in (playing,paused)):
             raise BridgeError('Another deck is playing. Resume is held.')
-        if as_bool(self.q(client,f'deck {playing} play','bool')) == paused_current or as_bool(self.q(client,f'deck {paused} play','bool')):
+        if as_bool(self.read_field(client, 'playing', playing)) == paused_current or as_bool(self.read_field(client, 'playing', paused)):
             raise BridgeError('The playing pair changed during resume checks.')
         self.baselines=checked
         self.resume_controls={playing:actual} if adopt_playing else {}
@@ -311,15 +328,14 @@ class TransitionMixer:
         else:self.adopt(client,paused,checked[playing]['level'],playing)
 
     def set_controls(self, client, deck, controls):
-        script=' & '.join(f'deck {deck} {name} {amount*100:.4f}%' for name,amount in controls.items())
-        self.send(client,script)
+        self.execute(client, *(Action('set_control', deck, (name, amount)) for name, amount in controls.items()))
         actual=self.read(client,deck)
         if any(abs(actual[k]-v)>.025 for k,v in controls.items()):
             raise BridgeError('Mixer setting was not confirmed; it was not replayed.')
         return actual
 
     def arm(self, client, outgoing, incoming, recipe):
-        if as_bool(self.q(client,f'deck {incoming} play','bool')):
+        if as_bool(self.read_field(client, 'playing', incoming)):
             raise BridgeError('Incoming deck started manually; EQ was not changed.')
         self.outgoing,self.incoming,self.recipe = outgoing,incoming,recipe
         self.done = set()
@@ -328,10 +344,10 @@ class TransitionMixer:
         if incoming not in self.baselines:self.adopt(client,incoming,self.baselines[outgoing]['level'],outgoing)
         controls = self.read(client,outgoing)
         expected=self.resume_controls.get(outgoing,self.baselines[outgoing])
-        if any(abs(controls[k]-expected[k])>.03 for k in CONTROLS+LEAD_CONTROLS):
+        if any(abs(controls[k]-expected[k])>.03 for k in CONTROLS+self.lead_controls(client)):
             raise MixerControlChanged('Playing deck mixer controls changed.')
         incoming_controls=self.read(client,incoming)
-        if any(abs(incoming_controls[k]-.5)>.025 for k in LEAD_CONTROLS):
+        if any(abs(incoming_controls[k]-.5)>.025 for k in self.lead_controls(client)):
             raise BridgeError('Incoming vocal/instrument controls changed; restore them before preparing a mix.')
         ready={d:self.stems_ready(client,d) for d in (outgoing,incoming)}
         self.lead_mode='stems' if all(ready.values()) else 'frequency-eq'
@@ -351,8 +367,8 @@ class TransitionMixer:
     def fallback_from_unready_stems(self, client):
         if self.lead_mode!='stems' or all(self.stems_ready(client,d) for d in (self.outgoing,self.incoming)):
             return False
-        if (as_bool(self.q(client,f'deck {self.incoming} play','bool'))
-                or abs(value(self.q(client,'crossfader'))-deck_rotation.crossfader_end(self.outgoing))>.02):
+        if (as_bool(self.read_field(client, 'playing', self.incoming))
+                or abs(value(self.read_field(client, 'crossfader'))-deck_rotation.crossfader_end(self.outgoing))>.02):
             raise MixerControlChanged('The incoming channel is no longer silent. No transition was started.')
         self.validate_armed(client,check_stems=False)
         self.armed[self.incoming]=self.set_controls(client,self.incoming,
@@ -380,7 +396,7 @@ class TransitionMixer:
     def ramp(self, client, name, deck, control, start, end, beats):
         # Each bounded native ramp has a unique owned name and is cancellable.
         self.ramps[name]=deck
-        self.send(client,f"deck {deck} repeat_start_fade 'afterhours_{name}' {start:.6f} {end:.6f} {beats}bt & deck {deck} {control}")
+        self.execute(client, Action('ramp', deck, (f'afterhours_{name}', control, deck, start, end, beats)))
 
     def begin(self, client):
         level=self.baselines[self.incoming]['level']
@@ -417,15 +433,15 @@ class TransitionMixer:
                     self.ramp(client,'out_mid',self.outgoing,'eq_mid_freq',self.armed[self.outgoing]['eq_mid_freq'],0,length//4)
             elif name=='in_low':
                 # Do not bring a second bassline in until the first is down.
-                if value(self.q(client,f'deck {self.outgoing} eq_low_freq'))>.03:
+                if value(self.read_field(client, 'control', self.outgoing, 'eq_low_freq'))>.03:
                     continue
                 self.ramp(client,name,self.incoming,'eq_low_freq',0,.5,length//8)
             elif name=='in_lead':
                 leads=LEAD_CONTROLS if self.lead_mode=='stems' else ('eq_mid_freq',)
                 # Never restore the new lead just because the clock says so.
-                if any(value(self.q(client,f'deck {self.outgoing} {control}'))>.03 for control in leads):
+                if any(value(self.read_field(client, 'control', self.outgoing, control))>.03 for control in leads):
                     continue
-                if any(value(self.q(client,f'deck {self.incoming} {control}'))>.03 for control in leads):
+                if any(value(self.read_field(client, 'control', self.incoming, control))>.03 for control in leads):
                     raise BridgeError('Incoming lead controls changed during the handoff. Automation stopped.')
                 if self.lead_mode=='stems':
                     if not all(self.stems_ready(client,d) for d in (self.outgoing,self.incoming)):
@@ -454,7 +470,7 @@ class TransitionMixer:
             raise BridgeError('Incoming EQ/level endpoint was not confirmed. Inspect the mixer before continuing.')
 
     def reset_paused(self, client, deck):
-        if as_bool(self.q(client,f'deck {deck} play','bool')):
+        if as_bool(self.read_field(client, 'playing', deck)):
             raise BridgeError('Deck is still playing; its EQ was not reset.')
         self.set_controls(client,deck,self.baselines[deck])
 
@@ -462,5 +478,6 @@ class TransitionMixer:
         # Direct sends intentionally ignore the session cancel flag so takeover
         # can stop already-dispatched ramps. Leave live controls at their values.
         if self.ramps:
-            client.send(' & '.join(f"deck {deck} repeat_stop 'afterhours_{name}'" for name,deck in sorted(self.ramps.items())))
+            execute_playback(client, *(Action('cancel_ramp', deck, (f'afterhours_{name}',))
+                                       for name, deck in sorted(self.ramps.items())))
             self.ramps.clear()

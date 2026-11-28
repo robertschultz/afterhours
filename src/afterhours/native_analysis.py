@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 import xml.etree.ElementTree as ET
 from afterhours.dj_bridge import BridgeError
-from afterhours.vdj_catalog import identity
+from afterhours.catalog import locator_digest as identity
 from afterhours.audio_analysis import verified_energy
 
 class NativeAnalysisUnsettled(BridgeError):

@@ -1,6 +1,6 @@
 # Afterhours
 
-Afterhours is a local-first, agentic DJ engine. It turns musical direction into a set plan, prepares a queue, and supervises transitions using deck readback. It exposes a local HTTP API for clients and uses VirtualDJ for audio playback and mixing.
+Afterhours is a local-first, agentic DJ engine. It turns musical direction into a set plan, prepares a queue, and supervises transitions using deck readback. Embed the Python library with your own adapters or use the local HTTP service with VirtualDJ, the bundled playback adapter.
 
 ## Quick start
 
@@ -44,6 +44,8 @@ npm test
 Tests use disposable state and simulated peers.
 
 ## Documentation
+
+See [Embed Afterhours](docs/adapters.md) for the wheel and the playback, catalog, and analysis contracts.
 
 See [testing](docs/TESTING.md), [architecture](docs/AGENT-ARCHITECTURE.md), and [configuration](docs/CONFIGURATION.md).
 

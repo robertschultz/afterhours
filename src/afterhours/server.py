@@ -17,6 +17,7 @@ from afterhours.planner_policy import track_seconds
 from afterhours.dj_bridge import BridgeError
 from afterhours.vdj_api import request as vdj_request
 from afterhours.vdj_session import DJSession
+from afterhours.algorhythm_refill import AlgorhythmRefill
 from afterhours.dj_agent import DJAgent
 from afterhours.live_voice import LiveVoice
 from afterhours.agent_profiles import AgentProfiles
@@ -48,7 +49,8 @@ LOCK = threading.Lock()
 VDJ_LOCK = threading.Lock()
 RUN_ARCHIVE = RunArchive(RUNTIME/'recaps')
 DJ_SESSION = DJSession(VDJ_LOCK, availability=RecordingAvailability(RUNTIME/'recording-availability.json'),
-                       crate=RecordCrate(RUNTIME/'record-crate.sqlite3'),archive=RUN_ARCHIVE)
+                       crate=RecordCrate(RUNTIME/'record-crate.sqlite3'),archive=RUN_ARCHIVE,
+                       discovery=AlgorhythmRefill())
 DJ_AGENT = DJAgent(DJ_SESSION, RUNTIME/'dj-conversation.json')
 TRACK_ARTWORK = TrackArtwork(on_refresh=DJ_SESSION.crate.refresh_artwork)
 PROFILES = AgentProfiles(ROOT)

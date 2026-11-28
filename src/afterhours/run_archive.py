@@ -17,18 +17,19 @@ import threading
 import time
 import uuid
 
+from afterhours.catalog import is_recording_id, recording_digest
+
 MAX_INTERVALS=128
 MAX_BYTES=2_000_000
 MAX_ANCHORS=2048
 ID=re.compile(r'[a-f0-9]{32}')
-TRACK=re.compile(r'virtualdj:[a-f0-9]{64}')
 
 
 def finite(value):return type(value) in (int,float) and math.isfinite(value)
 
 
 def metadata(row):
-    if not isinstance(row,dict) or not TRACK.fullmatch(str(row.get('id',''))):return None
+    if not isinstance(row,dict) or not is_recording_id(row.get('id')):return None
     result={'id':row['id'],'title':str(row.get('title') or 'Untitled recording')[:300],
             'artist':str(row.get('artist') or '')[:300]}
     art=row.get('artworkUrl')
@@ -57,7 +58,7 @@ def observation(state,now):
     for report in reports:
         for row in report.get('tracks',[])[:24]:
             digest=(row.get('energyMap') or {}).get('reportDigest')
-            if TRACK.fullmatch(str(row.get('id',''))) and isinstance(digest,str) and re.fullmatch('[a-f0-9]{64}',digest) and finite(row.get('duration')):
+            if is_recording_id(row.get('id')) and isinstance(digest,str) and re.fullmatch('[a-f0-9]{64}',digest) and finite(row.get('duration')):
                 proof[row['id']]={'duration':row['duration'],'digest':digest}
     return {'sessionId':state.get('id'),'phase':state.get('phase'),'active':state.get('active') is True,
         'startedAt':state.get('startedAt'),'sampledAt':telemetry.get('sampledAt'),
@@ -258,8 +259,10 @@ class RunArchive:
         for tid,proof in record.get('proof',{}).items():
             if not any(row['id']==tid for row in record['played']):continue
             try:
-                verified=verified_energy(tid.removeprefix('virtualdj:'),proof['duration'],root)
-                read=read_scan(tid.removeprefix('virtualdj:'),root) if verified else None
+                digest_id = recording_digest(tid, namespace='virtualdj')
+                if not digest_id:continue
+                verified=verified_energy(digest_id,proof['duration'],root)
+                read=read_scan(digest_id,root) if verified else None
                 if not read or read[1]!=proof['digest'] or verified['reportDigest']!=proof['digest']:continue
                 rows=read[0]['features'];features[tid]=([r['seconds'] for r in rows],rows)
                 provenance.append({'trackId':tid,'reportDigest':proof['digest']})

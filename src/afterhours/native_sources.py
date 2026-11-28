@@ -5,7 +5,7 @@ The adapter exposes only safe metadata; it never supplies provider credentials.
 """
 from dataclasses import dataclass
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 
 @dataclass(frozen=True)
@@ -42,3 +42,25 @@ def catalog_reference(locator):
     if match and match[1] in SOURCES:
         return SOURCES[match[1]], match[2]
     return None, None
+
+
+def linked_apple_recording(public_reference, source_url):
+    """Accept Apple track IDs only from direct links that corroborate the public result."""
+    if (not isinstance(public_reference, (tuple, list)) or len(public_reference) != 2
+            or public_reference[0] != 'itunes-store' or not isinstance(source_url, str)):
+        return None
+    track_id = public_reference[1]
+    if not isinstance(track_id, str) or not re.fullmatch(r'[1-9][0-9]{0,17}', track_id):
+        return None
+    try:
+        url = urlsplit(source_url)
+    except ValueError:
+        return None
+    if url.scheme != 'https' or url.netloc != 'music.apple.com':
+        return None
+    if re.fullmatch(r'/[a-z]{2}/album/[^/]+/[1-9][0-9]{0,17}', url.path):
+        if parse_qs(url.query).get('i') == [track_id]:
+            return 'apple-music', track_id
+    if re.fullmatch(r'/[a-z]{2}/song/(?:[^/]+/)?' + track_id, url.path):
+        return 'apple-music', track_id
+    return None

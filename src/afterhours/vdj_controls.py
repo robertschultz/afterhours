@@ -1,8 +1,8 @@
 """Allowlisted manual controls and native console readbacks. No arbitrary script API."""
 import math
-import re
 import time
 from afterhours.dj_bridge import BridgeError, as_bool
+from afterhours.catalog import is_recording_id
 from afterhours.vdj_catalog import identity
 
 
@@ -123,7 +123,7 @@ def validate_control(data):
     if type(deck) is not int or deck not in (1,2):
         raise ValueError('Select deck A or B.')
     expected=data.get('expectedTrackId')
-    if 'expectedTrackId' not in data or expected is not None and (not isinstance(expected,str) or not re.fullmatch(r'virtualdj:[a-f0-9]{64}',expected)):
+    if 'expectedTrackId' not in data or expected is not None and (not is_recording_id(expected)):
         raise ValueError('The console must identify the currently observed recording.')
     observed=data.get('observedAt')
     if type(observed) not in (float,int) or not math.isfinite(observed) or not -2<=time.time()-observed<3:

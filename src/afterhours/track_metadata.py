@@ -3,6 +3,8 @@ from datetime import datetime, timezone
 import math
 import re
 
+from afterhours.catalog import is_digest, recording_id
+
 SCHEMA = "afterhours.track.v1"
 TEXT_FIELDS = ("title", "artist", "album", "genre", "remix", "label")
 FACT_FIELDS = (*TEXT_FIELDS, "year", "bpm", "key", "camelot", "duration", "energy")
@@ -59,27 +61,26 @@ def musical_key(value):
     return f"{NOTES[pitch]} {mode}", camelot
 
 
-def vdj_track(raw, *, observed_at=None):
-    """Normalize a guarded browser selection; origin within VDJ remains unknown.
-
-    VDJ tags may come from a provider, local analysis or user edits. A provider
-    reference identifies a catalog row; playability still requires native proof.
-    """
-    if (not isinstance(raw, dict) or not isinstance(raw.get("id"), str)
-            or not re.fullmatch(r"[0-9a-f]{64}", raw["id"])):
-        raise ValueError("Track needs the selection digest returned by VirtualDJ")
+def catalog_track(raw, *, namespace, source, observed_at=None):
+    """Normalize a catalog snapshot. Locator and credentials remain in its adapter."""
+    if not isinstance(raw, dict) or not is_digest(raw.get("id")):
+        raise ValueError("Track needs the catalog selection digest.")
     folder = raw.get("folder")
-    if (not isinstance(folder, dict) or not isinstance(folder.get("id"), str)
-            or not re.fullmatch(r"[0-9a-f]{64}", folder["id"])):
-        raise ValueError("Track needs a VirtualDJ folder digest")
+    if not isinstance(folder, dict) or not is_digest(folder.get("id")):
+        raise ValueError("Track needs the catalog scope digest.")
     observed_at = observed_at or datetime.now(timezone.utc).isoformat()
     key, camelot = musical_key(raw.get("key"))
     milliseconds = finite_number(raw.get("duration_ms"), 1, 86_400_000)
     year = finite_number(raw.get("year"), 1000, 9999)
+    reference = raw.get("catalog")
+    provider = clean_text(reference.get("provider"), 80) if isinstance(reference, dict) else None
+    track_id = clean_text(reference.get("track_id"), 300) if isinstance(reference, dict) else None
+    if not provider or not track_id:
+        provider = track_id = None
     track = {
-        "schema": SCHEMA, "id": "virtualdj:" + raw["id"],
-        "engine": {"name": "virtualdj", "selection_id": raw["id"], "folder_id": folder["id"]},
-        "catalog": raw.get("catalog") or {"provider": None, "track_id": None},
+        "schema": SCHEMA, "id": recording_id(namespace, raw["id"]),
+        "engine": {"name": namespace, "selection_id": raw["id"], "folder_id": folder["id"]},
+        "catalog": {"provider": provider, "track_id": track_id},
         "observed_at": observed_at,
         **{field: clean_text(raw.get(field)) for field in TEXT_FIELDS},
         "year": int(year) if year is not None and year.is_integer() else None,
@@ -90,7 +91,7 @@ def vdj_track(raw, *, observed_at=None):
         "playback_verified": False,
     }
     track["provenance"] = {
-        field: {"source": "virtualdj.browser" if track[field] is not None else None,
+        field: {"source": source if track[field] is not None else None,
                 "confidence": None, "estimated": None,
                 "transform": "key-notation" if field in ("key", "camelot") and track[field] is not None
                              else "milliseconds-to-seconds" if field == "duration" and track[field] is not None else None}
@@ -98,3 +99,7 @@ def vdj_track(raw, *, observed_at=None):
     }
     track["missing_fields"] = [field for field in FACT_FIELDS if track[field] is None]
     return track
+
+def vdj_track(raw, *, observed_at=None):
+    """Normalize a guarded VirtualDJ browser selection."""
+    return catalog_track(raw, namespace="virtualdj", source="virtualdj.browser", observed_at=observed_at)

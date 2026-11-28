@@ -10,7 +10,7 @@ import re
 import time
 from afterhours.audio_analysis import REPORTS, PLUGIN, read_scan, validate_scan, verified_energy, restore_effect
 from afterhours.dj_bridge import BridgeError, as_bool
-from afterhours.vdj_catalog import identity
+from afterhours.catalog import locator_digest as identity
 
 
 def read_waveform(recording_id, root=REPORTS):

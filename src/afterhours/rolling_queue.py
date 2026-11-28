@@ -1,6 +1,6 @@
 """Append compatible recordings within the running set's native worker."""
 from afterhours import dj_settings
-from afterhours.algorhythm_refill import AlgorhythmRefill, linked_apple_recording
+from afterhours.catalog import DiscoveryHints, NoDiscovery
 from afterhours.dj_bridge import BridgeError
 from afterhours.dj_discovery import DISCOVERY, normalized, rank_candidates, set_slot, style_for
 from afterhours.queue_planning import finite, transition_cost
@@ -19,8 +19,8 @@ def discovery_style(state, order):
 
 
 class RollingQueue:
-    def __init__(self):
-        self.algorhythm = AlgorhythmRefill()
+    def __init__(self, discovery: DiscoveryHints | None = None):
+        self.algorhythm = discovery if discovery is not None else NoDiscovery()
         self.searched = set()
         self.missed = set()
         self.live_matches = set()
@@ -196,7 +196,7 @@ class RollingQueue:
             job = session.catalog_job
             job.rolling = True
             if lead := identified.get(term):
-                linked = linked_apple_recording(lead.get('public_reference'), lead.get('source_url'))
+                linked = session.catalog.linked_reference(lead)
                 job.set_rolling_seed(lead['artist'], lead['title'], version=lead.get('version'),
                                      exact_credits=True, linked_provider_reference=linked)
             if timed_set:

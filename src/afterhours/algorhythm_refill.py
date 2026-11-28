@@ -5,11 +5,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
 import os
-import re
 from threading import Thread
 from time import monotonic
-from urllib.parse import parse_qs, urlsplit
 
+from afterhours.native_sources import linked_apple_recording as linked_apple_recording
 from afterhours.dj_discovery import credited_names, normalized
 
 LOG = logging.getLogger(__name__)
@@ -36,28 +35,6 @@ class SearchMemory:
                    and now >= self.lookup_retry_after.get(f'genre:{genre}', now)
                    for genre, scheduled in self.genre_refresh_after.items())
         )
-
-
-def linked_apple_recording(public_reference, source_url):
-    """Accept Apple track IDs only from direct links that corroborate the public result."""
-    if (not isinstance(public_reference, (tuple, list)) or len(public_reference) != 2
-            or public_reference[0] != 'itunes-store' or not isinstance(source_url, str)):
-        return None
-    track_id = public_reference[1]
-    if not isinstance(track_id, str) or not re.fullmatch(r'[1-9][0-9]{0,17}', track_id):
-        return None
-    try:
-        url = urlsplit(source_url)
-    except ValueError:
-        return None
-    if url.scheme != 'https' or url.netloc != 'music.apple.com':
-        return None
-    if re.fullmatch(r'/[a-z]{2}/album/[^/]+/[1-9][0-9]{0,17}', url.path):
-        if parse_qs(url.query).get('i') == [track_id]:
-            return 'apple-music', track_id
-    if re.fullmatch(r'/[a-z]{2}/song/(?:[^/]+/)?' + track_id, url.path):
-        return 'apple-music', track_id
-    return None
 
 
 def propose(order, style, neighbors, *, memory, excluded):

@@ -159,8 +159,8 @@ class CrateSessionTests(unittest.TestCase):
         now = [0.0]
         job = CatalogSearch(s, ['Fresh artist'], '', '', 40, 300, clock=lambda: now[0])
         rows = iter({'id': str(i), 'artist': f'Artist {i}', 'metadata': track(i)} for i in range(48, 80))
-        with patch('afterhours.vdj_discovery.folder_state', return_value={'id': 'a' * 64}), \
-             patch('afterhours.vdj_discovery.selection', side_effect=lambda *args: next(rows)), patch.object(s, 'send') as send:
+        with patch('afterhours.vdj_catalog.folder_state', return_value={'id': 'a' * 64}), \
+             patch('afterhours.vdj_catalog.selection', side_effect=lambda *args: next(rows)), patch.object(s, 'send') as send:
             for _ in range(30):
                 job.step(None);now[0] += 1
                 if job.done:break
@@ -179,8 +179,8 @@ class CrateSessionTests(unittest.TestCase):
                 now = [0.0]
                 job = CatalogSearch(s, ['Daft Punk'], '', '', 40, 300, clock=lambda: now[0], recheck_missing=explicit_import)
                 rows = iter({'id': str(i), 'artist': 'Daft Punk', 'metadata': track(i, artist='Daft Punk')} for i in range(12))
-                with patch('afterhours.vdj_discovery.folder_state', return_value={'id': 'a' * 64}), \
-                     patch('afterhours.vdj_discovery.selection', side_effect=lambda *args: next(rows)), patch.object(s, 'send'):
+                with patch('afterhours.vdj_catalog.folder_state', return_value={'id': 'a' * 64}), \
+                     patch('afterhours.vdj_catalog.selection', side_effect=lambda *args: next(rows)), patch.object(s, 'send'):
                     for _ in range(30):
                         job.step(None);now[0] += 1
                         if job.done:break

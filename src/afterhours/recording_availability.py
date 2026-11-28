@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import threading
 import time
+from afterhours.catalog import is_recording_id, recording_digest, recording_id
 from afterhours.dj_bridge import BridgeError
 
 LIFETIMES = {'recording-unavailable': 900, 'limited-decoded-audio': 3600, 'native-stream-rejected': 900}
@@ -22,10 +23,6 @@ LEGACY_BOUNDED_SEARCH_REASON = 'The exact recording is no longer available in th
 
 class ProviderPreviewRestricted(BridgeError):
     """Explicit account/recording evidence prohibits an automatic Load."""
-
-
-def exact_id(value):
-    return isinstance(value,str) and re.fullmatch(r'virtualdj:[a-f0-9]{64}',value)
 
 
 def finite(value):
@@ -58,7 +55,7 @@ class RecordingAvailability:
             clearances=rows.get('clearances',{})
             if isinstance(clearances,dict):
                 for tid,row in list(clearances.items())[-128:]:
-                    if (exact_id(tid) and isinstance(row,dict) and finite(row.get('verifiedAt'))
+                    if (is_recording_id(tid) and isinstance(row,dict) and finite(row.get('verifiedAt'))
                             and 0<=row['verifiedAt']<=self.clock()
                             and isinstance(row.get('reportDigest'),str)
                             and re.fullmatch(r'[a-f0-9]{64}',row['reportDigest'])):
@@ -68,7 +65,7 @@ class RecordingAvailability:
         now=self.clock()
         for row in rows[-128:]:
             if isinstance(row,dict) and row.get('code')==PREVIEW_ONLY:
-                if (not exact_id(row.get('trackId')) or not safe_label(row.get('provider'),80)
+                if (not is_recording_id(row.get('trackId')) or not safe_label(row.get('provider'),80)
                         or not finite(row.get('previewSeconds')) or not 1<=row['previewSeconds']<=1200
                         or not finite(row.get('checkedAt')) or not 0<=row['checkedAt']<=now
                         or not valid_evidence(row.get('evidence'))):continue
@@ -77,8 +74,7 @@ class RecordingAvailability:
                 if existing.get('code')==PREVIEW_ONLY and existing['checkedAt']>=row['checkedAt']:continue
                 self._store_preview(row['trackId'],row['provider'],row['previewSeconds'],row['evidence'],row['checkedAt'])
                 continue
-            if (not isinstance(row,dict) or not isinstance(row.get('trackId'),str)
-                    or not re.fullmatch(r'virtualdj:[a-f0-9]{64}',row['trackId'])
+            if (not isinstance(row,dict) or not is_recording_id(row.get('trackId'))
                     or row.get('code') not in LIFETIMES
                     or not isinstance(row.get('reason'),str) or not 1<=len(row['reason'])<=1600
                     or type(row.get('checkedAt')) not in (int,float)
@@ -114,8 +110,14 @@ class RecordingAvailability:
 
     def require_track(self, track):
         self.require_load(track.get('id'))
-        sid=(track.get('engine') or {}).get('selection_id')
-        if isinstance(sid,str):self.require_load('virtualdj:'+sid)
+        engine = track.get('engine') or {}
+        if isinstance(engine.get('selection_id'), str):
+            try:
+                exact = recording_id(engine.get('name') or 'virtualdj', engine['selection_id'])
+            except ValueError:
+                return
+            if exact != track.get('id'):
+                self.require_load(exact)
 
     def _store_preview(self, track_id, provider, seconds, evidence, observed_at):
         if track_id not in self.entries and sum(r['code']==PREVIEW_ONLY for r in self.entries.values())>=128:
@@ -127,7 +129,7 @@ class RecordingAvailability:
 
     def record_preview_only(self, track_id, provider, seconds, evidence, observed_at=None):
         now=self.clock();observed_at=now if observed_at is None else observed_at
-        if (not exact_id(track_id) or not safe_label(provider,80) or not finite(seconds) or not 1<=seconds<=1200
+        if (not is_recording_id(track_id) or not safe_label(provider,80) or not finite(seconds) or not 1<=seconds<=1200
                 or not valid_evidence(evidence) or not finite(observed_at) or not 0<=observed_at<=now):
             raise ValueError('A provider preview restriction needs exact recording and explicit observation evidence.')
         with self.lock:
@@ -139,7 +141,7 @@ class RecordingAvailability:
 
     def record(self, track_id, code, reason):
         if code not in LIFETIMES:raise ValueError('Only conclusive recording failures may be remembered.')
-        if not isinstance(track_id,str) or not re.fullmatch(r'virtualdj:[a-f0-9]{64}',track_id):return
+        if not is_recording_id(track_id):return
         with self.lock:
             now=self.clock();self.snapshot()
             if (self.entries.get(track_id) or {}).get('code')==PREVIEW_ONLY:return
@@ -165,13 +167,14 @@ class RecordingAvailability:
         with self.lock:
             row=self.entries.get(track_id)
             if not row or row['code']!=PREVIEW_ONLY:raise ValueError('No provider restriction is awaiting recheck.')
-            if (operator_requested is not True or not finite(duration) or duration<=row['previewSeconds']+10
-                    or not isinstance(receipt,dict) or receipt.get('recordingId')!=track_id.removeprefix('virtualdj:')
+            sid = recording_digest(track_id, namespace='virtualdj')
+            if (not sid or operator_requested is not True or not finite(duration) or duration<=row['previewSeconds']+10
+                    or not isinstance(receipt,dict) or receipt.get('recordingId')!=sid
                     or not finite(receipt.get('verifiedAt'))
                     or not row['checkedAt']<receipt['verifiedAt']<=self.clock()
                     or self.clock()-receipt['verifiedAt']>120):
                 raise ValueError('An explicit fresh full-audio recheck is required.')
-            sid=track_id.removeprefix('virtualdj:');root=Path(report_root) if report_root is not None else REPORTS
+            root=Path(report_root) if report_root is not None else REPORTS
             receipt_path=root/(sid+'.verified.json')
             if (not receipt_path.is_file() or receipt_path.is_symlink() or receipt_path.stat().st_size>16000
                     or json.loads(receipt_path.read_text())!=receipt):

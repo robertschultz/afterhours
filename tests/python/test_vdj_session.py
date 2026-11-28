@@ -123,7 +123,7 @@ class SessionTests(unittest.TestCase):
             elif 'top' in script:state['row']=0
         def settle(seconds):
             if state['pending']:state.update(row=min(1,state['row']+1),pending=False)
-        with patch('afterhours.vdj_session.folder_state',return_value={'id':'folder'}),patch('afterhours.vdj_session.selection',side_effect=lambda c:{'id':rows[state['row']]}),patch.object(s,'q',return_value=2),patch.object(s,'send',side_effect=send),patch.object(s,'sleep',side_effect=settle),patch.object(s,'wait_observed'),patch.object(s,'service_telemetry'):
+        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'folder'}),patch('afterhours.vdj_catalog.selection',side_effect=lambda c:{'id':rows[state['row']]}),patch.object(s,'q',return_value=2),patch.object(s,'send',side_effect=send),patch.object(s,'sleep',side_effect=settle),patch.object(s,'wait_observed'),patch.object(s,'service_telemetry'):
             s.select(None,track)
         self.assertEqual(s.positions['record']['position'],1)
 
@@ -918,7 +918,7 @@ class SessionTests(unittest.TestCase):
                             'deck 2 get_filepath':position,'deck 2 deck_has_error':True}
                 client.query.side_effect = lambda script, kind=None: readings[script]
                 with patch.object(session,'locate_for_load',return_value=None),patch.object(session,'wait_observed'), \
-                        patch('afterhours.vdj_session.load_selected',return_value={'sent':True,'verified':False}) as load:
+                        patch('afterhours.vdj_catalog.load_selected',return_value={'sent':True,'verified':False}) as load:
                     with self.assertRaises(expected) as result:
                         session.load(client,track,2)
                 self.assertIs(type(result.exception),expected)

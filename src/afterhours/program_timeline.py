@@ -5,9 +5,9 @@ starts. This never schedules audio and never calls an engine or model.
 """
 import math
 import copy
-import re
 import time
 from functools import lru_cache
+from afterhours.catalog import is_recording_id, recording_digest
 from afterhours.audio_analysis import read_scan,verified_energy
 
 
@@ -18,7 +18,8 @@ def finite(value):
 @lru_cache(maxsize=32)
 def detailed_contour(track_id,digest):
     """Cache only digest-matched numeric features; no PCM or provider access."""
-    measured=read_scan(track_id.removeprefix('virtualdj:'))
+    digest_id = recording_digest(track_id, namespace='virtualdj')
+    measured = read_scan(digest_id) if digest_id else None
     if not measured or measured[1]!=digest:return ()
     return tuple((r['seconds'],r['duration'],r['rmsDb']) for r in measured[0]['features'])
 
@@ -137,13 +138,14 @@ def observed_deck_timeline(state,deck):
     controls=deck.get('controls') or {};now=time.time()
     sid=deck.get('id');duration=controls.get('durationMs');position=deck.get('position')
     sample=controls.get('sampledAt')
-    if (not isinstance(sid,str) or not re.fullmatch(r'virtualdj:[a-f0-9]{64}',sid)
+    if (not is_recording_id(sid)
             or deck.get('loaded') is not True or deck.get('unavailable')
             or not finite(sample) or not -2<=now-sample<3
             or not finite(duration) or not 0<duration<=86_400_000
             or not finite(position) or not 0<=position<=duration/1000+.1):return None
     duration/=1000
-    energy=verified_energy(sid.removeprefix('virtualdj:'),duration) or {}
+    digest_id = recording_digest(sid, namespace='virtualdj')
+    energy = (verified_energy(digest_id, duration) or {}) if digest_id else {}
     measured=detailed_contour(sid,energy['reportDigest']) if energy else ()
     contour=clip_contour(measured or [r[:3] for r in energy.get('contour',[])],0,duration)
     row={'trackId':sid,'title':deck.get('title','Untitled'),'artist':deck.get('artist',''),

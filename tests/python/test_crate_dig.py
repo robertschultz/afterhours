@@ -104,8 +104,8 @@ class CrateDigTests(unittest.TestCase):
     def run_dig(self, s, browser, steps, now=None):
         now = now or [0.0]
         job = CrateDig(s, clock=lambda: now[0])
-        with patch('afterhours.vdj_discovery.folder_state', return_value=dict(FOLDER)), \
-             patch('afterhours.vdj_discovery.selection', side_effect=browser.selection), patch.object(s, 'send', side_effect=browser.send):
+        with patch('afterhours.vdj_catalog.folder_state', return_value=dict(FOLDER)), \
+             patch('afterhours.vdj_catalog.selection', side_effect=browser.selection), patch.object(s, 'send', side_effect=browser.send):
             for _ in range(steps):
                 if job.done:
                     break
@@ -174,7 +174,7 @@ class CrateDigTests(unittest.TestCase):
     def test_it_stops_quietly_when_the_browser_leaves_the_bound_folder(self):
         s = self.session(); seed = track(1); s.update(candidates=[seed], order=[seed], index=0); s.crate.upsert(seed, source='discovery')
         job = CrateDig(s, clock=lambda: 0.0)
-        with patch('afterhours.vdj_discovery.folder_state', return_value={'id': 'b' * 64}), patch.object(s, 'send') as send:
+        with patch('afterhours.vdj_catalog.folder_state', return_value={'id': 'b' * 64}), patch.object(s, 'send') as send:
             for _ in range(5):
                 job.step(None)
         self.assertTrue(job.done); send.assert_not_called()
@@ -221,8 +221,8 @@ class SessionDigTests(unittest.TestCase):
 
     def test_digging_runs_only_in_a_safe_gap_and_never_beside_a_search_or_analysis(self):
         s = self.session(); browser = Browser({'Seed Artist': [row(i, artist='Seed Artist') for i in range(10)]})
-        with patch('afterhours.vdj_discovery.folder_state', return_value=dict(FOLDER)), \
-             patch('afterhours.vdj_discovery.selection', side_effect=browser.selection), patch.object(s, 'send', side_effect=browser.send):
+        with patch('afterhours.vdj_catalog.folder_state', return_value=dict(FOLDER)), \
+             patch('afterhours.vdj_catalog.selection', side_effect=browser.selection), patch.object(s, 'send', side_effect=browser.send):
             s.service_dig(None, 8)
             self.assertEqual(browser.sent, [])                       # too close to a handoff
             s.background_job = object(); s.service_dig(None, 60)
@@ -240,8 +240,8 @@ class SessionDigTests(unittest.TestCase):
 
     def test_after_another_job_used_the_browser_the_dig_searches_its_term_again(self):
         s = self.session(); browser = Browser({'Seed Artist': [row(i, artist='Seed Artist') for i in range(40)]})
-        with patch('afterhours.vdj_discovery.folder_state', return_value=dict(FOLDER)), \
-             patch('afterhours.vdj_discovery.selection', side_effect=browser.selection), patch.object(s, 'send', side_effect=browser.send):
+        with patch('afterhours.vdj_catalog.folder_state', return_value=dict(FOLDER)), \
+             patch('afterhours.vdj_catalog.selection', side_effect=browser.selection), patch.object(s, 'send', side_effect=browser.send):
             for _ in range(30):
                 s.service_dig(None, 60)
             searches = sum(1 for script in browser.sent if script.startswith('search '))
@@ -252,8 +252,8 @@ class SessionDigTests(unittest.TestCase):
 
     def test_working_set_stays_bounded_while_the_crate_grows(self):
         s = self.session(); browser = Browser({'Seed Artist': [row(i, artist='Seed Artist') for i in range(1000, 1090)]})
-        with patch('afterhours.vdj_discovery.folder_state', return_value=dict(FOLDER)), \
-             patch('afterhours.vdj_discovery.selection', side_effect=browser.selection), patch.object(s, 'send', side_effect=browser.send):
+        with patch('afterhours.vdj_catalog.folder_state', return_value=dict(FOLDER)), \
+             patch('afterhours.vdj_catalog.selection', side_effect=browser.selection), patch.object(s, 'send', side_effect=browser.send):
             for _ in range(200):
                 s.service_dig(None, 60)
         self.assertGreaterEqual(s.crate.summary()['count'], 80)
@@ -267,8 +267,8 @@ class DigSafetyTests(unittest.TestCase):
         return SessionDigTests.session(self)
 
     def patched(self, s, browser):
-        return (patch('afterhours.vdj_discovery.folder_state', return_value=dict(FOLDER)),
-                patch('afterhours.vdj_discovery.selection', side_effect=browser.selection), patch.object(s, 'send', side_effect=browser.send))
+        return (patch('afterhours.vdj_catalog.folder_state', return_value=dict(FOLDER)),
+                patch('afterhours.vdj_catalog.selection', side_effect=browser.selection), patch.object(s, 'send', side_effect=browser.send))
 
     def serve(self, s, browser, passes=40):
         a, b, c = self.patched(s, browser)
@@ -313,7 +313,7 @@ class DigSafetyTests(unittest.TestCase):
                 raise OSError('timed out')
             return browser.selection(client, details)
         a, b, c = self.patched(s, browser)
-        with a, patch('afterhours.vdj_discovery.selection', side_effect=flaky), c:
+        with a, patch('afterhours.vdj_catalog.selection', side_effect=flaky), c:
             for _ in range(20):
                 s.service_dig(None, 60)
             self.assertEqual(s.snapshot()['crateDig']['status'], 'paused')

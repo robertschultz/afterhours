@@ -48,16 +48,16 @@ class RecordingLookupTests(unittest.TestCase):
         return session,browser
 
     def run_lookup(self,session,browser,method='select'):
-        with patch('afterhours.vdj_session.folder_state',side_effect=lambda c:browser.folder.copy()), \
-             patch('afterhours.vdj_session.selection',side_effect=browser.selected), \
+        with patch('afterhours.vdj_catalog.folder_state',side_effect=lambda c:browser.folder.copy()), \
+             patch('afterhours.vdj_catalog.selection',side_effect=browser.selected), \
              patch.object(session,'send',side_effect=browser.send), \
              patch.object(session,'q',side_effect=browser.count), \
              patch.object(session,'sleep',side_effect=browser.wait), \
              patch.object(session,'wait_observed',side_effect=lambda c,s:browser.wait(s)), \
              patch.object(session,'service_telemetry'), \
-             patch('afterhours.vdj_session.paused_load_target',return_value={}), \
+             patch('afterhours.vdj_catalog.paused_load_target',return_value={}), \
              patch.object(session.recordings,'find',return_value=None), \
-             patch('afterhours.vdj_session.load_selected',return_value={'verified':True}) as load:
+             patch('afterhours.vdj_catalog.load_selected',return_value={'verified':True}) as load:
             getattr(session,method)(None,TRACK,*([2] if method=='load' else []))
             return load
 

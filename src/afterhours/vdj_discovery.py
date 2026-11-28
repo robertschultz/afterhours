@@ -4,7 +4,6 @@ import re
 import time
 from afterhours.dj_bridge import BridgeError
 from afterhours.dj_discovery import credit, normalized
-from afterhours.vdj_catalog import folder_state, selection, search_literal
 
 
 class CatalogSearch:
@@ -79,7 +78,7 @@ class CatalogSearch:
         if self.deadline is None:self.deadline=now+self.seconds
         if now>=self.deadline:self.finish('Search window ended. Keeping the recordings already found.');return
         if self.phase=='settle' and now<self.ready_at:return
-        current_folder=folder_state(client)
+        current_folder=s.catalog.folder(client)
         if self.folder is None:
             self.folder=current_folder
             # Explicit Catalog search adopts the source the operator selected.
@@ -93,11 +92,11 @@ class CatalogSearch:
         term=self.terms[self.term_index]
         if self.phase=='begin':
             self.latest=None
-            s.send(client,'search '+search_literal(term));self.ready_at=now+1.5;self.phase='settle'
+            s.catalog.search(client, term, send=s.send);self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
             self.publish('searching',f'Looking through {term}. Keeping the current queue.');return
         if self.phase=='settle':
-            s.send(client,"browser_window 'songs' & browser_scroll 'top'");self.phase='read';return
-        try:selected=selection(client,True)
+            s.catalog.reset(client, send=s.send);self.phase='read';return
+        try:selected=s.catalog.selected(client,True)
         except BridgeError:selected=None
         self.examined+=1
         if selected:
@@ -124,7 +123,7 @@ class CatalogSearch:
             self.term_index+=1;self.position=0;self.per_term=0;self.repeated=0;self.last_id=None
             if self.term_index>=len(self.terms) or progress>=self.target:self.finish();return
             self.phase='begin'
-        else:s.send(client,'browser_scroll +1')
+        else:s.catalog.advance(client, 1, send=s.send)
 
 
 class CrateDig:
@@ -138,7 +137,6 @@ class CrateDig:
     in the gaps the playing set leaves it.
     """
     MAX_ROWS = 100       # rows read for one name
-    SETTLE_SECONDS = 1.5
     PUBLISH_EVERY = 10
     MAX_CRATE = 20000    # recordings; the digger stops adding to a crate this large
     EMPTY_READS = 8      # unanswered reads in a row before a name is given up; results can take a moment to load
@@ -209,16 +207,16 @@ class CrateDig:
             return self.stop('idle',f'The crate is full at {count} recordings. Digging stopped.')
         if self.term is None and not self.next_term():
             return self.stop('idle','Nothing new to follow yet.')
-        if folder_state(client)['id']!=s.folder['id']:
+        if s.catalog.folder(client)['id']!=s.folder['id']:
             return self.stop('paused','The catalog folder changed. Digging stopped; the crate is kept.')
         now=self.clock()
         if self.phase=='begin':
-            s.send(client,'search '+search_literal(self.term));self.ready_at=now+self.SETTLE_SECONDS;self.phase='settle'
+            s.catalog.search(client, self.term, send=s.send);self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
             self.publish('digging',f'Digging through {self.term}.');return
         if self.phase=='settle':
             if now<self.ready_at:return
-            s.send(client,"browser_window 'songs' & browser_scroll 'top'");self.phase='read';return
-        try:selected=selection(client,True)
+            s.catalog.reset(client, send=s.send);self.phase='read';return
+        try:selected=s.catalog.selected(client,True)
         except BridgeError:selected=None
         self.examined+=1;self.term_examined+=1
         if selected:
@@ -239,4 +237,4 @@ class CrateDig:
             self.finish_term();return
         if self.examined%self.PUBLISH_EVERY==0:
             self.publish('digging',f'{self.added} recordings added to the crate.')
-        s.send(client,'browser_scroll +1')
+        s.catalog.advance(client, 1, send=s.send)

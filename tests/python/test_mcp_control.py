@@ -17,6 +17,7 @@ from test_dj_agent import Session, decision, settled
 from test_cue_planner import fixture as cue_fixture
 from afterhours.vdj_session import DJSession
 from afterhours.vdj_discovery import CatalogSearch
+from afterhours.vdj_catalog import VirtualDJCatalog
 
 
 class FakeSession(Session):
@@ -285,7 +286,7 @@ class MCPTests(unittest.TestCase):
                           authorize=grant.check,finish=grant.finish)
         job.publish('queued','Fixture queued')
         self.store.revoke(self.music['clientId'])
-        with patch('afterhours.vdj_discovery.folder_state') as native:
+        with patch('afterhours.vdj_catalog.folder_state') as native:
             self.assertCode('client-revoked',lambda:job.step(Mock()))
             native.assert_not_called()
         job.publish('error','PRIVATE_PROVIDER_BODY')
@@ -299,6 +300,7 @@ class MCPTests(unittest.TestCase):
         def discover(query,artist='',genre='',bpm_min=40,bpm_max=300,**kwargs):
             job=CatalogSearch(self.session,[query],artist,genre,bpm_min,bpm_max,**kwargs)
             jobs.append(job);job.publish('queued','Synthetic search queued')
+        self.session.catalog=VirtualDJCatalog()
         self.session.discover_more=discover
         self.session.check=Mock();self.session.folder=None;self.session.send=Mock()
         self.direct();settled(self.agent)
@@ -309,7 +311,7 @@ class MCPTests(unittest.TestCase):
 
     def test_model_selected_catalog_search_rechecks_revocation_before_every_step(self):
         job=self.model_search()
-        with patch('afterhours.vdj_discovery.folder_state',return_value={'id':'synthetic-folder'}) as native:
+        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'synthetic-folder'}) as native:
             job.step(Mock());self.assertEqual(self.session.send.call_count,1)
             self.store.revoke(self.music['clientId']);native.reset_mock()
             self.assertCode('client-revoked',lambda:job.step(Mock()))
@@ -320,7 +322,7 @@ class MCPTests(unittest.TestCase):
 
     def test_model_selected_catalog_search_cannot_dispatch_after_expiry(self):
         job=self.model_search();self.now+=601
-        with patch('afterhours.vdj_discovery.folder_state') as native:
+        with patch('afterhours.vdj_catalog.folder_state') as native:
             self.assertCode('grant-expired',lambda:job.step(Mock()))
             native.assert_not_called();self.session.send.assert_not_called()
 

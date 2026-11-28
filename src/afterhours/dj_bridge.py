@@ -13,7 +13,6 @@ import platform
 import plistlib
 import socket
 import struct
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -27,8 +26,7 @@ SETUP_HINT = (
 )
 
 
-class BridgeError(RuntimeError):
-    pass
+from afterhours.playback import PlaybackError as BridgeError, as_bool
 
 
 def osc_string(value: str) -> bytes:
@@ -102,16 +100,6 @@ def decode_osc(data: bytes):
     if pos != len(data):
         raise ValueError("Unexpected data after OSC message")
     return address, values
-
-
-def as_bool(value):
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)) and value in (0, 1):
-        return bool(value)
-    if isinstance(value, str) and value.lower() in ("true", "false", "0", "1"):
-        return value.lower() in ("true", "1")
-    raise BridgeError("VirtualDJ did not return a definite boolean state")
 
 
 class VirtualDJ:
@@ -295,24 +283,6 @@ def doctor(port, reply_port=DEFAULT_REPLY_PORT):
                     applications.append({"path": str(item),
                         "version": info.get("CFBundleShortVersionString"),
                         "build": info.get("CFBundleVersion")})
-    devices = []
-    inventory_error = None
-    try:
-        run = subprocess.run(["/usr/sbin/system_profiler", "SPUSBDataType",
-            "SPAudioDataType", "-json"], capture_output=True, text=True, timeout=25, check=True)
-        def walk(value):
-            if isinstance(value, dict):
-                name = str(value.get("_name", ""))
-                if any(token in name.lower() for token in ("denon", "prime go", "primego", "inmusic")):
-                    devices.append(name)
-                for child in value.values():
-                    walk(child)
-            elif isinstance(value, list):
-                for child in value:
-                    walk(child)
-        walk(json.loads(run.stdout))
-    except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        inventory_error = type(exc).__name__
     try:
         with VirtualDJ(port, timeout=0.5, reply_port=reply_port) as client:
             bpm = client.query("get_bpm")
@@ -321,10 +291,7 @@ def doctor(port, reply_port=DEFAULT_REPLY_PORT):
         osc = {"responding": False, "reason": str(exc)}
     version = platform.mac_ver()[0]
     return {"platform": platform.system(), "macOS": version, "applications": applications,
-            "matching_usb_audio_devices": sorted(set(devices)), "inventory_error": inventory_error,
             "osc": osc,
-            "compatibility_note": "As checked 2026-10-24, Denon lists macOS 27 unsupported; "
-                "VirtualDJ's supported OS list ends at macOS 26. Live compatibility needs testing.",
             "hardware_playback_verified": False}
 
 

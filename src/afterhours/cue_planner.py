@@ -1,7 +1,7 @@
 """Measured excerpt candidates and identity-bound executable mix plans.
 
 Numerical structure estimates are not vocal recognition or a musical audition.
-All positions exposed to the model are measured again on VirtualDJ's native grid.
+All positions exposed to the model are measured again on the playback adapter's beat grid.
 """
 import copy
 import hashlib
@@ -39,9 +39,10 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def measured_rows(evidence):
+def measured_rows(evidence, *, read_features=None):
     energy = evidence.get('energyMap')
-    observed = read_scan(evidence['id'].removeprefix('virtualdj:'))
+    observed = (read_features(evidence['id']) if read_features is not None
+                else read_scan(evidence['id'].removeprefix('virtualdj:')))
     if not energy or not observed or observed[1] != energy.get('reportDigest'):
         raise ValueError('Verified audio changed. Prepare track analysis again.')
     return observed[0]['features']
@@ -427,10 +428,10 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
     return result
 
 
-def verify_receipts(report):
+def verify_receipts(report, *, read_features=None):
     """Check the exact local measurements again before paid planning or transport."""
     for track in report['tracks']:
-        measured_rows(track)
+        measured_rows(track, read_features=read_features) if read_features is not None else measured_rows(track)
 
 
 def execution_window(cue, current, fade_beats, final=False):

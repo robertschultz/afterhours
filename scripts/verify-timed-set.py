@@ -23,10 +23,11 @@ def request(path, body=None, token=None):
         raise RuntimeError(json.load(exc).get('error', exc.reason)) from None
 
 
-def handoff_checks(row, previous, requested_interval):
+def handoff_checks(row, previous, requested_interval, loop_strategy="outgoing"):
     samples = row.get('samples', [])
     controls = row.get('mixerSamples', [])
-    loop = row.get('loop', {})
+    incoming_loop = loop_strategy == 'incoming'
+    loop = (row.get('incomingLoop' if incoming_loop else 'loop') or {})
     phase = max((s['phaseDifference'] for s in samples), default=None)
     bpm = max((abs(s['bpmA'] - s['bpmB']) for s in samples), default=None)
     interval = row['at'] - previous
@@ -39,16 +40,20 @@ def handoff_checks(row, previous, requested_interval):
             and s['incoming']['stem Vocal'] >= .45 for s in controls)
         or any(s['leadControl'] == 'frequency-eq' and s['outgoing']['eq_mid_freq'] <= .03
                and s['incoming']['eq_mid_freq'] >= .45 for s in controls)))
+    loop_verified = loop.get('wraps', 0) >= 1 and loop.get('released') is True
+    if incoming_loop:
+        loop_verified = loop_verified and loop.get('status') == 'landed'
     checks = {
         'transport': row.get('verified') is True,
         'timing': abs(interval - requested_interval) <= 10,
         'beatmatch': len(samples) >= 4 and phase <= .125 and bpm <= .15,
-        'loop': loop.get('wraps', 0) >= 1 and loop.get('released') is True,
+        'loop': loop_strategy == 'none' or loop_verified,
         'eq': band_readback and lead_readback,
     }
     return {'interval': round(interval, 3), 'targetInterval': requested_interval,
             'phaseDifferenceBeats': phase, 'tempoDifferenceBpm': bpm,
             'loopBeats': loop.get('beats'), 'loopWraps': loop.get('wraps'),
+            'loopStrategy': loop_strategy, 'landingErrorBeats': loop.get('landingErrorBeats'),
             'fadeBeats': row['timing']['fadeBeats'], 'checks': checks}
 
 
@@ -61,6 +66,8 @@ def main():
     parser.add_argument('--seconds', type=int, default=3600)
     parser.add_argument('--start', action='store_true', help='Start the already selected queue with alternating 60/30 seconds.')
     parser.add_argument('--prepare', action='store_true', help='Verify the opening buffer while paused before starting.')
+    parser.add_argument('--loop-strategy', choices=('outgoing', 'incoming', 'none'),
+                        help='Choose and verify a loop policy on a new run, or expect it when observing.')
     parser.add_argument('--provider', help='Require every observed recording to have this exact native provider.')
     parser.add_argument('--provider-sequence', help='Require this comma-separated sequence at the start of the set.')
     args = parser.parse_args()
@@ -90,9 +97,11 @@ def main():
                 state = request(SESSION)
             if not (state.get('executionPlan') or {}).get('applied'):
                 raise RuntimeError(state['message'])
+        loop_options = {'loopStrategy': args.loop_strategy} if args.loop_strategy else {'loopHandoffs': True}
         state = request(SESSION, {'action': 'start', 'prepareWhilePlaying': True, 'rollingQueue': True,
-                                  'entryCadence': [60, 30], 'loopHandoffs': True}, token)
+                                  'entryCadence': [60, 30], **loop_options}, token)
     session = state['id']
+    loop_strategy = args.loop_strategy or state.get('loopStrategy') or 'outgoing'
     cadence = state.get('entryCadence') or [60, 30]
     counts = {'handoffs': 0, 'passedHandoffs': 0, 'queueChanges': 0, 'catalogMatches': 0}
     last_order = ()
@@ -135,7 +144,7 @@ def main():
                 raise ValueError('A verified handoff used a different or unclassified provider.')
             if tuple(provider_sequence[:len(expected_sources)]) != expected_sources[:len(provider_sequence)]:
                 raise ValueError('The heard provider sequence diverged from the expected opening.')
-            checks = handoff_checks(row, last_entry, cadence[counts['handoffs'] % len(cadence)])
+            checks = handoff_checks(row, last_entry, cadence[counts['handoffs'] % len(cadence)], loop_strategy)
             heard.update((row['from'], row['to']))
             counts['handoffs'] += 1
             counts['passedHandoffs'] += int(all(checks['checks'].values()))

@@ -3,6 +3,7 @@
 Numerical structure estimates are not vocal recognition or a musical audition.
 All positions exposed to the model are measured again on the playback adapter's beat grid.
 """
+from bisect import bisect_right
 import copy
 import hashlib
 import json
@@ -119,6 +120,26 @@ def propose_offsets(evidence, rows, anchor_seconds, bpm, target_bpm, seconds, li
             'medianRmsDb':round(median,2)}
 
 
+def bass_bars(rows, start, end, beats):
+    """Compact four-beat evidence bounded to a replayed cue window."""
+    count = beats // 4
+    if not 4 <= count <= 32:
+        return []
+    edges = [row['seconds'] for row in rows]
+    result = []
+    for index in range(count):
+        left = start + (end - start) * index / count
+        right = start + (end - start) * (index + 1) / count
+        first = max(0, bisect_right(edges, left) - 1)
+        last = bisect_right(edges, right)
+        try:
+            values = window_stats(rows[first:last], left, right)
+        except (ValueError, IndexError):
+            return []
+        result.append([values[key] for key in ('rmsDb', 'bassDb', 'silentFraction')])
+    return result
+
+
 def candidate(evidence, rows, native, policy):
     """native holds readbacks, not guessed milliseconds or model timestamps."""
     entry, exit_at, end = native['entrySeconds'], native['exitSeconds'], native['endSeconds']
@@ -135,11 +156,17 @@ def candidate(evidence, rows, native, policy):
         raise ValueError('The native cue lands in a low-signal region.')
     if a['highDb']-a['rmsDb'] < -31 or a['levelVariationDb'] > 9:
         raise ValueError('The native cue lacks a stable, broadband entrance.')
+    bass = {}
+    if evidence.get('variableTempo') is False:
+        # Interpolation from the replayed endpoints is valid on a fixed grid.
+        bass = {'bassBars': {'entry': bass_bars(rows, entry, first_blend_end, policy['blendBeats']),
+                             'exit': bass_bars(rows, exit_at, end, policy['blendBeats'])}}
     return {'id': fingerprint([VERSION,evidence['id'],evidence['energyMap']['reportDigest'],native])[:20],
             **{k:round(v,6) for k,v in native.items()},
             'spanBeats':policy['spanBeats'],'maxBlendBeats':policy['blendBeats'],
             'recordingDuration':evidence['duration'],
             'entry':a,'exit':b,'body':body,
+            **bass,
             'exitChangeDb':round(b['rmsDb']-before['rmsDb'],2),
             'exitBassChangeDb':round(b['bassDb']-before['bassDb'],2),
             'gridSource':'VirtualDJ paused seek and readback',

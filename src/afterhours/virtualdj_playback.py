@@ -1,5 +1,6 @@
 """Translate Afterhours deck and mixer operations to VirtualDJ OSC."""
 from contextlib import contextmanager
+import os
 
 from afterhours.catalog import locator_digest, recording_id
 from afterhours.dj_bridge import VirtualDJ
@@ -26,6 +27,7 @@ READ_FIELDS = {
     'beat_position': ('get_beatpos', None),
     'bar_phase': ('get_beat_bar', None),
     'signal_level': ('get_vu_meter', None),
+    'source_signal_level': ('get_level_peak', None),
     'synced': ('is_sync', 'bool'),
     'master_deck': ('masterdeck', 'bool'),
     'linked_pitch': ('pitch_lock', 'bool'),
@@ -36,6 +38,9 @@ READ_FIELDS = {
     'loop_active': ('loop', 'bool'),
     'loop_beats': ('get_active_loop', None),
     'loop_start_ms': ('get_loop_in_time', None),
+    'loop_end_ms': ('get_loop_out_time', None),
+    'loop_back': ('loop_back', 'bool'),
+    'loop_roll_mode': ('loop_roll_mode', 'bool'),
     'internal_mixer': ('mixermode', 'bool'),
     'eq_bypassed': ('fake_eq', 'bool'),
     'mixer_bypassed': ('fake_mixer', 'bool'),
@@ -101,6 +106,13 @@ def native_read(query, client, reading):
 def native_action(action):
     kind, args = action.kind, action.args
     prefix = deck_prefix(action.deck)
+    if kind == 'enter_continuous_loop_if_paused':
+        length, = args
+        if action.deck is None or type(length) is not int or length not in (4, 8):
+            raise ValueError('Invalid paused loop length or deck.')
+        return (prefix + 'play ? nothing : ' + prefix + 'loop ? nothing : '
+                + prefix + 'loop_back ? nothing : ' + prefix + 'loop_roll_mode ? nothing : '
+                + prefix + f'loop {length}')
     if kind == 'unload_if_paused':
         return prefix + 'play ? nothing : ' + prefix + 'unload'
     if kind == 'set_control':
@@ -146,9 +158,13 @@ class VirtualDJPlayback:
 
 class VirtualDJConnection:
     supports_stems = True
+    supports_continuous_loops = True
 
     def __init__(self, client):
         self.client = client
+        # The deck peak is documented upstream of master volume. Hosts opt
+        # in while the peak with a closed crossfader is validated in practice.
+        self.supports_source_signal = os.getenv('AFTERHOURS_MEASURED_TRANSITIONS') == '1'
 
     def read(self, reading):
         return native_read(lambda c, script, kind: c.query(script, kind), self.client, reading)

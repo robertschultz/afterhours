@@ -94,7 +94,7 @@ class BackgroundTests(unittest.TestCase):
         peer=Peer();job=self.job();job.acquire(peer);job.thread=Mock()
         track={'engine':{'selection_id':identity('test'),'folder_id':'old-origin'}}
         response=queue.Queue();job.pending.put(('load','',{'track':track,'browserEpoch':0,'folderId':'current-scope'},response))
-        with patch('afterhours.background_analysis.require_selection') as guard:
+        with patch('afterhours.vdj_catalog.require_selection') as guard:
             job.step(peer,40)
         self.assertIsNone(response.get_nowait())
         guard.assert_called_once_with(peer,identity('test'),'current-scope')

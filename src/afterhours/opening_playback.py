@@ -7,8 +7,7 @@ request, audible-deck scan, speculative transition, or repeated Play occurs.
 import copy
 import time
 import uuid
-from afterhours.dj_bridge import BridgeError,as_bool
-from afterhours.vdj_catalog import identity
+from afterhours.playback import Action, PlaybackError as BridgeError, as_bool
 from afterhours.vdj_mixing import TransitionMixer
 from afterhours.preparation_pool import PreparationPool as BackgroundAnalysis
 from afterhours import cue_planner
@@ -77,7 +76,7 @@ def confirm_started(session, client, deck, track_id, entry_beat):
         if not current.get('playing') or current.get('id')!=track_id:
             raise BridgeError('Playback was not confirmed. No second Play was sent.')
         if current['beatPosition']>entry_beat+.05:return reading
-    raise BridgeError('VirtualDJ reported Play but its playhead did not advance. Check its audio output. No second Play was sent.')
+    raise BridgeError('Playback was reported but the playhead did not advance. Check the audio output. No second Play was sent.')
 
 
 def start_and_prepare(session,client,requested):
@@ -123,10 +122,10 @@ def start_and_prepare(session,client,requested):
                 if not can_omit or mixing_only or first['id'] in pinned or len(order)<3:raise BridgeError(blocked['reason'])
                 skipped.append(copy.deepcopy(blocked));order.pop(0);continue
             s.availability.require_track(first)
-            same=(as_bool(s.q(client,'deck 1 loaded','bool')) and
-                  identity(str(s.q(client,'deck 1 get_filepath','text')))==first['engine']['selection_id'])
+            same=(as_bool(s.read(client, 'loaded', 1)) and
+                  s.read(client, 'selection_id', 1)==first['engine']['selection_id'])
             if not same:s.load(client,first,1)
-            if as_bool(s.q(client,'deck 1 deck_has_error','bool')):raise BridgeError('The opening recording could not be loaded.')
+            if as_bool(s.read(client, 'load_error', 1)):raise BridgeError('The opening recording could not be loaded.')
             break
         except RecordingUnavailable as exc:
             s.availability.record(first['id'],'recording-unavailable',str(exc))
@@ -134,22 +133,22 @@ def start_and_prepare(session,client,requested):
             skipped.append({'trackId':first['id'],'code':'recording-unavailable','reason':str(exc)})
             order.pop(0)
     first=order[0]
-    if any(as_bool(s.q(client,f'deck {deck} play','bool')) for deck in (1,2)):
+    if any(as_bool(s.read(client, 'playing', deck)) for deck in (1,2)):
         raise BridgeError('A deck started manually. The opening start was cancelled.')
     # The opening is the only audible deck. Start at native speed and use
     # the running deck's measured tempo when preparing the first handoff.
-    s.send(client,'deck 1 pitch 100% & deck 1 master_tempo on & deck 1 goto_first_beat')
-    s.send(client,'crossfader 0%')
+    s.execute(client, Action('reset_pitch', 1), Action('key_lock', 1), Action('seek_first_beat', 1))
+    s.execute(client, Action('set_crossfader', args=(0,)))
     s.mixer=TransitionMixer(s.q,s.send);s.mixer.initialize_opening(client)
     before=s.telemetry(client)
     if before['crossfader']>.02 or before['decks'][0].get('id')!=first['id'] or any(d.get('playing') for d in before['decks']):
         raise BridgeError('The opening recording and paused mixer could not be confirmed.')
-    duration=number(s.q(client,'deck 1 get_time total absolute'),1000,86_400_000)/1000
+    duration=number(s.read(client, 'duration_ms', 1),1000,86_400_000)/1000
     startup.update(entryBeat=before['decks'][0]['beatPosition'],entrySeconds=before['decks'][0]['position'],
                    openingId=first['id'],targetBpm=number(before['decks'][0]['bpm'],40,300),status='starting')
     s.update(order=order,startup=copy.deepcopy(startup),mixerBaselines=copy.deepcopy(s.mixer.baselines))
     s.availability.require_track(first)
-    s.send(client,'deck 1 play')
+    s.execute(client, Action('start', 1))
     try:t=confirm_started(s,client,1,first['id'],startup['entryBeat'])
     except BridgeError:
         startup['status']='blocked';s.update(startup=copy.deepcopy(startup));raise

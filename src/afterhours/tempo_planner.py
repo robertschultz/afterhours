@@ -5,8 +5,8 @@ validates playable overlap, measured space outside blends, and slew limits.
 Legacy plans retain their fixed tempo until deliberately prepared again.
 """
 import math
-from afterhours.dj_bridge import BridgeError, as_bool
-from afterhours.vdj_catalog import identity
+from afterhours.playback import Action, PlaybackError as BridgeError, as_bool, execute_playback
+from afterhours.vdj_mixing import PlaybackAutomation
 
 VERSION = 'afterhours.tempo.v1'
 BPM_PER_BEAT = 1 / 32  # at most 2 BPM over sixteen bars
@@ -103,7 +103,7 @@ def estimate(order,seconds=30,limit=8,targets=None,opening=None,frozen=None):
     cues=[{'entryBeat':0,'exitBeat':span} for t in order]
     return schedule(order,cues,[{'fadeBeats':blend} for _ in order[1:]],opening,limit,targets,frozen,_estimated=True)
 
-class TempoRamp:
+class TempoRamp(PlaybackAutomation):
     """One full-length native ramp with readbacks for drift and takeover."""
     NAME='afterhours_tempo'
     def __init__(self,q,send,event=lambda *a,**k:None):
@@ -135,22 +135,23 @@ class TempoRamp:
                     raise BridgeError('The tempo ramp window was missed. No compressed ramp was sent.')
                 if beat<next_bar:return {'status':'waiting','targetBpm':row['toBpm']}
             if incoming and incoming.get('playing'):raise BridgeError('Tempo ramps require a solo playing deck.')
-            if as_bool(self.q(client,'pitch_lock','bool')):raise BridgeError('Turn off linked pitch before the set; the tempo ramp did not change it.')
-            native=finite(self.q(client,f'deck {self.deck} get_bpm absolute'),40,300)
+            if as_bool(self.read_field(client, 'linked_pitch')):raise BridgeError('Turn off linked pitch before the set; the tempo ramp did not change it.')
+            native=finite(self.read_field(client, 'original_bpm', self.deck),40,300)
             ratio=row['toBpm']/native
             if abs(ratio-1)>row['maxPitchPercent']/100+1e-6:raise BridgeError('Native tempo refinement exceeds the ramp pitch limit.')
-            width=finite(self.q(client,f'deck {self.deck} pitch_range'),.001,1)
-            slider=finite(self.q(client,f'deck {self.deck} pitch'),0,1)
+            width=finite(self.read_field(client, 'pitch_range', self.deck),.001,1)
+            slider=finite(self.read_field(client, 'pitch_slider', self.deck),0,1)
             goal=.5+(ratio-1)/(2*width)
             if not 0<=goal<=1:raise BridgeError('The native pitch slider range cannot reach the planned tempo.')
-            if identity(str(self.q(client,f'deck {self.deck} get_filepath','text')))!=self.track['engine']['selection_id']:
+            if self.read_field(client, 'selection_id', self.deck)!=self.track['engine']['selection_id']:
                 raise BridgeError('The ramp recording changed.')
             # Native timing continues smoothly between network polls. Register
             # ownership BEFORE dispatch so errors/takeover always cancel it.
             self.running=True;self.start=beat
             # Bind the repeat's beat clock as well as its pitch action to the
             # playing deck; background catalog/loading can change selection.
-            self.send(client,f"deck {self.deck} repeat_start_fade '{self.NAME}' {slider:.9f} {goal:.9f} {row['durationBeats']}bt & deck {self.deck} pitch")
+            self.execute(client, Action('ramp', self.deck,
+                                       (self.NAME, 'pitch_slider', self.deck, slider, goal, row['durationBeats'])))
             if beat-start>2:
                 self.event('Started the full tempo ramp at a nearby bar before the verified handoff.','tempo')
             self.event(row['reason'],'tempo')
@@ -175,5 +176,5 @@ class TempoRamp:
     def cancel(self,client):
         if self.running:
             # Cleanup must work even after the session cancellation flag is set.
-            client.send(f"deck {self.deck} repeat_stop '{self.NAME}'")
+            execute_playback(client, Action('cancel_ramp', self.deck, (self.NAME,)))
             self.running=False

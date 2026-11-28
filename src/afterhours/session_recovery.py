@@ -4,10 +4,10 @@ import hashlib
 import json
 import math
 import os
-import re
 from pathlib import Path
 import threading
 import uuid
+from afterhours.catalog import is_recording_id
 from afterhours.dj_bridge import BridgeError
 from afterhours.background_analysis import merge_cleanup_pending
 
@@ -49,7 +49,7 @@ def recovery_state(session):
 def _audit_tracks(rows):
     if (not isinstance(rows,list) or len(rows)>256 or
             any(not isinstance(t,dict) or set(t)!={'id','title','artist'} or
-                not isinstance(t['id'],str) or not re.fullmatch(r'virtualdj:[a-f0-9]{64}',t['id']) or
+                not is_recording_id(t['id']) or
                 not isinstance(t['title'],str) or not t['title'].strip() or not isinstance(t['artist'],str)
                 for t in rows) or len({t['id'] for t in rows})!=len(rows)):
         raise ValueError('Saved recovery history is invalid.')

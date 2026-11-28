@@ -101,9 +101,13 @@ def main():
             log.close()
 
 
-if __name__ == "__main__":
+def cli():
     try:
-        sys.exit(main())
+        return main()
     except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
         print(f"Afterhours: {exc}", file=sys.stderr)
-        sys.exit(1)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli())

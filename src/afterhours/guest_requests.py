@@ -15,6 +15,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from afterhours.catalog import is_recording_id
+
 OPEN=('sent','listening','coming')
 STAGES=(*OPEN,'declined','playing')
 FOLLOW={'status':'configuration-required','foregroundStatus':True}
@@ -38,7 +40,7 @@ def command_id(value):
 
 
 def exact_id(value):
-    return isinstance(value,str) and re.fullmatch(r'virtualdj:[a-f0-9]{64}',value) is not None
+    return is_recording_id(value)
 
 
 def plain(value,limit):

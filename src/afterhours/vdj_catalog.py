@@ -4,18 +4,15 @@ The user signs into a provider and selects its folder in VirtualDJ first.
 This module does not fetch protected audio or infer a streaming entitlement.
 Wire behavior is tested with a simulated peer; live validation is separate.
 """
-import hashlib
 import math
 import time
 
+from afterhours.catalog import LoadCleanupUnconfirmed as ExactRestoreCleanupUnconfirmed
+from afterhours.catalog import locator_digest as identity
 from afterhours.dj_bridge import BridgeError, as_bool
 from afterhours.track_metadata import vdj_track
-from afterhours.native_recording import ExactRecording
-from afterhours.native_sources import catalog_reference
-
-
-def identity(value):
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+from afterhours.native_recording import ExactRecording, RECORDINGS
+from afterhours.native_sources import catalog_reference, linked_apple_recording
 
 
 def text_value(value):
@@ -174,7 +171,7 @@ def catalog_search(client, query, expected_folder=None, execute=False):
     return dispatch_only(address, "Search sent once. Wait for results in VirtualDJ, then inspect catalog-status. Results are not yet verified.", folder=before)
 
 
-def load_selected(client, deck, expected_id=None, expected_folder=None, execute=False, wait=None):
+def load_selected(client, deck, expected_id=None, expected_folder=None, execute=False, wait=None, before_dispatch=None):
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError("Deck must be 1 to 4")
     # Recheck play state inside the DJ engine as well as before dispatch, so a
@@ -190,6 +187,8 @@ def load_selected(client, deck, expected_id=None, expected_folder=None, execute=
     # Re-read identity after the deck checks. A user can still change a browser
     # row after this read: never auto-play, and verify the loaded locator below.
     require_selection(client, expected_id, expected_folder)
+    if before_dispatch:
+        before_dispatch()
     address = client.send(script)
     return _confirm_loaded(client, deck, expected_id, address, selected, wait)
 
@@ -216,10 +215,6 @@ def paused_load_target(client, deck):
         controls[name] = value
     controls['pfl'] = as_bool(client.query(f'deck {deck} pfl', 'bool'))
     return {'loaded': loaded, 'selectionId': identity(locator) if locator else None, **controls}
-
-
-class ExactRestoreCleanupUnconfirmed(BridgeError):
-    """Private native staging was not confirmed cleared; never replay Load."""
 
 
 def _cleared_native_text(value):
@@ -336,3 +331,65 @@ def queue_selected(client, expected_id=None, expected_folder=None, execute=False
         pass
     return dispatch_only(address, "Queue append sent once. Verify the Automix list in VirtualDJ; multiple selected rows may be appended.",
                          selected=selected, queue_count_before=before, queue_count_after=after)
+
+class VirtualDJCatalog:
+    """Read catalog metadata from the selected VirtualDJ source."""
+
+    settle_seconds = 1.5
+
+    def validate_query(self, query):
+        search_literal(query)
+
+    def keywords(self, *values):
+        return catalog_keywords(*values)
+
+    def folder(self, connection):
+        return folder_state(connection)
+
+    def selected(self, connection, include_details=False):
+        return selection(connection, True) if include_details else selection(connection)
+
+    def search(self, connection, query, *, send):
+        send(connection, "search " + search_literal(query))
+
+    def reset(self, connection, *, send):
+        send(connection, "browser_window 'songs' & browser_scroll 'top'")
+
+    def advance(self, connection, amount, *, send):
+        send(connection, f"browser_scroll +{amount}")
+
+    def count(self, connection, *, query):
+        return count_value(query(connection, "file_count"))
+
+    def linked_reference(self, lead):
+        return linked_apple_recording(lead.get('public_reference'), lead.get('source_url'))
+
+
+class VirtualDJRecordingLoader:
+    """Load guarded selections or private exact VirtualDJ recording handles."""
+
+    namespace = "virtualdj"
+
+    def __init__(self, recordings=None):
+        self.recordings = recordings if recordings is not None else RECORDINGS
+
+    def find(self, digest):
+        return self.recordings.find(digest)
+
+    def paused_target(self, connection, deck):
+        return paused_load_target(connection, deck)
+
+    def load_selected(self, connection, deck, digest, scope, *, wait, before_dispatch):
+        return load_selected(connection, deck, digest, scope, True, wait=wait, before_dispatch=before_dispatch)
+
+    def load_restored(self, connection, deck, handle, digest, scope, target, *, wait, before_dispatch):
+        return load_exact_recording(connection, deck, handle, digest, scope, target, wait=wait,
+                                    before_dispatch=before_dispatch)
+
+    def dispatch_selected(self, connection, deck, digest, scope, *, before_dispatch):
+        require_selection(connection, digest, scope)
+        before_dispatch()
+        return connection.send(f"deck {deck} play ? nothing : deck {deck} load")
+
+    def dispatch_restored(self, connection, deck, handle, digest, scope, target, *, before_dispatch):
+        return dispatch_exact_load(connection, deck, handle, digest, scope, target, before_dispatch=before_dispatch)

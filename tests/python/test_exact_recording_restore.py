@@ -225,7 +225,7 @@ class ExactRestoreTests(unittest.TestCase):
 
     def test_spare_deck_restoration_retains_exact_cleanup_ownership_without_browser_selection(self):
         peer, job, helper = self.background()
-        with patch('afterhours.background_analysis.require_selection', side_effect=AssertionError('Unrelated selected row')):
+        with patch('afterhours.vdj_catalog.require_selection', side_effect=AssertionError('Unrelated selected row')):
             job.load(helper, peer, TRACK, 3)
         self.assertEqual(len(peer.sent), 1)
         self.assertEqual(peer.sent[0][1], LOCATOR)

@@ -5,7 +5,9 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours.algorhythm_refill import AlgorhythmRefill, linked_apple_recording
+from afterhours.algorhythm_refill import AlgorhythmRefill
+from afterhours.native_sources import linked_apple_recording
+from afterhours.vdj_catalog import VirtualDJCatalog
 from afterhours.rolling_queue import RollingQueue, discovery_style
 
 
@@ -92,6 +94,7 @@ class AlgorhythmRefillTests(unittest.TestCase):
             'source_url':'https://music.apple.com/us/song/123',
         },)
         session = Mock()
+        session.catalog = VirtualDJCatalog()
         order = [{'id':'opener', 'artist':'Artist One', 'title':'Opener', 'bpm':124, 'genre':'house'}]
         with patch('afterhours.rolling_queue.DISCOVERY') as discovery:
             discovery.hints.return_value = []

@@ -15,6 +15,8 @@ from pathlib import Path
 import re
 import threading
 
+from afterhours.catalog import is_recording_id
+
 MAX_PROGRAMMES = 16
 MAX_COMMANDS = 256  # Refuse admission; do not evict IDs and accidentally replay.
 MAX_METADATA_BYTES = 1024 * 1024
@@ -346,7 +348,7 @@ class MusicProgrammeRegistry:
             require(isinstance(action, str) and action in ACTIONS and isinstance(arguments, dict), "unsupported_action", "Only programme metadata commands are available in this stage.")
             if action == "plan_queue":
                 ids = arguments.get("ids")
-                require(set(arguments) == {"ids"} and isinstance(ids, list) and 2 <= len(ids) <= 100 and all(isinstance(tid, str) and re.fullmatch(r"virtualdj:[a-f0-9]{64}", tid) for tid in ids), "invalid_arguments", "Choose 2–100 exact catalog recording IDs.")
+                require(set(arguments) == {"ids"} and isinstance(ids, list) and 2 <= len(ids) <= 100 and all(is_recording_id(tid) for tid in ids), "invalid_arguments", "Choose 2–100 exact catalog recording IDs.")
             elif action == "set_brief":
                 require(set(arguments) == {"text"} and isinstance(arguments["text"], str) and 1 <= len(arguments["text"].strip()) <= 1600, "invalid_arguments", "Use 1–1600 characters for this programme's brief.")
             else:

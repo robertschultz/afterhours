@@ -13,7 +13,8 @@ import threading
 import time
 import uuid
 from afterhours.dj_bridge import BridgeError, as_bool
-from afterhours.vdj_catalog import identity, require_selection, dispatch_exact_load, ExactRestoreCleanupUnconfirmed
+from afterhours.catalog import locator_digest as identity
+from afterhours.catalog import LoadCleanupUnconfirmed
 from afterhours.audio_analysis import AudioAnalysisTimeout, scan_track, restore_effect, PLUGIN
 from afterhours.waveform_analysis import scan_waveform, verified_waveform
 from afterhours.native_analysis import NativeAnalysisUnsettled, track_analysis
@@ -343,12 +344,11 @@ class BackgroundAnalysis:
                         self.load_dispatches+=1
                     if arg.get('restored'):
                         recording,target=arg['restored']
-                        dispatch_exact_load(client,self.deck,recording,track['engine']['selection_id'],
+                        self.session.loader.dispatch_restored(client,self.deck,recording,track['engine']['selection_id'],
                                             arg['folderId'],target,before_dispatch=latch)
                     else:
-                        require_selection(client,track['engine']['selection_id'],arg['folderId'])
-                        latch()
-                        client.send(f'deck {self.deck} play ? nothing : deck {self.deck} load')
+                        self.session.loader.dispatch_selected(client,self.deck,track['engine']['selection_id'],
+                                                              arg['folderId'],before_dispatch=latch)
                     value=None
                 else:value=client.query(script,arg) if kind=='query' else client.send(script)
                 self.serviced+=1
@@ -365,7 +365,7 @@ class BackgroundAnalysis:
                                         'restored':restored})
                 break
             except BridgeError as exc:
-                if (isinstance(exc,ExactRestoreCleanupUnconfirmed) or self.load_dispatches!=dispatches
+                if (isinstance(exc,LoadCleanupUnconfirmed) or self.load_dispatches!=dispatches
                         or epoch==self.browser_epoch or attempt==2):raise
                 self.check()
         deadline=self.clock()+20
@@ -398,7 +398,7 @@ class BackgroundAnalysis:
         from afterhours.vdj_session import DJSession, RecordingLookupIncomplete, RecordingUnavailable
         from afterhours.cue_planner import LimitedAudio
         helper=DJSession(threading.Lock(),crate=getattr(self.session,'crate',None),
-                         recordings=getattr(self.session,'recordings',None),
+                         catalog=self.session.catalog, loader=self.session.loader,
                          availability=self.session.availability);s=self.session.snapshot()
         helper.state.update(candidates=copy.deepcopy(s['candidates']),maxTempoShift=s.get('maxTempoShift',8))
         helper.positions=copy.deepcopy(self.session.positions);helper.folder=copy.deepcopy(self.session.folder)

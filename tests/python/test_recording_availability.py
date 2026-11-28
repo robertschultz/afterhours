@@ -77,7 +77,7 @@ class AvailabilityTests(unittest.TestCase):
         s.availability.record(tracks[0]['id'],'recording-unavailable','Exact recording absent.')
         job=CatalogSearch(s,['Reference'],'','',40,300,clock=lambda:now[0])
         rows=iter({'id':t['id'],'artist':t['artist'],'metadata':t} for t in tracks)
-        with patch('afterhours.vdj_discovery.folder_state',return_value={'id':'f'*64}),patch.object(s,'send'),patch('afterhours.vdj_discovery.selection',side_effect=lambda *a:next(rows)):
+        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'f'*64}),patch.object(s,'send'),patch('afterhours.vdj_catalog.selection',side_effect=lambda *a:next(rows)):
             for _ in range(12):
                 job.step(None);now[0]+=1
                 if job.done:break

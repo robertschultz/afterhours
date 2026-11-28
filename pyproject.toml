@@ -3,14 +3,17 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "afterhours"
+name = "afterhours-dj"
 version = "0.1.0"
-description = "Local-first agentic DJ engine with a VirtualDJ OSC adapter"
+description = "Embeddable DJ engine for set planning, queueing, and verified playback"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = ["Pillow>=13.0,<14", "numpy>=2.3,<3"]
+
+[project.scripts]
+afterhours = "afterhours.run_afterhours:cli"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

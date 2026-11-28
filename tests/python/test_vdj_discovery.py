@@ -27,8 +27,8 @@ class DiscoveryTests(unittest.TestCase):
         ]
         rows = [{'id': str(i), 'artist': variant.get('artist', 'Artist'),
                  'metadata': {**base, **variant, 'id': str(i)}} for i, variant in enumerate(variants)]
-        with (patch('afterhours.vdj_discovery.folder_state', return_value={'id': 'folder'}),
-              patch('afterhours.vdj_discovery.selection', side_effect=rows),
+        with (patch('afterhours.vdj_catalog.folder_state', return_value={'id': 'folder'}),
+              patch('afterhours.vdj_catalog.selection', side_effect=rows),
               patch.object(session, 'send')):
             job.step(None)
             now[0] = 2.0
@@ -53,7 +53,7 @@ class DiscoveryTests(unittest.TestCase):
         for explicit in (False,True):
             s=DJSession(threading.Lock());s.folder={'id':'old'};s.update(order=[{'id':'keep'}])
             job=CatalogSearch(s,['Artist'],'','',40,300,recheck_missing=explicit)
-            with patch('afterhours.vdj_discovery.folder_state',return_value={'id':'new'}),patch.object(s,'send'):
+            with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'new'}),patch.object(s,'send'):
                 if explicit:
                     job.step(None);self.assertEqual(s.folder['id'],'new')
                     self.assertEqual(s.snapshot()['order'],[{'id':'keep'}])
@@ -65,7 +65,7 @@ class DiscoveryTests(unittest.TestCase):
         s=DJSession(threading.Lock());now=[0.0]
         job=CatalogSearch(s,['John Summit','Dom Dolla'],'John Summit; Dom Dolla','Tech House',124,128,clock=lambda:now[0])
         row={'id':'one','artist':'John Summit','metadata':{'id':'one','title':'Test title','artist':'John Summit','genre':'Tech House','bpm':126}}
-        with patch('afterhours.vdj_discovery.folder_state',return_value={'id':'folder'}),patch('afterhours.vdj_discovery.selection',return_value=row),patch.object(s,'send'):
+        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'folder'}),patch('afterhours.vdj_catalog.selection',return_value=row),patch.object(s,'send'):
             job.step(None);state=s.snapshot()['catalogSearch']
             self.assertEqual(state['term'],'John Summit');self.assertEqual(state['examined'],0)
             self.assertEqual(state['filters'],{'artist':'John Summit; Dom Dolla','genre':'Tech House','bpmMin':124,'bpmMax':128})
@@ -82,7 +82,7 @@ class DiscoveryTests(unittest.TestCase):
         now=[0.0];job=CatalogSearch(s,['Reference one','Reference two'],'','House',120,130,clock=lambda:now[0])
         rows=iter({'id':str(i),'artist':'Fixture','metadata':{'id':str(i),'title':f'Track {i}',
             'artist':'Fixture','genre':'House','bpm':125}} for i in range(20))
-        with patch('afterhours.vdj_discovery.folder_state',return_value={'id':'folder'}),patch('afterhours.vdj_discovery.selection',side_effect=lambda *a:next(rows)),patch.object(s,'send') as send:
+        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'folder'}),patch('afterhours.vdj_catalog.selection',side_effect=lambda *a:next(rows)),patch.object(s,'send') as send:
             for _ in range(20):
                 job.step(None);now[0]+=.8
                 if job.done:break
@@ -94,7 +94,7 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_empty_search_has_a_short_deadline_and_partial_finds_survive(self):
         s=DJSession(threading.Lock());now=[0.0];job=CatalogSearch(s,['Missing'],'','',100,130,clock=lambda:now[0])
-        with patch('afterhours.vdj_discovery.folder_state',return_value={'id':'folder'}),patch.object(s,'send'):
+        with patch('afterhours.vdj_catalog.folder_state',return_value={'id':'folder'}),patch.object(s,'send'):
             job.step(None);now[0]=26;job.step(None)
         self.assertTrue(job.done);self.assertIn('Keeping',s.snapshot()['catalogSearch']['message'])
 

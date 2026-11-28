@@ -12,7 +12,7 @@ import re
 import time
 
 from afterhours.dj_bridge import BridgeError, as_bool
-from afterhours.vdj_catalog import identity
+from afterhours.catalog import locator_digest as identity
 from afterhours.paths import analysis_reports
 
 # The installed native bridge has a compiled report location. An isolated

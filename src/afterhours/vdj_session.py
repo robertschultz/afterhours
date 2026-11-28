@@ -1,6 +1,6 @@
-"""Reusable catalog-set execution. The planner chooses; VirtualDJ times audio.
+"""Reusable catalog-set execution driven by addressed playback readback.
 
-One worker owns OSC while preparing/running. Read-only snapshots feed every
+One worker owns the playback connection while preparing and running. Read-only snapshots feed every
 display, including hidden tabs. Cancellation is checked between bounded reads;
 no load, start, or transition is automatically replayed after uncertainty.
 """
@@ -14,11 +14,12 @@ from afterhours.program_timeline import set_timeline
 import time
 import uuid
 
-from afterhours.dj_bridge import VirtualDJ, BridgeError, as_bool
+from afterhours.playback import (
+    Action, PlaybackError as BridgeError, Reading, as_bool,
+    console_control, console_controls, execute_playback, read_playback, refresh_console_controls,
+)
 from afterhours.track_metadata import musical_key
-from afterhours.vdj_catalog import (folder_state, selection, identity, load_selected, search_literal, count_value,
-                         paused_load_target, load_exact_recording, catalog_keywords)
-from afterhours.native_recording import RECORDINGS
+from afterhours.catalog import is_digest, locator_digest as identity, recording_digest, search_terms as split_search_terms
 from afterhours.vdj_mixing import NativeHandoff, TransitionMixer, MixerControlChanged, transition_recipe
 from afterhours.native_analysis import NativeAnalysisUnsettled, track_analysis
 from afterhours.audio_analysis import exceeds_scan_duration, scan_track
@@ -51,7 +52,7 @@ class RecordingLookupIncomplete(BridgeError):
 
 
 class NativeStreamRejected(BridgeError):
-    """VirtualDJ reported a rejected load on a paused playback deck."""
+    """The playback adapter rejected a load on a paused deck."""
 
 
 class TrackMetadataChanged(BridgeError):
@@ -138,13 +139,13 @@ def song_identity(track):
     return normalize(track.get('title')), normalize(track.get('remix') or track.get('metadata', {}).get('remix'))
 
 
-def search_terms(query):
-    search_literal(query)
-    terms = list(dict.fromkeys(term.strip() for term in query.split(';') if term.strip()))
-    if not 1 <= len(terms) <= 4:
-        raise ValueError('Use one to four searches, separated by semicolons.')
+def search_terms(query, catalog=None):
+    if catalog is None:
+        from afterhours.vdj_catalog import VirtualDJCatalog
+        catalog = VirtualDJCatalog()
+    terms = split_search_terms(query)
     for term in terms:
-        search_literal(term)
+        catalog.validate_query(term)
     return terms
 
 
@@ -192,10 +193,14 @@ def segment_window(entry, current, seconds, bpm, style='phrase', final=False, re
 
 
 class DJSession:
-    def __init__(self, control_lock, port=7474, client_factory=VirtualDJ, availability=None, crate=None, recordings=None, archive=None):
+    def __init__(self, control_lock, port=7474, client_factory=None, availability=None, crate=None, recordings=None, archive=None, *, catalog=None, loader=None, playback=None, analysis=None, discovery=None):
         self.control_lock = control_lock
+        self.native_analysis = playback is None and analysis is None
+        self.analysis_backend = analysis
+        self.discovery = discovery
         self.port = port
         self.factory = client_factory
+        self.playback = playback
         self.archive = archive
         self.lock = threading.RLock()
         self.cancel = threading.Event()
@@ -216,7 +221,7 @@ class DJSession:
         # independent review found it cannot yet run against real deck
         # readings (issue #96); until that is fixed and checked live, every
         # set stays on A and B.
-        self.four_deck_enabled = os.environ.get('AFTERHOURS_FOUR_DECK') == '1'
+        self.four_deck_enabled = self.native_analysis and os.environ.get('AFTERHOURS_FOUR_DECK') == '1'
         self.active_deck = None
         self.pair_decks = None
         self.dig_allowed = False      # the planner says when discovery is on; until then nothing browses on its own
@@ -229,7 +234,14 @@ class DJSession:
         self.availability = availability if availability is not None else RecordingAvailability()
         self.crate = crate if crate is not None else RecordCrate()
         self.crate.availability = self.availability
-        self.recordings = recordings if recordings is not None else RECORDINGS
+        if catalog is None or loader is None:
+            from afterhours.vdj_catalog import VirtualDJCatalog, VirtualDJRecordingLoader
+            catalog = VirtualDJCatalog() if catalog is None else catalog
+            loader = VirtualDJRecordingLoader(recordings) if loader is None else loader
+        self.catalog = catalog
+        self.loader = loader
+        # Retain the old native database handle for custom native integrations.
+        self.recordings = getattr(loader, "recordings", None)
         self.state = {'id': uuid.uuid4().hex, 'phase': 'idle', 'active': False,
                       'message': 'Discover music to build a live set.', 'candidates': [],
                       'order': [], 'events': [], 'transitions': [], 'telemetry': None,
@@ -338,7 +350,7 @@ class DJSession:
             if not locator:
                 # Archived metadata may predate saved browser cursors. Use a
                 # safe title/artist search, then revalidate the exact engine ID.
-                query = catalog_keywords(record.get('artist'), record.get('title'))
+                query = self.catalog.keywords(record.get('artist'), record.get('title'))
                 locator = {'query': query, 'position': 0} if query else None
             found.append(record)
             if locator:
@@ -544,7 +556,7 @@ class DJSession:
                     changed={**window,'mixAtBeat':begin,'endBeat':end,'segmentBeats':end-window['entryBeat']}
                     message='The next recording enters at the next available grid bar.'
                 else:
-                    cue_planner.verify_receipts(s['analysis'])
+                    self.verify_analysis_receipts(s['analysis'])
                     changed=copilot_commands.retime(s, active, window['fadeBeats'])
                     message='The next recording enters at the next verified cue.'
                 with self.lock:
@@ -557,7 +569,7 @@ class DJSession:
             plan['applied'] = True
             revised = {**s, **prepared, 'order': order}
             changed = copilot_commands.retime(revised, active, plan['transitions'][s['index']]['fadeBeats'])
-            cue_planner.verify_receipts(prepared['analysis'])
+            self.verify_analysis_receipts(prepared['analysis'])
         except ValueError as exc:
             self._copilot_result('failed', str(exc), command['id'])
             return None
@@ -590,7 +602,11 @@ class DJSession:
             catalog=copy.deepcopy(self.state['candidates'])
             self.archive_call('boundary')
             cleanup={key:copy.deepcopy(self.state.get(key)) for key in ('resumeBlocked','cleanupPending')}
-            self.state=DJSession(self.control_lock,self.port,self.factory,crate=self.crate).state
+            self.state = DJSession(
+                self.control_lock, self.port, self.factory, availability=self.availability,
+                crate=self.crate, playback=self.playback, catalog=self.catalog, loader=self.loader,
+                analysis=self.analysis_backend, discovery=self.discovery,
+            ).state
             # Fresh set clears its order, not the operator's music collection.
             # Exact identities and saved searches still revalidate at load.
             self.state['candidates']=catalog
@@ -603,13 +619,32 @@ class DJSession:
             self.state['message']='Fresh set. Tell the DJ what you want to hear.'
             return self.snapshot()
 
+    def verify_analysis_receipts(self, report):
+        if self.analysis_backend is not None:
+            return cue_planner.verify_receipts(report, read_features=self.analysis_backend.read_features)
+        if not self.native_analysis:
+            raise ValueError('This session has no measured analysis adapter.')
+        return cue_planner.verify_receipts(report)
+
+    def _analysis_report(self, tracks):
+        if self.analysis_backend is not None:
+            return self.analysis_backend.track_analysis(tracks)
+        return track_analysis(tracks)
+
+    def _waveform(self, track_id, evidence, selection_id=None):
+        digest = (evidence.get('energyMap') or {}).get('reportDigest')
+        if self.analysis_backend is not None:
+            return self.analysis_backend.verified_waveform(track_id, evidence.get('duration'), digest)
+        native_id = selection_id or recording_digest(track_id, namespace='virtualdj')
+        if self.native_analysis and native_id:
+            return verified_waveform(native_id, evidence.get('duration'), digest)
+        return None
+
     def waveform(self,track_id):
         """Read prepared display data for this session's exact recording only."""
         snapshot=self.snapshot()
         evidence=next((t for t in (snapshot.get('analysis') or {}).get('tracks',[]) if t.get('id')==track_id),None)
-        if not evidence or not isinstance(track_id,str) or not re.fullmatch(r'virtualdj:[a-f0-9]{64}',track_id):return None
-        return verified_waveform(track_id.removeprefix('virtualdj:'),evidence.get('duration'),
-                                 (evidence.get('energyMap') or {}).get('reportDigest'))
+        return self._waveform(track_id, evidence) if evidence else None
 
     def restore(self, saved):
         """Explicit local recovery of a crate. Never restore active transport."""
@@ -619,22 +654,24 @@ class DJSession:
         candidates = saved.get('candidates') if isinstance(saved, dict) else None
         if not isinstance(candidates, list) or not 2 <= len(candidates) <= 100:
             raise ValueError('Saved set needs 2–100 catalog records.')
-        positions, folders = {}, set()
+        positions, folders, seen_ids = {}, set(), set()
         for track in candidates:
             if not isinstance(track, dict) or not isinstance(track.get('engine'), dict):
                 raise ValueError('Saved track metadata is incomplete.')
             engine = track['engine']
             for field in ('selection_id', 'folder_id'):
-                if not isinstance(engine.get(field), str) or not re.fullmatch(r'[a-f0-9]{64}', engine[field]):
+                if not is_digest(engine.get(field)):
                     raise ValueError('Saved track identity is invalid.')
-            if track.get('id') != 'virtualdj:' + engine['selection_id'] or track['id'] in positions:
+            if (recording_digest(track.get('id'), namespace=self.loader.namespace) != engine['selection_id']
+                    or track['id'] in seen_ids):
                 raise ValueError('Saved track identity is duplicated or inconsistent.')
+            seen_ids.add(track['id'])
             number(track.get('bpm'), 40, 300)
             if not isinstance(track.get('title'), str) or not track['title'].strip():
                 raise ValueError('Saved track has no title.')
             if not isinstance(track.get('artist'), str):
                 raise ValueError('Saved track artist is invalid.')
-            if query := catalog_keywords(track['artist'], track['title']):
+            if query := self.catalog.keywords(track['artist'], track['title']):
                 positions[track['id']] = {'position': 0, 'query': query}
             folders.add(engine['folder_id'])
         # A crate can retain recordings found in earlier folders. Their origin
@@ -704,7 +741,7 @@ class DJSession:
                             or report.get('secondsBetweenEntries')!=self.state['secondsPerTrack']
                             or report.get('fingerprint')!=cue_planner.fingerprint(report['tracks'])):
                         raise ValueError('Saved analysis is stale or invalid. Prepare this set again.')
-                    cue_planner.verify_receipts(report)
+                    self.verify_analysis_receipts(report)
                     self.state['analysis']=report
                 if review is not None:
                     if (not report or not isinstance(review,dict)
@@ -809,11 +846,29 @@ class DJSession:
 
     def q(self, client, script, kind=None):
         self.check()
-        return client.query(script, kind)
+        return client.read(script) if isinstance(script, Reading) else client.query(script, kind)
 
     def send(self, client, script):
         self.check()
-        return client.send(script)
+        return client.execute(*script) if isinstance(script, tuple) else client.send(script)
+
+    def read(self, client, field, deck=None, argument=None):
+        return read_playback(client, Reading(field, deck, argument), query=self.q)
+
+    def execute(self, client, *actions):
+        return execute_playback(client, *actions, send=self.send)
+
+    def connect(self, *, timeout, budget_seconds=None):
+        if self.playback is not None:
+            return self.playback.connect(timeout=timeout, budget_seconds=budget_seconds)
+        from afterhours.virtualdj_playback import VirtualDJPlayback
+
+        options = {'client_factory': self.factory} if self.factory is not None else {}
+        return VirtualDJPlayback(self.port, **options).connect(timeout=timeout, budget_seconds=budget_seconds)
+
+    @property
+    def backend_name(self):
+        return self.playback.name if self.playback is not None else 'VirtualDJ'
 
     def _launch(self, fn, phase, wait_for_control=False):
         with self.lock:
@@ -821,7 +876,7 @@ class DJSession:
                 raise ValueError("A session operation is already running.")
             acquired=self.control_lock.acquire(blocking=False)
             if not acquired and not (wait_for_control or self.observing):
-                raise ValueError("VirtualDJ is busy. Wait for its current command to finish.")
+                raise ValueError(f"{self.backend_name} is busy. Wait for its current command to finish.")
             self.cancel.clear()
             self.stop_audio = False
             self.state.update(active=True, phase=phase, lastError=None)
@@ -833,8 +888,8 @@ class DJSession:
         # Wait outside the state lock so its telemetry update can finish. This
         # is one dispatch, never a retry of an uncertain engine command.
         if not self.control_lock.acquire(timeout=3):
-            message=('Stop could not acquire VirtualDJ. Pause the decks in VirtualDJ.' if self.stop_audio else
-                     'VirtualDJ readings did not finish. No command was sent.')
+            message=(f'Stop could not acquire {self.backend_name}. Pause the decks in {self.backend_name}.' if self.stop_audio else
+                     f'{self.backend_name} readings did not finish. No command was sent.')
             with self.lock:
                 self.update(active=False,phase='error',message=message,lastError=message)
                 if (self.state['copilot'].get('command') or {}).get('status')=='pending':
@@ -866,6 +921,8 @@ class DJSession:
         snapshot=self.snapshot()
         if not snapshot.get('resumeBlocked'):return
         pending=merge_cleanup_pending(snapshot.get('cleanupPending'))
+        if pending.get('analysis') and not self.native_analysis:
+            raise BridgeError('Spare-deck cleanup belongs to the original playback adapter.')
         names=pending.get('ramps') or []
         allowed={'afterhours_'+name for name in ('in_level','out_low','out_mid','out_vocal','out_instru',
                  'in_low','in_mid','in_vocal','in_instru','out_high','crossfade')}|{tempo_planner.TempoRamp.NAME}
@@ -876,9 +933,8 @@ class DJSession:
                 name=deck
             if name not in allowed or (separator and deck not in ('1','2','3','4')):
                 return  # Recovered data can never supply an arbitrary engine verb.
-            prefix=f'deck {deck} ' if separator else ''
-            stops.append(f"{prefix}repeat_stop '{name}'")
-        if stops:client.send(' & '.join(stops))
+            stops.append(Action('cancel_ramp', int(deck) if separator else None, (name,)))
+        if stops:execute_playback(client, *stops)
         remaining=[];errors=[]
         for descriptor in pending.get('analysis',[]):
             try:cleanup_analysis_deck(client,descriptor)
@@ -899,7 +955,7 @@ class DJSession:
         # A final read timeout must retain the updated restoration stage, so a
         # later explicit Stop can verify success without overwriting controls.
         self.update(resumeBlocked=True,cleanupPending=pending)
-        if any(as_bool(client.query(f'deck {deck} play','bool')) for deck in self.decks):
+        if any(as_bool(read_playback(client, Reading('playing', deck))) for deck in self.decks):
             result['unknown']=True
             self.update(resumeBlocked=True,cleanupPending=result)
             raise BridgeError('A deck started during automation cleanup; recovery remains blocked.')
@@ -911,7 +967,7 @@ class DJSession:
         client = None
         cleanup_failed = False
         try:
-            with self.factory(self.port, timeout=.45) as client:
+            with self.connect(timeout=.45) as client:
                 try:
                     fn(client)
                 finally:
@@ -920,7 +976,7 @@ class DJSession:
                         except (BridgeError,OSError):
                             cleanup_failed=True
                             self.remember_cleanup_failure('tempo',self.tempo_ramp)
-                            self.event('Tempo cancellation unconfirmed; inspect VirtualDJ.','error')
+                            self.event(f'Tempo cancellation unconfirmed. Inspect {self.backend_name}.','error')
                     if self.handoff:
                         try:self.handoff.cancel_ramps(client)
                         except (BridgeError,OSError):
@@ -983,8 +1039,8 @@ class DJSession:
                     self.state['startup']['status']='blocked'
             self.event(str(exc), 'error')
         except Exception:
-            self.update(phase='error', message='Session stopped after an internal error. Inspect VirtualDJ before restarting.',
-                        lastError='Session stopped after an internal error. Inspect VirtualDJ before restarting.')
+            self.update(phase='error', message=f'Session stopped after an internal error. Inspect {self.backend_name} before restarting.',
+                        lastError=f'Session stopped after an internal error. Inspect {self.backend_name} before restarting.')
             self.event('Internal session error; commands were not replayed.', 'error')
         finally:
             # A lost connection never justifies replaying Start/Load/Mix. An
@@ -992,23 +1048,23 @@ class DJSession:
             if self.stop_audio:
                 try:
                     stopped_crossfader=None
-                    with self.factory(self.port, timeout=.5, budget_seconds=3) as stop:
+                    with self.connect(timeout=.5, budget_seconds=3) as stop:
                         # Every deck the set plays through, wherever the rotation stood.
-                        stop.send(' & '.join(f'deck {deck} pause' for deck in self.decks))
-                        paused = not any(as_bool(stop.query(f'deck {deck} play', 'bool')) for deck in self.decks)
+                        execute_playback(stop, *(Action('pause', deck) for deck in self.decks))
+                        paused = not any(as_bool(read_playback(stop, Reading('playing', deck))) for deck in self.decks)
                         if paused:
                             self.retry_paused_cleanup(stop)
                             if self.handoff:
-                                try:stopped_crossfader=number(stop.query('crossfader'),0,1)
+                                try:stopped_crossfader=number(read_playback(stop, Reading('crossfader')),0,1)
                                 except (BridgeError,OSError):pass
                         if paused and self.mixer:
                             # Restore only while confirmed paused. This cleanup
                             # deliberately bypasses the canceled worker checks.
                             for deck,controls in self.mixer.baselines.items():
-                                stop.send(' & '.join(f'deck {deck} {name} {v*100:.4f}%' for name,v in controls.items()))
-                    self.update(message=('Both decks are paused. Native cleanup remains unconfirmed; inspect VirtualDJ.'
+                                execute_playback(stop, *(Action('set_control', deck, (name, v)) for name, v in controls.items()))
+                    self.update(message=(f'Both decks are paused. Native cleanup remains unconfirmed; inspect {self.backend_name}.'
                                          if self.snapshot().get('resumeBlocked') else 'Set stopped. Both decks are paused.') if paused else
-                                'Stop sent; paused state is unconfirmed. Check VirtualDJ.')
+                                f'Stop sent; paused state is unconfirmed. Check {self.backend_name}.')
                     with self.lock:
                         telemetry = self.state.get('telemetry')
                         if telemetry and paused:
@@ -1020,7 +1076,7 @@ class DJSession:
                                 telemetry['sampledAt']=time.time()
                         if paused:self.state.update(activeHandoff=None,transitionControl=None)
                 except (BridgeError, OSError):
-                    self.update(message='Stop could not be confirmed. Pause the decks in VirtualDJ.')
+                    self.update(message=f'Stop could not be confirmed. Pause the decks in {self.backend_name}.')
             terminal=self.snapshot()
             if terminal['phase'] in ('stopped','error') and terminal.get('startedAt'):
                 # Stop may be repeated after completion to verify paused decks
@@ -1067,7 +1123,7 @@ class DJSession:
         return self.snapshot()
 
     def discover(self, query, artist='', genre='', bpm_min=40, bpm_max=300):
-        terms = search_terms(query)
+        terms = search_terms(query, self.catalog)
         if not isinstance(artist, str) or len(artist) > 120:
             raise ValueError('Artist filter must be under 120 characters.')
         if not isinstance(genre,str) or len(genre)>80:
@@ -1079,32 +1135,32 @@ class DJSession:
             before = client.status()
             if before['automix'] or any(d['playing'] for d in before['decks']):
                 raise BridgeError('Pause both decks and turn Automix off before catalog preparation.')
-            folder = folder_state(client)
+            folder = self.catalog.folder(client)
             self.folder = folder
             self.positions = {}
             self.archive_call('boundary')
             self.update(candidates=[], order=[], index=-1, transitions=[], telemetry=None,
                         setlist={'allowReorder':True,'lockedIds':[],'sourceById':{}},
                         query=query, artistFilter=artist, genreFilter=genre, bpmMin=bpm_min, bpmMax=bpm_max,
-                        message='Searching the selected VirtualDJ catalog…')
+                        message='Searching the selected catalog…')
             records, seen = [], set()
             filters = [item.strip().casefold() for item in artist.split(';') if item.strip()]
             quota = 12 // len(terms)
             for term in terms:
                 self.update(message=f'Searching {term}…')
-                self.send(client, 'search ' + search_literal(term))
-                self.sleep(1.5)
-                self.send(client, "browser_window 'songs' & browser_scroll 'top'")
+                self.catalog.search(client, term, send=self.send)
+                self.sleep(self.catalog.settle_seconds)
+                self.catalog.reset(client, send=self.send)
                 self.sleep(.15)
                 added, last_id, repeated = 0, None, 0
                 # Fair per-search allocation keeps one artist from filling the
                 # crate. No streams are opened to read this metadata.
                 for position in range(101):
                     self.check()
-                    if folder_state(client)['id'] != folder['id']:
+                    if self.catalog.folder(client)['id'] != folder['id']:
                         raise BridgeError('The catalog folder changed during discovery. Nothing was started.')
                     try:
-                        selected = selection(client, True)
+                        selected = self.catalog.selected(client, True)
                     except BridgeError:
                         selected = None
                     if selected:
@@ -1115,7 +1171,8 @@ class DJSession:
                         signature = song_identity(selected['metadata'])[0]
                         matches = not filters or any(f in selected['artist'].casefold() for f in filters)
                         metadata = selected['metadata']
-                        matches = matches and (not normalized_genre or normalized_genre in re.sub(r'[^a-z0-9]', '', metadata.get('genre','').casefold()))
+                        self.require_recording_identity(metadata)
+                        matches = matches and (not normalized_genre or normalized_genre in re.sub(r'[^a-z0-9]', '', str(metadata.get('genre') or '').casefold()))
                         matches = matches and isinstance(metadata.get('bpm'),(int,float)) and bpm_min<=metadata['bpm']<=bpm_max
                         if matches:
                             # Exact recordings, including alternate releases
@@ -1129,7 +1186,7 @@ class DJSession:
                             self.update(candidates=copy.deepcopy(records), message=f"{term} · {len(records)} songs found across the catalog.")
                             if added >= quota:
                                 break
-                    self.send(client, 'browser_scroll +1')
+                    self.catalog.advance(client, 1, send=self.send)
                     self.sleep(.04)
                 self.event(f'{term}: {added} distinct songs added.', 'catalog')
             if len(records) < 2:
@@ -1189,7 +1246,7 @@ class DJSession:
 
     def discover_more(self, query, artist='', genre='', bpm_min=40, bpm_max=300, recheck_missing=False,
                       external_request_id=None,authorize=None,finish=None):
-        terms=search_terms(query)
+        terms=search_terms(query, self.catalog)
         if not isinstance(artist,str) or len(artist)>120 or not isinstance(genre,str) or len(genre)>80:
             raise ValueError('Invalid catalog filters.')
         if any(type(v) not in (int,float) or not math.isfinite(v) for v in (bpm_min,bpm_max)) or not 40<=bpm_min<=bpm_max<=300:
@@ -1285,10 +1342,10 @@ class DJSession:
         try:
             from afterhours.background_analysis import four_deck_tools
             if not four_deck_tools():return deck_rotation.TWO
-            if number(self.q(client,'get_decks'),0,99)<4:return deck_rotation.TWO
+            if number(self.read(client,'deck_count'),0,99)<4:return deck_rotation.TWO
             for deck in deck_rotation.FOUR:
-                if number(self.q(client,f'deck {deck} get_deck'),0,99)!=deck:return deck_rotation.TWO
-                if not as_bool(self.q(client,f"deck {deck} cross_assign '{deck_rotation.side(deck)}'",'bool')):return deck_rotation.TWO
+                if number(self.read(client,'deck_number', deck),0,99)!=deck:return deck_rotation.TWO
+                if not as_bool(self.read(client, 'crossfader_side', deck, deck_rotation.side(deck))):return deck_rotation.TWO
             return deck_rotation.FOUR
         except (BridgeError,OSError,ValueError):
             return deck_rotation.TWO
@@ -1402,7 +1459,7 @@ class DJSession:
             try:
                 selected, prepared = self.fit_background_tracks(state, queued, tracks[:end],
                     [measured[t['id']] for t in tracks[len(ids):end]], protected)
-                cue_planner.verify_receipts(prepared['analysis'])
+                self.verify_analysis_receipts(prepared['analysis'])
             except (BridgeError, ValueError, OSError):
                 return  # The complete revision keeps the ordinary failure reporting.
             self.state['queuedUpdate'].update(status='ready', partialTracks=selected, partialPrepared=prepared)
@@ -1478,6 +1535,14 @@ class DJSession:
                         'failure':copy.deepcopy(failure),'completed':0,'total':0,'decks':[],'operations':0,'audioSaved':False})
             return
         if q['status']=='ready':return
+        if not self.native_analysis:
+            message = 'Automatic spare-deck preparation is unavailable on this backend.'
+            with self.lock:
+                current = self.state.get('queuedUpdate')
+                if current and current['id'] == q['id']:
+                    current.update(status='blocked', error=message)
+                    self.update(backgroundAnalysis={'revision': q['id'], 'status': 'blocked', 'message': message})
+            return
         if not job:
             if seconds_available<12:return
             s=self.snapshot();existing={t['id'] for t in (s.get('analysis') or {}).get('tracks',[])}
@@ -1517,7 +1582,7 @@ class DJSession:
                 fitting=True
                 checked_tracks, prepared = self.fit_background_tracks(s, q, q['tracks'], job.result, protected)
                 fitting=False
-                cue_planner.verify_receipts(prepared['analysis'])
+                self.verify_analysis_receipts(prepared['analysis'])
                 # snapshot() owns a deep copy. Publish its checked recording
                 # facts with the verified plan, or adoption keeps stale catalog
                 # tempo/key and the incoming-deck guard correctly stops playback.
@@ -1584,7 +1649,7 @@ class DJSession:
                                                   'trackIds':track_ids,'appliedAt':time.time()})
                 self.event('Quick queue revision adopted. Playing cue preserved.','queue-applied')
                 return copy.deepcopy(order),None
-            prepared=copy.deepcopy(q.get('partialPrepared') or q['prepared']);cue_planner.verify_receipts(prepared['analysis'])
+            prepared=copy.deepcopy(q.get('partialPrepared') or q['prepared']);self.verify_analysis_receipts(prepared['analysis'])
             remaining = None
             if q.get('partialTracks'):
                 committed_ids = [t['id'] for t in order]
@@ -1715,6 +1780,8 @@ class DJSession:
 
     def prepare_analysis(self, entry_cadence=None):
         """Preload and verify full-track numerical features while paused."""
+        if self.analysis_backend is None and not self.native_analysis:
+            raise ValueError('This session has no measured analysis adapter.')
         entry_cadence = validate_entry_cadence(entry_cadence)
         snapshot=self.snapshot()
         if snapshot['mixStyle']!='phrase':
@@ -1743,19 +1810,19 @@ class DJSession:
                     if not entry_cadence:
                         raise
                     omit(track,exc,'native-stream-rejected');continue
-                evidence = track_analysis([checked_track])['tracks'][0]
-                waveform_ready = bool(evidence.get('energyMap')) and verified_waveform(
-                    track['engine']['selection_id'],evidence['duration'],evidence['energyMap']['reportDigest'])
+                evidence = self._analysis_report([checked_track])['tracks'][0]
+                waveform_ready = bool(evidence.get('energyMap')) and self._waveform(checked_track['id'], evidence, checked_track['engine']['selection_id'])
                 if not waveform_ready:
                     # A new decode can differ from a previously verified buffer.
                     # Refresh both maps together rather than comparing a new
                     # waveform against stale features for the entire timeout.
                     self.update(message=f'Scanning audio {i+1} of {len(order)} · {track["title"]}. Checking complete decoding.')
                     sound_end = next((p['seconds'] for p in evidence['points'] if p['label']=='realEnd'), None)
-                    scan_track(client, checked_track, sound_end, check=self.check, wait=self.sleep)
-                    evidence=track_analysis([checked_track])['tracks'][0]
+                    scan_features = self.analysis_backend.scan_track if self.analysis_backend is not None else scan_track
+                    scan_features(client, checked_track, sound_end, check=self.check, wait=self.sleep)
+                    evidence=self._analysis_report([checked_track])['tracks'][0]
                     self.update(message=f'Preparing detailed waveform · {track["title"]}. Audio stays paused.')
-                    scan_waveform(client,checked_track,evidence,check=self.check,wait=self.sleep)
+                    self._scan_waveform(client, checked_track, evidence)
                 self.update(message=f'Mapping musical entry and exit candidates · {track["title"]}. Audio stays paused.')
                 try:
                     candidates[track['id']]=self.measure_cues(client,checked_track,evidence,
@@ -1771,7 +1838,7 @@ class DJSession:
             if skipped and targets:
                 targets=[r for r in targets if r['trackId'] in {t['id'] for t in checked}]
             validate_order([t['id'] for t in checked],checked,snapshot.get('maxTempoShift',8),snapshot['secondsPerTrack'],targets)
-            report=track_analysis(checked)
+            report=self._analysis_report(checked)
             original={t['id']:t for t in order}
             if any(abs(a['bpm']/original[a['id']]['bpm']-1)>.02 or a.get('camelot')!=original[a['id']].get('camelot') for a in checked):
                 # Every cue above already uses this measured metadata. The
@@ -1789,7 +1856,7 @@ class DJSession:
                 prepared = cue_planner.complete_background_queue(seed, checked, [],
                             'Verified opening buffer; select later recordings during playback.', 0, tempo_targets=targets)
                 report = prepared.pop('analysis')
-                cue_planner.verify_receipts(report)
+                self.verify_analysis_receipts(report)
                 prepared['aiReview']['source'] = source
                 plan = cue_planner.compile_plan(prepared['aiReview'], report, checked, snapshot['secondsPerTrack'], snapshot['mixStyle'])
                 for i in range(2):
@@ -1810,7 +1877,7 @@ class DJSession:
             else:
                 estimate=tempo_planner.estimate(checked,snapshot['secondsPerTrack'],snapshot.get('maxTempoShift',8),targets)
                 for i in range(2):self.prepare_deck(client,checked[i],i+1,estimate[i]['fromBpm'])
-            self.send(client,'crossfader 0%')
+            self.execute(client, Action('set_crossfader', args=(0,)))
             self.telemetry(client)
             count=sum(len(t['cueCandidates']) for t in report['tracks'])
             selection={'fromIds':[t['id'] for t in order],'orderIds':[t['id'] for t in checked],'skipped':skipped} if skipped else None
@@ -1824,12 +1891,18 @@ class DJSession:
         self._launch(work,'analyzing')
         return self.snapshot()
 
+    def _scan_waveform(self, client, track, evidence):
+        scan = self.analysis_backend.scan_waveform if self.analysis_backend is not None else scan_waveform
+        return scan(client, track, evidence, check=self.check, wait=self.sleep)
+
     def prepare_waveforms(self):
         """Refresh display envelopes without replacing paid analysis or its cues."""
+        if self.analysis_backend is None and not self.native_analysis:
+            raise ValueError('This session has no measured analysis adapter.')
         snapshot=self.snapshot();report=snapshot.get('analysis')
         if not report or [t['id'] for t in report['tracks']]!=[t['id'] for t in snapshot['order']]:
             raise ValueError('Analyze this exact set before preparing detailed waveforms.')
-        cue_planner.verify_receipts(report)
+        self.verify_analysis_receipts(report)
         plan=(cue_planner.compile_plan(snapshot['aiReview'],report,snapshot['order'],snapshot['secondsPerTrack'],snapshot['mixStyle'])
               if snapshot.get('aiReview') else None)
         def work(client):
@@ -1842,13 +1915,13 @@ class DJSession:
                 if self.waveform(track['id']):continue
                 self.update(message=f'Preparing waveform {i+1} of {len(snapshot["order"])} · {track["title"]}. Audio stays paused.')
                 checked=self.analyze_deck(client,track,1)
-                scan_waveform(client,checked,evidence,check=self.check,wait=self.sleep)
-            cue_planner.verify_receipts(report)
+                self._scan_waveform(client, checked, evidence)
+            self.verify_analysis_receipts(report)
             target=plan['targetBpm'] if plan else snapshot['order'][0]['bpm']
             for i in range(2):
                 bpm=plan['tempoSchedule'][i]['fromBpm'] if plan and plan.get('tempoSchedule') else target
                 self.prepare_deck(client,snapshot['order'][i],i+1,bpm,cue=plan['selections'][i] if plan else None)
-            self.send(client,'crossfader 0%');self.telemetry(client)
+            self.execute(client, Action('set_crossfader', args=(0,)));self.telemetry(client)
             if plan:plan['applied']=True
             self.update(executionPlan=plan,phase='ready',index=-1,startedAt=None,endedAt=None,transitions=[],
                         activeHandoff=None,transitionControl=None,segmentProgress=0,
@@ -1870,7 +1943,7 @@ class DJSession:
             if before['automix'] or any(d['playing'] for d in before['decks']):
                 raise BridgeError('Pause both decks before AI review; no request was sent.')
             self.update(aiReview=None,message='AI is reviewing the observed mix points and musical risks. Audio stays paused.')
-            if report.get('cueVersion'):cue_planner.verify_receipts(report)
+            if report.get('cueVersion'):self.verify_analysis_receipts(report)
             if authorize:authorize()
             result=(ai_mix.plan(report,snapshot['secondsPerTrack'],approved=True,direction=snapshot.get('agentDirection'),standing_style=standing_style)
                     if report.get('cueVersion') else ai_mix.review(report,snapshot['secondsPerTrack'],approved=True))
@@ -1889,27 +1962,30 @@ class DJSession:
             if isolated:
                 from afterhours.background_analysis import guard_isolation
                 guard_isolation(client,deck)
-            elif any(as_bool(self.q(client,f'deck {d} play','bool')) for d in (1,2)):
+            elif any(as_bool(self.read(client,'playing', d)) for d in (1,2)):
                 raise BridgeError('A deck started manually. Cue analysis stopped without changing playback.')
-            if identity(str(self.q(client,f'deck {deck} get_filepath','text')))!=track['engine']['selection_id']:
+            if not self.matches_recording(client, track, deck):
                 raise BridgeError('The recording changed during cue analysis.')
-        rows=cue_planner.measured_rows(evidence)
+        if self.analysis_backend is not None:
+            rows = cue_planner.measured_rows(evidence, read_features=self.analysis_backend.read_features)
+        else:
+            rows = cue_planner.measured_rows(evidence)
         unavailable=cue_planner.limited_audio(evidence,rows)
         if unavailable:raise cue_planner.LimitedAudio(unavailable)
         def at(offset, *, grid_anchor=False):
             guard()
-            self.send(client,f'deck {deck} goto_first_beat')
+            self.execute(client, Action('seek_first_beat', deck))
             self.sleep(.12)
             if offset:
-                self.send(client,f'deck {deck} goto +{offset}')
+                self.execute(client, Action('seek_beats', deck, (offset,)))
                 self.sleep(.12)
             # VirtualDJ may place its grid origin just before the first audio
             # sample (Free Your Mind reads -2 ms). Preserve that measured
             # origin for offset selection, using the same bounded allowance
             # as native first-beat analysis. Every playable cue and its replay
             # must still read within the recording; do not clamp the grid.
-            return (number(self.q(client,f'deck {deck} get_beatpos'),-10000,100000),
-                    number(self.q(client,f'deck {deck} get_time elapsed absolute'),
+            return (number(self.read(client,'beat_position', deck),-10000,100000),
+                    number(self.read(client,'position_ms', deck),
                            -6000 if grid_anchor else 0,1200000)/1000)
         anchor,anchor_time=at(0,grid_anchor=True)
         span=cue_planner.excerpt_beats(seconds,target_bpm)
@@ -1942,10 +2018,10 @@ class DJSession:
                 # Prove that execution can reproduce the absolute cue before the
                 # candidate is offered to the planner. Both decks remain paused.
                 guard()
-                self.send(client,f"deck {deck} goto {cue['entrySeconds']/cue['recordingDuration']*100:.9f}%")
+                self.execute(client, Action('seek_fraction', deck, (cue['entrySeconds'] / cue['recordingDuration'],)))
                 self.sleep(.12)
-                replay_beat=number(self.q(client,f'deck {deck} get_beatpos'),-10000,100000)
-                replay_time=number(self.q(client,f'deck {deck} get_time elapsed absolute'),0,1200000)/1000
+                replay_beat=number(self.read(client,'beat_position', deck),-10000,100000)
+                replay_time=number(self.read(client,'position_ms', deck),0,1200000)/1000
                 if abs(replay_beat-entry)>.2 or abs(replay_time-entry_time)>.2:
                     self.event('Absolute cue could not be reproduced; skipped.','analysis',trackId=track['id'])
                     continue
@@ -1967,12 +2043,12 @@ class DJSession:
             before=client.status()
             if before['automix'] or any(d['playing'] for d in before['decks']):
                 raise BridgeError('Pause both decks before applying the mix plan.')
-            cue_planner.verify_receipts(report)
+            self.verify_analysis_receipts(report)
             self.update(executionPlan=None,message='Preparing the AI-selected opening cues. Audio stays paused.')
             for i in range(2):
                 target=plan['tempoSchedule'][i]['fromBpm'] if plan.get('tempoSchedule') else plan['targetBpm']
                 self.prepare_deck(client,snapshot['order'][i],i+1,target,cue=plan['selections'][i])
-            self.send(client,'crossfader 0%');self.telemetry(client)
+            self.execute(client, Action('set_crossfader', args=(0,)));self.telemetry(client)
             plan['applied']=True
             self.update(executionPlan=plan,mixPlans=plan['transitions'],
                         aiReview={**review,'appliedToPlayback':True},phase='ready',
@@ -1983,7 +2059,7 @@ class DJSession:
 
     def select(self, client, track):
         if self.background_job:self.background_job.invalidate_catalog()
-        if folder_state(client)['id'] != self.folder['id']:
+        if self.catalog.folder(client)['id'] != self.folder['id']:
             raise BridgeError('Catalog folder changed. Discover music again before starting.')
         context = self.positions.get(track['id'])
         if not context:
@@ -1992,66 +2068,78 @@ class DJSession:
         self._dig_resume=True
         # Re-run the saved search; another view/operator may have changed it.
         # Exact identity is still required before the guarded load command.
-        self.send(client, 'search ' + search_literal(context['query']))
-        self.wait_observed(client, 1.5)
+        self.catalog.search(client, context['query'], send=self.send)
+        self.wait_observed(client, self.catalog.settle_seconds)
         position = context['position']
-        self.send(client, "browser_window 'songs' & browser_scroll 'top'")
+        self.catalog.reset(client, send=self.send)
         if position:
-            self.send(client, f'browser_scroll +{position}')
+            self.catalog.advance(client, position, send=self.send)
         self.sleep(.1)
         try:
-            selected = selection(client)
+            selected = self.catalog.selected(client)
         except BridgeError:
             selected = None
         if selected and selected['id'] == track['engine']['selection_id']:
             return
 
         def scan(query, limit):
-            # file_count is the currently displayed result count, not a proof
-            # that the provider returned its complete catalog. Beatport can
-            # cap a broad artist search at 100 recordings.
-            if folder_state(client)['id']!=self.folder['id']:
+            # Some sources cap result pages. A visible count does not prove
+            # the complete catalog lacks this recording.
+            if self.catalog.folder(client)['id']!=self.folder['id']:
                 raise BridgeError('Catalog folder changed during recording lookup. No replacement was loaded.')
-            try:visible=count_value(self.q(client,'file_count'))
+            try:visible=self.catalog.count(client, query=self.q)
             except BridgeError:visible=None
-            self.send(client,"browser_window 'songs' & browser_scroll 'top'")
+            self.catalog.reset(client, send=self.send)
             self.sleep(.04)
             for position in range(min(limit,visible) if visible is not None else limit):
                 self.check()
                 self.service_telemetry(client)
-                if folder_state(client)['id'] != self.folder['id']:
+                if self.catalog.folder(client)['id'] != self.folder['id']:
                     raise BridgeError('Catalog folder changed during recording lookup. No replacement was loaded.')
                 try:
-                    selected = selection(client)
+                    selected = self.catalog.selected(client)
                 except BridgeError:
                     selected = None
                 if selected and selected['id'] == track['engine']['selection_id']:
                     context.update(query=query,position=position)
                     return True
-                self.send(client, 'browser_scroll +1')
+                self.catalog.advance(client, 1, send=self.send)
                 # Browser scrolling is dispatched asynchronously. Give the
                 # native result selection a render tick before reading its ID.
                 self.sleep(.04)
             return False
 
         original=context['query']
-        title = catalog_keywords(track.get('title'))
+        title = self.catalog.keywords(track.get('title'))
         # Keep the saved cursor's fast path, then narrow by title before a
         # costly artist walk. Versions with the same title are never substitutes:
         # only the original opaque recording identity can authorize Load.
         if title and title.casefold()!=original.casefold():
-            if folder_state(client)['id']!=self.folder['id']:
+            if self.catalog.folder(client)['id']!=self.folder['id']:
                 raise BridgeError('Catalog folder changed during recording lookup. No replacement was loaded.')
-            self.send(client,'search '+search_literal(title))
-            self.wait_observed(client,1.5)
+            self.catalog.search(client, title, send=self.send)
+            self.wait_observed(client,self.catalog.settle_seconds)
             if scan(title,32):return
-            if folder_state(client)['id']!=self.folder['id']:
+            if self.catalog.folder(client)['id']!=self.folder['id']:
                 raise BridgeError('Catalog folder changed during recording lookup. No replacement was loaded.')
-            self.send(client,'search '+search_literal(original))
-            self.wait_observed(client,1.5)
+            self.catalog.search(client, original, send=self.send)
+            self.wait_observed(client,self.catalog.settle_seconds)
         if scan(original,101):return
         label=' — '.join(str(track.get(key) or '').strip() for key in ('title','artist') if track.get(key)) or 'The saved recording'
         raise RecordingLookupIncomplete(f'{label} was not found in the current catalog search. Its availability is unconfirmed; no replacement was loaded.')
+
+    def require_recording_identity(self, track):
+        track_id = track.get('id')
+        digest = (track.get('engine') or {}).get('selection_id')
+        if ((self.playback is not None or recording_digest(track_id) is not None)
+                and (not is_digest(digest)
+                     or recording_digest(track_id, namespace=self.loader.namespace) != digest)):
+            raise BridgeError('Recording identity does not belong to the configured loader.')
+
+    def matches_recording(self, client, track, deck):
+        if self.playback is not None:
+            return self.read(client, 'recording_id', deck) == track['id']
+        return self.read(client, 'selection_id', deck) == track['engine']['selection_id']
 
     def locate_for_load(self, client, track, deck):
         """Return a private exact locator, or leave the exact browser row selected.
@@ -2062,14 +2150,13 @@ class DJSession:
         """
         self.availability.require_track(track)
         self.check()
-        if folder_state(client)['id'] != self.folder['id']:
-            raise BridgeError('Catalog folder changed. Discover music again before starting.')
+        self.require_recording_identity(track)
         sid = track['engine']['selection_id']
         attempted = False
         origin = track['engine'].get('folder_id')
-        if isinstance(origin, str) and re.fullmatch(r'[a-f0-9]{64}', origin) and origin != self.folder['id']:
-            target = paused_load_target(client, deck)
-            recording = self.recordings.find(sid)
+        if is_digest(origin) and origin != self.folder['id']:
+            target = self.loader.paused_target(client, deck)
+            recording = self.loader.find(sid)
             attempted = True
             self.check()
             if recording:
@@ -2078,8 +2165,8 @@ class DJSession:
             self.select(client, track)
         except RecordingLookupIncomplete:
             if not attempted:
-                target = paused_load_target(client, deck)
-                recording = self.recordings.find(sid)
+                target = self.loader.paused_target(client, deck)
+                recording = self.loader.find(sid)
                 self.check()
                 if recording:
                     return recording, target
@@ -2091,15 +2178,18 @@ class DJSession:
         restored = self.locate_for_load(client, track, deck)
         # Both paths keep their one-dispatch confirmation contract. A private
         # locator never falls back to a second Load after a lost/wrong readback.
+        def before_dispatch():
+            self.check()
+            self.availability.require_track(track)
+
         if restored:
             recording, target = restored
-            result = load_exact_recording(client, deck, recording, track['engine']['selection_id'],
-                                          self.folder['id'], target, before_dispatch=lambda:(self.check(),self.availability.require_track(track)),
+            result = self.loader.load_restored(client, deck, recording, track['engine']['selection_id'],
+                                          self.folder['id'], target, before_dispatch=before_dispatch,
                                           wait=lambda seconds: self.wait_observed(client, seconds))
         else:
-            self.availability.require_track(track)
-            result = load_selected(client, deck, track['engine']['selection_id'], self.folder['id'], True,
-                                   wait=lambda seconds: self.wait_observed(client, seconds))
+            result = self.loader.load_selected(client, deck, track['engine']['selection_id'], self.folder['id'],
+                                   before_dispatch=before_dispatch, wait=lambda seconds: self.wait_observed(client, seconds))
         if result.get('verified'):
             return
         # Downloads may outlast the immediate command budget. Read the same
@@ -2108,14 +2198,14 @@ class DJSession:
         while time.monotonic() < until:
             self.wait_observed(client, .25)
             try:
-                failed = as_bool(self.q(client, f'deck {deck} deck_has_error', 'bool'))
-                loaded = as_bool(self.q(client, f'deck {deck} loaded', 'bool'))
-                exact = loaded and identity(str(self.q(client, f'deck {deck} get_filepath', 'text'))) == track['engine']['selection_id']
-                paused = not failed or not as_bool(self.q(client, f'deck {deck} play', 'bool'))
+                failed = as_bool(self.read(client, 'load_error', deck))
+                loaded = as_bool(self.read(client, 'loaded', deck))
+                exact = loaded and self.matches_recording(client, track, deck)
+                paused = not failed or not as_bool(self.read(client, 'playing', deck))
             except BridgeError:
                 continue
             if failed:
-                message = 'VirtualDJ reports a streamed-track error.'
+                message = 'The playback software reports a streamed-track error.'
                 if result.get('sent') is True and paused and (not loaded or exact):
                     raise NativeStreamRejected(message)
                 raise BridgeError(message)
@@ -2123,45 +2213,52 @@ class DJSession:
                 return
         raise BridgeError('Track load remains unconfirmed. No repeat load or Play was sent.')
 
+    @staticmethod
+    def observed_track_id(client, deck):
+        if not as_bool(read_playback(client, Reading('loaded', deck))):
+            return None
+        return read_playback(client, Reading('recording_id', deck))
+
     def telemetry(self, client, observing=False, preloading=False, *, clock_only=False):
-        q = (lambda client,script,kind=None: client.query(script,kind)) if observing else self.q
+        def q(client, field, deck=None, argument=None):
+            return read_playback(client, Reading(field, deck, argument)) if observing else self.read(client, field, deck, argument)
         def read_deck(deck):
-            loaded = as_bool(q(client, f'deck {deck} loaded', 'bool'))
+            loaded = as_bool(q(client, 'loaded', deck))
             if not loaded:
                 return {'deck': deck, 'loaded': False, 'playing': False}
-            beat_position = number(q(client, f'deck {deck} get_beatpos'), -10000, 100000)
+            beat_position = number(q(client, 'beat_position', deck), -10000, 100000)
             phase_start = time.monotonic()
-            phase = number(q(client, f'deck {deck} get_beat_bar'), 0, 1)
+            phase = number(q(client, 'bar_phase', deck), 0, 1)
             phase_clock = (phase_start + time.monotonic()) / 2
             reading = {'deck': deck, 'loaded': True,
-                          'id': 'virtualdj:' + identity(str(q(client, f'deck {deck} get_filepath', 'text'))),
-                          'title': q(client, f'deck {deck} get_title', 'text'),
-                          'artist': q(client, f'deck {deck} get_artist', 'text'),
-                          'playing': as_bool(q(client, f'deck {deck} play', 'bool')),
-                          'bpm': number(q(client, f'deck {deck} get_bpm'), 40, 300),
+                          'id': q(client, 'recording_id', deck),
+                          'title': q(client, 'title', deck),
+                          'artist': q(client, 'artist', deck),
+                          'playing': as_bool(q(client, 'playing', deck)),
+                          'bpm': number(q(client, 'bpm', deck), 40, 300),
                           # Native cue/pre-roll can precede zero (e.g. -35 ms).
                           # Preserve that signed reading within the same one-hour
                           # bound in either direction; do not invent zero or drop
                           # the entire observer snapshot for a valid cue position.
-                          'position': number(q(client, f'deck {deck} get_time elapsed absolute'), -3_600_000, 3_600_000) / 1000,
+                          'position': number(q(client, 'position_ms', deck), -3_600_000, 3_600_000) / 1000,
                           'beatPosition': beat_position,
                           'phase': (phase * 4) % 1,
                           'phaseClock': phase_clock,
-                          'level': number(q(client, f'deck {deck} get_vu_meter'), 0, 1),
-                          'sync': as_bool(q(client, f'deck {deck} is_sync', 'bool')),
+                          'level': number(q(client, 'signal_level', deck), 0, 1),
+                          'sync': as_bool(q(client, 'synced', deck)),
                           'sampledAt': time.time()}
             return reading
         def read_standby(deck):
             # A deck outside the playing pair: what is on it and whether it
             # moves. Its clock, EQ and console are not on the timing path.
-            loaded = as_bool(q(client, f'deck {deck} loaded', 'bool'))
+            loaded = as_bool(q(client, 'loaded', deck))
             if not loaded:
                 return {'deck': deck, 'loaded': False, 'playing': False, 'standby': True}
             return {'deck': deck, 'loaded': True, 'standby': True,
-                    'id': 'virtualdj:' + identity(str(q(client, f'deck {deck} get_filepath', 'text'))),
-                    'title': q(client, f'deck {deck} get_title', 'text'),
-                    'playing': as_bool(q(client, f'deck {deck} play', 'bool')),
-                    'bpm': number(q(client, f'deck {deck} get_bpm'), 40, 300), 'sampledAt': time.time()}
+                    'id': q(client, 'recording_id', deck),
+                    'title': q(client, 'title', deck),
+                    'playing': as_bool(q(client, 'playing', deck)),
+                    'bpm': number(q(client, 'bpm', deck), 40, 300), 'sampledAt': time.time()}
         pair = self.pair_decks if self.pair_decks and len(self.decks) > 2 else None
         decks = []
         for deck in self.decks:
@@ -2188,7 +2285,7 @@ class DJSession:
             if not mixing and not clock_only and not preloading and not d.get('unavailable') and not d.get('standby') and (
                     not cached or time.time() - cached['sampledAt'] >= .75):
                 try:
-                    values = {name: number(q(client, f'deck {deck} {name}'), 0, 1)
+                    values = {name: number(q(client, 'control', deck, name), 0, 1)
                               for name in ('eq_high_freq', 'eq_mid_freq', 'eq_low_freq')}
                     cached = {'values': values, 'sampledAt': time.time(), 'trackId': d.get('id')}
                     self.eq_readings[deck] = cached
@@ -2199,7 +2296,6 @@ class DJSession:
                 d.update(eq=cached['values'], eqSampledAt=cached['sampledAt'])
         # The additional console controls are observed outside the beat-critical
         # transition loop. Each recording owns its cache, including empty decks.
-        from afterhours.vdj_controls import bounded_controls, live_controls, track_id
         if not hasattr(self, 'console_readings'): self.console_readings = {}
         for d in decks:
             cached = self.console_readings.get(d['deck'])
@@ -2207,10 +2303,10 @@ class DJSession:
             if d.get('standby'): continue
             if not mixing and not clock_only and not preloading and not d.get('unavailable') and (
                     not cached or time.time()-cached['values']['sampledAt'] >= .5):
-                values = bounded_controls(client, d['deck'], d.get('loaded') is True)
+                values = console_controls(client, d['deck'], d.get('loaded') is True)
                 # A load from hardware while reading cannot attach old metadata
                 # or cue positions to the new recording.
-                if track_id(client,d['deck']) != d.get('id'):
+                if self.observed_track_id(client, d['deck']) != d.get('id'):
                     self.console_readings.pop(d['deck'],None)
                     number_ = d['deck']
                     d.clear();d.update(deck=number_,unavailable=True,loaded=None,playing=None)
@@ -2219,38 +2315,39 @@ class DJSession:
                 self.console_readings[d['deck']]=cached
             if cached:
                 d['controls'] = (cached['values'] if mixing or clock_only or preloading
-                                 else live_controls(client,d['deck'],cached['values']))
+                                 else refresh_console_controls(client,d['deck'],cached['values']))
         result = {'decks': decks, 'crossfader': crossfader, 'sampledAt': time.time()}
         self.update(telemetry=result)
         return result
 
     def analyze_deck(self, client, track, deck, clock=None):
+        self.require_recording_identity(track)
         self.availability.require_track(track)
         self.crate.upsert(track,source='analysis',analysis='attempted')
         clock=clock or time.monotonic
-        already_loaded = as_bool(self.q(client,f'deck {deck} loaded','bool'))
-        same = already_loaded and identity(str(self.q(client,f'deck {deck} get_filepath','text'))) == track['engine']['selection_id']
+        already_loaded = as_bool(self.read(client,'loaded', deck))
+        same = already_loaded and self.matches_recording(client, track, deck)
         if not same:
             self.load(client, track, deck)
-        self.send(client,f'deck {deck} master_tempo on')
+        self.execute(client, Action('key_lock', deck))
         # New streaming loads can initially expose catalog values before native
         # analysis replaces them. Require a bounded stable window, not one read.
         self.wait_observed(client, .2 if track.get('engineChecked') else 5)
-        if as_bool(self.q(client,f'deck {deck} play','bool')):
+        if as_bool(self.read(client,'playing', deck)):
             raise BridgeError('A deck started manually. Analysis stopped without seeking.')
         # Compare recordings at the same grid anchor on every preparation, not
         # at a previous playback position elsewhere in a variable-tempo song.
-        self.send(client,f'deck {deck} goto_first_beat')
+        self.execute(client, Action('seek_first_beat', deck))
         self.sleep(.15)
         deadline=clock()+15
         previous=None;stable=0
         while clock()<deadline:
-            bpm=number(self.q(client,f'deck {deck} get_bpm absolute'),40,300)
-            key,camelot=musical_key(self.q(client,f'deck {deck} get_key','text'))
+            bpm=number(self.read(client,'original_bpm', deck),40,300)
+            key,camelot=musical_key(self.read(client,'key', deck))
             # This is a grid anchor, not an audio seek. Native analysis may
             # place it just before sample zero (Free Your Mind: -2.494 ms).
             # Keep it bounded to one bar before zero at the minimum 40 BPM.
-            first=number(self.q(client,f'deck {deck} get_firstbeat'),-6000,3_600_000)
+            first=number(self.read(client,'first_beat_ms', deck),-6000,3_600_000)
             reading=(round(bpm,3),camelot,round(first))
             stable=stable+1 if reading==previous else 0;previous=reading
             if stable>=3:break
@@ -2260,9 +2357,9 @@ class DJSession:
             # Correct a half-time grid, not the audio playback speed. This is a
             # reversible native analysis edit; the original media is untouched.
             original=bpm
-            self.send(client,f'deck {deck} set_bpm {bpm*2:.6f}')
+            self.execute(client, Action('set_bpm', deck, (bpm*2,)))
             self.sleep(.2)
-            bpm=number(self.q(client,f'deck {deck} get_bpm absolute'),40,300)
+            bpm=number(self.read(client,'original_bpm', deck),40,300)
             if abs(bpm-original*2)>.05:raise BridgeError('Half-time grid correction was not confirmed.')
             self.event(f'{track["title"]}: half-time grid normalized from {original:.2f} to {bpm:.2f} BPM.','analysis')
         updated={**track,'bpm':bpm,'key':key,'camelot':camelot,'engineChecked':True}
@@ -2270,9 +2367,10 @@ class DJSession:
         return updated
 
     def prepare_deck(self, client, track, deck, target_bpm, cue=None, checked=None):
+        self.require_recording_identity(track)
         self.availability.require_track(track)
         if checked is not None:
-            if as_bool(self.q(client,f'deck {deck} play','bool')) or identity(str(self.q(client,f'deck {deck} get_filepath','text')))!=track['engine']['selection_id']:
+            if as_bool(self.read(client,'playing', deck)) or not self.matches_recording(client, track, deck):
                 raise BridgeError('The checked incoming recording changed. No playback was started.')
         actual=checked if checked is not None else self.analyze_deck(client,track,deck)
         # A variable beat grid can refine the reported tempo as its playhead
@@ -2286,20 +2384,20 @@ class DJSession:
             self.event(f'{track["title"]}: native tempo refined to {actual["bpm"]:.2f} BPM; key and pitch limits still fit.', 'analysis')
             with self.lock:
                 self.state['order']=[actual if t['id']==track['id'] else t for t in self.state['order']]
-        self.send(client, f'deck {deck} master_tempo on & deck {deck} goto_first_beat')
+        self.execute(client, Action('key_lock', deck), Action('seek_first_beat', deck))
         if cue:
             # Replay the measured absolute position, not a relative seek whose
             # result can depend on the local region of a fluid grid.
-            self.send(client,f"deck {deck} goto {cue['entrySeconds']/cue['recordingDuration']*100:.9f}%")
+            self.execute(client, Action('seek_fraction', deck, (cue['entrySeconds'] / cue['recordingDuration'],)))
         else:
             offset=self.snapshot()['excerptBars']*4
-            if offset:self.send(client,f'deck {deck} goto +{offset}')
+            if offset:self.execute(client, Action('seek_beats', deck, (offset,)))
         # Set pitch at the excerpt, not at the track's previous playhead: a
         # variable grid can have a different local BPM after seeking.
         self.sleep(.15)
         if cue:
-            beat=number(self.q(client,f'deck {deck} get_beatpos'),-10000,100000)
-            position=number(self.q(client,f'deck {deck} get_time elapsed absolute'),0,1200000)/1000
+            beat=number(self.read(client,'beat_position', deck),-10000,100000)
+            position=number(self.read(client,'position_ms', deck),0,1200000)/1000
             delta = beat - cue['entryBeat']
             offset = round(delta/4)*4
             if abs(position-cue['entrySeconds'])<=.2 and offset and abs(delta-offset)<=.2:
@@ -2310,30 +2408,30 @@ class DJSession:
         self.event(f"Deck {deck_rotation.letter(deck)} ready · {track['title']} at {target_bpm:.1f} BPM", 'loaded')
 
     def match_tempo(self, client, track, deck, target_bpm):
-        if as_bool(self.q(client,f'deck {deck} play','bool')):
+        if as_bool(self.read(client,'playing', deck)):
             raise BridgeError('Incoming deck started manually. Tempo was not changed.')
-        if identity(str(self.q(client,f'deck {deck} get_filepath','text'))) != track['engine']['selection_id']:
+        if not self.matches_recording(client, track, deck):
             raise BridgeError('Incoming deck changed. Tempo was not changed.')
-        original=number(self.q(client,f'deck {deck} get_bpm absolute'),40,300)
+        original=number(self.read(client,'original_bpm', deck),40,300)
         if abs(target_bpm/original-1)>self.snapshot().get('maxTempoShift',8)/100:
             raise BridgeError('The local beat-grid tempo exceeds the pitch limit. No transition was started.')
         # VirtualDJ fluid grids need its native stabilizer to hold a set tempo.
         # Setting a pitch percentage alone follows the recording's tempo drift.
-        if as_bool(self.q(client,f'deck {deck} is_fluid','bool')):
-            if not as_bool(self.q(client,f'deck {deck} bpm_stabilizer','bool')):
-                self.send(client,f'deck {deck} bpm_stabilizer on')
+        if as_bool(self.read(client,'variable_beat_grid', deck)):
+            if not as_bool(self.read(client,'tempo_stabilizer', deck)):
+                self.execute(client, Action('stabilize_tempo', deck))
                 self.sleep(.15)
-                if not as_bool(self.q(client,f'deck {deck} bpm_stabilizer','bool')):
+                if not as_bool(self.read(client,'tempo_stabilizer', deck)):
                     raise BridgeError('Native tempo stabilization was not confirmed. No transition was started.')
                 self.event(f'Deck {deck_rotation.letter(deck)}: native variable-tempo stabilization enabled.','analysis')
         # The "pitch N bpm" verb uses the catalog/global tempo on fluid grids.
         # Its result can differ from the measured local grid. Set the absolute
         # speed ratio from that measured tempo, then verify the actual result.
-        original=number(self.q(client,f'deck {deck} get_bpm absolute'),40,300)
+        original=number(self.read(client,'original_bpm', deck),40,300)
         ratio=target_bpm/original
         if abs(ratio-1)>self.snapshot().get('maxTempoShift',8)/100:
             raise BridgeError('The stabilized grid exceeds the pitch limit. No transition was started.')
-        self.send(client,f'deck {deck} pitch {ratio*100:.6f}%')
+        self.execute(client, Action('set_pitch_ratio', deck, (ratio,)))
         # A load can briefly report the previous native BPM even after the
         # playhead/identity settles. One matching sample is insufficient. A
         # confirmed small grid refinement permits one newly calculated pitch
@@ -2343,15 +2441,15 @@ class DJSession:
         stable=0;refined=False
         while time.monotonic()<deadline:
             self.sleep(.15)
-            if as_bool(self.q(client,f'deck {deck} play','bool')) or identity(str(self.q(client,f'deck {deck} get_filepath','text'))) != track['engine']['selection_id']:
+            if as_bool(self.read(client,'playing', deck)) or not self.matches_recording(client, track, deck):
                 raise BridgeError('Incoming deck changed during tempo confirmation. No transition was started.')
-            bpm=number(self.q(client,f'deck {deck} get_bpm'),40,300)
-            native=number(self.q(client,f'deck {deck} get_bpm absolute'),40,300)
+            bpm=number(self.read(client,'bpm', deck),40,300)
+            native=number(self.read(client,'original_bpm', deck),40,300)
             if abs(native-original)>.03:
                 if refined or abs(native/original-1)>.02 or abs(target_bpm/native-1)>self.snapshot().get('maxTempoShift',8)/100:
                     raise BridgeError('The native tempo did not settle within the prepared range. No transition was started.')
                 original=native;refined=True;stable=0
-                self.send(client,f'deck {deck} pitch {target_bpm/native*100:.6f}%')
+                self.execute(client, Action('set_pitch_ratio', deck, (target_bpm/native,)))
                 continue
             stable=stable+1 if abs(bpm-target_bpm)<=.03 else 0
             if stable>=4:
@@ -2376,8 +2474,8 @@ class DJSession:
                 self.update(message=f'Checking {i+1} of {len(order)} · {track["title"]}. Audio remains paused.')
                 actual=self.analyze_deck(client,track,1)
                 changed=changed or actual['camelot']!=track.get('camelot') or abs(actual['bpm']-track['bpm'])>.15
-                if as_bool(self.q(client,'deck 1 play','bool')):raise BridgeError('A deck started manually. Preparation stopped.')
-                self.send(client,'deck 1 unload')
+                if as_bool(self.read(client,'playing', 1)):raise BridgeError('A deck started manually. Preparation stopped.')
+                self.execute(client, Action('unload', 1))
                 self.sleep(.2)
             if changed:
                 self.update(phase='catalog-ready',message='Selected tracks checked. Tempo or key changed after analysis; rebuild the order using the checked recordings.')
@@ -2386,7 +2484,7 @@ class DJSession:
             checked={t['id']:t for t in self.snapshot()['candidates']}
             for i in range(2):
                 self.prepare_deck(client,checked[order[i]['id']],i+1,order[0]['bpm'])
-            self.send(client,'crossfader 0%')
+            self.execute(client, Action('set_crossfader', args=(0,)))
             self.telemetry(client)
             self.update(phase='ready',message='Opening decks prepared and paused. Start set when you are ready.')
             self.event('Opening decks prepared. No playback was started.','prepared')
@@ -2406,7 +2504,7 @@ class DJSession:
         prepared=cue_planner.complete_background_queue(snapshot,order,[source],
             'Native key refined on the paused incoming deck; measured cues and the playing route are preserved.',index,
             tempo_targets=snapshot.get('tempoTargets'))
-        cue_planner.verify_receipts(prepared['analysis'])
+        self.verify_analysis_receipts(prepared['analysis'])
         return order,prepared
 
     def substitute_rejected_preload(self, index):
@@ -2422,14 +2520,14 @@ class DJSession:
                     or policy.get('sourceById', {}).get(rejected['id']) == 'operator'
                     or any(track['id'] in policy['lockedIds'] for track in order[index:])
                     or (queued and not queued.get('rollingTrackId'))):
-                raise NativeStreamRejected('VirtualDJ reports a streamed-track error.')
+                raise NativeStreamRejected('The playback software reports a streamed-track error.')
             retained = order[:index] + order[index+1:]
             targets = state.get('tempoTargets')
             if targets:
                 targets = [row for row in targets if row['trackId'] != rejected['id']]
-            reason = f"{rejected['title']} was rejected by VirtualDJ. Keeping the playing track and refitting the remaining queue."
+            reason = f"{rejected['title']} was rejected by the playback software. Keeping the playing track and refitting the remaining queue."
             prepared = cue_planner.complete_background_queue(state,retained,[],reason,index,tempo_targets=targets)
-            cue_planner.verify_receipts(prepared['analysis'])
+            self.verify_analysis_receipts(prepared['analysis'])
             plan = prepared['executionPlan']
             plan['applied'] = True
             self.availability.record(rejected['id'],'native-stream-rejected',reason)
@@ -2463,7 +2561,7 @@ class DJSession:
         """Read the measured cue timestamps again on the exact paused deck."""
         readings = {}
         verified = []
-        expected_id = track['engine']['selection_id']
+        self.require_recording_identity(track)
         for cue in source['cueCandidates']:
             if cue.get('replayVerified') is not True:
                 continue
@@ -2476,35 +2574,39 @@ class DJSession:
             for seconds, _ in points:
                 if seconds in readings:
                     continue
-                if (as_bool(self.q(client,f'deck {deck} play','bool')) or
-                        identity(str(self.q(client,f'deck {deck} get_filepath','text'))) != expected_id):
+                if (as_bool(self.read(client,'playing', deck)) or
+                        not self.matches_recording(client, track, deck)):
                     raise BridgeError('The paused recording changed during cue verification.')
-                self.send(client,f"deck {deck} goto {seconds/cue['recordingDuration']*100:.9f}%")
+                self.execute(client, Action('seek_fraction', deck, (seconds / cue['recordingDuration'],)))
                 self.wait_observed(client, .12)
                 readings[seconds] = (
-                    number(self.q(client,f'deck {deck} get_time elapsed absolute'),0,1200000)/1000,
-                    number(self.q(client,f'deck {deck} get_beatpos'),-10000,100000),
+                    number(self.read(client,'position_ms', deck),0,1200000)/1000,
+                    number(self.read(client,'beat_position', deck),-10000,100000),
                 )
             if all(abs(readings[s][0]-s)<=.2 and abs(readings[s][1]-beat-offset)<=.2 for s,beat in points):
                 verified.append({**cue, **{key:cue[key]+offset
                     for key in ('anchorBeat','entryBeat','exitBeat','endBeat')},
-                    'gridSource':'VirtualDJ playback deck replay at measured timestamps'})
+                    'gridSource':f'{self.backend_name} playback deck replay at measured timestamps'})
         return verified
 
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
               held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False):
         from afterhours.rolling_queue import RollingQueue
 
-        self.dig_restart()
         snapshot = self.snapshot()
+        for track in snapshot['order']:
+            self.require_recording_identity(track)
+        self.dig_restart()
         entry_cadence = validate_entry_cadence(entry_cadence)
         if (entry_cadence or loop_handoffs) and snapshot['mixStyle'] != 'phrase':
             raise ValueError('Timed entries and outgoing loops require a measured phrase-mixing set.')
-        rolling = RollingQueue() if rolling_queue else None
+        rolling = RollingQueue(self.discovery) if rolling_queue else None
         if snapshot.get('resumeBlocked'):
             raise ValueError('Native automation cleanup is unconfirmed. Stop playback and verify cleanup before starting another set.')
         planned=snapshot.get('executionPlan')
         immediate=bool(immediate and not resume and not (planned or {}).get('applied'))
+        if immediate and not self.native_analysis:
+            raise ValueError('This backend needs a prepared set before starting playback.')
         if ((snapshot['phase'] not in (('ready', 'completed', 'stopped', 'takeover', 'error') if immediate else ('ready', 'completed', 'stopped', 'takeover'))
              and not (resume and copilot_commands.resumable(snapshot))) or len(snapshot['order']) < 2):
             raise ValueError('Build a set before starting playback.')
@@ -2527,7 +2629,7 @@ class DJSession:
                                                   snapshot['secondsPerTrack'],snapshot['mixStyle'])
             if checked_plan['id']!=planned['id']:
                 raise ValueError('The analyzed mix plan changed. Apply it again before starting.')
-            cue_planner.verify_receipts(snapshot['analysis'])
+            self.verify_analysis_receipts(snapshot['analysis'])
         def ready(client,track,deck,target,index,override=None):
             nonlocal order,planned
             if self.catalog_job and getattr(self.catalog_job,'rolling',False):
@@ -2551,7 +2653,7 @@ class DJSession:
                 analysis['fingerprint'] = cue_planner.fingerprint(analysis['tracks'])
                 review['analysisFingerprint'] = analysis['fingerprint']
                 refreshed = cue_planner.compile_plan(review,analysis,order,snapshot['secondsPerTrack'],snapshot['mixStyle'])
-                cue_planner.verify_receipts(analysis)
+                self.verify_analysis_receipts(analysis)
                 self.prepare_deck(client,track,deck,target,cue=refreshed['selections'][index],checked=exc.track)
                 refreshed['applied'] = True
                 self.update(analysis=analysis,aiReview=review,executionPlan=refreshed,mixPlans=refreshed['transitions'])
@@ -2598,7 +2700,7 @@ class DJSession:
             before = client.status()
             if before['automix'] or (not resume and any(d['playing'] for d in before['decks'])):
                 raise BridgeError('Pause both decks and turn Automix off before starting this set.')
-            if planned and any(r['durationBeats'] for r in planned.get('tempoSchedule',[])) and as_bool(self.q(client,'pitch_lock','bool')):
+            if planned and any(r['durationBeats'] for r in planned.get('tempoSchedule',[])) and as_bool(self.read(client,'linked_pitch')):
                 raise BridgeError('Turn off linked pitch before starting a set with tempo ramps. Playback was not started.')
             # The decks this set plays through. A resumed set keeps the
             # rotation it started with; a new one takes what the layout allows.
@@ -2607,7 +2709,7 @@ class DJSession:
             self.active_deck=None;self.pair_decks=None
             self.update(deckRotation=list(self.decks))
             nxt=lambda deck:deck_rotation.following(deck,self.decks)
-            if not resume and any(as_bool(self.q(client,f'deck {deck} play','bool')) for deck in self.decks[2:]):
+            if not resume and any(as_bool(self.read(client,'playing', deck)) for deck in self.decks[2:]):
                 raise BridgeError('Pause every deck before starting this set.')
             target = planned['targetBpm'] if planned else order[0]['bpm']
             if snapshot['mixStyle']=='quick':self.update(quickTargetBpm=target)
@@ -2640,7 +2742,7 @@ class DJSession:
                     # before restoring its measured cue; never seek the current
                     # recording or start an overlapping manually playing deck.
                     if abs(t['crossfader']-deck_rotation.crossfader_end(active)) > .02:
-                        self.send(client,f'crossfader {int(deck_rotation.crossfader_end(active)*100)}%')
+                        self.execute(client, Action('set_crossfader', args=(deck_rotation.crossfader_end(active),)))
                     t=self.telemetry(client)
                     checked,_=copilot_commands.resume_pair({**snapshot,'telemetry':t},allow_paused=True)
                     if checked['deck'] != active or checked['playing'] != current['playing']:
@@ -2652,7 +2754,7 @@ class DJSession:
                 self.update(index=0, transitions=[], activeHandoff=None, phase='loading', message='Loading the first two tracks…')
                 for i in range(2):
                     ready(client, order[i], i+1, target,i)
-                self.send(client, 'crossfader 0%')
+                self.execute(client, Action('set_crossfader', args=(0,)))
                 t = self.telemetry(client)
                 if t['crossfader'] > .02 or [d['id'] for d in t['decks'][:2]] != [order[0]['id'], order[1]['id']]:
                     raise BridgeError('Opening deck and mixer state were not confirmed; playback was not started.')
@@ -2680,12 +2782,12 @@ class DJSession:
                 copilot_commands.retime({**self.snapshot(),'order':order,'executionPlan':planned,'index':index},checked,
                                         0 if final else planned['transitions'][index]['fadeBeats'],final)
                 self.availability.require_track(order[index])
-                self.send(client,f'deck {active} play')
+                self.execute(client, Action('start', active))
                 t=confirm_started(self,client,active,order[index]['id'],checked['beatPosition'])
                 copilot_commands.playing_pair({**snapshot,'telemetry':t})
             if not resume and not immediate:
                 self.availability.require_track(order[0])
-                self.send(client, 'deck 1 play')
+                self.execute(client, Action('start', 1))
                 t=confirm_started(self,client,1,order[0]['id'],t['decks'][0]['beatPosition'])
             self.update(phase='playing', startedAt=self.snapshot().get('startedAt') if immediate or resume else time.time(), endedAt=None, message=f"Playing {order[index]['title']}")
             with self.lock:
@@ -2826,7 +2928,7 @@ class DJSession:
                             # Assess mixer state before committing to the
                             # handoff. A delayed reply can consume this bar.
                             self.mixer.validate_armed(client)
-                            observed=number(self.q(client,f'deck {active} get_beatpos'),-10000,100000)
+                            observed=number(self.read(client,'beat_position', active),-10000,100000)
                             if observed<goal:
                                 raise MixerControlChanged('The outgoing beat clock moved before the handoff. No transition was sent.')
                             current={**current,'beatPosition':observed}
@@ -2902,11 +3004,11 @@ class DJSession:
                         self.sleep(.12)
                 if revised_final:continue
                 if final:
-                    self.send(client, f'deck {active} pause')
+                    self.execute(client, Action('pause', active))
                     self.sleep(.15)
                     t = self.telemetry(client)
                     if any(d.get('playing') for d in t['decks']):
-                        raise BridgeError('Set finished; paused state is not confirmed. Inspect VirtualDJ.')
+                        raise BridgeError(f'Set finished; paused state is not confirmed. Inspect {self.backend_name}.')
                     self.update(phase='completed', endedAt=time.time(), message=f"Set complete · {len(order)} tracks, {len(order)-1} transitions", segmentProgress=1)
                     self.event('Set complete. Both decks are paused.', 'completed')
                     return
@@ -2919,7 +3021,7 @@ class DJSession:
                 fade_beats = window['fadeBeats']
                 if self.mixer and not entry_cadence:
                     self.mixer.validate_armed(client)
-                    observed=number(self.q(client,f'deck {active} get_beatpos'),-10000,100000)
+                    observed=number(self.read(client,'beat_position', active),-10000,100000)
                     if observed-goal>1:
                         raise BridgeError('Mixer checks missed the transition window. No late transition was started.')
                     current={**current,'beatPosition':observed}
@@ -2979,9 +3081,9 @@ class DJSession:
                 evidence['completedAt'] = time.time()
                 evidence['syncObserved'] = any(s['syncA'] or s['syncB'] for s in evidence['samples'])
                 self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])
-                self.send(client, f'deck {active} pause')
+                self.execute(client, Action('pause', active))
                 self.sleep(.15)
-                if as_bool(self.q(client, f'deck {active} play', 'bool')):
+                if as_bool(self.read(client, 'playing', active)):
                     raise BridgeError('Outgoing deck did not pause. Scheduling stopped.')
                 self.handoff.cancel_ramps(client)
                 loop_release = self.handoff.release_loop(client)
@@ -2997,7 +3099,7 @@ class DJSession:
                 if len(self.decks)>2:
                     # Its record is finished. Empty, the deck can prepare an
                     # upcoming one until its own turn comes round again.
-                    self.send(client,f'deck {active} play ? nothing : deck {active} unload')
+                    self.execute(client, Action('unload_if_paused', active))
                 active = incoming
                 self.active_deck=active;self.pair_decks=(active,nxt(active))
                 self.update(phase='playing', index=index+1, transitionControl=None, activeHandoff=None, copilotTargets=None, message=f"Playing {expected['title']}")
@@ -3016,16 +3118,16 @@ class DJSession:
         return self.snapshot()
 
     def console_control(self, data):
-        from afterhours.vdj_controls import perform_control, validate_control
+        from afterhours.vdj_controls import validate_control
         validate_control(data)
         if not self.control_lock.acquire(timeout=.35):
-            raise ValueError('VirtualDJ is busy. No control was queued; try again after readings refresh.')
+            raise ValueError(f'{self.backend_name} is busy. No control was queued; try again after readings refresh.')
         try:
             s=self.snapshot()
             if s['active'] or s['phase']!='takeover':
                 raise ValueError('Take over the set before using manual console controls.')
-            with self.factory(self.port,timeout=.3,budget_seconds=4) as client:
-                result=perform_control(client,data)
+            with self.connect(timeout=.3,budget_seconds=4) as client:
+                result=console_control(client,data)
                 self.console_readings={};self.eq_readings={}
                 try:self.telemetry(client,observing=True)
                 except (BridgeError,OSError):pass
@@ -3040,7 +3142,7 @@ class DJSession:
             if self.state['active'] or not self.control_lock.acquire(blocking=False):return False
             self.observing=True
         try:
-            with self.factory(self.port,timeout=.2,budget_seconds=2) as client:
+            with self.connect(timeout=.2,budget_seconds=2) as client:
                 self.telemetry(client,observing=True)
             return True
         except (BridgeError,OSError):
@@ -3092,7 +3194,7 @@ class DJSession:
             track={'id':deck['id'],'title':deck.get('title',''),'artist':deck.get('artist',''),
                    'bpm':controls.get('originalBpm') or deck.get('bpm'),
                    'camelot':controls.get('key') if native_fresh else None,
-                   'duration':controls.get('durationMs',0)/1000 or None,'source':'VirtualDJ'}
+                   'duration':controls.get('durationMs',0)/1000 or None,'source':self.backend_name}
             library.append(track)
         evidence=next((v for v in (s.get('analysis') or {}).get('tracks',[]) if v['id']==deck.get('id')),None)
         current_index=next((i for i,v in enumerate(s['order']) if v['id']==deck.get('id')),-1)
@@ -3107,7 +3209,7 @@ class DJSession:
             exit_beat=scheduled  # Go can advance the verified exit independently of the saved plan.
         remaining=(exit_beat-deck['beatPosition'])*60/deck['bpm'] if exit_beat is not None and deck.get('bpm') and deck.get('beatPosition') is not None else None
         elapsed=max(0,(s.get('endedAt') or (time.time() if fresh else t['sampledAt']))-s['startedAt']) if s.get('startedAt') else 0
-        return {'app': 'Afterhours', 'backend': 'VirtualDJ', 'connected': fresh,
+        return {'app': 'Afterhours', 'backend': self.backend_name, 'connected': fresh,
                 'playing': playing, 'paused': not playing, 'current': deck.get('id'),
                 'library': library, 'session': s['id'], 'sessionPhase': s['phase'],
                 'positionSeconds':deck.get('position'), 'durationSeconds':controls.get('durationMs',0)/1000 or (evidence or {}).get('duration'),

@@ -1,7 +1,7 @@
 """Durable conversational direction and bounded, event-driven track selection.
 
 The model proposes musical intent. This module validates exact catalog IDs;
-VirtualDJ's existing session remains the sole owner of audio execution.
+The playback session remains the sole owner of audio execution.
 """
 import copy
 import hashlib
@@ -20,7 +20,8 @@ from urllib.error import HTTPError, URLError
 
 from afterhours import ai_mix
 from afterhours.audio_analysis import exceeds_scan_duration
-from afterhours.vdj_session import validate_order, search_terms, song_identity, TempoFitError
+from afterhours.catalog import search_terms
+from afterhours.vdj_session import validate_order, song_identity, TempoFitError
 from afterhours.dj_bridge import BridgeError
 from afterhours import tempo_planner
 from afterhours import music_facts
@@ -1568,7 +1569,7 @@ class DJAgent:
                 if external:external.remaining=0
                 self.state['messages'].extend([
                     {'id':message_id,'role':'user',**self._origin(source,external),'text':text.strip(),'at':self.clock(),'queueMode':queue_mode},
-                    {'id':message_id+'-reply','role':'assistant','source':'engine','text':f'Searching VirtualDJ for {addition} to add to the catalog. Playback and the queue stay in place.','at':self.clock()}])
+                    {'id':message_id+'-reply','role':'assistant','source':'engine','text':f'Searching the selected catalog for {addition} to add to the catalog. Playback and the queue stay in place.','at':self.clock()}])
                 self.state['messages']=self.state['messages'][-24:]
                 self.state.update(status='ready',message=self.state['messages'][-1]['text'])
                 self.save();return self.snapshot()

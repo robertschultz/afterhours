@@ -10,6 +10,7 @@ import math
 import re
 from pathlib import Path
 
+from afterhours.catalog import is_recording_id, recording_digest
 from afterhours.audio_analysis import REPORTS,verified_energy
 from afterhours.program_timeline import BeatTime
 from afterhours import cue_planner
@@ -23,7 +24,7 @@ def finite(value):
 
 
 def exact_id(value):
-    return isinstance(value,str) and re.fullmatch(r'virtualdj:[a-f0-9]{64}',value)
+    return is_recording_id(value)
 
 
 def played_pins(session):
@@ -105,7 +106,7 @@ def parse(text,plan,records,pins):
 class PreparedEvidence:
     def __init__(self,root=REPORTS):self.root=Path(root);self.cache={}
     def valid(self,track):
-        tid=track.get('id');sid=tid.removeprefix('virtualdj:') if exact_id(tid) else None
+        tid=track.get('id');sid=recording_digest(tid, namespace='virtualdj')
         cues=track.get('cueCandidates') or [];energy=track.get('energyMap') or {}
         if not finite(track.get('duration')) or energy.get('coverage')!=1:return False
         def valid_cue(c):

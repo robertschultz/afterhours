@@ -138,18 +138,28 @@ class BassSwapTests(unittest.TestCase):
         self.assertEqual(recipe['bassSwap'], self.swap)
         incoming, outgoing = decks()
         session.telemetry = Mock(return_value={'crossfader': 0, 'decks': [outgoing, incoming]})
-        session.read = Mock(return_value=0)
+        peak = Mock(return_value=0)
+        session.read = Mock(side_effect=lambda _client, field, *_: True if field == 'crossfader_side' else peak())
+        session.sleep = Mock()
         session._pause_unheard_incoming = Mock(return_value=True)
-        with self.assertRaisesRegex(MixerControlChanged, 'The incoming deck is paused'):
+        with self.assertRaisesRegex(MixerControlChanged, r'source peak 0\.0000.*The incoming deck is paused'):
             callback()
         session._pause_unheard_incoming.assert_called_once_with(unittest.mock.ANY, 1, 2, ('outgoing', 'incoming'))
-        session.read.return_value = .4
+        self.assertEqual(peak.call_count, 5)
+        session._pause_unheard_incoming.reset_mock()
+        peak.reset_mock()
+        peak.side_effect = [0, 0, .4]
         callback()
+        self.assertEqual(peak.call_count, 3)
         self.assertEqual(recipe['bassSwapInitialProof']['level'], .4)
+        session._pause_unheard_incoming.assert_not_called()
         # A control move while checking signal must not be treated as proof.
-        session.telemetry.return_value['crossfader'] = .25
+        peak.reset_mock(side_effect=True)
+        session.telemetry.side_effect = [{'crossfader': 0, 'decks': [outgoing, incoming]},
+                                         {'crossfader': .25, 'decks': [outgoing, incoming]}]
         with self.assertRaisesRegex(MixerControlChanged, 'Crossfader moved'):
             callback()
+        self.assertEqual(peak.call_count, 1)
 
     def test_held_blend_pauses_only_the_known_inaudible_incoming_deck(self):
         session = DJSession(Lock())

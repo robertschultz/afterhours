@@ -176,6 +176,45 @@ class CopilotControlTests(unittest.TestCase):
         self.assertEqual(opening['entryBeat'], 0)
         self.assertEqual(opening['mixAtBeat'], 144)
 
+    def test_alternating_cadence_counts_incoming_loop_time(self):
+        session = running()
+        original = session.state['executionPlan']['selections'][0]
+        current = {**session.state['telemetry']['decks'][0], 'bpm': 120}
+        source = session.state['analysis']['tracks'][0]
+        source['cueCandidates'] = [
+            {**original, 'id': f'exit-{beat}', 'exitBeat': beat, 'exitSeconds': beat / 2,
+             'endBeat': beat + 16, 'endSeconds': (beat + 16) / 2}
+            for beat in (112, 124, 172, 184)
+        ]
+        for requested, straight, looped in ((30, 124, 112), (60, 184, 172), (30, 124, 112)):
+            with self.subTest(interval=requested):
+                normal = cc.retime(session.snapshot(), current, 16, entry_interval=requested)
+                window = cc.retime(session.snapshot(), current, 16, entry_interval=requested,
+                                   elapsed_loop_seconds=6)
+                self.assertEqual(normal['mixAtBeat'], straight)
+                self.assertEqual(window['mixAtBeat'], looped)
+                self.assertEqual(window['entryBeat'], original['entryBeat'])
+                self.assertEqual(window['endBeat'], looped + 16)
+                self.assertEqual(window['requestedEntryInterval'], requested)
+                self.assertEqual(window['plannedEntryInterval'], requested)
+                self.assertEqual(window['elapsedLoopSeconds'], 6)
+
+    def test_loop_cadence_waits_for_a_verified_exit_if_early_exit_is_unsafe(self):
+        session = running()
+        original = session.state['executionPlan']['selections'][0]
+        current = {**session.state['telemetry']['decks'][0], 'bpm': 120, 'beatPosition': 105}
+        source = session.state['analysis']['tracks'][0]
+        source['cueCandidates'] = [
+            {**original, 'id': f'exit-{beat}', 'exitBeat': beat, 'exitSeconds': beat / 2,
+             'endBeat': beat + 16, 'endSeconds': (beat + 16) / 2, 'replayVerified': verified}
+            for beat, verified in ((112, True), (116, False), (120, True))
+        ]
+        window = cc.retime(session.snapshot(), current, 16, entry_interval=30, elapsed_loop_seconds=6)
+        self.assertEqual(window['mixAtBeat'], 120)
+        self.assertEqual(window['plannedEntryInterval'], 34)
+        with self.assertRaisesRegex(ValueError, 'No verified handoff'):
+            cc.retime(session.snapshot(), current, 16, entry_interval=30, elapsed_loop_seconds=6, latest_beat=118)
+
     def test_timed_exit_moves_one_bar_inside_a_verified_outro_after_late_preload(self):
         s = running()
         current = {**s.state['telemetry']['decks'][0], 'beatPosition': 123}

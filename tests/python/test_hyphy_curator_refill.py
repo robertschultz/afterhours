@@ -1,22 +1,47 @@
 """Preserve queue ownership across asynchronous discovery hints."""
 
 from datetime import datetime, timedelta, timezone
+from importlib.util import find_spec
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from afterhours.algorhythm_refill import AlgorhythmRefill
+from afterhours.hyphy_curator_refill import HyphyCuratorRefill, SearchMemory, propose
 from afterhours.native_sources import linked_apple_recording
 from afterhours.vdj_catalog import VirtualDJCatalog
 from afterhours.rolling_queue import RollingQueue, discovery_style
 
 
-class AlgorhythmRefillTests(unittest.TestCase):
+class HyphyCuratorRefillTests(unittest.TestCase):
+    def test_current_flag_takes_precedence_over_previous_setting(self):
+        for flags, expected in [
+            ({}, False),
+            ({"AFTERHOURS_ALGORHYTHM": "1"}, True),
+            ({"AFTERHOURS_HYPHY_CURATOR": "1"}, True),
+            ({"AFTERHOURS_HYPHY_CURATOR": "0", "AFTERHOURS_ALGORHYTHM": "1"}, False),
+        ]:
+            with self.subTest(flags=flags), patch.dict("os.environ", flags, clear=True):
+                self.assertEqual(HyphyCuratorRefill().enabled, expected)
+
+    @unittest.skipUnless(find_spec("hyphy_curator"), "optional Hyphy Curator is not installed")
+    def test_installed_curator_returns_a_catalog_recording_for_native_lookup(self):
+        from hyphy_curator.catalog import Recording
+
+        class OfflineCatalog:
+            def search_artist(self, artist, *, limit):
+                return (Recording("fixture", "night", "Open Skies", (artist,),
+                                  "https://example.com/night", ("house",), 124),)
+
+        order = [{"id": "first", "artist": "Quay", "title": "Daylight", "genre": "house", "bpm": 124}]
+        leads = propose(order, "house", (), memory=SearchMemory(search=OfflineCatalog()), excluded=())
+        self.assertEqual([row["public_reference"] for row in leads], [("fixture", "night")])
+        self.assertEqual(leads[0]["title"], "Open Skies")
+
     def test_activity_reports_each_current_lookup_once(self):
         order = [{'id':'one','title':'Song','artist':'Artist'}]
         state = {'id':'set','startedAt':1}
         activity = Mock()
-        worker = AlgorhythmRefill(lambda *_, **kwargs: ({'artist':'Other','title':'Lead'},), enabled=True)
+        worker = HyphyCuratorRefill(lambda *_, **kwargs: ({'artist':'Other','title':'Lead'},), enabled=True)
         self.assertFalse(worker.hints(state, order, 'house', (), activity=activity))
         worker.future.result(timeout=2)
         for _ in range(3):
@@ -45,7 +70,7 @@ class AlgorhythmRefillTests(unittest.TestCase):
 
         order = [{'id':str(i), 'artist':'Artist', 'title':str(i)} for i in range(10)]
         state = {'id':'session', 'startedAt':1}
-        worker = AlgorhythmRefill(lookup, enabled=True)
+        worker = HyphyCuratorRefill(lookup, enabled=True)
         self.addCleanup(finish.set)
         self.assertFalse(worker.hints(state, order, 'house', ('Related',)))
         self.assertTrue(started.wait(2))
@@ -71,7 +96,7 @@ class AlgorhythmRefillTests(unittest.TestCase):
             memory.searched_artists.add('already-searched')
             return ({'artist':'Other','title':'First lead'},)
 
-        worker = AlgorhythmRefill(lookup, enabled=True, clock=lambda: now[0])
+        worker = HyphyCuratorRefill(lookup, enabled=True, clock=lambda: now[0])
         state = {'id':'set','startedAt':1}
         order = [{'id':'opener','artist':'Artist','title':'Opener'}]
         worker.hints(state, order, 'house', ())
@@ -85,10 +110,10 @@ class AlgorhythmRefillTests(unittest.TestCase):
         self.assertIs(seen[0][0], seen[1][0])
         self.assertEqual(worker.hints(state, order, 'house', (), searched=excluded)[0]['title'], 'Fresh track')
 
-    def test_native_search_resolves_algorhythm_metadata_without_revising_queue(self):
+    def test_native_search_resolves_hyphy_curator_metadata_without_revising_queue(self):
         queue = RollingQueue()
-        queue.algorhythm = Mock()
-        queue.algorhythm.hints.return_value = ({
+        queue.hyphy_curator = Mock()
+        queue.hyphy_curator.hints.return_value = ({
             'artist':'Artist Two', 'title':'New Track', 'version':'Extended Mix',
             'public_reference':('itunes-store','123'),
             'source_url':'https://music.apple.com/us/song/123',
@@ -123,7 +148,7 @@ class AlgorhythmRefillTests(unittest.TestCase):
             memory.genre_pages[style] = page + 1
             return ({'artist': 'Neighbor', 'title': 'Fresh track'},) if page else ()
 
-        worker = AlgorhythmRefill(lookup, enabled=True, clock=lambda: now[0])
+        worker = HyphyCuratorRefill(lookup, enabled=True, clock=lambda: now[0])
         state = {'id': 'set', 'startedAt': 1}
         order = [{'id': 'opener', 'artist': 'Artist', 'title': 'Opener'}]
         self.assertFalse(worker.hints(state, order, 'house', ()))
@@ -150,7 +175,7 @@ class AlgorhythmRefillTests(unittest.TestCase):
             memory.genre_refresh_after[style] = refresh_at
             return ()
 
-        worker = AlgorhythmRefill(lookup, enabled=True, clock=lambda: now[0],
+        worker = HyphyCuratorRefill(lookup, enabled=True, clock=lambda: now[0],
                                  wall_clock=lambda: origin + timedelta(seconds=now[0]))
         state = {'id': 'set', 'startedAt': 1}
         order = [{'id': 'opener', 'artist': 'Artist', 'title': 'Opener'}]
@@ -181,7 +206,7 @@ class AlgorhythmRefillTests(unittest.TestCase):
             memory.lookup_retry_after.clear()
             return ({'artist': 'Neighbor', 'title': 'Recovered lead'},)
 
-        worker = AlgorhythmRefill(lookup, enabled=True, clock=lambda: now[0],
+        worker = HyphyCuratorRefill(lookup, enabled=True, clock=lambda: now[0],
                                  wall_clock=lambda: origin + timedelta(seconds=now[0]))
         state = {'id': 'set', 'startedAt': 1}
         order = [{'id': 'opener', 'artist': 'Artist', 'title': 'Opener'}]

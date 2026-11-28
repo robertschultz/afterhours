@@ -12,7 +12,7 @@ from afterhours import cue_planner
 
 
 class DiscoveryTests(unittest.TestCase):
-    def test_algorhythm_search_only_keeps_the_matching_native_recording(self):
+    def test_hyphy_curator_search_only_keeps_the_matching_native_recording(self):
         session = DJSession(threading.Lock())
         now = [0.0]
         job = CatalogSearch(session, ['Artist Song'], '', '', 110, 130, clock=lambda: now[0])

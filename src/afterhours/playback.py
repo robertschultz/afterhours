@@ -29,10 +29,14 @@ class Reading:
     Reads use logical deck numbers 1–4. Boolean fields report observed state,
     or raise PlaybackError on uncertainty. Return BPM for bpm/original_bpm,
     signed milliseconds for position_ms/first_beat_ms, milliseconds for
-    duration_ms/loop_start_ms, beats for beat_position/loop_beats, and values
+    duration_ms/loop_start_ms/loop_end_ms, beats for beat_position/loop_beats, and values
     in [0, 1] for crossfader, bar_phase (one four-beat bar), signal_level
     and normalized mixer controls. pitch_range is the positive fractional
     limit around zero pitch. pitch_slider is normalized with .5 at zero pitch.
+
+    source_signal_level is optional. It reports a normalized signal peak
+    before the channel is opened into the mix. Adapters that can read it
+    while the crossfader is closed expose supports_source_signal=True.
 
     selection_id is the opaque digest used by the recording loader;
     recording_id is the same digest with its adapter namespace. Neither
@@ -58,7 +62,9 @@ class Action:
     recording duration, set_bpm the native-grid BPM, and set_pitch_ratio the
     playback/native tempo ratio. set_crossfader takes a normalized position.
     set_control takes the mixer control name and normalized position.
-    enter_loop takes a beat count. cancel_ramp takes an owned ramp name.
+    enter_loop takes a beat count. enter_continuous_loop_if_paused requires an
+    idle paused deck in forward continuous-loop mode at dispatch. cancel_ramp
+    takes an owned ramp name.
     ramp takes (name, control, target_deck, start, end, beats). Its deck is
     the beat clock, which can differ from its target deck. Crossfader ramps
     have target_deck None, and tempo ramps target pitch_slider. Software must

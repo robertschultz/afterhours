@@ -25,12 +25,14 @@ from afterhours.native_analysis import NativeAnalysisUnsettled, track_analysis
 from afterhours.audio_analysis import exceeds_scan_duration, scan_track
 from afterhours.waveform_analysis import scan_waveform, verified_waveform
 from afterhours.opening_playback import OpeningHandoffHeld, confirm_started
+from afterhours.bass_swap import loop_swap_for_cues, swap_for_cues
 from afterhours import cue_planner
 from afterhours import ai_mix
 from afterhours import tempo_planner
 from afterhours import copilot_commands
 from afterhours import dj_settings
 from afterhours import deck_rotation
+from afterhours.incoming_loop import find_short_intro, schedule_loop
 from afterhours.preparation_pool import PreparationPool as BackgroundAnalysis
 from afterhours.background_analysis import cleanup_analysis_deck, merge_cleanup_pending
 from afterhours.record_crate import RecordCrate, WORKING_LIMIT
@@ -987,7 +989,7 @@ class DJSession:
                         except (BridgeError,OSError,ValueError):
                             cleanup_failed=True
                             self.remember_cleanup_failure('loop',self.handoff)
-                            self.event('Outgoing loop cleanup unconfirmed; inspect the deck.','error')
+                            self.event('Loop cleanup unconfirmed. Inspect the deck.','error')
                     if self.mixer:
                         try:
                             self.mixer.cancel_ramps(client)
@@ -2589,8 +2591,100 @@ class DJSession:
                     'gridSource':f'{self.backend_name} playback deck replay at measured timestamps'})
         return verified
 
+    def _handoff_cues(self, planned, index, window):
+        out_cue, in_cue = planned['selections'][index:index + 2]
+        if out_cue['id'] != window.get('candidateId'):
+            with self.lock:
+                report = self.state.get('analysis') or {}
+                record = next((item for item in report.get('tracks', []) if item['id'] == out_cue['trackId']), {})
+                out_cue = next((cue for cue in record.get('cueCandidates', [])
+                                if cue['id'] == window.get('candidateId')), None)
+        return out_cue, in_cue
+
+    def _measured_loop_bass(self, planned, index, window, incoming_beat, loop_plan):
+        out_cue, in_cue = self._handoff_cues(planned, index, window)
+        landing = loop_plan.landing_master_beat - window['mixAtBeat']
+        landmark = loop_plan.landmark_beat - loop_plan.start_beat
+        if any(abs(beat - round(beat)) > .03 for beat in (landing, landmark)):
+            return None
+        return loop_swap_for_cues(
+            out_cue, in_cue, window['mixAtBeat'], incoming_beat, window['fadeBeats'],
+            landing_offset=round(landing), landmark_offset=round(landmark),
+        )
+
+    def _pause_unheard_incoming(self, client, outgoing, incoming, expected_ids):
+        # One bounded, addressed cleanup. An unexpected identity, crossfader,
+        # or assignment is manual ownership; do not pause that deck.
+        safe_end = deck_rotation.crossfader_end(outgoing)
+        try:
+            if (not as_bool(self.read(client, 'internal_mixer')) or as_bool(self.read(client, 'mixer_bypassed'))
+                    or abs(number(self.read(client, 'crossfader'), 0, 1) - safe_end) > .001
+                    or not all(as_bool(self.read(client, 'crossfader_side', deck, deck_rotation.side(deck)))
+                               for deck in (outgoing, incoming))
+                    or not as_bool(self.read(client, 'playing', outgoing))
+                    or self.read(client, 'recording_id', outgoing) != expected_ids[0]
+                    or self.read(client, 'recording_id', incoming) != expected_ids[1]):
+                return False
+            if as_bool(self.read(client, 'playing', incoming)):
+                if (abs(number(self.read(client, 'crossfader'), 0, 1) - safe_end) > .001
+                        or self.read(client, 'recording_id', incoming) != expected_ids[1]):
+                    return False
+                self.execute(client, Action('pause', incoming))
+            return (self.read(client, 'recording_id', incoming) == expected_ids[1]
+                    and not as_bool(self.read(client, 'playing', incoming)))
+        except (BridgeError, OSError, ValueError):
+            return False
+
+    def _arm_measured_bass(self, client, *, recipe, planned, index, window, incoming_beat, outgoing, incoming,
+                           loop_swap=None):
+        """Bind mix timing to the selected measured window before any transport."""
+        if getattr(client, 'supports_source_signal', False) is not True:
+            return None
+        out_cue, in_cue = self._handoff_cues(planned, index, window)
+        swap = swap_for_cues(out_cue, in_cue, window['mixAtBeat'], incoming_beat, window['fadeBeats'])
+        if swap is None and loop_swap is None:
+            return None
+        if swap is not None:
+            recipe['bassSwap'] = swap
+        expected_ids = (planned['orderIds'][index], in_cue['trackId'])
+
+        def before_crossfade():
+            if loop_swap is not None and self.handoff.incoming_plan is not None:
+                recipe['bassSwap'] = loop_swap
+            elif swap is None:
+                # The native loop was skipped. Preserve the conventional mix.
+                return
+            try:
+                observed = self.telemetry(client, clock_only=True)
+                if abs(observed['crossfader'] - deck_rotation.crossfader_end(outgoing)) > .001:
+                    raise MixerControlChanged('Crossfader moved while checking incoming signal. No crossfade was sent.')
+                pair = observed['decks']
+                incoming_state = {**pair[incoming - 1], 'level': self.read(client, 'source_signal_level', incoming)}
+                recipe['bassSwapInitialProof'] = self.mixer.confirm_incoming(
+                    incoming_state, pair[outgoing - 1], expected_ids=expected_ids,
+                )
+            except (BridgeError, OSError, ValueError) as exc:
+                paused = self._pause_unheard_incoming(client, outgoing, incoming, expected_ids)
+                cleanup = ' The incoming deck is paused.' if paused else ' Inspect the incoming deck before resuming.'
+                raise MixerControlChanged(str(exc) + cleanup) from exc
+
+        return before_crossfade
+
+    def incoming_loop_intro(self, track, cue):
+        """Find a candidate while there is runway to read verified analysis."""
+        evidence = next((item for item in (self.snapshot().get('analysis') or {}).get('tracks', [])
+                         if item['id'] == track['id']), None)
+        if evidence is None:
+            return None
+        try:
+            options = {'read_features': self.analysis_backend.read_features} if self.analysis_backend else {}
+            rows = cue_planner.measured_rows(evidence, **options)
+            return find_short_intro(cue, evidence, rows, track['bpm'], cue_planner.window_stats)
+        except (ValueError, KeyError):
+            return None
+
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
-              held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False):
+              held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None):
         from afterhours.rolling_queue import RollingQueue
 
         snapshot = self.snapshot()
@@ -2598,8 +2692,14 @@ class DJSession:
             self.require_recording_identity(track)
         self.dig_restart()
         entry_cadence = validate_entry_cadence(entry_cadence)
-        if (entry_cadence or loop_handoffs) and snapshot['mixStyle'] != 'phrase':
-            raise ValueError('Timed entries and outgoing loops require a measured phrase-mixing set.')
+        if loop_strategy is None:
+            loop_strategy = 'outgoing' if loop_handoffs else snapshot.get('loopStrategy', 'none') if resume else 'none'
+        if loop_strategy not in ('none', 'outgoing', 'incoming'):
+            raise ValueError('Choose none, outgoing or incoming for the handoff loop strategy.')
+        if loop_handoffs and loop_strategy != 'outgoing':
+            raise ValueError('Specify either the legacy outgoing loop or one loop strategy.')
+        if (entry_cadence or loop_strategy != 'none') and snapshot['mixStyle'] != 'phrase':
+            raise ValueError('Timed entries and loop handoffs require a measured phrase-mixing set.')
         rolling = RollingQueue(self.discovery) if rolling_queue else None
         if snapshot.get('resumeBlocked'):
             raise ValueError('Native automation cleanup is unconfirmed. Stop playback and verify cleanup before starting another set.')
@@ -2695,7 +2795,8 @@ class DJSession:
         def work(client):
             nonlocal order,planned
             self.update(rollingQueue={'status': 'ready'} if rolling else None,
-                        entryCadence=entry_cadence, loopHandoffs=loop_handoffs, timedContinuation=[])
+                        entryCadence=entry_cadence, loopHandoffs=loop_strategy == 'outgoing',
+                        loopStrategy=loop_strategy, timedContinuation=[])
             if not immediate and not resume:self.update(startup=None)
             before = client.status()
             if before['automix'] or (not resume and any(d['playing'] for d in before['decks'])):
@@ -2803,6 +2904,7 @@ class DJSession:
                 # Telemetry reads these two in full and the others lightly.
                 self.active_deck=active;self.pair_decks=(active,incoming)
                 recipe = None
+                intro = intro_cue_id = None
                 tempo_row=planned['tempoSchedule'][index] if planned and planned.get('tempoSchedule') and index != resumed_index else None
                 if tempo_row:
                     target=tempo_row['toBpm']
@@ -2811,6 +2913,10 @@ class DJSession:
                         self.tempo_ramp.arm(track,active,tempo_row,planned['selections'][index]['entryBeat'])
                 if not final:
                     expected = order[index+1]
+                    if loop_strategy == 'incoming' and planned:
+                        cue = planned['selections'][index+1]
+                        intro_cue_id = cue['id']
+                        intro = self.incoming_loop_intro(expected, cue)
                     recipe = copy.deepcopy(planned['transitions'][index]) if planned else transition_recipe(track,expected,snapshot['mixStyle'],snapshot['secondsPerTrack'],target,
                         quick_blend_seconds=snapshot.get('quickBlendSeconds'))
                     if t['decks'][incoming-1].get('id') != expected['id'] or t['decks'][incoming-1]['playing']:
@@ -3031,26 +3137,63 @@ class DJSession:
                 dispatch_at = time.time()
                 self.handoff=NativeHandoff(self.q,self.send,self.sleep)
                 handoff_options = {'decks': self.decks} if len(self.decks)>2 else {}
-                if loop_handoffs:
+                loop_plan = loop_swap = None
+                source_signal = getattr(client, 'supports_source_signal', False) is True
+                if loop_strategy == 'outgoing':
                     handoff_options['loop_recording'] = track['engine']['selection_id']
-                self.handoff.dispatch(client,active,incoming,fade_beats,**handoff_options)
+                elif (loop_strategy == 'incoming' and planned
+                      and planned['selections'][index+1]['id'] == intro_cue_id):
+                    loop_plan = schedule_loop(intro, goal, fade_beats)
+                    if self.mixer and loop_plan is not None and source_signal:
+                        loop_swap = self._measured_loop_bass(planned, index, window, entries[incoming], loop_plan)
+                    if loop_swap:
+                        handoff_options.update(incoming_loop=loop_plan,
+                                               incoming_recording=expected['engine']['selection_id'],
+                                               incoming_track_id=expected['id'])
+                if self.mixer and planned and loop_strategy != 'outgoing':
+                    gate = self._arm_measured_bass(client, recipe=recipe, planned=planned, index=index, window=window,
+                                                   incoming_beat=entries[incoming], outgoing=active, incoming=incoming,
+                                                   loop_swap=loop_swap)
+                    if gate is not None:
+                        handoff_options['before_crossfade'] = gate
+                loop_state = self.handoff.dispatch(client,active,incoming,fade_beats,**handoff_options)
                 if self.mixer:
                     self.mixer.begin(client)
                 deadline = time.monotonic() + fade_beats*60/target + 8
                 evidence = {'from': track['id'], 'to': expected['id'], 'at': dispatch_at, 'samples': [],
                             'timing': copy.deepcopy(window), 'observedStartBeat':current['beatPosition'],
                             'incomingCueBeat':entries[incoming], 'recipe':recipe, 'mixerSamples':[]}
-                if self.handoff.loop:
+                if loop_strategy == 'incoming':
+                    if loop_state is None:
+                        reason = ('Measured incoming-signal verification is disabled or unavailable.' if not source_signal
+                                  else 'No measured loop and bass swap fit the transition.' if loop_plan
+                                  else 'No measured short intro fits the transition.')
+                        loop_state = {'kind': 'incoming', 'status': 'skipped', 'reason': reason}
+                    evidence['incomingLoop'] = loop_state
+                    if loop_state['status'] == 'skipped':
+                        self.event(loop_state['reason'], 'technique', technique='incoming-loop')
+                elif self.handoff.loop:
                     evidence['loop'] = {'deck': active, 'beats': self.handoff.loop['beats'],
                                         'startMs': self.handoff.loop['startMs'], 'wraps': 0}
                 last_outgoing_beat = None
                 if tempo_row:evidence.update(tempoPlan=copy.deepcopy(tempo_row),tempoSamples=copy.deepcopy(self.tempo_ramp.samples))
                 self.update(activeHandoff={k:evidence[k] for k in ('from','to','observedStartBeat','incomingCueBeat','timing')})
                 while time.monotonic() < deadline:
-                    self.sleep(.16)
-                    t = self.telemetry(client)
+                    incoming_loop = self.handoff.incoming_plan
+                    self.sleep(.035 if incoming_loop else .16)
+                    t = self.telemetry(client, clock_only=True) if incoming_loop else self.telemetry(client)
+                    incoming_reading, outgoing_reading = t['decks'][incoming-1], t['decks'][active-1]
+                    loop_readback = self.handoff.advance_incoming_loop(client, outgoing_reading, incoming_reading)
+                    progress = incoming_reading['beatPosition'] - entries[incoming]
+                    if incoming_loop:
+                        progress = outgoing_reading['beatPosition'] - goal
+                        incoming_reading = {**incoming_reading, 'loopLanded': loop_readback['status'] == 'landed'}
                     if self.mixer:
-                        controls = self.mixer.tick(client,t['decks'][incoming-1]['beatPosition']-entries[incoming])
+                        if self.mixer.signal_pair and self.mixer.recipe.get('bassSwap'):
+                            incoming_reading = {**incoming_reading,
+                                                'level': self.read(client, 'source_signal_level', incoming)}
+                        controls = self.mixer.tick(client, progress, incoming_state=incoming_reading,
+                                                   outgoing_state=outgoing_reading)
                         self.update(transitionControl=controls)
                         evidence['mixerSamples'].append(controls)
                     # The pair in deck order, so A/B samples read as before.
@@ -3068,10 +3211,10 @@ class DJSession:
                         if last_outgoing_beat is not None and outgoing_beat < last_outgoing_beat - 1:
                             evidence['loop']['wraps'] += 1
                         last_outgoing_beat = outgoing_beat
-                    incoming_progress = max(0, t['decks'][incoming-1]['beatPosition']-entries[incoming])
-                    self.update(segmentProgress=max(0, min(1, (goal-start_beat+incoming_progress)/(window['endBeat']-start_beat))))
+                    self.update(segmentProgress=max(0, min(1, (goal-start_beat+max(0, progress))/(window['endBeat']-start_beat))))
                     endpoint = abs(t['crossfader']-deck_rotation.crossfader_end(incoming)) <= .001
-                    if endpoint and t['decks'][incoming-1]['playing']:
+                    if endpoint and incoming_reading['playing'] and (
+                            not incoming_loop or loop_readback['status'] == 'landed'):
                         break
                 else:
                     raise BridgeError('Transition completion was not confirmed. Scheduling stopped; no repeat mix was sent.')

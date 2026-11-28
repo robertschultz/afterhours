@@ -442,6 +442,8 @@ class Handler(RuntimeStaticHandler):
                         options['entry_cadence'] = data['entryCadence']
                     if data.get('loopHandoffs') is True:
                         options['loop_handoffs'] = True
+                    if 'loopStrategy' in data:
+                        options['loop_strategy'] = data['loopStrategy']
                     if data.get('prepareWhilePlaying') is True:
                         if DJ_SESSION.snapshot().get('mixStyle') != 'phrase':
                             raise ValueError('Preparing while playing requires a phrase-mixing set.')

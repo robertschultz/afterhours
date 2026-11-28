@@ -5,6 +5,8 @@ This controls competing parts; it does not identify vocals or musical phrases.
 Frequency-specific EQ remains the explicit, less selective fallback.
 """
 from afterhours import deck_rotation
+from afterhours.bass_swap import LOOP_BASS_SWAP, valid_swap
+from afterhours.incoming_loop import IncomingLoopPlan, LANDING_TOLERANCE_BEATS, MAX_WRAPS, RELEASE_DEADLINE_BEATS
 import math
 import re
 import time
@@ -92,7 +94,14 @@ def loop_cleanup_descriptor(value):
     start = value.get('startMs')
     if start is not None and (type(start) not in (int, float) or not math.isfinite(start) or not 0 <= start <= 86_400_000):
         raise BridgeError('Invalid retained loop marker.')
-    return {key: value.get(key) for key in ('deck', 'recording', 'beats', 'startMs')}
+    result = {key: value.get(key) for key in ('deck', 'recording', 'beats', 'startMs')}
+    if value.get('kind') == 'incoming':
+        end = value.get('endMs')
+        if end is not None and (type(end) not in (int, float) or not math.isfinite(end)
+                                or start is None or not start < end <= 86_400_000):
+            raise BridgeError('Invalid retained incoming loop endpoint.')
+        result.update(kind='incoming', endMs=end)
+    return result
 
 
 class PlaybackAutomation:
@@ -121,8 +130,14 @@ class NativeHandoff(PlaybackAutomation):
         self.ramps = {}
         self.dispatched = False
         self.loop = None
+        self.incoming_plan = None
+        self.incoming_progress = None
+        self.incoming_last_position = None
+        self.incoming_last_master = None
+        self.hold_loop = False
 
-    def dispatch(self, client, outgoing, incoming, beats, decks=deck_rotation.TWO, *, loop_recording=None):
+    def dispatch(self, client, outgoing, incoming, beats, decks=deck_rotation.TWO, *, loop_recording=None,
+                 incoming_loop=None, incoming_recording=None, incoming_track_id=None, before_crossfade=None):
         if self.dispatched:
             raise BridgeError('This transition was already dispatched. No repeat was sent.')
         if (decks not in (deck_rotation.TWO,deck_rotation.FOUR) or not deck_rotation.pair(outgoing,incoming,decks)
@@ -145,8 +160,17 @@ class NativeHandoff(PlaybackAutomation):
         self.execute(client, Action('set_master_deck', outgoing))
         if not as_bool(self.read_field(client, 'master_deck', outgoing)):
             raise BridgeError('The outgoing sync reference was not confirmed. Playback was not started.')
+        if loop_recording is not None and incoming_loop is not None:
+            raise ValueError('Only one deck can be looped per handoff.')
+        if incoming_loop is not None:
+            self.prepare_incoming_loop(client, outgoing, incoming, beats, incoming_loop,
+                                       incoming_recording, incoming_track_id)
         if loop_recording is not None:
             self.engage_loop(client, outgoing, loop_recording, 8 if beats >= 16 else 4)
+        if self.incoming_plan:
+            master = float(self.read_field(client, 'beat_position', outgoing))
+            if not -.2 <= master - self.incoming_plan.mix_master_beat <= RELEASE_DEADLINE_BEATS:
+                raise BridgeError('Loop preparation missed the launch beat. No Play was sent.')
         self.dispatched=True
         self.execute(client, Action('start_synced', incoming))
         for attempt in range(4):
@@ -160,9 +184,174 @@ class NativeHandoff(PlaybackAutomation):
                 not as_bool(self.read_field(client, 'master_deck', outgoing)) or
                 abs(value(self.read_field(client, 'crossfader'))-start)>.02):
             raise MixerControlChanged('The playing pair changed after start. No crossfade was sent.')
-        clock = incoming if self.loop else outgoing
-        self.ramps['crossfade']=clock
-        self.execute(client, Action('ramp', clock, ('afterhours_crossfade', 'crossfader', None, start, end, beats)))
+        if self.incoming_plan and (
+                not as_bool(self.read_field(client, 'loop_active', incoming))
+                or self.read_field(client, 'recording_id', incoming) != incoming_track_id
+                or not self.continuous_mode(client, incoming)):
+            raise MixerControlChanged('The incoming loop changed after sync. No crossfade was sent.')
+        if before_crossfade is not None:
+            before_crossfade()
+            if abs(value(self.read_field(client, 'crossfader')) - start) > .02:
+                raise MixerControlChanged('Crossfader moved while checking incoming playback. No crossfade was sent.')
+        # A looped deck's beat position wraps. Run the crossfade from the
+        # other deck so native ramp time stays independent of the loop.
+        clock = incoming if self.loop and self.loop.get('kind') != 'incoming' else outgoing
+        self.ramps['crossfade'] = clock
+        if self.incoming_plan:
+            self.incoming_fade_end = end
+            self.incoming_fade_end_beat = self.incoming_plan.mix_master_beat + beats
+            first_leg = round(self.incoming_plan.landing_master_beat - self.incoming_plan.mix_master_beat)
+            self.incoming_fade_hold = start + .4 * (end - start)
+            self.execute(client, Action('ramp', clock, ('afterhours_crossfade', 'crossfader', None,
+                                                       start, self.incoming_fade_hold, first_leg)))
+        else:
+            self.execute(client, Action('ramp', clock, ('afterhours_crossfade', 'crossfader', None, start, end, beats)))
+        return self.incoming_progress
+
+    def prepare_incoming_loop(self, client, outgoing, incoming, fade_beats, plan, recording, track_id):
+        if (not isinstance(plan, IncomingLoopPlan)
+                or not re.fullmatch(r'[a-f0-9]{64}', str(recording))
+                or not isinstance(track_id, str) or not track_id.endswith(':' + recording)):
+            raise ValueError('An incoming loop needs the planned exact recording.')
+        start_master = plan.mix_master_beat
+        landing = plan.landing_master_beat - start_master
+        if landing != round(landing) or not 4 <= fade_beats - landing <= 8:
+            raise ValueError('An incoming loop needs a post-landmark blend of one or two bars.')
+        repeated = plan.release_master_beat - start_master
+        if repeated % plan.beats != 0 or not 1 <= repeated / plan.beats <= MAX_WRAPS:
+            raise ValueError('An incoming loop needs one to four complete repeats.')
+        self.incoming_progress = {'kind': 'incoming', 'status': 'skipped'}
+        if getattr(client, 'supports_continuous_loops', False) is not True:
+            self.incoming_progress['reason'] = 'Playback adapter does not verify continuous loops.'
+            return
+        if (self.read_field(client, 'recording_id', incoming) != track_id
+                or self.read_field(client, 'selection_id', incoming) != recording):
+            raise MixerControlChanged('The incoming recording changed before loop entry.')
+        if as_bool(self.read_field(client, 'loop_active', incoming)):
+            raise MixerControlChanged('The incoming deck already has a loop. No loop or Play was sent.')
+        try:
+            continuous = self.continuous_mode(client, incoming)
+        except (BridgeError, OSError):
+            self.incoming_progress['reason'] = 'The backend did not confirm continuous loop mode.'
+            return
+        if not continuous:
+            self.incoming_progress['reason'] = 'The deck is configured for loop-back or loop-roll.'
+            return
+        if (abs(float(self.read_field(client, 'beat_position', incoming)) - plan.start_beat) > .20
+                or abs(float(self.read_field(client, 'position_ms', incoming)) - plan.start_ms) > 45):
+            self.incoming_progress['reason'] = 'The incoming pause does not match the verified loop anchor.'
+            return
+        master = float(self.read_field(client, 'beat_position', outgoing))
+        if not math.isfinite(master) or not -.2 <= master - start_master <= .65:
+            self.incoming_progress['reason'] = 'Loop checks missed the launch beat.'
+            return
+        outgoing_track_id = self.read_field(client, 'recording_id', outgoing)
+        self.loop = {'kind': 'incoming', 'deck': incoming, 'recording': recording, 'beats': plan.beats,
+                     'startMs': None, 'endMs': None}
+        self.execute(client, Action('enter_continuous_loop_if_paused', incoming, (plan.beats,)))
+        if not as_bool(self.read_field(client, 'loop_active', incoming)):
+            self.loop = None
+            raise BridgeError('Incoming loop activation was not confirmed. No Play was sent.')
+        if (self.read_field(client, 'recording_id', incoming) != track_id
+                or as_bool(self.read_field(client, 'playing', incoming))
+                or not self.continuous_mode(client, incoming)):
+            raise MixerControlChanged('The incoming deck changed during loop activation. No Play was sent.')
+        actual = self.loop_markers(client, incoming)
+        if (actual['beats'] != plan.beats or abs(actual['startMs'] - plan.start_ms) > 35
+                or abs(actual['endMs'] - plan.end_ms) > 45):
+            raise BridgeError('Incoming loop anchors did not match the plan. No Play was sent.')
+        self.loop.update(startMs=actual['startMs'], endMs=actual['endMs'])
+        self.incoming_plan = plan
+        self.incoming_outgoing = outgoing
+        self.incoming_outgoing_id = outgoing_track_id
+        self.incoming_last_master_move = time.monotonic()
+        self.incoming_last_position = plan.start_beat
+        self.incoming_last_master = master
+        self.incoming_progress.update(status='looping', deck=incoming, trackId=track_id,
+                                      startMasterBeat=start_master, releaseMasterBeat=plan.release_master_beat,
+                                      landingMasterBeat=plan.landing_master_beat, landmarkBeat=plan.landmark_beat,
+                                      wraps=0, released=False, **actual)
+
+    @staticmethod
+    def continuous_mode(client, deck):
+        return not (as_bool(read_playback(client, Reading('loop_back', deck)))
+                    or as_bool(read_playback(client, Reading('loop_roll_mode', deck))))
+
+    @staticmethod
+    def loop_markers(client, deck):
+        markers = {
+            'beats': float(read_playback(client, Reading('loop_beats', deck))),
+            'startMs': float(read_playback(client, Reading('loop_start_ms', deck))),
+            'endMs': float(read_playback(client, Reading('loop_end_ms', deck))),
+        }
+        if (markers['beats'] not in (4, 8) or not all(math.isfinite(n) for n in markers.values())
+                or not 0 <= markers['startMs'] < markers['endMs'] <= 86_400_000):
+            raise BridgeError('Invalid incoming loop readback.')
+        return markers
+
+    def advance_incoming_loop(self, client, outgoing, incoming):
+        plan, evidence = self.incoming_plan, self.incoming_progress
+        if plan is None or evidence['status'] == 'landed':
+            return evidence
+        if (incoming.get('id') != evidence['trackId'] or not incoming.get('playing')
+                or outgoing.get('id') != self.incoming_outgoing_id or not outgoing.get('playing')):
+            raise MixerControlChanged('The playing pair changed during the incoming loop.')
+        master, local = outgoing['beatPosition'], incoming['beatPosition']
+        if not all(type(n) in (int, float) and math.isfinite(n) for n in (master, local)):
+            raise BridgeError('The incoming loop clock is unavailable.')
+        if evidence['status'] == 'released':
+            if local >= plan.landmark_beat:
+                # Project the master beat back to the exact landmark from the
+                # first observation at or beyond it. A late tick cannot by
+                # itself make a properly aligned release appear late.
+                landing = master - (local - plan.landmark_beat)
+                error = landing - plan.landing_master_beat
+                evidence.update(observedLandingMasterBeat=landing, landingErrorBeats=error)
+                if abs(error) > LANDING_TOLERANCE_BEATS:
+                    raise BridgeError('Incoming phrase landing could not be verified.')
+                # The loop intro can be bass-light. Keep A at a useful level
+                # until B reaches its measured landmark, then finish the blend.
+                if getattr(client, 'supports_source_signal', False) is True:
+                    metered = {**incoming, 'level': self.read_field(client, 'source_signal_level', evidence['deck'])}
+                    if TransitionMixer.signal_proof(metered, outgoing) is None:
+                        raise MixerControlChanged('Incoming signal or phase was lost before completing the loop blend.')
+                crossfader = value(self.read_field(client, 'crossfader'))
+                if abs(crossfader - self.incoming_fade_hold) > .055:
+                    raise MixerControlChanged('Crossfader was not at its expected incoming loop hold.')
+                remaining = round(self.incoming_fade_end_beat - master)
+                if remaining < 2:
+                    raise BridgeError('Incoming phrase arrived too late to complete a verified blend.')
+                self.execute(client, Action('cancel_ramp', self.incoming_outgoing, ('afterhours_crossfade',)),
+                             Action('ramp', self.incoming_outgoing,
+                                    ('afterhours_crossfade', 'crossfader', None, crossfader,
+                                     self.incoming_fade_end, remaining)))
+                evidence['status'] = 'landed'
+            return evidence
+        self.hold_loop = True
+        elapsed = master - self.incoming_last_master
+        now = time.monotonic()
+        if not -.05 <= elapsed < plan.beats / 2 or now - self.incoming_last_master_move > 1:
+            raise BridgeError('Incoming loop clock jumped or became stale. Loop release is on hold.')
+        if elapsed > .01:
+            self.incoming_last_master_move = now
+        if not plan.start_beat - .2 <= local <= plan.start_beat + plan.beats + .2:
+            raise BridgeError('Incoming loop position moved outside its verified window.')
+        if local < self.incoming_last_position - plan.beats / 2:
+            evidence['wraps'] += 1
+        self.incoming_last_master, self.incoming_last_position = master, local
+        if evidence['wraps'] > MAX_WRAPS or master > plan.release_master_beat + RELEASE_DEADLINE_BEATS:
+            raise BridgeError('Incoming loop release window was missed. No late release was sent.')
+        if master < plan.release_master_beat or evidence['wraps'] == 0:
+            self.hold_loop = False
+            return evidence
+        phase = local - plan.start_beat
+        if not -.2 <= phase <= RELEASE_DEADLINE_BEATS:
+            raise BridgeError('Incoming loop release did not coincide with its first beat. Release is on hold.')
+        if self.release_loop(client, timed=True) != 'released':
+            raise MixerControlChanged('The incoming loop changed before release. The handoff is on hold.')
+        self.hold_loop = False
+        evidence.update(status='released', released=True)
+        return evidence
 
     def engage_loop(self, client, deck, recording, beats):
         if self.read_field(client, 'selection_id', deck) != recording:
@@ -179,10 +368,12 @@ class NativeHandoff(PlaybackAutomation):
             raise BridgeError('The outgoing loop marker was not confirmed.')
         self.loop['startMs'] = start
 
-    def release_loop(self, client):
+    def release_loop(self, client, *, timed=False):
         if self.loop is None:
             return None
         loop = self.loop
+        if self.hold_loop and not timed:
+            raise BridgeError('An incoming loop missed verification. Stop explicitly to clean it up.')
         deck = loop['deck']
         if (read_playback(client, Reading('selection_id', deck)) != loop['recording']
                 or not as_bool(read_playback(client, Reading('loop_active', deck)))):
@@ -194,6 +385,23 @@ class NativeHandoff(PlaybackAutomation):
                 or abs(float(read_playback(client, Reading('loop_start_ms', deck)))-loop['startMs']) > 3):
             self.loop = None
             return 'ownership-changed'
+        if loop.get('kind') == 'incoming':
+            markers = self.loop_markers(client, deck)
+            if (not self.continuous_mode(client, deck) or loop.get('endMs') is None
+                    or abs(markers['endMs'] - loop['endMs']) > 3):
+                self.loop = None
+                return 'ownership-changed'
+            if timed:
+                outgoing = self.incoming_outgoing
+                master = float(read_playback(client, Reading('beat_position', outgoing)))
+                local = float(read_playback(client, Reading('beat_position', deck)))
+                plan = self.incoming_plan
+                if (not 0 <= master - plan.release_master_beat <= RELEASE_DEADLINE_BEATS
+                        or not -.2 <= local - plan.start_beat <= RELEASE_DEADLINE_BEATS
+                        or abs((master - plan.release_master_beat) - (local - plan.start_beat)) > LANDING_TOLERANCE_BEATS):
+                    raise BridgeError('Incoming loop release window expired before dispatch.')
+                self.incoming_progress.update(observedReleaseMasterBeat=master,
+                                              observedReleaseIncomingBeat=local)
         execute_playback(client, Action('exit_loop', deck))
         if as_bool(read_playback(client, Reading('loop_active', deck))):
             raise BridgeError('Outgoing loop release was not confirmed.')
@@ -219,6 +427,7 @@ class TransitionMixer(PlaybackAutomation):
         self.lead_mode = None
         self.armed = None
         self.resume_controls = {}
+        self.signal_pair = None
 
     @staticmethod
     def lead_controls(client):
@@ -339,6 +548,7 @@ class TransitionMixer(PlaybackAutomation):
             raise BridgeError('Incoming deck started manually; EQ was not changed.')
         self.outgoing,self.incoming,self.recipe = outgoing,incoming,recipe
         self.done = set()
+        self.signal_pair = None
         if outgoing not in self.baselines:
             raise BridgeError('The playing deck has no mixer baseline. Prepare a new stopped set.')
         if incoming not in self.baselines:self.adopt(client,incoming,self.baselines[outgoing]['level'],outgoing)
@@ -395,22 +605,68 @@ class TransitionMixer(PlaybackAutomation):
 
     def ramp(self, client, name, deck, control, start, end, beats):
         # Each bounded native ramp has a unique owned name and is cancellable.
-        self.ramps[name]=deck
-        self.execute(client, Action('ramp', deck, (f'afterhours_{name}', control, deck, start, end, beats)))
+        # An incoming loop resets its playhead. Schedule its mixer automation
+        # from the continuous outgoing clock during this measured handoff.
+        looping = (self.recipe.get('bassSwap') or {}).get('basis') == LOOP_BASS_SWAP
+        clock = self.outgoing if looping and deck == self.incoming else deck
+        self.ramps[name]=clock
+        self.execute(client, Action('ramp', clock, (f'afterhours_{name}', control, deck, start, end, beats)))
 
     def begin(self, client):
         level=self.baselines[self.incoming]['level']
         beats=self.recipe['fadeBeats']
         self.ramp(client,'in_level',self.incoming,'level',level*self.recipe['entryLevel'],level,beats//2)
 
-    def tick(self, client, beats):
+    @staticmethod
+    def signal_proof(incoming, outgoing):
+        """Return the incoming signal and phase error from one paired observation."""
+        if not (incoming and outgoing and incoming.get('playing') is True and outgoing.get('playing') is True):
+            return None
+        level, ibpm, obpm, iphase, ophase, iclock, oclock = (
+            incoming.get('level'), incoming.get('bpm'), outgoing.get('bpm'),
+            incoming.get('phase'), outgoing.get('phase'),
+            incoming.get('phaseClock'), outgoing.get('phaseClock'),
+        )
+        if not all(type(sample) in (int, float) and math.isfinite(sample)
+                   for sample in (level, ibpm, obpm, iphase, ophase, iclock, oclock)):
+            return None
+        elapsed = iclock - oclock
+        if (not .01 <= level <= 1 or not 40 <= ibpm <= 300 or not 40 <= obpm <= 300
+                or abs(ibpm - obpm) > .15 or abs(elapsed) > .45
+                or not 0 <= iphase <= 1 or not 0 <= ophase <= 1):
+            return None
+        delta = ((ophase + elapsed * obpm / 60) - iphase) % 1
+        error = min(delta, 1 - delta)
+        if error > .15:
+            return None
+        return {'level': level, 'phaseErrorBeats': error}
+
+    def confirm_incoming(self, incoming, outgoing, *, expected_ids=None):
+        """Keep the crossfader closed until the synchronized incoming source is proven."""
+        pair = (outgoing.get('id'), incoming.get('id')) if incoming and outgoing else ()
+        proof = self.signal_proof(incoming, outgoing)
+        if (not proof or not all(pair) or len(pair) != 2 or pair[0] == pair[1]
+                or (expected_ids is not None and pair != expected_ids)):
+            raise MixerControlChanged('Incoming signal and synchronized phase could not be confirmed. The crossfader stays on the outgoing track.')
+        self.signal_pair = pair
+        return proof
+
+    def tick(self, client, beats, *, incoming_state=None, outgoing_state=None):
         # Never compress missed steps into an uncontrolled burst.
         length=self.recipe['fadeBeats']
         # A two-beat treble ramp on an eight-beat mix needs time to
         # settle before the crossfade ends, including native dispatch lag.
         high_at=length*5/8 if length==8 else length*3/4
-        steps=[(length/4,'out_low'),(length/4,'out_lead'),(length*3/8,'in_low'),
+        swap = self.recipe.get('bassSwap')
+        measured = valid_swap(swap, length)
+        out_at, in_at, ramp_beats = ((swap['outBeat'], swap['inBeat'], swap['rampBeats'])
+                                     if measured else (length/4, length*3/8, length//8))
+        steps=[(out_at,'out_low'),(length/4,'out_lead'),(in_at,'in_low'),
                (length/2,'in_lead'),(high_at,'out_high')]
+        proof = None
+        if (measured and self.signal_pair and incoming_state and outgoing_state
+                and (outgoing_state.get('id'), incoming_state.get('id')) == self.signal_pair):
+            proof = self.signal_proof(incoming_state, outgoing_state)
         # Incoming bass depends on the *observed completion* of outgoing bass.
         # Native short ramps can settle after their nominal one-beat duration.
         # Allow a bounded extra window for that dependency, still leaving time
@@ -419,12 +675,17 @@ class TransitionMixer(PlaybackAutomation):
         for at,name in steps:
             slack=min(4,length/4) if name in ('in_low','in_lead') else min(4,length/8)
             if beats>=at and name not in self.done and beats-at>slack:
+                if measured and proof is None:
+                    raise MixerControlChanged('Incoming signal or phase could not be reconfirmed in the EQ window.')
                 raise BridgeError('EQ timing window was missed. Future automation stopped; take over the mix.')
         for at,name in steps:
-            if beats < at or name in self.done:
+            if beats < at or name in self.done or (measured and proof is None):
                 continue
             if name=='out_low':
-                self.ramp(client,name,self.outgoing,'eq_low_freq',self.armed[self.outgoing]['eq_low_freq'],0,length//8)
+                before_low = self.armed[self.outgoing]['eq_low_freq']
+                if measured and abs(value(self.read_field(client, 'control', self.outgoing, 'eq_low_freq')) - before_low) > .03:
+                    raise MixerControlChanged('Outgoing bass control changed before the measured transfer.')
+                self.ramp(client,name,self.outgoing,'eq_low_freq',before_low,0,ramp_beats)
             elif name=='out_lead':
                 if self.lead_mode=='stems':
                     for stem in ('Vocal','Instru'):
@@ -432,10 +693,14 @@ class TransitionMixer(PlaybackAutomation):
                 else:
                     self.ramp(client,'out_mid',self.outgoing,'eq_mid_freq',self.armed[self.outgoing]['eq_mid_freq'],0,length//4)
             elif name=='in_low':
+                if measured and swap['basis'] == LOOP_BASS_SWAP and not incoming_state.get('loopLanded'):
+                    continue
                 # Do not bring a second bassline in until the first is down.
                 if value(self.read_field(client, 'control', self.outgoing, 'eq_low_freq'))>.03:
                     continue
-                self.ramp(client,name,self.incoming,'eq_low_freq',0,.5,length//8)
+                if measured and value(self.read_field(client, 'control', self.incoming, 'eq_low_freq')) > .03:
+                    raise MixerControlChanged('Incoming bass control changed before the measured transfer.')
+                self.ramp(client,name,self.incoming,'eq_low_freq',0,.5,ramp_beats)
             elif name=='in_lead':
                 leads=LEAD_CONTROLS if self.lead_mode=='stems' else ('eq_mid_freq',)
                 # Never restore the new lead just because the clock says so.
@@ -453,12 +718,13 @@ class TransitionMixer(PlaybackAutomation):
             elif name=='out_high':
                 self.ramp(client,name,self.outgoing,'eq_high_freq',self.armed[self.outgoing]['eq_high_freq'],.2,length//4)
             self.done.add(name)
-        phase = ('Introducing rhythm' if beats<length/4 else 'Clearing outgoing bass and lead' if beats<length*3/8 else
+        phase = ('Introducing rhythm' if beats<out_at else 'Clearing outgoing bass and lead' if beats<in_at else
                  'Bringing in incoming bass' if beats<length/2 else 'Handing over the lead' if beats<length*3/4 else 'Clearing the outgoing track')
         return {'technique':self.recipe['label'], 'phase':phase, 'beat':beats,
                 'sampledAt':time.time(),
                 'leadControl':self.lead_mode,'leadControlNote':self.recipe['leadControlNote'],
                 'outgoingDeck':self.outgoing, 'incomingDeck':self.incoming,
+                **({'bassSwap':swap, 'incomingSignalProof':proof} if measured else {}),
                 'outgoing':self.read(client,self.outgoing), 'incoming':self.read(client,self.incoming)}
 
     def verify_handoff(self, client):

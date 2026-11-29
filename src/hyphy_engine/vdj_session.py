@@ -35,7 +35,7 @@ from hyphy_engine import dj_settings
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
-from hyphy_engine.background_analysis import cleanup_analysis_deck, merge_cleanup_pending
+from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
 from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
 from hyphy_engine.vdj_discovery import CatalogSearch
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
@@ -1326,8 +1326,28 @@ class DJSession:
         A two-deck set keeps C and D. A four-deck set uses the decks outside
         the playing pair, the one needed last first.
         """
-        if len(self.decks)==2 or not self.pair_decks:return (3,4)
+        if len(self.decks)==2 or not self.pair_decks:
+            excluded = self.quarantined_preparation_decks()
+            return tuple(deck for deck in (3, 4) if deck not in excluded)
         return tuple(reversed(deck_rotation.spares(*self.pair_decks,self.decks)))
+
+    def quarantined_preparation_decks(self):
+        """Confirmed wrong loads on spares may hold cleanup without stopping A/B."""
+        with self.lock:
+            pending = self.state.get('cleanupPending') or {}
+            analysis = pending.get('analysis') or []
+            if (self.decks != deck_rotation.TWO or not self.state.get('resumeBlocked')
+                    or pending.get('unknown') or pending.get('ramps') or pending.get('loops')
+                    or not all(row.get('deck') in (3, 4) and row.get('identityChanged')
+                               for row in analysis)):
+                return ()
+            return tuple(row['deck'] for row in analysis)
+
+    def verify_preparation_quarantine(self, client):
+        decks = self.quarantined_preparation_decks()
+        for deck in decks:
+            guard_isolation(client, deck)
+        return decks
 
     def release_preparation(self, client, deck):
         """The set needs this deck: end any preparation on it and put its record back in line."""
@@ -1548,6 +1568,7 @@ class DJSession:
             return
         if not job:
             if seconds_available<12:return
+            self.verify_preparation_quarantine(client)
             s=self.snapshot();existing={t['id'] for t in (s.get('analysis') or {}).get('tracks',[])}
             todo=[t for t in q['tracks'] if t['id'] not in existing]
             self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
@@ -1596,6 +1617,7 @@ class DJSession:
                 self.event('Upcoming tracks verified. Local measured cue fitting is ready for the next safe handoff; no extra AI request.','queue-ready')
                 self.update(backgroundAnalysis={**progress,'status':'ready','message':'Upcoming tracks ready for a safe handoff.'})
         except (BridgeError,ValueError,OSError) as exc:
+            quarantined = self.verify_preparation_quarantine(client) if cleanup_failed else ()
             with self.lock:
                 if self.state.get('queuedUpdate') and self.state['queuedUpdate']['id']==job.revision:
                     failure=preview_failure(self.availability,self.state['queuedUpdate']['tracks'],str(exc))
@@ -1607,14 +1629,24 @@ class DJSession:
                     staged_ids = pending.get('rollingTrackIds') or [pending.get('rollingTrackId')]
                     if not cleanup_failed and miss and miss in staged_ids:
                         pending['catalogMissId']=miss
-                    if not cleanup_failed and scan_miss and scan_miss in staged_ids:
+                    if quarantined:
+                        parked = {row.get('selectionId') for row in self.state['cleanupPending']['analysis']}
+                        rejected = [track['id'] for track in pending['tracks']
+                                    if track['id'] in staged_ids
+                                    and (track.get('engine') or {}).get('selection_id') in parked]
+                        if len(rejected) == 1:
+                            pending['analysisMissId'] = rejected[0]
+                    elif not cleanup_failed and scan_miss and scan_miss in staged_ids:
                         pending['analysisMissId']=scan_miss
                     if fitting and not cleanup_failed and isinstance(exc, ValueError) and len(staged_ids) == 1 and staged_ids[0]:
                         pending['measuredFitMissId'] = staged_ids[0]
                     if failure:self.state['queuedUpdate']['failure']=failure
             self.update(backgroundAnalysis={**progress,'status':'blocked','message':str(exc)})
             self.event('Background preparation held: '+str(exc),'analysis')
-            if cleanup_failed:raise  # Stop scheduling; keep the already playing track untouched.
+            if quarantined:
+                self.event('The paused preparation deck is isolated for inspection. Playback continues on the verified A/B pair.', 'analysis')
+            elif cleanup_failed:
+                raise  # Unconfirmed isolation still stops scheduling.
         finally:self.background_job=None
 
     def retry_background(self):
@@ -1690,8 +1722,13 @@ class DJSession:
                     and len(tracks)>index+1 and tracks[index]['id']==track['id'])
             rolling=(dj_settings.lead(self.state)=='all' and self.state['setlist']['allowReorder']
                      and (self.state.get('rollingQueue') or {}).get('status') in ('ready','preparing','searching'))
-            replaceable=queued.get('catalogMissId') or (self.state.get('entryCadence') and
+            quarantined = self.quarantined_preparation_decks()
+            if self.state.get('resumeBlocked') and not quarantined:
+                return 0
+            replaceable = queued.get('catalogMissId') or (self.state.get('entryCadence') and
                 (queued.get('measuredFitMissId') or queued.get('analysisMissId')))
+            if quarantined:
+                replaceable = len(quarantined) == 1 and (replaceable or queued.get('analysisMissId'))
             if not staged and not (rolling and (not queued or replaceable)):
                 return 0
             # Native console controls can temporarily omit duration during
@@ -3154,6 +3191,7 @@ class DJSession:
                     raise MixerControlChanged('Deck tempos moved after alignment. No transition was sent.')
                 if tempo_row and not self.tempo_ramp.done:
                     raise BridgeError('Tempo ramp was not confirmed before the handoff. No transition was started.')
+                self.verify_preparation_quarantine(client)
                 fade_beats = window['fadeBeats']
                 if self.mixer and not entry_cadence:
                     self.mixer.validate_armed(client)

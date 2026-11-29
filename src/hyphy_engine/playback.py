@@ -12,6 +12,10 @@ class PlaybackError(RuntimeError):
     """The engine could not dispatch or verify an operation."""
 
 
+class PlaybackReadTimeout(PlaybackError):
+    """A read-only request produced no matching reply before its timeout."""
+
+
 def as_bool(value):
     if isinstance(value, bool):
         return value

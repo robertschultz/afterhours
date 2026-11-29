@@ -26,7 +26,7 @@ SETUP_HINT = (
 )
 
 
-from hyphy_engine.playback import PlaybackError as BridgeError, as_bool
+from hyphy_engine.playback import PlaybackError as BridgeError, PlaybackReadTimeout, as_bool
 
 
 def osc_string(value: str) -> bytes:
@@ -198,7 +198,7 @@ class VirtualDJ:
                     raise BridgeError(f"No usable value for {script!r}; command not verified")
                 return values[0]
         self.check_budget()
-        raise BridgeError(f"No OSC response from VirtualDJ. {SETUP_HINT}")
+        raise PlaybackReadTimeout(f"No OSC response from VirtualDJ. {SETUP_HINT}")
 
     def status(self):
         # Establish a read-only response before any playback command is allowed.

@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hyphy_engine.dj_agent import DJAgent, MAX_REQUEST_BYTES, planning_request, validate_decision
+from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill
 from hyphy_engine.session_curation import planning_view, expand_decision
 from test_dj_agent import Session, decision, settled
 from hyphy_engine.vdj_session import validate_order, DJSession
@@ -96,6 +97,50 @@ class SessionCurationTests(unittest.TestCase):
         grant=a.snapshot()['curation'];self.assertEqual(grant['remaining'],59)
         self.assertEqual(grant['preparedUpcoming'],3);self.assertEqual(grant['costCeilingUSD'],2.90)
         self.assertEqual(a.remaining,0);self.assertFalse(any(c[0]=='review' for c in s.calls))
+
+    def test_curator_owns_autonomous_roll_without_disabling_explicit_voice_selection(self):
+        s, a, evaluate, _ = self.make()
+        s.discovery = HyphyCuratorRefill(enabled=True)
+        s.update(rollingQueue={'status': 'ready'})
+        self.playing(a)
+        evaluate.reset_mock()
+        evaluate.return_value = (decision(['t00', 't01', 't02', 't03']), {})
+        initial = a.snapshot()['curation']['remaining']
+        a.tick(force=True)
+        settled(a)
+        evaluate.assert_not_called()
+        self.assertEqual(a.snapshot()['curation']['remaining'], initial)
+        self.assertEqual([row['id'] for row in s.snapshot()['order']], ['t00', 't01', 't02'])
+
+        a.message('Add another track after the one you cued', source='voice', message_id='operator-add', approved=True)
+        settled(a)
+        evaluate.assert_called_once()
+        self.assertEqual(evaluate.call_args.args[0]['reason'], 'operator message')
+        self.assertEqual([row['id'] for row in s.snapshot()['order']], ['t00', 't01', 't02', 't03'])
+
+    def test_legacy_model_refill_cannot_commit_after_curator_takes_ownership(self):
+        s, a, evaluate, _ = self.make()
+        s.discovery = HyphyCuratorRefill(enabled=False)
+        s.update(rollingQueue={'status': 'ready'})
+        self.playing(a)
+        entered, finish = threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
+
+        def stale_model(packet):
+            self.assertEqual(packet['reason'], 'refill upcoming queue')
+            entered.set()
+            if not finish.wait(2):
+                raise TimeoutError('Fixture model did not finish.')
+            return decision(['t00', 't01', 't02', 't03']), {}
+
+        evaluate.side_effect = stale_model
+        a.tick(force=True)
+        self.assertTrue(entered.wait(2))
+        s.discovery.enabled = True
+        finish.set()
+        settled(a)
+        self.assertEqual([row['id'] for row in s.snapshot()['order']], ['t00', 't01', 't02'])
+        self.assertIn('Curator is handling', a.snapshot()['message'])
     def test_finite_model_scope_does_not_admit_or_refill_for_typed_or_voice(self):
         for source in ('typed','voice'):
             with self.subTest(source=source):

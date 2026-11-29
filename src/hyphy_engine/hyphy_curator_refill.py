@@ -1,16 +1,17 @@
 """Optional background discovery for the native rolling queue."""
 
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import logging
+from math import isfinite
 import os
 from hyphy_engine.paths import setting
 from threading import Thread
 from time import monotonic
 
-from hyphy_engine.catalog import recording_digest
-from hyphy_engine.curation_feedback import playback_feedback_scope
+from hyphy_engine.catalog import RankedRecording, recording_digest
+from hyphy_engine.curation_feedback import playback_feedback_scope, queue_route_scope
 from hyphy_engine.native_sources import linked_apple_recording as linked_apple_recording
 from hyphy_engine.dj_discovery import credited_names, normalized
 from hyphy_engine.recording_availability import LIFETIMES, PREVIEW_ONLY
@@ -28,6 +29,26 @@ CatalogRef = tuple[str, str]
 class PlaybackConstraints:
     unavailable_recordings: frozenset[CatalogRef] = frozenset()
     public_references: tuple[tuple[str, CatalogRef], ...] = ()
+    declined_firsts: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class ResolvedRecording:
+    track_id: str
+    ref: CatalogRef
+    title: str
+    artists: tuple[str, ...]
+    genre: str
+    bpm: float | None
+    camelot: str | None
+    edition: str | None
+    duration: float | None
+
+    def catalog_record(self):
+        from hyphy_curator.catalog import Recording
+
+        return Recording(*self.ref, self.title, self.artists, '', (self.genre,) if self.genre else (), self.bpm,
+                         version=self.edition, duration_seconds=self.duration, camelot=self.camelot)
 
 
 def recording_ref(track):
@@ -38,6 +59,20 @@ def recording_ref(track):
     return 'hyphy-engine', track['id']
 
 
+def project_recording(row, aliases):
+    duration = row.get('duration')
+    return ResolvedRecording(row['id'], aliases.get(row['id'], recording_ref(row)), row['title'],
+                             tuple(credited_names(row.get('artist')).values()), row.get('genre') or '',
+                             row.get('bpm'), row.get('camelot'), row.get('remix'),
+                             duration if type(duration) in (int, float) and isfinite(duration) and duration >= 1 else None)
+
+
+def resolved_identity(row):
+    engine = row.get('engine') or {}
+    digest = recording_digest(row['id'], namespace=engine.get('name'))
+    return bool(digest and digest == engine.get('selection_id'))
+
+
 def exact_playback_constraints(state, order):
     """Build constraints only from exact local identities and current evidence."""
     folder = (state.get('catalogFolder') or {}).get('id')
@@ -45,8 +80,7 @@ def exact_playback_constraints(state, order):
     refs = {}
     for identity, row in rows.items():
         engine = row.get('engine') or {}
-        digest = recording_digest(identity, namespace=engine.get('name'))
-        if digest and digest == engine.get('selection_id') and (not folder or engine.get('folder_id') == folder):
+        if resolved_identity(row) and (not folder or engine.get('folder_id') == folder):
             refs[identity] = recording_ref(row)
     aliases = {identity: reference for identity, reference in state.get('curatorRecordingLinks', ())
                if identity in refs}
@@ -58,6 +92,44 @@ def exact_playback_constraints(state, order):
                             if item.get('code') in KNOWN_UNAVAILABLE_CODES and item.get('trackId') in refs
                             for ref in known_refs(item['trackId']))
     return PlaybackConstraints(unavailable, tuple(sorted(aliases.items())))
+
+
+def continuation_context(order, style, limit, now, neighbors=()):
+    from hyphy_curator.catalog import ArtistRadio
+    from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
+
+    seed = order[0].artists[0]
+    family = 'christian' if style in GENRE_FAMILIES['christian'] else style
+    genres = GENRE_FAMILIES.get(family, (style,) if style else ())
+    brief = SetBrief(seed, (len(order) + limit) * 150, genres=genres)
+    selections = tuple(Selection(track.catalog_record(), index * 150, 150, ()) for index, track in enumerate(order))
+    prefix = SetProposal(brief, selections, limit * 150, SetDirection('requested', genres, brief.target_bpm))
+    radio = ArtistRadio('', seed, now, '', (), tuple((name, name) for name in neighbors))
+    return brief, prefix, radio
+
+
+def curate_resolved(order, candidates, style, limit, constraints):
+    """Choose a suffix from the supplied native pool without opening a provider."""
+    from hyphy_curator.curation import curate
+    from hyphy_curator.transition_evidence import PlaybackFeedback
+
+    if not order[0].artists or not candidates:
+        return ()
+    references = {}
+    for track in candidates:
+        references.setdefault(track.ref, []).append(track)
+    prefix_refs = {track.ref for track in order}
+    unambiguous = {ref: rows[0] for ref, rows in references.items() if len(rows) == 1 and ref not in prefix_refs}
+    declined_edges = frozenset((order[-1].ref, ref) for ref, track in unambiguous.items()
+                               if track.track_id in constraints.declined_firsts)
+    now = datetime.now(timezone.utc)
+    brief, prefix, radio = continuation_context(order, style, limit, now)
+    result = curate(brief, as_of=now, radio=radio, prefix=prefix,
+                    candidates=tuple(track.catalog_record() for track in unambiguous.values()), max_new_tracks=limit,
+                    playback_feedback=PlaybackFeedback(unavailable_recordings=constraints.unavailable_recordings,
+                                                       rejected_edges=declined_edges))
+    return tuple(RankedRecording(unambiguous[row.recording.ref].track_id, row.reasons)
+                 for row in result.selections[len(order):])
 
 
 @dataclass
@@ -83,31 +155,16 @@ class SearchMemory:
 
 def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints()):
     """Translate the full existing queue into a Hyphy Curator continuation brief."""
-    from hyphy_curator.catalog import ArtistRadio, Recording
-    from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
     from hyphy_curator.rolling import RollingCurator
     from hyphy_curator.sources import public_catalog_search
     from hyphy_curator.transition_evidence import PlaybackFeedback
 
     now = datetime.now(timezone.utc)
-    seed_names = credited_names(order[0].get('artist'))
-    if not seed_names or not style:
-        return ()
-    seed = next(iter(seed_names.values()))
-    family = 'christian' if style in GENRE_FAMILIES['christian'] else style
-    genres = GENRE_FAMILIES.get(family, (style,))
-    brief = SetBrief(seed, (len(order) + 4) * 150, genres=genres)
-    selections = []
     aliases = dict(constraints.public_references)
-    for index, row in enumerate(order):
-        source, identity = aliases.get(row['id'], recording_ref(row))
-        track = Recording(source, identity, row['title'], tuple(credited_names(row.get('artist')).values()), '',
-                          (row['genre'],) if row.get('genre') else (), row.get('bpm'),
-                          version=row.get('remix'), camelot=row.get('camelot'))
-        selections.append(Selection(track, index * 150, 150, ()))
-    direction = SetDirection('requested', genres, brief.target_bpm)
-    prefix = SetProposal(brief, tuple(selections), 4 * 150, direction)
-    radio = ArtistRadio('', seed, now, '', (), tuple((name, name) for name in neighbors))
+    records = tuple(project_recording(row, aliases) for row in order)
+    if not records[0].artists or not style:
+        return ()
+    brief, prefix, radio = continuation_context(records, style, 4, now, neighbors)
     if memory.search is None:
         memory.search = public_catalog_search()
     plan, attempts = RollingCurator(brief, radio, memory.search, catalog=memory.catalog,
@@ -129,7 +186,7 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
 
 
 class HyphyCuratorRefill:
-    def __init__(self, lookup=propose, *, enabled=None, clock=monotonic, wall_clock=None):
+    def __init__(self, lookup=propose, *, enabled=None, clock=monotonic, wall_clock=None, ranker=curate_resolved):
         self.enabled = setting('HYPHY_CURATOR', os.getenv('AFTERHOURS_ALGORHYTHM')) == '1' if enabled is None else enabled
         self.lookup = lookup
         self.clock = clock
@@ -141,6 +198,49 @@ class HyphyCuratorRefill:
         self.memory = None
         self.requested_at = -float('inf')
         self.search_position = None
+        self.ranker = ranker
+        self.ranking_key = None
+        self.ranking_future = None
+        self.ranking_reported = False
+
+    def rank_resolved(self, state, order, style, candidates, limit, *,
+                      activity=None, declined_firsts=()) -> tuple[RankedRecording, ...] | None:
+        """Poll one off-worker ranking for the exact order and catalog snapshot."""
+        if not self.enabled or not order or not candidates:
+            return ()
+        constraints = replace(exact_playback_constraints(state, order), declined_firsts=frozenset(declined_firsts))
+        aliases = dict(constraints.public_references)
+        prefix = tuple(project_recording(row, aliases) for row in order)
+        viable = tuple(project_recording(row, aliases) for row in candidates if resolved_identity(row))
+        if not viable:
+            return ()
+        key = (queue_route_scope(state, order), style, limit, prefix, viable, constraints)
+        if self.ranking_future is not None:
+            if not self.ranking_future.done():
+                return None
+            if self.ranking_key == key:
+                try:
+                    return self.ranking_future.result()
+                except Exception as exc:
+                    if not self.ranking_reported:
+                        LOG.debug('Curator resolved ranking unavailable: %s', type(exc).__name__)
+                        if activity:
+                            activity('Curator could not rank the resolved recordings.', 'hyphy-curator-ranking',
+                                     stage='unavailable')
+                        self.ranking_reported = True
+                    return ()
+        self.ranking_key = key
+        self.ranking_reported = False
+        self.ranking_future = future = Future()
+
+        def work():
+            try:
+                future.set_result(self.ranker(prefix, viable, style, limit, constraints))
+            except Exception as exc:
+                future.set_exception(exc)
+
+        Thread(target=work, name='hyphy-curator-resolved-ranking', daemon=True).start()
+        return None
 
     def hints(self, state, order, style, neighbors, *, activity=None, searched=()):
         if not self.enabled or not order or not style:

@@ -2,10 +2,13 @@
 
 import threading
 import unittest
+from importlib.util import find_spec
 from unittest.mock import Mock, patch
 
 from hyphy_engine import dj_agent, dj_discovery, queue_planning
 from hyphy_engine.agent_loop import Lookups
+from hyphy_engine.catalog import RankedRecording
+from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill
 from hyphy_engine.rolling_queue import RollingQueue
 from hyphy_engine.vdj_session import DJSession
 from test_dj_agent import decision, settled
@@ -171,6 +174,87 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertCountEqual(update['rollingTrackIds'], ['d', 'x'])
         self.assertEqual(update['protectedIds'], ['a', 'b'])
         self.assertEqual(update['status'], 'needs-analysis')
+
+    def test_curator_sequence_stages_as_one_ordered_refill_without_local_reranking(self):
+        tracks = [{**track(key), 'id': 'virtualdj:' + key * 64, 'genre': 'House', 'artist': f'Artist {key}',
+                   'engine': {'selection_id': key * 64}} for key in 'abcd']
+        ids = [row['id'] for row in tracks]
+        self.session.update(candidates=tracks)
+        self.session.plan(ids[:2])
+        self.session.update(index=0, active=True, phase='playing', rollingQueue={'status': 'ready'},
+                            entryCadence=[30, 60], executionPlan={'applied': True, 'targetBpm': 125})
+        calls = []
+
+        def ranker(order, pool, style, limit, constraints):
+            calls.append((tuple(record.track_id for record in order), tuple(record.track_id for record in pool), limit))
+            self.assertNotEqual(threading.current_thread(), threading.main_thread())
+            return (RankedRecording(ids[3], ('Curator preferred this first.',)), RankedRecording(ids[2]))
+
+        adapter = HyphyCuratorRefill(enabled=True, lookup=lambda *args, **kwargs: (), ranker=ranker)
+        roller = RollingQueue(adapter)
+        roller.live_matches.update(ids)
+        with (patch('hyphy_engine.rolling_queue.rank_candidates', side_effect=AssertionError('local rerank')),
+              patch.object(self.session, 'revise_queue', wraps=self.session.revise_queue) as stage):
+            roller.tick(self.session, 35)
+            self.assertIsNone(self.session.snapshot()['queuedUpdate'])
+            adapter.ranking_future.result(timeout=2)
+            roller.tick(self.session, 35)
+        self.assertEqual(calls, [(tuple(ids[:2]), tuple(ids[2:]), 2)])
+        self.assertEqual(stage.call_count, 1)
+        staged = self.session.snapshot()['queuedUpdate']
+        self.assertEqual([row['id'] for row in staged['tracks']], ids[:2] + [ids[3], ids[2]])
+        self.assertEqual(staged['protectedIds'], ids[:2])
+        self.assertEqual(staged['status'], 'needs-analysis')
+        self.assertEqual([row['id'] for row in self.session.snapshot()['order']], ids[:2])
+
+    def test_in_flight_curator_sequence_does_not_overwrite_operator_revision(self):
+        tracks = [{**track(key), 'id': 'virtualdj:' + key * 64, 'genre': 'House', 'artist': f'Artist {key}',
+                   'engine': {'selection_id': key * 64}} for key in 'abcd']
+        ids = [row['id'] for row in tracks]
+        self.session.update(candidates=tracks)
+        self.session.plan(ids[:2])
+        self.session.update(index=0, active=True, phase='playing', rollingQueue={'status': 'ready'},
+                            executionPlan={'applied': True, 'targetBpm': 125})
+        adapter = HyphyCuratorRefill(enabled=True, lookup=lambda *args, **kwargs: (),
+                                     ranker=lambda *args: (RankedRecording(ids[3]),))
+        roller = RollingQueue(adapter)
+        roller.tick(self.session, 30)
+        operator = self.session.revise_queue(ids[:3], reason='Operator selected C.', source='operator')['queuedUpdate']
+        adapter.ranking_future.result(timeout=2)
+        roller.tick(self.session, 30)
+        self.assertEqual(self.session.snapshot()['queuedUpdate']['id'], operator['id'])
+        self.assertEqual(self.session.snapshot()['queuedUpdate']['sourceById'], {ids[2]: 'operator'})
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_curator_reranks_after_no_write_on_a_native_tempo_rejection(self):
+        tracks = [{**track(key), 'id': 'virtualdj:' + key * 64, 'genre': 'House', 'artist': f'Artist {key}',
+                   'engine': {'selection_id': key * 64}} for key in 'abcd']
+        tracks[2]['bpm'] = 127
+        tracks[3]['camelot'] = '4B'
+        ids = [row['id'] for row in tracks]
+        self.session.update(candidates=tracks)
+        self.session.plan(ids[:2], max_tempo_shift=1, mix_style='quick')
+        self.session.update(index=1, active=True, phase='playing', rollingQueue={'status': 'ready'}, quickTargetBpm=125)
+        adapter = HyphyCuratorRefill(enabled=True, lookup=lambda *args, **kwargs: ())
+        roller = RollingQueue(adapter)
+        with patch.object(self.session, 'revise_queue', wraps=self.session.revise_queue) as stage:
+            roller.tick(self.session, 20)
+            first_future = adapter.ranking_future
+            self.assertEqual(first_future.result(timeout=2)[0].track_id, ids[2])
+            roller.tick(self.session, 20)
+            self.assertIsNone(self.session.snapshot()['queuedUpdate'])
+            self.assertEqual(roller.declined_firsts, {ids[2]})
+
+            roller.tick(self.session, 20)
+            self.assertIsNot(adapter.ranking_future, first_future)
+            self.assertEqual(adapter.ranking_future.result(timeout=2)[0].track_id, ids[3])
+            roller.tick(self.session, 20)
+
+        self.assertEqual([call.args[0] for call in stage.call_args_list], [ids[:3], ids[:2] + [ids[3]]])
+        staged = self.session.snapshot()['queuedUpdate']
+        self.assertEqual([row['id'] for row in staged['tracks']], ids[:2] + [ids[3]])
+        self.assertEqual(staged['status'], 'ready')
+        self.assertFalse(self.session.snapshot()['recordingAvailability'])
 
     def test_timed_queue_recovers_a_rejected_measured_fit_but_preserves_uncertain_load(self):
         self.session.plan(['a','b'])

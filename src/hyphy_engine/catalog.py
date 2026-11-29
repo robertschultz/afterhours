@@ -7,6 +7,7 @@ the adapter. Never use a title or a provider's catalog lead as a load authority.
 """
 import hashlib
 import re
+from dataclasses import dataclass
 from typing import Iterable, Protocol
 
 from hyphy_engine.playback import PlaybackError
@@ -111,6 +112,20 @@ class DiscoveryHints(Protocol):
     enabled: bool
 
     def hints(self, state, order, style, neighbors, *, activity=None, searched=()) -> Iterable[dict]: ...
+
+
+@dataclass(frozen=True)
+class RankedRecording:
+    """An ordered proposal for an existing native recording, without load authority."""
+
+    track_id: str
+    reasons: tuple[str, ...] = ()
+
+
+def resolved_ranker(discovery):
+    """Return the optional rank-only capability when enabled."""
+    rank = getattr(discovery, 'rank_resolved', None)
+    return rank if getattr(discovery, 'enabled', False) and callable(rank) else None
 
 
 class NoDiscovery:

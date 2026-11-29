@@ -10,8 +10,11 @@ from unittest.mock import Mock,patch
 
 from hyphy_engine.audio_analysis import validate_scan,verified_energy
 from hyphy_engine.background_analysis import BackgroundAnalysis
+from hyphy_engine.catalog import RankedRecording
+from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill
 from hyphy_engine.preparation_pool import PreparationPool
 from hyphy_engine.recording_availability import RecordingAvailability,ProviderPreviewRestricted,PREVIEW_ONLY
+from hyphy_engine.rolling_queue import RollingQueue
 from hyphy_engine.vdj_session import DJSession
 from hyphy_engine.dj_agent import DJAgent,music_context
 from test_dj_agent import decision,settled
@@ -175,6 +178,75 @@ class ProviderEligibilityTests(unittest.TestCase):
             restrict(s.availability,ids[blocked_index]);e=Mock();a=DJAgent(s,evaluator=e);a.enable(True,120,3);a.state['direction']='House'
             a.tick(force=True);settled(a);e.assert_not_called()
             self.assertEqual([t['id'] for t in s.snapshot()['queuedUpdate']['tracks']],ids)
+
+    def test_curator_append_yields_to_exact_repair_of_a_committed_preview_slot(self):
+        records_before = records()
+        records_before.append({**records_before[-1], 'id': 'virtualdj:' + 'e' * 64, 'title': 'Track e',
+                               'engine': {'selection_id': 'e' * 64}})
+        ids = [track['id'] for track in records_before]
+        for replacement, locked in (([ids[2],ids[3]], False), ([ids[4],ids[3]], False),
+                                    ([ids[4],ids[3]], True), ([ids[4],ids[2]], False),
+                                    ([ids[3],ids[4]], False)):
+            with self.subTest(replacement=replacement, locked=locked):
+                s = DJSession(threading.Lock())
+                ranker = Mock(side_effect=AssertionError('Do not rank through an ineligible committed slot.'))
+                s.discovery = HyphyCuratorRefill(enabled=True, ranker=ranker)
+                s.update(candidates=records_before, order=copy.deepcopy(records_before[:4]), active=True,
+                         phase='playing', index=0, executionPlan={'id':'fixture', 'applied':True, 'targetBpm':126},
+                         telemetry={'decks':[{'playing':True}]}, rollingQueue={'status':'ready'},
+                         setlist={'allowReorder':True, 'lockedIds':[ids[2]] if locked else []})
+                restrict(s.availability, ids[2])
+                roller = RollingQueue(s.discovery)
+                roller.tick(s, 40)
+                self.assertFalse(roller.declined_firsts)
+                ranker.assert_not_called()
+                self.assertEqual(s.snapshot()['rollingQueue'], {'status':'held',
+                    'reason':'committed-recording-unavailable', 'trackIds':[ids[2]]})
+
+                e = Mock(return_value=(decision(ids[:2] + replacement), {'responseId':'local-fixture'}))
+                a = DJAgent(s, evaluator=e)
+                a.enable(True,120,3)
+                a.state['direction'] = 'House'
+                a.tick(force=True)
+                settled(a)
+                if locked:
+                    e.assert_not_called()
+                else:
+                    e.assert_called_once()
+                    self.assertEqual(e.call_args.args[0]['reason'], 'replace unavailable upcoming recordings')
+                    self.assertFalse(e.call_args.args[0]['searchPolicy']['canSearch'])
+                queued = s.snapshot()['queuedUpdate']
+                if replacement == [ids[4], ids[3]] and not locked:
+                    self.assertEqual(queued['protectedIds'], ids[:2])
+                    self.assertEqual([track['id'] for track in queued['tracks']], [ids[0], ids[1], ids[4], ids[3]])
+                else:
+                    self.assertIsNone(queued)
+                self.assertEqual([track['id'] for track in s.snapshot()['order']], ids[:4])
+
+    def test_committed_preview_report_racing_the_rank_write_does_not_reject_the_new_head(self):
+        tracks = records()
+        ids = [track['id'] for track in tracks]
+        s = DJSession(threading.Lock())
+        s.discovery = HyphyCuratorRefill(enabled=True, lookup=lambda *args, **kwargs: (),
+                                        ranker=lambda *args: (RankedRecording(ids[3]),))
+        s.update(candidates=tracks, order=tracks[:3], active=True, phase='playing', index=0,
+                 executionPlan={'id':'fixture', 'applied':True, 'targetBpm':126}, rollingQueue={'status':'ready'})
+        roller = RollingQueue(s.discovery)
+        roller.tick(s, 30)
+        s.discovery.ranking_future.result(timeout=2)
+        require_available = s.require_available
+
+        def available_after_report(future_ids):
+            s.availability.record(ids[2], 'limited-decoded-audio', 'Only a short preview was decoded.')
+            return require_available(future_ids)
+
+        with patch.object(s, 'require_available', side_effect=available_after_report) as check:
+            roller.tick(s, 30)
+        check.assert_called_once_with(ids[2:])
+        self.assertIsNone(s.snapshot()['queuedUpdate'])
+        self.assertFalse(roller.declined_firsts)
+        roller.tick(s, 30)
+        self.assertEqual(s.snapshot()['rollingQueue']['trackIds'], [ids[2]])
 
     def test_explicit_clearance_needs_real_fresh_proof_beyond_the_preview(self):
         tid=records()[0]['id']

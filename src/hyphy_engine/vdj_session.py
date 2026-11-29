@@ -1051,12 +1051,19 @@ class DJSession:
             if self.stop_audio:
                 try:
                     stopped_crossfader=None
+                    cleanup_error = None
                     with self.connect(timeout=.5, budget_seconds=3) as stop:
                         # Every deck the set plays through, wherever the rotation stood.
                         execute_playback(stop, *(Action('pause', deck) for deck in self.decks))
                         paused = not any(as_bool(read_playback(stop, Reading('playing', deck))) for deck in self.decks)
                         if paused:
-                            self.retry_paused_cleanup(stop)
+                            try:
+                                self.retry_paused_cleanup(stop)
+                            except (BridgeError, OSError) as exc:
+                                cleanup_error = str(exc)
+                                paused = not any(as_bool(read_playback(stop, Reading('playing', deck)))
+                                                 for deck in self.decks)
+                        if paused:
                             if self.handoff:
                                 try:stopped_crossfader=number(read_playback(stop, Reading('crossfader')),0,1)
                                 except (BridgeError,OSError):pass
@@ -1065,8 +1072,13 @@ class DJSession:
                             # deliberately bypasses the canceled worker checks.
                             for deck,controls in self.mixer.baselines.items():
                                 execute_playback(stop, *(Action('set_control', deck, (name, v)) for name, v in controls.items()))
+                        if paused:
+                            paused = not any(as_bool(read_playback(stop, Reading('playing', deck)))
+                                             for deck in self.decks)
+                    if cleanup_error:
+                        self.event(cleanup_error, 'analysis')
                     self.update(message=(f'Both decks are paused. Native cleanup remains unconfirmed; inspect {self.backend_name}.'
-                                         if self.snapshot().get('resumeBlocked') else 'Set stopped. Both decks are paused.') if paused else
+                                         if cleanup_error or self.snapshot().get('resumeBlocked') else 'Set stopped. Both decks are paused.') if paused else
                                 f'Stop sent; paused state is unconfirmed. Check {self.backend_name}.')
                     with self.lock:
                         telemetry = self.state.get('telemetry')

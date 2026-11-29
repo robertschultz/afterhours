@@ -15,6 +15,14 @@ class QueueEligibilityHeld(BridgeError):
         super().__init__(failure['reason'])
 
 
+def committed_unavailable_ids(state, *, code=None):
+    """Exact known restrictions beyond the playing and cued prefix."""
+    protected_count = max(0, state.get('index', -1)) + 2
+    suffix = {track['id'] for track in state.get('order', [])[protected_count:]}
+    return frozenset(row['trackId'] for row in state.get('recordingAvailability', [])
+                     if (code is None or row['code'] == code) and row['trackId'] in suffix)
+
+
 def preview_failure(availability, tracks, reason=None):
     """Bind only an exact current restriction, not a spare-deck guess."""
     for track in tracks:

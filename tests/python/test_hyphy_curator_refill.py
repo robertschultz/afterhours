@@ -6,6 +6,7 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
+from hyphy_engine.catalog import RankedRecording
 from hyphy_engine.hyphy_curator_refill import (
     HyphyCuratorRefill, PlaybackConstraints, SearchMemory, exact_playback_constraints, propose,
 )
@@ -47,6 +48,55 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         leads = propose(order, "house", ("Neighbor",), memory=SearchMemory(search=OfflineCatalog()), excluded=())
         self.assertEqual([row["public_reference"] for row in leads], [("fixture", "night")])
         self.assertEqual(leads[0]["title"], "Open Skies")
+
+    @unittest.skipUnless(find_spec("hyphy_curator"), "optional Hyphy Curator is not installed")
+    def test_resolved_ranking_uses_the_catalog_pool_and_existing_order_without_provider_calls(self):
+        opener = exact_track('a', 'Anchor', 'apple-music', '100')
+        tail = exact_track('b', 'Tail', 'apple-music', '101')
+        repeats_tail = exact_track('c', 'Tail & Neighbor', 'apple-music', '102')
+        viable = exact_track('d', 'Neighbor', 'beatport', '200')
+        state = {'id': 'set', 'startedAt': 1, 'catalogFolder': {'id': 'active'},
+                 'candidates': [opener, tail, repeats_tail, viable],
+                 'curatorRecordingLinks': [(tail['id'], ('itunes-store', '101'))]}
+        worker = HyphyCuratorRefill(enabled=True)
+        with patch('hyphy_curator.sources.public_catalog_search', side_effect=AssertionError('provider lookup')):
+            self.assertIsNone(worker.rank_resolved(state, [opener, tail], 'house', [repeats_tail, viable], 1))
+            worker.ranking_future.result(timeout=2)
+            result = worker.rank_resolved(state, [opener, tail], 'house', [repeats_tail, viable], 1)
+        self.assertEqual([row.track_id for row in result], [viable['id']])
+        self.assertIn('catalog genre matches brief', result[0].reasons)
+
+    def test_resolved_rank_drops_results_for_a_previous_direction_or_plan(self):
+        opener = exact_track('a', 'Anchor', 'beatport', '100')
+        old = exact_track('b', 'Old', 'beatport', '101')
+        new = exact_track('c', 'New', 'beatport', '102')
+        entered, finish = Event(), Event()
+        self.addCleanup(finish.set)
+        calls = []
+
+        def ranker(order, pool, style, limit, constraints):
+            calls.append(style)
+            if style == 'house':
+                entered.set()
+                if not finish.wait(2):
+                    raise TimeoutError('Fixture ranking did not finish.')
+                return (RankedRecording(old['id']),)
+            return (RankedRecording(new['id']),)
+
+        worker = HyphyCuratorRefill(enabled=True, ranker=ranker)
+        state = {'id': 'night', 'startedAt': 1, 'agentDirection': 'house', 'executionPlan': {'id': 'p1'}}
+        self.assertIsNone(worker.rank_resolved(state, [opener], 'house', [old, new], 1))
+        self.assertTrue(entered.wait(2))
+        old_future = worker.ranking_future
+        changed = {**state, 'agentDirection': 'disco', 'executionPlan': {'id': 'p2'}}
+        self.assertIsNone(worker.rank_resolved(changed, [opener], 'disco', [old, new], 1))
+        finish.set()
+        old_future.result(timeout=2)
+        self.assertIsNone(worker.rank_resolved(changed, [opener], 'disco', [old, new], 1))
+        worker.ranking_future.result(timeout=2)
+        picks = worker.rank_resolved(changed, [opener], 'disco', [old, new], 1)
+        self.assertEqual(picks, (RankedRecording(new['id']),))
+        self.assertEqual(calls, ['house', 'disco'])
 
     def test_exact_feedback_uses_only_known_active_catalog_and_verified_aliases(self):
         opener = exact_track('a', 'Opener', 'apple-music', '100')

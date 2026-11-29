@@ -432,6 +432,21 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(s.final_preparation_runway(track,0,{'position':100,'controls':{'durationMs':98000}}),0)
         self.assertEqual(s.final_preparation_runway({'id':'previous'},0,{'position':100,'controls':{}}),0)
 
+    def test_final_record_keeps_bounded_runway_during_rank_and_honors_stop(self):
+        s = DJSession(threading.Lock())
+        track = {'id': 'playing'}
+        current = {'position': 60, 'controls': {'durationMs': 150_000}}
+        s.update(rollingQueue={'status': 'ranking'}, analysis={'tracks': [{'id': 'playing', 'duration': 120}]})
+        self.assertAlmostEqual(s.final_preparation_runway(track, 0, current), 60 / 1.08 - 4)
+        self.assertEqual(s.final_preparation_runway(track, 0, {**current, 'position': 119}), 0)
+        s.update(queuedUpdate={'id': 'operator', 'status': 'blocked', 'tracks': []})
+        self.assertEqual(s.final_preparation_runway(track, 0, current), 0)
+        s.update(queuedUpdate=None, rollingQueue={'status': 'held'})
+        self.assertEqual(s.final_preparation_runway(track, 0, current), 0)
+        s.update(rollingQueue={'status': 'ranking'})
+        s.cancel.set()
+        self.assertEqual(s.final_preparation_runway(track, 0, current), 0)
+
     def test_measured_set_keeps_playing_until_the_staged_handoff_is_verified(self):
         self.simulate_run(30,8,128,background=True,late_background=True)
 

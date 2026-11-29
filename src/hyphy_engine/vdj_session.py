@@ -1715,13 +1715,13 @@ class DJSession:
     def final_preparation_runway(self, track, index, current):
         """Time to prepare a staged continuation on the existing recording."""
         with self.lock:
-            if self.state['copilot']['mode']=='off':return 0
+            if self.cancel.is_set() or self.state['copilot']['mode']=='off':return 0
             queued=self.state.get('queuedUpdate') or {}
             tracks=queued.get('tracks',[])
             staged=(queued.get('status') in ('needs-analysis','analyzing','ready')
                     and len(tracks)>index+1 and tracks[index]['id']==track['id'])
             rolling=(dj_settings.lead(self.state)=='all' and self.state['setlist']['allowReorder']
-                     and (self.state.get('rollingQueue') or {}).get('status') in ('ready','preparing','searching'))
+                     and (self.state.get('rollingQueue') or {}).get('status') in ('ready','preparing','searching','ranking'))
             quarantined = self.quarantined_preparation_decks()
             if self.state.get('resumeBlocked') and not quarantined:
                 return 0

@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 
 from hyphy_engine import ai_mix
 from hyphy_engine.audio_analysis import exceeds_scan_duration
-from hyphy_engine.catalog import search_terms
+from hyphy_engine.catalog import resolved_ranker, search_terms
 from hyphy_engine.vdj_session import validate_order, song_identity, TempoFitError
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine import tempo_planner
@@ -29,7 +29,8 @@ from hyphy_engine import copilot_commands
 from hyphy_engine import playback_requests
 from hyphy_engine import session_curation, queue_planning
 from hyphy_engine import prompt_plan
-from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
+from hyphy_engine.queue_eligibility import committed_unavailable_ids, preview_tail, QueueEligibilityHeld, skipped_message
+from hyphy_engine.recording_availability import PREVIEW_ONLY
 from hyphy_engine.planner_journal import PlannerJournal, comparison
 from hyphy_engine import conversation_feed
 from hyphy_engine import catalog_browser
@@ -875,6 +876,7 @@ class DJAgent:
         self.turn_budget=0
         # Whether the search now awaited was asked for by the operator's turn.
         self.search_from_turn=False
+        self.catalog_automatic_queue=False
         # Whether the evaluation whose decision is being applied belonged to the operator's turn.
         self.evaluation_from_turn=False
         self.profile_context=lambda: {}
@@ -1706,6 +1708,7 @@ class DJAgent:
                                     **self._external_binding()}
                                     if self.auto_prepare_turn else None)
             self.search_rounds=0;self.searches=set();self.awaiting_catalog=False;self.last_refill=None
+            self.catalog_automatic_queue=False
             self.catalog_curation=None
             # A question or visible gesture must not abandon music preparation.
             # Pause future steps until intent is known; native work may finish.
@@ -1760,6 +1763,22 @@ class DJAgent:
         self.tick(force=True)
         return self.snapshot()
 
+    def curator_owns_rolling(self, state):
+        return bool(state.get('active') and state.get('rollingQueue')
+                    and resolved_ranker(getattr(self.session, 'discovery', None)) is not None)
+
+    def matches_committed_repair(self, state, result, repair_ids):
+        policy = state.get('setlist') or {}
+        old = [track['id'] for track in state.get('order', [])]
+        selected = result['trackIds']
+        return (state['active'] and state['phase']=='playing' and not state.get('queuedUpdate')
+                and not (state.get('copilot') or {}).get('held') and policy.get('allowReorder', True)
+                and repair_ids == committed_unavailable_ids(state, code=PREVIEW_ONLY)
+                and repair_ids.isdisjoint([*policy.get('lockedIds', []), *state.get('setPins', [])])
+                and not any(result.get(key) for key in ('search','mixTransitions','tempoTargets','cueChoices'))
+                and len(selected)==len(old)
+                and all(before in repair_ids or after==before for before, after in zip(old, selected)))
+
     def tick(self,force=False):
         with self.lock:
             external=self._external_allowance
@@ -1791,6 +1810,10 @@ class DJAgent:
             if self.advance_playback():return
             if self.catalog_browser.active():return
             pending=self.state['status']=='pending'
+            if self.awaiting_catalog and self.catalog_automatic_queue and self.curator_owns_rolling(s):
+                # A legacy automatic lookup may finish as metadata, without
+                # granting a second planner authority to change the queue.
+                self.awaiting_catalog=False;self.catalog_curation=None
             if self.awaiting_catalog and self.catalog_curation and not self.curation.accepts(self.catalog_curation):
                 self.awaiting_catalog=False;self.catalog_curation=None
             # A run keeps ownership after expiry/exhaustion/failure. Talk is a
@@ -1855,18 +1878,24 @@ class DJAgent:
             upcoming=max(0,len(queued)-max(0,s.get('index',-1))-1)
             refill_key=(s.get('id'),s.get('index'),tuple(t['id'] for t in queued))
             unavailable={r['trackId'] for r in s.get('recordingAvailability',[])}
-            preview_only={r['trackId'] for r in s.get('recordingAvailability',[]) if r['code']=='provider-preview-only'}
+            preview_only={r['trackId'] for r in s.get('recordingAvailability',[]) if r['code']==PREVIEW_ONLY}
             future_unavailable=unavailable & ({t['id'] for t in queued}-set(protected_ids(s)))
             policy=s.get('setlist') or {}
-            repair=(bool(future_unavailable) and policy.get('allowReorder',True) and
+            curator_owns_queue=self.curator_owns_rolling(s)
+            committed_preview=(committed_unavailable_ids(s, code=PREVIEW_ONLY)
+                               if curator_owns_queue and not s.get('queuedUpdate') else frozenset())
+            committed_repair=(bool(committed_preview) and future_unavailable==committed_preview and
+                              not (s.get('copilot') or {}).get('held') and
+                              not committed_preview.intersection(s.get('setPins', [])))
+            repair=((not curator_owns_queue or committed_repair) and bool(future_unavailable) and policy.get('allowReorder',True) and
                     not (future_unavailable & set(policy.get('lockedIds',[]))) and
                     ((s.get('queuedUpdate') or {}).get('status')=='blocked' or bool(future_unavailable & preview_only)))
             if repair:refill_key+=('unavailable',tuple(sorted(unavailable)))
             runway=queue_planning.runway(s,self.clock())
             refill_due=upcoming<3 if runway is None else runway<max(45, 3*s.get('secondsPerTrack',30))
-            refill=(s.get('active') and s.get('phase')=='playing' and (refill_due or repair) and
+            refill=(s.get('active') and s.get('phase')=='playing' and ((not curator_owns_queue and refill_due) or repair) and
                     (not s.get('queuedUpdate') or repair) and refill_key!=self.last_refill)
-            recheck=(s.get('active') and s.get('phase')=='playing' and upcoming>=3 and
+            recheck=(not curator_owns_queue and s.get('active') and s.get('phase')=='playing' and upcoming>=3 and
                      not s.get('queuedUpdate') and self.seen_context is not None and key!=self.seen_context)
             if not pending and not catalog_ready and (self.playback_request or {}).get('scope')=='finite':return
             if not pending and not catalog_ready and not refill and not recheck and not guest_work:return
@@ -1905,6 +1934,10 @@ class DJAgent:
                     'searchPolicy':{'canSearch':can_search,'roundsRemaining':max(0,2-self.search_rounds) if self.settings.state['discover'] else 0,
                                     'previousQueries':sorted(self.searches),'openingTarget':6},'music':music_context(planning,[r for r in self.state['deferredTracks'] if r['trackId'] not in history],self.clock(),ranking_text,
                                         guest_ids=[r['trackId'] for r in guest_rows],heard_tracks=s.get('order',[])[:len(history)],full=True)}
+            repair_ids = committed_preview if committed_repair and packet['reason']=='replace unavailable upcoming recordings' else frozenset()
+            if repair_ids:
+                packet['selectionPolicy']='Replace only the preview-only slots with supplied recordings. Keep all other slots and the same queue length. Return no search or cue or tempo changes. If no exact replacement fits, return an empty track selection.'
+                packet['searchPolicy']['canSearch']=False
             # The planner is sent a bounded view; the whole eligible crate stays
             # here as the book its lookups read.
             working_rows=packet['music']['catalog']
@@ -1995,12 +2028,18 @@ class DJAgent:
             if catalog_ready and (self.playback_request or {}).get('status')=='choosing':
                 self.playback_request['message']=self.state['message']
             round_id=self.planner.begin(s,rev,packet['reason'])
+            automatic_queue = (self.catalog_automatic_queue if catalog_ready and not pending else
+                               not repair_ids and packet['reason'] in ('replace unavailable upcoming recordings',
+                                                                       'recheck upcoming queue after music changed', 'refill upcoming queue'))
             if self.guest_requests and packet['requestCandidates']:
                 self.guest_requests.submit('begin',s['id'],round_id,packet['requestCandidates'])
-            self.worker=threading.Thread(target=self._evaluate,args=(packet,s,key,rev,generation,round_id,curation_token,external,book,steps,turn_bound),daemon=True)
+            self.worker=threading.Thread(target=self._evaluate,
+                args=(packet,s,key,rev,generation,round_id,curation_token,external,book,steps,turn_bound,automatic_queue,repair_ids),
+                daemon=True)
             self.worker.start()
 
-    def _evaluate(self,packet,s,key,rev,generation,round_id,curation_token=None,external=None,book=None,steps=None,turn_bound=False):
+    def _evaluate(self,packet,s,key,rev,generation,round_id,curation_token=None,external=None,book=None,steps=None,
+                  turn_bound=False,automatic_queue=False,repair_ids=frozenset()):
         request_verdicts=[];guest_confirmed=False
         self.evaluation_from_turn=turn_bound
         try:
@@ -2144,13 +2183,18 @@ class DJAgent:
             if change and packet['reason']!='operator message':raise ValueError('A DJ handoff needs a new operator request.')
             if result['performance'] and packet['reason']!='operator message':
                 result['performance']=None
-            if result['search'] and not packet['searchPolicy']['canSearch']:
+            if result['search'] and not packet['searchPolicy']['canSearch'] and not repair_ids:
                 raise ValueError('The DJ has finished this search round. Keep the available choices or give a more specific direction.')
             with self.lock, getattr(self.session,'lock',nullcontext()):
                 if rev!=self.state['revision'] or generation!=self.generation:
                     if external:external.finish('superseded','A newer direction replaced this evaluation.')
                     self.planner.close(round_id,'superseded','A newer direction replaced this evaluation.');return
                 observed=self.session.snapshot()
+                if automatic_queue and self.curator_owns_rolling(observed):
+                    message='Curator is handling automatic queue selection.'
+                    self.planner.close(round_id,'superseded',message)
+                    self.state.update(status='ready',message=message)
+                    self.save();return
                 self.curation.reconcile(observed,self.playback_request,dj_settings.lead(observed))
                 if curation_token and not self.curation.accepts(curation_token):
                     self.planner.close(round_id,'superseded','The run curation allowance ended before this decision completed.');return
@@ -2163,6 +2207,14 @@ class DJAgent:
                     self.save();return
                 if key!=context_key(observed):
                     self.overtaken(packet,s,key,round_id,curation_token);return
+                if repair_ids:
+                    if not self.matches_committed_repair(observed,result,repair_ids):
+                        message='No replacement was accepted for the preview-only slots. The prepared queue was kept.'
+                        self.planner.close(round_id,'held',message)
+                        self.state.update(status='ready',message=message)
+                        self.save();return
+                    result.update(direction=self.state['direction'], deferredTracks=None, sessionPlan=None,
+                                  sessionScope=None, playbackAction=None, crowdChoice=None)
                 if packet['reason']=='operator message' and not any(result.get(k) for k in ('search','trackIds','performance','handoff','tempoTargets','sessionPlan')):
                     latest=next((m['text'] for m in reversed(packet.get('messages',[])) if m.get('role')=='user'),'')
                     facts=music_facts.answer(latest,observed,self.clock())
@@ -2221,6 +2273,8 @@ class DJAgent:
                                               'agentId':packet['djProfile'].get('id'),'agentName':packet['djProfile'].get('name')})
                 self.state['messages']=self.state['messages'][-24:]
                 self.state['proposal']={**result,'contextKey':key,'revision':rev,'status':'proposed','roundId':round_id,
+                                       **({'automaticQueue':True} if automatic_queue else {}),
+                                       **({'queueRepairIds':sorted(repair_ids)} if repair_ids else {}),
                                        **({'externalRequestId':external.id} if external else {})}
                 self.state.update(status='ready',message='Direction updated. Selection is ready to review.',lastEvaluation=receipt)
                 self.save()
@@ -2297,6 +2351,10 @@ class DJAgent:
             p=self.state['proposal'];s=self.session.snapshot()
             if not p or revision!=p['revision'] or revision!=self.state['revision']:raise ValueError('This selection is out of date.')
             if p.get('status')=='applied':return self.snapshot()
+            if p.get('automaticQueue') and self.curator_owns_rolling(s):
+                raise ValueError('Curator is handling automatic queue selection.')
+            if p.get('queueRepairIds') and not self.matches_committed_repair(s,p,frozenset(p['queueRepairIds'])):
+                raise ValueError('The preview-only queue slots changed. The prepared queue was kept.')
             external=self._external_for(p)
             if dj_settings.lead(s)!='all' and (p.get('search') or p.get('trackIds')):
                 raise ValueError('Track selection is disabled in this Copilot mode. Your queue is unchanged.')
@@ -2318,6 +2376,7 @@ class DJAgent:
                 # Search completion still needs a selection decision under this
                 # same grant; it must not terminalize the overall music receipt.
                 self.searches.add(query);self.search_rounds+=1;self.awaiting_catalog=True;self.search_from_turn=self.evaluation_from_turn
+                self.catalog_automatic_queue=bool(p.get('automaticQueue'))
                 message='Searching for '+q['query']+'. '+('The current queue stays in place.' if s.get('order') else 'Building your opening queue.')
             elif p['trackIds']:
                 current=(s.get('queuedUpdate') or {}).get('tracks') or s.get('order',[])

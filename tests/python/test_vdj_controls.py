@@ -247,6 +247,9 @@ class ControlHTTPTests(unittest.TestCase):
                 legacy=read('/api/control-state')
                 self.assertEqual(legacy['program'],{'playing':False})
                 program.assert_called_once()
+                summary=read('/api/control-state?program=summary')
+                self.assertEqual(summary['program'],legacy['program'])
+                program.assert_called_with(summary=True)
         finally:httpd.shutdown();httpd.server_close();thread.join(2)
 
     def test_authenticated_route_and_guards(self):

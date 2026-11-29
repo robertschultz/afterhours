@@ -222,7 +222,7 @@ class PreviewContinuationTests(unittest.TestCase):
             def close(job,client):pass
             def snapshot(job):return {'message':'Measured fixture.','status':'complete','decks':[]}
         s.q=q;s.send=send;s.telemetry=telemetry;s.sleep=lambda _:None;s.match_tempo=Mock();s.prepare_deck=prepare
-        s.load=Mock(side_effect=lambda client,track,deck:trace.append('load '+track['id']))
+        s.load=Mock(side_effect=lambda client,track,deck,**kwargs:trace.append('load '+track['id']))
         with patch('hyphy_engine.opening_playback.BackgroundAnalysis',OpeningPool),patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,patch('hyphy_engine.cue_planner.verify_receipts'):
             mixer.return_value.baselines={}
             start_and_prepare(s,None,tracks)

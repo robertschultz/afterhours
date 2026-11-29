@@ -2097,13 +2097,23 @@ class DJSession:
         self._launch(work,'preparing')
         return self.snapshot()
 
-    def select(self, client, track):
+    def select(self, client, track, *, reuse_selected=False):
         if self.background_job:self.background_job.invalidate_catalog()
         if self.catalog.folder(client)['id'] != self.folder['id']:
             raise BridgeError('Catalog folder changed. Discover music again before starting.')
         context = self.positions.get(track['id'])
         if not context:
             raise RecordingLookupIncomplete('No searchable metadata is available for this exact recording.')
+        if reuse_selected:
+            try:
+                selected = self.catalog.selected(client)
+            except BridgeError:
+                selected = None
+            if self.catalog.folder(client)['id'] != self.folder['id']:
+                raise BridgeError('Catalog folder changed during recording lookup. No replacement was loaded.')
+            if selected and selected['id'] == track['engine']['selection_id']:
+                # The loader still checks the exact selection and idle deck before dispatch.
+                return
         if self.catalog_job:self.catalog_job.resume_search()
         self._dig_resume=True
         # Re-run the saved search; another view/operator may have changed it.
@@ -2181,7 +2191,7 @@ class DJSession:
             return self.read(client, 'recording_id', deck) == track['id']
         return self.read(client, 'selection_id', deck) == track['engine']['selection_id']
 
-    def locate_for_load(self, client, track, deck):
+    def locate_for_load(self, client, track, deck, *, reuse_selected=False):
         """Return a private exact locator, or leave the exact browser row selected.
 
         An origin folder is provenance, not an assertion about provider identity.
@@ -2202,7 +2212,7 @@ class DJSession:
             if recording:
                 return recording, target
         try:
-            self.select(client, track)
+            self.select(client, track, reuse_selected=reuse_selected)
         except RecordingLookupIncomplete:
             if not attempted:
                 target = self.loader.paused_target(client, deck)
@@ -2213,9 +2223,9 @@ class DJSession:
             raise
         return None
 
-    def load(self, client, track, deck):
+    def load(self, client, track, deck, *, reuse_selected=False):
         self.availability.require_track(track)
-        restored = self.locate_for_load(client, track, deck)
+        restored = self.locate_for_load(client, track, deck, reuse_selected=reuse_selected)
         # Both paths keep their one-dispatch confirmation contract. A private
         # locator never falls back to a second Load after a lost/wrong readback.
         def before_dispatch():

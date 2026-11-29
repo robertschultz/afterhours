@@ -79,7 +79,7 @@ class BackgroundTests(unittest.TestCase):
         job.invalidate_catalog();job.step(peer,40)
         self.assertIsInstance(response.get_nowait(),BridgeError);self.assertEqual(peer.commands,[])
         helper=Mock();helper.folder={'id':'current-scope'};track={'engine':{'selection_id':identity('test')}}
-        helper.locate_for_load.side_effect=lambda *a:job.invalidate_catalog() if helper.locate_for_load.call_count==1 else None
+        helper.locate_for_load.side_effect=lambda *a, **k:job.invalidate_catalog() if helper.locate_for_load.call_count==1 else None
         sent=[]
         def request(kind,script,arg):
             if kind=='isolate-loaded':return

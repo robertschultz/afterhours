@@ -353,11 +353,13 @@ class BackgroundAnalysis:
                         self.requested_load=track['engine']['selection_id']
                         self.loaded=None
                         self.load_dispatches+=1
-                    if arg.get('restored'):
-                        recording,target=arg['restored']
+                    recording,target=arg.get('located') or (None,None)
+                    if recording is not None:
                         self.session.loader.dispatch_restored(client,self.deck,recording,track['engine']['selection_id'],
                                             arg['folderId'],target,before_dispatch=latch)
                     else:
+                        if target is not None and self.session.loader.paused_target(client,self.deck)!=target:
+                            raise BridgeError('The target recording or controls changed before browser load; no load was sent.')
                         self.session.loader.dispatch_selected(client,self.deck,track['engine']['selection_id'],
                                                               arg['folderId'],before_dispatch=latch)
                     value=None
@@ -371,9 +373,9 @@ class BackgroundAnalysis:
             epoch=self.browser_epoch
             dispatches=self.load_dispatches
             try:
-                restored=helper.locate_for_load(client,track,deck)
+                located=helper.locate_for_load(client,track,deck,prefer_restored=True)
                 self.request('load','',{'track':track,'browserEpoch':epoch,'folderId':helper.folder['id'],
-                                        'restored':restored})
+                                        'located':located})
                 break
             except BridgeError as exc:
                 if (isinstance(exc,LoadCleanupUnconfirmed) or self.load_dispatches!=dispatches

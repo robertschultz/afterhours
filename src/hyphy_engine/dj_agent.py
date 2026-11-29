@@ -1465,12 +1465,25 @@ class DJAgent:
             voice_start=(source=='voice' and not self.text_turn and not self.background_allowance
                          and self.remaining>0 and self.clock()<self.deadline)
             if source=='voice':
+                current=self.session.snapshot()
                 voice_fresh=(approved is True and voice_start and
-                             playback_requests.fresh_voice_request(text,self.session.snapshot()))
+                             playback_requests.fresh_voice_request(text,current))
                 if queue_mode=='fresh-start' and not voice_fresh:
                     raise ValueError('A fresh voice set requires an explicit play request while the decks are idle.')
                 if queue_mode=='steer' and voice_fresh:
                     queue_mode='fresh-start'
+                if queue_mode=='fresh-start' and dj_settings.lead(current)=='off':
+                    message='The booth is in manual mode. Turn on automatic selection and mixing before starting a new set.'
+                    now=self.clock()
+                    self.playback_request={'id':message_id,'sessionId':current['id'],'revision':self.state['revision'],
+                        'status':'failed','orderIds':None,'expiresAt':now+900,'source':source,'intent':text.strip(),
+                        'message':message}
+                    self.state['messages'].extend([
+                        {'id':message_id,'role':'user','source':source,'text':text.strip(),'at':now,'queueMode':queue_mode},
+                        {'id':message_id+'-reply','role':'assistant','source':'engine','text':message,'at':now}])
+                    self.state['messages']=self.state['messages'][-24:]
+                    self.state.update(status='held',message=message)
+                    self.save();return self.snapshot()
             if external:external.check()
             character=self.roster_command(text) if queue_mode=='steer' else None
             if external and (character or native_settings.intent(text)):

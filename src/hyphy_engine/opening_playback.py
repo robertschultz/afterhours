@@ -228,7 +228,11 @@ def start_and_prepare(session,client,requested):
             next_tracks = order
             if snapshot.get('entryCadence') and snapshot.get('rollingQueue') and can_omit and not targets:
                 next_tracks = order[:len(pair)+1]
-                deferred = order[len(pair)+1:]
+                sources = policy.get('sourceById', {})
+                # Keep explicit selections bound to their exact recording IDs
+                # after the short opening has replaced the visible setlist.
+                deferred = [{**row,'queueSource':sources.get(row['id'],'planner')}
+                            for row in order[len(pair)+1:]]
             future={'id':uuid.uuid4().hex,'tracks':next_tracks,'protectedIds':[t['id'] for t in pair],
                     'status':'needs-analysis','reason':'Continue the selected session after the opening pair.',
                     'prepared':None,'mixTransitions':None,'tempoTargets':targets,

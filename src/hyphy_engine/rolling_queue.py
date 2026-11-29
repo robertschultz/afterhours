@@ -1,14 +1,48 @@
 """Append compatible recordings within the running set's native worker."""
+import re
+
 from hyphy_engine import dj_settings
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.dj_bridge import BridgeError
-from hyphy_engine.dj_discovery import DISCOVERY, normalized, rank_candidates, set_slot, style_for
+from hyphy_engine.dj_discovery import DISCOVERY, credit, normalized, rank_candidates, set_slot, style_for
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_session import song_identity
 
 
 MAX_VERIFIED_REFERENCES = 128
+BRACKETED_EDITION = re.compile(r'\(([^()]+)\)\s*$|\[([^\[\]]+)\]\s*$')
+KNOWN_EDITION = re.compile(r'\b(?:original mix|extended (?:mix|remix|edit|version)|radio (?:edit|mix)|'
+                           r'club (?:mix|remix|edit)|remastered(?: \d{4})?)$')
+EDITION_TYPE = re.compile(r'\b(?:mix|remix|edit|version|dub|remaster|remastered)\b')
+
+
+def work_credits(track):
+    """Use a confirmed version suffix only to prevent automatic work repeats."""
+    title, edition = song_identity(track)
+    match = BRACKETED_EDITION.search(title)
+    base = normalized(title[:match.start()]) if match else ''
+    suffix = normalized(match[1] or match[2]) if base else ''
+    variant = bool(suffix and (KNOWN_EDITION.search(suffix)
+                              or (suffix == normalized(edition) and EDITION_TYPE.search(suffix))))
+    name = base if variant else normalized(title)
+    return {(name, artist) for artist in credit(track.get('artist')) if name}, variant
+
+
+def work_history(order):
+    all_works, known_editions = set(), set()
+    for track in order:
+        keys, variant = work_credits(track)
+        all_works.update(keys)
+        if variant:
+            known_editions.update(keys)
+    return all_works, known_editions
+
+
+def repeats_work(track, history):
+    keys, variant = work_credits(track)
+    all_works, known_editions = history
+    return bool(keys & (all_works if variant else known_editions))
 
 
 def discovery_style(state, order):
@@ -107,8 +141,10 @@ class RollingQueue:
                     used = {row['id'] for row in staged} | self.missed
                     used.update(row['trackId'] for row in state.get('recordingAvailability', []))
                     titles = {song_identity(row)[0] for row in staged} | self.missed_titles
+                    staged_work = work_history(staged)
                     supply = sum(row['id'] in self.live_matches and row['id'] not in used
-                                 and song_identity(row)[0] not in titles for row in state['candidates'])
+                                 and song_identity(row)[0] not in titles and not repeats_work(row, staged_work)
+                                 for row in state['candidates'])
                     if supply < 2:
                         direction = str(state.get('agentDirection') or '')
                         style = style_for(direction) or style_for(staged[-1].get('genre')) or 'house'
@@ -125,6 +161,9 @@ class RollingQueue:
                 return
             ids = [track['id'] for track in order]
             titles = {song_identity(track)[0] for track in order} | self.missed_titles
+            used_work = work_history(order)
+            deferred = state.get('timedContinuation') or []
+            operator_deferred = {row['id'] for row in deferred if row.get('queueSource') == 'operator'}
             unavailable = {row['trackId'] for row in state.get('recordingAvailability', [])}
             tail = order[-1]
             artists = [normalized(track.get('artist')) for track in order[-2:]]
@@ -145,6 +184,7 @@ class RollingQueue:
                           and track['id'] not in unavailable and track['id'] not in ids and track['id'] not in self.missed
                           and track['id'] not in self.measured_fit_misses
                           and song_identity(track)[0] not in titles
+                          and (track['id'] in operator_deferred or not repeats_work(track, used_work))
                           and finite(track.get('bpm')) and track['bpm'] > 0]
             style = style_for(state.get('agentDirection')) or style_for(tail.get('genre')) or 'house'
             if self.hyphy_curator.enabled and len(order) - state['index'] - 1 <= 2:
@@ -163,7 +203,6 @@ class RollingQueue:
                     set_slot=set_slot(str(state.get('agentDirection') or '')))
             else:
                 candidates = sorted(candidates, key=score)
-            deferred = state.get('timedContinuation') or []
             if deferred:
                 ranked = {t['id']: t for t in candidates}
                 requested = [ranked[t['id']] for t in deferred if t['id'] in ranked]
@@ -178,10 +217,17 @@ class RollingQueue:
             for track in candidates:
                 if session.cancel.is_set():
                     return
+                operator = track['id'] in operator_deferred
+                if picked:
+                    # Keep manual-only revisions distinct from autonomous failure recovery.
+                    if operator != (picked[0]['id'] in operator_deferred):
+                        break
+                    if not operator and repeats_work(track, work_history(picked)):
+                        continue
                 try:
                     session.revise_queue(ids + [t['id'] for t in picked] + [track['id']],
                                          reason=f"Continuing the set with {', '.join(t['title'] for t in picked+[track])}.",
-                                         source='planner')
+                                         source='operator' if operator else 'planner')
                 except (ValueError, BridgeError):
                     continue
                 picked.append(track)
@@ -190,9 +236,10 @@ class RollingQueue:
             if picked:
                 selected = [t['id'] for t in picked]
                 queued = session.state['queuedUpdate']
-                queued['rollingTrackId'] = selected[0]
-                if len(selected) > 1:
-                    queued['rollingTrackIds'] = selected
+                if selected[0] not in operator_deferred:
+                    queued['rollingTrackId'] = selected[0]
+                    if len(selected) > 1:
+                        queued['rollingTrackIds'] = selected
                 if deferred:
                     session.update(timedContinuation=[t for t in deferred if t['id'] not in selected])
                 if timed_set:

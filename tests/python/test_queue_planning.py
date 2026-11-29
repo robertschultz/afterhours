@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 from hyphy_engine import dj_agent, dj_discovery, queue_planning
 from hyphy_engine.agent_loop import Lookups
+from hyphy_engine.catalog import locator_digest
 from hyphy_engine.rolling_queue import RollingQueue
 from hyphy_engine.vdj_session import DJSession
 from test_dj_agent import decision, settled
@@ -13,6 +14,12 @@ from test_dj_agent import decision, settled
 
 def track(identifier, key='8A', bpm=125):
     return {'id': identifier, 'title': identifier.upper(), 'bpm': bpm, 'camelot': key}
+
+
+def catalog_track(locator, title, artist, *, bpm=125, remix=None):
+    digest = locator_digest(locator)
+    return {**track('virtualdj:'+digest,bpm=bpm),'title':title,'artist':artist,'remix':remix,
+            'genre':'House','engine':{'selection_id':digest}}
 
 
 class QueuePlanningTests(unittest.TestCase):
@@ -221,6 +228,81 @@ class QueuePlanningTests(unittest.TestCase):
         pending.update(status='blocked', measuredFitMissId='c', rollingTrackId='c')
         RollingQueue().tick(self.session, 25)
         self.assertIs(self.session.state['queuedUpdate'], pending)
+
+    def test_automatic_refill_skips_an_alternate_mix_from_another_provider(self):
+        original = catalog_track('netsearch://bp100','House + Disco = Love','Fixture Producer')
+        remix = catalog_track('netsearch://ap100','House + Disco = Love (Windy City Classics Extended Remix)',
+                              'Fixture Producer & Guest Remixer')
+        opening = catalog_track('netsearch://bp099','Lift Off','Fixture Producer')
+        alternative = catalog_track('netsearch://bp101','New Direction','Fixture Producer',bpm=128)
+        order = [opening, original]
+        self.session.update(candidates=[*order,remix,alternative])
+        self.session.plan([row['id'] for row in order])
+        self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
+                            executionPlan={'id':'measured','applied':True,'targetBpm':125})
+        RollingQueue().tick(self.session,25)
+        staged = self.session.snapshot()['queuedUpdate']
+        self.assertEqual([row['id'] for row in staged['tracks']],
+                         [opening['id'],original['id'],alternative['id']])
+        self.assertEqual(staged['protectedIds'],[opening['id'],original['id']])
+
+        # An explicitly selected version remains a distinct native recording.
+        self.session.update(queuedUpdate=None)
+        self.session.revise_queue([opening['id'],original['id'],remix['id']],source='operator')
+        explicit = self.session.snapshot()['queuedUpdate']
+        self.assertEqual(explicit['tracks'][-1],remix)
+        self.assertEqual(explicit['sourceById'][remix['id']],'operator')
+
+    def test_automatic_work_repeat_checks_past_the_recent_queue_window(self):
+        first = catalog_track('netsearch://bp100','Old Favorite (Radio Edit)','Fixture Producer')
+        order = [first]+[catalog_track(f'netsearch://bp{i}',f'Work {i}','Another Fixture') for i in range(101,117)]
+        replay = catalog_track('netsearch://ap100','Old Favorite','Fixture Producer')
+        alternative = catalog_track('netsearch://ap117','Fresh Work','Another Fixture',bpm=127)
+        self.session.update(candidates=[*order,replay,alternative],order=order,index=len(order)-1,
+                            active=True,phase='playing',rollingQueue={'status':'ready'},
+                            executionPlan={'id':'measured','applied':True,'targetBpm':125})
+        RollingQueue().tick(self.session,25)
+        staged = self.session.snapshot()['queuedUpdate']
+        self.assertEqual([row['id'] for row in staged['tracks']],
+                         [row['id'] for row in order]+[alternative['id']])
+
+    def test_distinct_works_keep_lyrics_and_require_overlapping_artist_credits(self):
+        for title, artist in (('Hello (In the Mix)','Fixture Producer'),
+                              ('Hello (I Miss You)','Fixture Producer'),
+                              ('Hello (Extended Mix)','Unrelated Artist')):
+            with self.subTest(title=title,artist=artist):
+                opening = catalog_track('netsearch://bp099','Lift Off','Fixture Producer')
+                original = catalog_track('netsearch://bp100','Hello','Fixture Producer')
+                distinct = catalog_track('netsearch://ap100',title,artist)
+                same_title = catalog_track('netsearch://ap101','Hello','Unrelated Artist')
+                order = [opening,original]
+                self.session.update(candidates=[*order,distinct,same_title],queuedUpdate=None,active=False)
+                self.session.plan([row['id'] for row in order])
+                self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
+                                    executionPlan={'id':'measured','applied':True,'targetBpm':125})
+                RollingQueue().tick(self.session,25)
+                staged = self.session.snapshot()['queuedUpdate']
+                self.assertEqual(staged['tracks'][-1]['id'],distinct['id'])
+
+    def test_timed_batch_keeps_only_one_edition_of_a_new_work(self):
+        opening = catalog_track('netsearch://bp098','Lift Off','Other Fixture')
+        next_track = catalog_track('netsearch://bp099','Keep Moving','Other Fixture')
+        original = catalog_track('netsearch://bp100','House + Disco = Love','Fixture Producer')
+        variant = catalog_track('netsearch://ap100','House + Disco = Love [Windy City Classics Remix]',
+                                'Fixture Producer',remix='Windy City Classics Remix')
+        alternative = catalog_track('netsearch://bp101','New Work','Third Fixture',bpm=128)
+        order = [opening,next_track]
+        self.session.update(candidates=[*order,original,variant,alternative])
+        self.session.plan([row['id'] for row in order])
+        self.session.update(index=0,active=True,phase='playing',rollingQueue={'status':'ready'},
+                            entryCadence=[30,60], executionPlan={'id':'measured','applied':True,'targetBpm':125})
+        roller = RollingQueue()
+        roller.live_matches.update(row['id'] for row in (original,variant,alternative))
+        roller.tick(self.session,35)
+        staged = self.session.snapshot()['queuedUpdate']
+        self.assertEqual(len(staged['rollingTrackIds']),2)
+        self.assertEqual(len({original['id'],variant['id']} & set(staged['rollingTrackIds'])),1)
+        self.assertIn(alternative['id'],staged['rollingTrackIds'])
 
     def test_timed_refill_prefetches_catalog_while_a_spare_decodes(self):
         self.session.plan(['a','b'])

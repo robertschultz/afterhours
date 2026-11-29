@@ -301,6 +301,42 @@ class AnalysisCleanupTests(unittest.TestCase):
         self.assertFalse(s.state['resumeBlocked'])
         self.assertEqual(p.commands,["deck 1 repeat_stop 'hyphy_engine_crossfade'"]*2)
 
+    def test_stop_distinguishes_paused_playback_from_spare_cleanup_failure(self):
+        s, peer, job = self.owned()
+        self.latch(s, peer, job)
+        peer.values['deck 3 get_filepath'] = 'another recording'
+        peer.values['deck 1 play'] = True
+        s.factory = lambda *args, **kwargs: nullcontext(peer)
+        s.control_lock.acquire()
+        s.stop_audio = True
+        s._work(lambda client: None)
+        self.assertFalse(peer.values['deck 1 play'])
+        self.assertTrue(peer.values['deck 3 loaded'])
+        self.assertTrue(s.state['resumeBlocked'])
+        self.assertIn('Both decks are paused. Native cleanup remains unconfirmed', s.state['message'])
+        self.assertTrue(any('recording changed' in row['text'] for row in s.state['events']))
+
+    def test_stop_rechecks_for_play_after_restoring_the_mixer(self):
+        s, peer, _ = self.owned()
+        mixer = TransitionMixer(Mock(), Mock())
+        mixer.baselines[2] = {'level': .75}
+        s.mixer = mixer
+        original_send = peer.send
+
+        def send(command):
+            original_send(command)
+            if 'deck 2 level 75' in command:
+                peer.values['deck 1 play'] = True
+
+        peer.send = send
+        s.factory = lambda *args, **kwargs: nullcontext(peer)
+        s.control_lock.acquire()
+        s.stop_audio = True
+        s._work(lambda client: None)
+        self.assertTrue(peer.values['deck 1 play'])
+        self.assertIn('paused state is unconfirmed', s.state['message'])
+        self.assertEqual(sum('deck 1 pause' in command for command in peer.commands), 1)
+
     def test_owned_audible_ramps_are_stopped_before_slow_analysis_cleanup(self):
         s,p,j=self.owned();s.background_job=j
         handoff=NativeHandoff(Mock(),Mock(),Mock());handoff.ramps['crossfade']=1;s.handoff=handoff

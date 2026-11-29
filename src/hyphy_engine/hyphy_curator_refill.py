@@ -9,12 +9,55 @@ from hyphy_engine.paths import setting
 from threading import Thread
 from time import monotonic
 
+from hyphy_engine.catalog import recording_digest
+from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.native_sources import linked_apple_recording as linked_apple_recording
 from hyphy_engine.dj_discovery import credited_names, normalized
+from hyphy_engine.recording_availability import LIFETIMES, PREVIEW_ONLY
 
 LOG = logging.getLogger(__name__)
 RETRY_INTERVAL = 20
 CATALOG_CACHE_LIMIT = 512
+KNOWN_UNAVAILABLE_CODES = frozenset(LIFETIMES) | {PREVIEW_ONLY}
+
+
+CatalogRef = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class PlaybackConstraints:
+    unavailable_recordings: frozenset[CatalogRef] = frozenset()
+    public_references: tuple[tuple[str, CatalogRef], ...] = ()
+
+
+def recording_ref(track):
+    catalog = track.get('catalog') or {}
+    provider, provider_id = catalog.get('provider'), catalog.get('track_id')
+    if all(isinstance(value, str) and value.strip() for value in (provider, provider_id)):
+        return provider, provider_id
+    return 'hyphy-engine', track['id']
+
+
+def exact_playback_constraints(state, order):
+    """Build constraints only from exact local identities and current evidence."""
+    folder = (state.get('catalogFolder') or {}).get('id')
+    rows = {track['id']: track for track in (*state.get('candidates', ()), *order)}
+    refs = {}
+    for identity, row in rows.items():
+        engine = row.get('engine') or {}
+        digest = recording_digest(identity, namespace=engine.get('name'))
+        if digest and digest == engine.get('selection_id') and (not folder or engine.get('folder_id') == folder):
+            refs[identity] = recording_ref(row)
+    aliases = {identity: reference for identity, reference in state.get('curatorRecordingLinks', ())
+               if identity in refs}
+
+    def known_refs(identity):
+        return {refs[identity], aliases.get(identity, refs[identity])}
+
+    unavailable = frozenset(ref for item in state.get('recordingAvailability', ())
+                            if item.get('code') in KNOWN_UNAVAILABLE_CODES and item.get('trackId') in refs
+                            for ref in known_refs(item['trackId']))
+    return PlaybackConstraints(unavailable, tuple(sorted(aliases.items())))
 
 
 @dataclass
@@ -38,12 +81,13 @@ class SearchMemory:
         )
 
 
-def propose(order, style, neighbors, *, memory, excluded):
+def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints()):
     """Translate the full existing queue into a Hyphy Curator continuation brief."""
     from hyphy_curator.catalog import ArtistRadio, Recording
     from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
     from hyphy_curator.rolling import RollingCurator
     from hyphy_curator.sources import public_catalog_search
+    from hyphy_curator.transition_evidence import PlaybackFeedback
 
     now = datetime.now(timezone.utc)
     seed_names = credited_names(order[0].get('artist'))
@@ -54,10 +98,10 @@ def propose(order, style, neighbors, *, memory, excluded):
     genres = GENRE_FAMILIES.get(family, (style,))
     brief = SetBrief(seed, (len(order) + 4) * 150, genres=genres)
     selections = []
+    aliases = dict(constraints.public_references)
     for index, row in enumerate(order):
-        catalog = row.get('catalog') or {}
-        track = Recording(catalog.get('provider') or 'hyphy-engine', catalog.get('track_id') or row['id'],
-                          row['title'], tuple(credited_names(row.get('artist')).values()), '',
+        source, identity = aliases.get(row['id'], recording_ref(row))
+        track = Recording(source, identity, row['title'], tuple(credited_names(row.get('artist')).values()), '',
                           (row['genre'],) if row.get('genre') else (), row.get('bpm'),
                           version=row.get('remix'), camelot=row.get('camelot'))
         selections.append(Selection(track, index * 150, 150, ()))
@@ -71,6 +115,7 @@ def propose(order, style, neighbors, *, memory, excluded):
                                     genre_refresh_after=memory.genre_refresh_after,
                                     lookup_retry_after=memory.lookup_retry_after).refill(
         now, prefix=prefix, max_new_tracks=4, search_budget=2, excluded_queries=excluded,
+        playback_feedback=PlaybackFeedback(unavailable_recordings=constraints.unavailable_recordings),
     )
     overflow = max(0, len(memory.catalog) - CATALOG_CACHE_LIMIT)
     for key in tuple(memory.catalog)[:overflow]:
@@ -100,8 +145,9 @@ class HyphyCuratorRefill:
     def hints(self, state, order, style, neighbors, *, activity=None, searched=()):
         if not self.enabled or not order or not style:
             return ()
-        scope = (state.get('id'), state.get('startedAt'), state.get('agentDirection'), style)
-        key = scope + (tuple(row['id'] for row in order),)
+        scope = (*playback_feedback_scope(state), style)
+        constraints = exact_playback_constraints(state, order)
+        key = scope + (tuple(row['id'] for row in order), constraints)
         excluded = frozenset(searched)
         now = self.clock()
         if self.future is not None:
@@ -145,7 +191,8 @@ class HyphyCuratorRefill:
 
         def work():
             try:
-                future.set_result(self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded))
+                future.set_result(self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded,
+                                              constraints=constraints))
             except Exception as exc:
                 LOG.debug('Hyphy Curator lookup unavailable: %s', type(exc).__name__)
                 future.set_exception(exc)

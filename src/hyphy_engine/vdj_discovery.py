@@ -23,6 +23,8 @@ class CatalogSearch:
         self.last_id=None;self.repeated=0
         self.latest=None
         self.rolling_identity = None
+        self.public_reference = None
+        self.resolved_references = {}
         # A set opening can reuse its first matching records immediately.
         # An explicit import or expansion must dig beyond known archive rows.
         opening=not session.snapshot().get('order') and not recheck_missing
@@ -32,10 +34,12 @@ class CatalogSearch:
         self.seconds=25 if opening else 45
         self.quota=max(2,self.target//len(terms))
 
-    def set_rolling_seed(self, artist, title, *, version=None, exact_credits=False, linked_provider_reference=None):
+    def set_rolling_seed(self, artist, title, *, version=None, exact_credits=False, linked_provider_reference=None,
+                         public_reference=None):
         """Require a discovery lead to match the native recording's public metadata."""
         self.rolling_identity = (credit(artist), normalized(title), normalized(version),
                                  exact_credits, linked_provider_reference)
+        self.public_reference = tuple(public_reference) if linked_provider_reference and public_reference else None
 
     def matches_rolling_seed(self, track):
         if self.rolling_identity is None:
@@ -108,6 +112,10 @@ class CatalogSearch:
             matches = matches and self.matches_rolling_seed(track)
             matches=matches and (not self.genre or self.genre in re.sub(r'[^a-z0-9]','',str(track.get('genre') or '').casefold()))
             matches=matches and type(bpm) in (int,float) and self.bpm_min<=bpm<=self.bpm_max
+            if matches and self.public_reference:
+                native = track.get('catalog') or {}
+                if (native.get('provider'), native.get('track_id')) == self.rolling_identity[-1]:
+                    self.resolved_references[track['id']] = self.public_reference
             matches=matches and not s.availability.blocked(track['id'])
             if matches and track['id'] not in self.seen:
                 # Every considered recording survives in the archive even when

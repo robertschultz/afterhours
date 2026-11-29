@@ -39,11 +39,16 @@ class RollingQueue:
             miss = pending.get('catalogMissId')
             if timed_set:
                 miss = miss or pending.get('analysisMissId') or pending.get('measuredFitMissId')
+            quarantined = session.quarantined_preparation_decks() if state.get('resumeBlocked') else ()
+            if quarantined:
+                # Keep an unresolved native Load off the retry path. A single
+                # confirmed spare can be replaced by the other preparation deck.
+                miss = (miss or pending.get('analysisMissId')) if len(quarantined) == 1 else None
             attempted = pending.get('rollingTrackIds') or [pending.get('rollingTrackId')]
             if (miss and pending.get('status')=='blocked' and miss in attempted
-                    and not state.get('resumeBlocked') and not session.background_job):
+                    and (not state.get('resumeBlocked') or quarantined) and not session.background_job):
                 self.missed.add(miss)
-                if timed_set:
+                if timed_set or quarantined:
                     rejected = next((t for t in pending.get('tracks', []) if t['id'] == miss), None)
                     if rejected:
                         self.missed_titles.add(song_identity(rejected)[0])

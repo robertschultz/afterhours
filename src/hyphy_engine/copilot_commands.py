@@ -168,8 +168,17 @@ def resume_pair(snapshot, allow_paused=False):
     return current, next(d for d in decks if d['deck'] == deck_rotation.following(current['deck'], rotation))
 
 
+class NoVerifiedHandoff(ValueError):
+    """No replayed outro can fit this handoff ahead of the playing deck."""
+
+
+def _outro_bars(candidate, blend):
+    span = candidate['endBeat'] - candidate['exitBeat']
+    return math.floor((min(span, candidate['maxBlendBeats']) - blend + 1e-4) / 4)
+
+
 def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, actual_entry=None,
-           latest_beat=None, elapsed_loop_seconds=0):
+           latest_beat=None, elapsed_loop_seconds=0, continuation=False):
     """Earliest verified exit with lead time, preserving the actual entry.
 
     A different candidate supplies only its measured exit region. The track is
@@ -186,6 +195,10 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
     if type(position) not in (int, float) or not math.isfinite(position):
         raise ValueError('The native beat position is unavailable.')
     earliest = position+8  # two bars for bounded readbacks; never an instant cut
+    if continuation and entry_interval is None and actual_entry and 'mixAtBeat' in actual_entry:
+        # An ordinary rolling refill may extend the scheduled play, never
+        # displace it with an earlier measured outro.
+        earliest = max(earliest, actual_entry['mixAtBeat'])
     rows = plan.get('tempoSchedule') or []
     if index < len(rows):
         row = rows[index]
@@ -207,7 +220,7 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         if candidate.get('replayVerified') is not True or candidate['maxBlendBeats'] < blend:
             continue
         exit_beat = candidate['exitBeat']
-        if entry_interval is None or final:
+        if final or (entry_interval is None and not continuation):
             if exit_beat >= earliest and (latest_beat is None or exit_beat <= latest_beat):
                 valid.append(candidate)
             continue
@@ -216,7 +229,7 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         # all the beats required for the proposed fade inside it.
         span = candidate['endBeat']-exit_beat
         first_bar = max(0, math.ceil((earliest-exit_beat)/4))
-        last_bar = math.floor((min(span, candidate['maxBlendBeats'])-blend+1e-4)/4)
+        last_bar = _outro_bars(candidate, blend)
         if latest_beat is not None:
             last_bar = min(last_bar, math.floor((latest_beat-exit_beat)/4))
         if first_bar > last_bar:
@@ -228,7 +241,7 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         else:
             valid.append(candidate)
     if not valid:
-        raise ValueError('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
+        raise NoVerifiedHandoff('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
     selected = min(valid, key=lambda c: (abs(c['exitBeat']-target), c['exitBeat']))
     window = cue_planner.execution_window(selected, position, fade_beats, final)
     window.update(entryBeat=entry['entryBeat'], entrySeconds=entry['entrySeconds'],
@@ -240,7 +253,22 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
                       plannedEntryInterval=position_seconds + elapsed_loop_seconds)
         if elapsed_loop_seconds:
             window['elapsedLoopSeconds'] = elapsed_loop_seconds
+    elif continuation:
+        window['basis'] = 'measured-continuation-exit'
     return window
+
+
+def continuation_runway(analysis, current):
+    """Seconds until the last usable bar for the minimum supported eight-beat fade."""
+    position, bpm = current.get('beatPosition'), current.get('bpm')
+    if (type(position) not in (int, float) or not math.isfinite(position)
+            or type(bpm) not in (int, float) or not math.isfinite(bpm) or bpm <= 0):
+        return 0
+    source = next((row for row in (analysis or {}).get('tracks', []) if row['id'] == current.get('id')), {})
+    exits = [cue['exitBeat'] + bars * 4 for cue in source.get('cueCandidates', [])
+             if cue.get('replayVerified') is True and (bars := _outro_bars(cue, 8)) >= 0]
+    # Keep the same eight-beat native readback lead required by retime().
+    return max(0, (max(exits, default=position) - position - 8) * 60 / bpm)
 
 
 def skip_plan(snapshot):

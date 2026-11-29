@@ -223,6 +223,39 @@ class CopilotControlTests(unittest.TestCase):
         self.assertEqual(window['endBeat'], 148)
         self.assertLessEqual(window['endBeat'], s.state['executionPlan']['selections'][0]['endBeat'])
 
+    def test_rolling_continuation_recovers_the_full_measured_fade_after_late_load(self):
+        session = running()
+        original = session.state['executionPlan']['selections'][0]
+        actual = {'entryBeat': 0, 'entrySeconds': 31.288, 'mixAtBeat': 128}
+        later = {**original, 'id': 'last-outro', 'exitBeat': 256.000031, 'exitSeconds': 149.441,
+                 'endBeat': 288, 'endSeconds': 164.21, 'maxBlendBeats': 32}
+        session.state['analysis']['tracks'][0]['cueCandidates'] = [later]
+        snapshot = session.snapshot()
+        current = {**session.state['telemetry']['decks'][0], 'bpm': 122, 'beatPosition': 259.7}
+        with self.assertRaises(cc.NoVerifiedHandoff):
+            cc.retime(snapshot, current, 16)
+        for cadence in (None, 60):
+            with self.subTest(cadence=cadence):
+                window = cc.retime(snapshot, current, 16, entry_interval=cadence, actual_entry=actual, continuation=True)
+                self.assertAlmostEqual(window['mixAtBeat'], 268.000031)
+                self.assertEqual(window['fadeBeats'], 16)
+                self.assertLessEqual(window['endBeat'], later['endBeat'])
+                self.assertEqual((window['entryBeat'], window['entrySeconds']), (0, 31.288))
+        with self.assertRaises(cc.NoVerifiedHandoff):
+            cc.retime(snapshot, {**current, 'beatPosition': 265}, 16, continuation=True)
+        self.assertGreater(cc.continuation_runway(snapshot['analysis'], current), 0)
+        self.assertEqual(cc.continuation_runway(snapshot['analysis'], {**current, 'beatPosition': 273}), 0)
+
+    def test_rolling_continuation_keeps_the_original_ordinary_exit_when_still_reachable(self):
+        session = running()
+        original = session.state['executionPlan']['selections'][0]
+        early = {**original, 'id': 'early', 'exitBeat': 90, 'endBeat': 120}
+        session.state['analysis']['tracks'][0]['cueCandidates'].append(early)
+        current = {**session.state['telemetry']['decks'][0], 'beatPosition': 80}
+        actual = {**original, 'mixAtBeat': original['exitBeat']}
+        window = cc.retime(session.snapshot(), current, 16, actual_entry=actual, continuation=True)
+        self.assertEqual(window['mixAtBeat'], original['exitBeat'])
+
     def test_delayed_mixer_check_can_only_retry_within_the_bounded_verified_outro(self):
         s = running()
         current = {**s.state['telemetry']['decks'][0], 'beatPosition': 123}

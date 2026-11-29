@@ -251,8 +251,9 @@ class Handler(RuntimeStaticHandler):
         if path.path == '/api/control-state':
             # Cached readbacks only: an HTTP poll never sends an OSC command.
             result=DJ_SESSION.control_state()
-            if parse_qs(path.query).get('program',['1'])[0] != '0':
-                program = DJ_SESSION.program()
+            view = parse_qs(path.query).get('program', ['1'])[0]
+            if view != '0':
+                program = DJ_SESSION.program(summary=True) if view == 'summary' else DJ_SESSION.program()
                 result['program'] = TRACK_ARTWORK.decorate(program) if program else None
             return self.reply(result)
         if path.path == '/api/waveform':

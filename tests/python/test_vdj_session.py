@@ -954,6 +954,43 @@ class SessionTests(unittest.TestCase):
         with patch('hyphy_engine.vdj_session.time.time',return_value=104):
             p=s.program();self.assertFalse(p['connected']);self.assertFalse(p['playing'])
 
+    def test_240_record_program_summary_keeps_current_clock_without_full_timeline(self):
+        session = DJSession(threading.Lock())
+        order = [{'id': str(i), 'title': f'Recording {i}', 'bpm': 120} for i in range(240)]
+        ready_index = 237
+        playing, following = order[ready_index:ready_index+2]
+        energy = {'coverage': 1, 'contour': [[0, .5, -18]]}
+        detailed = {'segments': [{'trackId': t['id'], 'contour': [[12, .5, -22]]}
+                                 for t in (playing, following)]}
+        session.state.update(order=order, index=ready_index, active=True, phase='playing',
+            startedAt=12, timing={'mixAtBeat': 175},
+            analysis={'tracks': [{'id': t['id'], 'duration': 220, 'energyMap': energy} for t in order]},
+            executionPlan={'applied': True, 'selections': [{'trackId': t['id'], 'exitBeat': 200} for t in order]},
+            transitions=[{'mixerSamples': [{'beat': i} for i in range(48)]} for _ in range(ready_index)],
+            telemetry={'sampledAt': 100, 'crossfader': 0, 'decks': [
+                {'id': playing['id'], 'playing': True, 'bpm': 120, 'beatPosition': 125, 'position': 62.5},
+                {'id': following['id'], 'playing': False, 'bpm': 120, 'beatPosition': 40}]})
+        with patch('hyphy_engine.vdj_session.time.time', return_value=101), \
+                patch('hyphy_engine.vdj_session.set_timeline', return_value=detailed) as timeline:
+            expected = session.program()
+            with patch.object(session, 'snapshot', side_effect=AssertionError('History was copied.')):
+                summary = session.program(summary=True)
+
+        timeline.assert_called_once()
+        self.assertEqual(expected['setTimeline'], detailed)
+        self.assertEqual(summary, {**expected, 'setTimeline': None})
+        self.assertEqual(summary['transitionInSeconds'], 25)
+        self.assertEqual(summary['nextTrack'], following)
+        self.assertEqual(summary['energyMap'], energy)
+        self.assertEqual(len(summary['library']), 240)
+        summary['energyMap']['contour'].clear()
+        self.assertTrue(energy['contour'])
+
+    def test_idle_copilot_does_not_copy_history_at_the_playback_clock(self):
+        session = DJSession(threading.Lock())
+        with patch.object(session, 'snapshot', side_effect=AssertionError('History was copied.')):
+            self.assertIsNone(session.service_copilot(None, {}, 2, None, 120, {}))
+
     def test_program_countdown_follows_go_without_applying_old_window_to_incoming(self):
         s=DJSession(threading.Lock())
         decks=[{'id':'a','playing':True,'bpm':120,'beatPosition':100},

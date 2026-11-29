@@ -545,10 +545,12 @@ class DJSession:
 
     def service_copilot(self, client, current, incoming, ready, target, window):
         """Called only by the existing playback worker between timing reads."""
-        s = self.snapshot()
+        with self.lock:
+            command = self.state['copilot'].get('command') or {}
+            if command.get('status') != 'pending' or command.get('action') not in ('go', 'skip', 'resume'):
+                return None
+            s = self.snapshot()
         command = s['copilot'].get('command') or {}
-        if command.get('status') != 'pending' or command.get('action') not in ('go', 'skip', 'resume'):
-            return None
         try:
             copilot_commands.check_context(s, command['context'])
             active, cued = copilot_commands.playing_pair(s)
@@ -3569,8 +3571,31 @@ class DJSession:
             # The nonblocking ownership guard still yields to every mix/load.
             time.sleep(max(.01,.05-(time.monotonic()-began)))
 
-    def program(self):
-        s = self.snapshot()
+    def program_summary_snapshot(self):
+        """Copy the booth clock, loaded records and library without past mix samples."""
+        with self.lock:
+            state = self.state
+            fields = ('id', 'operatorFresh', 'phase', 'active', 'index', 'order', 'telemetry',
+                      'timing', 'mixStyle', 'startedAt', 'endedAt')
+            readout = {key: state[key] for key in fields if key in state}
+            loaded = {deck.get('id') for deck in (state.get('telemetry') or {}).get('decks', [])}
+            analysis = (state.get('analysis') or {}).get('tracks', [])
+            plan = state.get('executionPlan') or {}
+            readout['analysis'] = {'tracks': [
+                {key: row[key] for key in ('id', 'duration', 'energyMap') if key in row}
+                for row in analysis if row.get('id') in loaded]}
+            readout['executionPlan'] = {'applied': plan.get('applied'), 'selections': [
+                {key: cue[key] for key in ('trackId', 'exitBeat') if key in cue}
+                for cue in plan.get('selections', []) if cue.get('trackId') in loaded]}
+            readout = copy.deepcopy(readout)
+        restricted = {row['trackId'] for row in self.availability.snapshot() if row['code'] == PREVIEW_ONLY}
+        for row in readout['order']:
+            if row['id'] in restricted:
+                row['playback_verified'] = False
+        return readout
+
+    def program(self, *, summary=False):
+        s = self.program_summary_snapshot() if summary else self.snapshot()
         t = s.get('telemetry')
         fresh = bool(t and -2 <= time.time()-t['sampledAt'] < 3)
         if not t:
@@ -3597,7 +3622,7 @@ class DJSession:
         controls=deck.get('controls') or {}
         native_fresh=fresh and -2<=time.time()-controls.get('sampledAt',0)<3
         track=next((v for v in s['order'] if v['id']==deck.get('id')),None)
-        library=copy.deepcopy(s['order'])
+        library=list(s['order'])
         if deck.get('id') and track is None:
             track={'id':deck['id'],'title':deck.get('title',''),'artist':deck.get('artist',''),
                    'bpm':controls.get('originalBpm') or deck.get('bpm'),
@@ -3623,7 +3648,7 @@ class DJSession:
                 'positionSeconds':deck.get('position'), 'durationSeconds':controls.get('durationMs',0)/1000 or (evidence or {}).get('duration'),
                 'key':controls.get('key') if native_fresh else (track or {}).get('camelot'), 'energyMap':(evidence or {}).get('energyMap'),
                 'nextTrack':next_track, 'transitionInSeconds':max(0,remaining) if remaining is not None and next_track else None,
-                'setElapsedSeconds':elapsed, 'room':None, 'setTimeline':set_timeline(s,deck),
+                'setElapsedSeconds':elapsed, 'room':None, 'setTimeline':None if summary else set_timeline(s,deck),
                 'clock': {'bpm':deck.get('bpm'), 'beatPosition':deck.get('beatPosition'),
                           'playing':playing, 'sampledAtUnixMs':t['sampledAt']*1000,
                           'trackId':deck.get('id'), 'estimatedGrid':True,

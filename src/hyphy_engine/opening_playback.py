@@ -4,13 +4,15 @@ Runs inside the session's sole OSC worker. A/B stay under that owner while
 the existing isolated Deck 3 mailbox measures the opening pair. No model
 request, audible-deck scan, speculative transition, or repeated Play occurs.
 """
+from contextlib import nullcontext
 import copy
 import time
 import uuid
 from hyphy_engine.playback import Action, PlaybackError as BridgeError, as_bool
 from hyphy_engine.vdj_mixing import TransitionMixer
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
-from hyphy_engine import cue_planner
+from hyphy_engine import cue_planner, opening_recovery, tempo_planner
+from hyphy_engine.catalog import recording_digest
 from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
 from hyphy_engine.recording_availability import PREVIEW_ONLY
 
@@ -161,17 +163,41 @@ def start_and_prepare(session,client,requested):
     s.event('Opening recording confirmed playing before audio analysis.','playing',
             secondsToPlayback=startup['playingAt']-startup['requestedAt'])
     initial_incoming=t['decks'][1].get('id')
+    committed_ids=[row['id'] for row in order]
+    rejected={}
+    searched=set()
+
+    def observe():
+        s.check()
+        reading=s.telemetry(client)
+        current,incoming=reading['decks'][:2]
+        if (current.get('id')!=first['id'] or current.get('playing') is not True or reading['crossfader']>.02
+                or incoming.get('playing') is not False or incoming.get('id')!=initial_incoming
+                or rejected and any(deck.get('playing') is not False for deck in reading['decks'][2:])):
+            raise BridgeError('The opening decks changed. Background preparation yielded to manual control.')
+        return current,duration-current['position']
+
+    def require_recovery(successor_id=None):
+        try:
+            opening_recovery.require_authority(s,snapshot,startup,committed_ids,rejected,successor_id)
+        except opening_recovery.OpeningRecoveryHeld as exc:
+            raise OpeningHandoffHeld(str(exc)) from exc
+
+    def require_paused_spares():
+        if s.native_analysis and any(as_bool(s.read(client,'playing',deck)) for deck in (3,4) if deck not in s.decks):
+            raise OpeningHandoffHeld('A spare deck is playing. The current opening keeps playing without an automatic handoff.')
+
     try:
         while True:
             pair=order[:2] if can_omit else order
             job=BackgroundAnalysis(s,startup['id'],pair,s.analysis_cache);s.background_job=job
+            if rejected:
+                require_paused_spares()
+                job.authorize=lambda: require_recovery(pair[1]['id'])
             previous=None
             while not job.done:
-                s.check();t=s.telemetry(client);current=t['decks'][0]
-                if (current.get('id')!=first['id'] or not current.get('playing') or t['crossfader']>.02
-                        or t['decks'][1].get('playing') or t['decks'][1].get('id')!=initial_incoming):
-                    raise BridgeError('The opening decks changed. Background preparation yielded to manual control.')
-                remaining=duration-current['position']
+                if rejected:require_recovery()
+                _,remaining=observe()
                 if remaining<12:raise BridgeError('The opening recording is nearly finished; no unverified handoff was started.')
                 job.step(client,remaining)
                 progress=job.snapshot();s.update(backgroundAnalysis=progress)
@@ -179,7 +205,39 @@ def start_and_prepare(session,client,requested):
                     previous=progress['message'];s.event(previous,'analysis')
                 s.sleep(.04)
             s.analysis_cache.update(job.cache);job.close(client);s.background_job=None
-            if not job.error:break
+            if not job.error:
+                measured={row['id']:row for row in job.result}
+                for track in pair:
+                    row=measured[track['id']];track.update(bpm=row['bpm'],camelot=row.get('camelot'),engineChecked=True)
+                current,_=observe()
+                if abs(current['bpm']-target)>.15:raise BridgeError('Opening tempo changed during analysis. Music keeps playing; the handoff is held.')
+                targets=snapshot.get('tempoTargets')
+                subset={**snapshot,'tempoTargets':[r for r in targets if r['trackId'] in {t['id'] for t in pair}] if targets else targets}
+                try:
+                    prepared=measured_plan({**subset,'startup':startup},pair,job.result,current)
+                except tempo_planner.TempoRouteError as exc:
+                    failed=pair[1]
+                    if (len(rejected)>=2 or exc.track.get('id')!=failed['id']
+                            or not recording_digest(failed['id'],namespace=s.loader.namespace)):
+                        raise OpeningHandoffHeld(str(exc)) from exc
+                    rejected[failed['id']]={'fromId':first['id'],'toId':failed['id'],'reason':str(exc)}
+                    require_recovery()
+                    require_paused_spares()
+                    try:
+                        replacement=opening_recovery.successor(s,client,snapshot,startup,committed_ids,order,
+                                                               rejected,measured[first['id']],observe,searched)
+                    except opening_recovery.OpeningRecoveryHeld as changed:
+                        raise OpeningHandoffHeld(str(changed)) from changed
+                    if replacement is None:
+                        raise OpeningHandoffHeld(str(exc)+' No verified compatible successor was found.') from exc
+                    require_recovery(replacement['id'])
+                    order=[first,copy.deepcopy(replacement),*[row for row in order[2:] if row['id']!=replacement['id']]]
+                    s.event('The first measured tempo route did not fit. Preparing another exact successor.',
+                            'queue',previousId=failed['id'],nextId=replacement['id'],reason=str(exc))
+                    continue
+                break
+            if rejected:
+                raise OpeningHandoffHeld(job.error)
             if job.analysis_timed_out:
                 t=s.telemetry(client)
                 if (t['decks'][0].get('id')==first['id'] and t['decks'][0].get('playing')
@@ -197,30 +255,30 @@ def start_and_prepare(session,client,requested):
                 failure=s.availability.blocked(track['id']);skipped.append(copy.deepcopy(failure))
                 order=[t for t in order if t['id']!=track['id']]
             startup['skipped']=copy.deepcopy(skipped);s.update(order=order,startup=copy.deepcopy(startup))
-        measured={row['id']:row for row in job.result}
-        for track in pair:
-            row=measured[track['id']];track.update(bpm=row['bpm'],camelot=row.get('camelot'),engineChecked=True)
-        t=s.telemetry(client);current=t['decks'][0]
-        if abs(current['bpm']-target)>.15:raise BridgeError('Opening tempo changed during analysis. Music keeps playing; the handoff is held.')
-        targets=snapshot.get('tempoTargets')
-        subset={**snapshot,'tempoTargets':[r for r in targets if r['trackId'] in {t['id'] for t in pair}] if targets else targets}
-        prepared=measured_plan({**subset,'startup':startup},pair,job.result,current)
+            committed_ids=[row['id'] for row in order]
         cue_planner.verify_receipts(prepared['analysis'])
         plan=prepared['executionPlan']
-        try:s.prepare_deck(client,pair[1],2,plan['tempoSchedule'][1]['fromBpm'],cue=plan['selections'][1])
-        except TrackMetadataChanged as exc:
-            pair,prepared=s.refresh_key_plan({**s.snapshot(),**prepared,'order':pair,
-                'executionPlan':{**plan,'applied':True}},exc.track,1)
-            plan=prepared['executionPlan']
-            s.prepare_deck(client,pair[1],2,plan['tempoSchedule'][1]['fromBpm'],cue=plan['selections'][1],checked=exc.track)
+        if rejected:require_paused_spares()
+        authority=s.preparation_authority(lambda: require_recovery(pair[1]['id'])) if rejected else nullcontext()
+        with authority:
+            try:s.prepare_deck(client,pair[1],2,plan['tempoSchedule'][1]['fromBpm'],cue=plan['selections'][1])
+            except TrackMetadataChanged as exc:
+                pair,prepared=s.refresh_key_plan({**s.snapshot(),**prepared,'order':pair,
+                    'executionPlan':{**plan,'applied':True}},exc.track,1)
+                plan=prepared['executionPlan']
+                s.prepare_deck(client,pair[1],2,plan['tempoSchedule'][1]['fromBpm'],cue=plan['selections'][1],checked=exc.track)
         t=s.telemetry(client)
         if (t['decks'][0].get('id')!=first['id'] or not t['decks'][0].get('playing') or t['crossfader']>.02
                 or t['decks'][1].get('id')!=pair[1]['id'] or t['decks'][1].get('playing')):
             raise BridgeError('Opening pair was not confirmed; no handoff was started.')
+        if rejected:require_paused_spares()
         window=cue_planner.execution_window(plan['selections'][0],t['decks'][0]['beatPosition'],plan['transitions'][0]['fadeBeats'])
         window.update(entryBeat=startup['entryBeat'],entrySeconds=startup['entrySeconds'],
                       segmentBeats=window['endBeat']-startup['entryBeat'])
         plan['applied']=True;startup.update(status='ready',preparedAt=time.time(),skipped=copy.deepcopy(skipped))
+        if rejected:
+            startup['measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
+            policy={**policy,'sourceById':{**policy['sourceById'],pair[1]['id']:policy['sourceById'].get(pair[1]['id'],'planner')}}
         future=None
         deferred=[]
         if len(order)>len(pair):
@@ -240,10 +298,11 @@ def start_and_prepare(session,client,requested):
                     'sourceById':copy.deepcopy(policy.get('sourceById',{}))}
         current_ids={t['id'] for t in pair}
         policy={**policy,'sourceById':{tid:source for tid,source in policy.get('sourceById',{}).items() if tid in current_ids}}
-        s.update(order=pair,**prepared,queuedUpdate=future,timedContinuation=deferred,setlist=policy,startup=copy.deepcopy(startup),
-                 tempoTargets=subset['tempoTargets'],mixPlans=plan['transitions'],
-                 backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening handoff verified. Music has continued playing.'})
         with s.lock:
+            if rejected:require_recovery(pair[1]['id'])
+            s.update(order=pair,**prepared,queuedUpdate=future,timedContinuation=deferred,setlist=policy,startup=copy.deepcopy(startup),
+                     tempoTargets=subset['tempoTargets'],mixPlans=plan['transitions'],
+                     backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening handoff verified. Music has continued playing.'})
             checked={t['id']:t for t in pair}
             s.state['candidates']=[copy.deepcopy(checked.get(t['id'],t)) for t in s.state['candidates']]
         s.event('Opening handoff verified without stopping or seeking the playing deck.','queue-ready')

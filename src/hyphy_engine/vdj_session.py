@@ -4,6 +4,7 @@ One worker owns the playback connection while preparing and running. Read-only s
 display, including hidden tabs. Cancellation is checked between bounded reads;
 no load, start, or transition is automatically replayed after uncertainty.
 """
+from contextlib import contextmanager
 import copy
 import os
 from hyphy_engine.paths import setting
@@ -211,6 +212,7 @@ class DJSession:
         self.archive = archive
         self.lock = threading.RLock()
         self.cancel = threading.Event()
+        self._preparation_authority = threading.local()
         self.stop_audio = False
         self.worker = None
         self.mixer = None
@@ -820,6 +822,18 @@ class DJSession:
         if self.cancel.is_set():
             raise Cancelled()
 
+    @contextmanager
+    def preparation_authority(self, authorize):
+        """Fence provisional paused-deck writes on the current playback worker."""
+        scope = self._preparation_authority
+        previous = getattr(scope, 'authorize', None)
+        scope.authorize = authorize
+        try:
+            authorize()
+            yield
+        finally:
+            scope.authorize = previous
+
     def sleep(self, seconds):
         if self.cancel.wait(seconds):
             raise Cancelled()
@@ -858,8 +872,16 @@ class DJSession:
         return client.read(script) if isinstance(script, Reading) else client.query(script, kind)
 
     def send(self, client, script):
-        self.check()
-        return client.execute(*script) if isinstance(script, tuple) else client.send(script)
+        def dispatch():
+            self.check()
+            return client.execute(*script) if isinstance(script, tuple) else client.send(script)
+
+        authorize = getattr(self._preparation_authority, 'authorize', None)
+        if authorize is None:
+            return dispatch()
+        with self.lock:
+            authorize()
+            return dispatch()
 
     def read(self, client, field, deck=None, argument=None):
         return read_playback(client, Reading(field, deck, argument), query=self.q)
@@ -2270,6 +2292,9 @@ class DJSession:
         # locator never falls back to a second Load after a lost/wrong readback.
         def before_dispatch():
             self.check()
+            authorize = getattr(self._preparation_authority, 'authorize', None)
+            if authorize is not None:
+                authorize()
             self.availability.require_track(track)
 
         if restored:

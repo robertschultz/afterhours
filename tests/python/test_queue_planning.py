@@ -149,6 +149,134 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(replacement['protectedIds'],['a','b'])
         self.assertNotIn(miss,[item['id'] for item in replacement['tracks']])
 
+    def test_ordinary_tail_replaces_a_confirmed_missing_end_marker_with_runway_left(self):
+        self.check_missing_end_marker_after_cleanup(pinned=False)
+
+    def test_ordinary_tail_keeps_a_pinned_recording_after_confirmed_missing_end_marker(self):
+        self.check_missing_end_marker_after_cleanup(pinned=True)
+
+    def check_missing_end_marker_after_cleanup(self, *, pinned):
+        from hyphy_engine import copilot_commands
+        from hyphy_engine.background_analysis import BackgroundAnalysis
+        from hyphy_engine.preparation_pool import PreparationPool
+        from test_background_analysis import Peer
+
+        previous = catalog_track('previous', "Acceptable In the 80's", 'Calvin Harris')
+        current = catalog_track('warm', 'Warm Up', 'Dragosh')
+        rejected = catalog_track('tropical', 'Tropical Soundclash', 'DJ Gregory')
+        alternate = catalog_track('alternate', 'Different recording', 'Another artist')
+        previous_id, current_id, rejected_id, alternate_id = (row['id'] for row in
+                                                             (previous, current, rejected, alternate))
+        session = self.session
+        session.update(candidates=[previous, current, rejected, alternate])
+        session.plan([previous_id, current_id])
+        measured = {'tracks': [{'id': current_id, 'duration': 520.565, 'cueCandidates': [
+            {'exitBeat': 832, 'endBeat': 864, 'maxBlendBeats': 32, 'replayVerified': True}]}]}
+        session.update(index=1, active=True, phase='playing', nativeAnalysis=True, analysis=measured,
+                       rollingQueue={'status': 'preparing'}, executionPlan={'applied': True, 'targetBpm': 122})
+        session.state['copilot']['mode'] = 'leading'
+        session.revise_queue([previous_id, current_id, rejected_id], source='planner')
+        pending = session.state['queuedUpdate']
+        pending.update(status='analyzing', rollingTrackId=rejected_id)
+        if pinned:
+            session.crate.upsert(rejected)
+            self.assertEqual(session.set_pins([rejected_id])['setPins'], [rejected_id])
+        pool = PreparationPool(session, pending['id'], [rejected])
+        child = BackgroundAnalysis(session, pending['id'], [rejected])
+        peer = Peer()
+        child.acquire(peer)
+        child.loaded = rejected['engine']['selection_id']
+        peer.values.update({'deck 3 loaded': True, 'deck 3 get_filepath': 'tropical'})
+        with patch.object(DJSession, 'analyze_deck', return_value=rejected), \
+                patch('hyphy_engine.background_analysis.track_analysis', return_value={'tracks': [{'points': []}]}):
+            child.run()
+        self.assertEqual(child.end_marker_miss, rejected_id)
+        self.assertIn('A native end-of-sound marker is required', child.error)
+        pool.jobs = [child]
+        pool.pending.clear()
+        session.background_job = pool
+        session.native_analysis = True
+        native = {'id': current_id, 'position': 173, 'beatPosition': 350, 'bpm': 122, 'playing': True}
+        physical = session.final_preparation_runway(current, 1, native)
+        verified = copilot_commands.continuation_runway(measured, native)
+        self.assertGreater(min(physical, verified), 16)
+
+        session.service_background(peer, physical)
+        self.assertIsNone(session.background_job)
+        self.assertFalse(child.owned)
+        self.assertEqual(session.state['queuedUpdate']['endMarkerMissId'], rejected_id)
+        recovery_runway = session.final_preparation_runway(current, 1, native)
+        roller = RollingQueue()
+        roller.tick(session, min(physical, verified))
+        self.assertEqual([row['id'] for row in session.state['order']], [previous_id, current_id])
+        self.assertTrue(all(command.startswith('deck 3 ') for command in peer.commands))
+        if pinned:
+            self.assertEqual(recovery_runway, 0)
+            self.assertEqual(session.state['queuedUpdate']['id'], pending['id'])
+            self.assertEqual(session.state['queuedUpdate']['status'], 'blocked')
+            self.assertEqual(session.state['setPins'], [rejected_id])
+            self.assertFalse(roller.missed)
+            return
+        self.assertGreater(recovery_runway, 16)
+        self.assertEqual(roller.missed, {rejected_id})
+        self.assertEqual([row['id'] for row in session.state['queuedUpdate']['tracks']],
+                         [previous_id, current_id, alternate_id])
+
+    def test_missing_end_marker_does_not_replace_manual_locked_or_unsettled_preparation(self):
+        for case in ('operator', 'locked', 'cleanup-pending', 'active-job', 'stop', 'no-exit-runway'):
+            with self.subTest(case=case):
+                self.setUp()
+                session = self.session
+                session.plan(['a', 'b'])
+                session.update(index=1, active=True, phase='playing', rollingQueue={'status': 'preparing'},
+                               executionPlan={'applied': True, 'targetBpm': 125})
+                roller = RollingQueue()
+                roller.tick(session, 30)
+                pending = session.state['queuedUpdate']
+                miss = pending['rollingTrackId']
+                pending.update(status='blocked', endMarkerMissId=miss)
+                if case == 'operator':
+                    pending['sourceById'][miss] = 'operator'
+                elif case == 'locked':
+                    session.state['setlist']['lockedIds'] = [miss]
+                elif case == 'cleanup-pending':
+                    session.update(resumeBlocked=True)
+                elif case == 'active-job':
+                    session.background_job = Mock()
+                elif case == 'stop':
+                    session.cancel.set()
+                roller.tick(session, 0 if case == 'no-exit-runway' else 30)
+                self.assertEqual(session.state['queuedUpdate']['id'], pending['id'])
+                self.assertFalse(roller.missed)
+
+    def test_missing_end_marker_does_not_authorize_replacement_after_an_uncertain_retry(self):
+        session = self.session
+        session.plan(['a', 'b'])
+        session.update(index=1, active=True, phase='playing', rollingQueue={'status': 'preparing'},
+                       executionPlan={'applied': True, 'targetBpm': 125})
+        roller = RollingQueue()
+        roller.tick(session, 30)
+        blocked = session.state['queuedUpdate']
+        miss, old_revision = blocked['rollingTrackId'], blocked['id']
+        blocked.update(status='blocked', endMarkerMissId=miss)
+        retry = session.retry_background()['queuedUpdate']
+        self.assertNotEqual(retry['id'], old_revision)
+        self.assertNotIn('endMarkerMissId', retry)
+
+        error = 'Background stream load was not confirmed; no repeat load was sent.'
+        job = Mock(revision=retry['id'], done=True, error=error, catalog_miss=None,
+                   analysis_miss=None, end_marker_miss=None, cache={})
+        job.snapshot.return_value = {'status': 'blocked', 'message': error}
+        session.native_analysis = True
+        session.background_job = job
+        session.service_background(Mock(), 30)
+        retry = session.state['queuedUpdate']
+        self.assertEqual(retry['error'], error)
+        self.assertNotIn('endMarkerMissId', retry)
+        roller.tick(session, 30)
+        self.assertEqual(session.state['queuedUpdate']['id'], retry['id'])
+        self.assertFalse(roller.missed)
+
     def test_timed_refill_starts_when_seven_upcoming_slots_remain(self):
         tracks = [track(chr(97+i)) for i in range(11)]
         self.session.update(candidates=tracks)

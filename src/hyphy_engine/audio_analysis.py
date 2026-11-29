@@ -35,6 +35,10 @@ class AudioAnalysisTimeout(BridgeError):
     pass
 
 
+class AudioEndMarkerMissing(BridgeError):
+    """The native analysis did not report the recording's sound end."""
+
+
 def bounded(value, low, high):
     return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
 
@@ -140,6 +144,8 @@ def scan_track(client, track, sound_end, check=lambda: None, wait=time.sleep,
     isolated=deck in (3,4) if isolated is None else isolated is True
     if deck not in ((1,2,3,4) if isolated else (1,)):raise ValueError('Analysis uses paused deck A or an isolated spare deck.')
     sid = track['engine']['selection_id']
+    if sound_end is None:
+        raise AudioEndMarkerMissing('A native end-of-sound marker is required before scanning this recording.')
     if not bounded(sound_end, .001, 1200):
         raise BridgeError('A native end-of-sound marker is required before scanning this recording.')
     deadline = clock()+timeout

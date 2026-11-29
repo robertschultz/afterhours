@@ -15,6 +15,24 @@ class QueueEligibilityHeld(BridgeError):
         super().__init__(failure['reason'])
 
 
+def automatic_end_marker_miss(state):
+    """Return the exact uncommitted automatic recording with a confirmed scan miss."""
+    queued = state.get('queuedUpdate') or {}
+    miss = queued.get('endMarkerMissId')
+    copilot = state.get('copilot') or {}
+    if (not miss or queued.get('status') != 'blocked' or state.get('entryCadence')
+            or state.get('resumeBlocked') or miss not in (queued.get('rollingTrackIds') or [queued.get('rollingTrackId')])
+            or copilot.get('mode') == 'off' or (copilot.get('command') or {}).get('status') == 'pending'
+            or queued.get('sourceById', {}).get(miss) != 'planner'
+            or miss in queued.get('protectedIds', [])
+            or miss in state.get('setPins', [])
+            or miss in state.get('setlist', {}).get('lockedIds', [])
+            or any(track['id'] == miss for track in state.get('order', []))
+            or not any(track['id'] == miss for track in queued.get('tracks', []))):
+        return None
+    return miss
+
+
 def preview_failure(availability, tracks, reason=None):
     """Bind only an exact current restriction, not a spare-deck guess."""
     for track in tracks:

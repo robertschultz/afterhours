@@ -1,10 +1,14 @@
 """Append compatible recordings within the running set's native worker."""
 from hyphy_engine import dj_settings
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery
+from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.dj_discovery import DISCOVERY, normalized, rank_candidates, set_slot, style_for
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_session import song_identity
+
+
+MAX_VERIFIED_REFERENCES = 128
 
 
 def discovery_style(state, order):
@@ -25,6 +29,19 @@ class RollingQueue:
         self.missed = set()
         self.live_matches = set()
         self.missed_titles = set()
+        self.feedback_scope = None
+        self.verified_references = {}
+
+    def with_verified_references(self, state, catalog):
+        scope = playback_feedback_scope(state)
+        if scope != self.feedback_scope:
+            self.feedback_scope = scope
+            self.verified_references.clear()
+        if catalog and getattr(catalog, 'feedback_scope', None) == scope:
+            self.verified_references.update(catalog.resolved_references)
+            while len(self.verified_references) > MAX_VERIFIED_REFERENCES:
+                self.verified_references.pop(next(iter(self.verified_references)))
+        return {**state, 'curatorRecordingLinks': tuple(self.verified_references.items())}
 
     def tick(self, session, slack):
         with session.lock:
@@ -58,6 +75,7 @@ class RollingQueue:
             if pending.get('status') == 'blocked' and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status': 'held'})
             catalog = session.catalog_job
+            state = self.with_verified_references(state, catalog)
             if timed_set and catalog and getattr(catalog, 'rolling', False):
                 self.live_matches.update(catalog.seen)
             if pending or session.background_job:
@@ -202,8 +220,10 @@ class RollingQueue:
             job.rolling = True
             if lead := identified.get(term):
                 linked = session.catalog.linked_reference(lead)
+                job.feedback_scope = playback_feedback_scope(state)
                 job.set_rolling_seed(lead['artist'], lead['title'], version=lead.get('version'),
-                                     exact_credits=True, linked_provider_reference=linked)
+                                     exact_credits=True, linked_provider_reference=linked,
+                                     public_reference=lead.get('public_reference'))
             if timed_set:
                 job.reuse_matches = True
                 job.target = job.quota = 4

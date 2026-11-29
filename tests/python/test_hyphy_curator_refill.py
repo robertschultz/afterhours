@@ -6,10 +6,18 @@ from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
-from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill, SearchMemory, propose
+from hyphy_engine.hyphy_curator_refill import (
+    HyphyCuratorRefill, PlaybackConstraints, SearchMemory, exact_playback_constraints, propose,
+)
 from hyphy_engine.native_sources import linked_apple_recording
 from hyphy_engine.vdj_catalog import VirtualDJCatalog
 from hyphy_engine.rolling_queue import RollingQueue, discovery_style
+
+
+def exact_track(key, artist, provider, provider_id, folder='active'):
+    return {'id': 'virtualdj:' + key * 64, 'artist': artist, 'title': key, 'genre': 'house', 'bpm': 124,
+            'catalog': {'provider': provider, 'track_id': provider_id},
+            'engine': {'selection_id': key * 64, 'folder_id': folder}}
 
 
 class HyphyCuratorRefillTests(unittest.TestCase):
@@ -30,13 +38,63 @@ class HyphyCuratorRefillTests(unittest.TestCase):
 
         class OfflineCatalog:
             def search_artist(self, artist, *, limit):
+                if artist != 'Neighbor':
+                    return ()
                 return (Recording("fixture", "night", "Open Skies", (artist,),
                                   "https://example.com/night", ("house",), 124),)
 
         order = [{"id": "first", "artist": "Quay", "title": "Daylight", "genre": "house", "bpm": 124}]
-        leads = propose(order, "house", (), memory=SearchMemory(search=OfflineCatalog()), excluded=())
+        leads = propose(order, "house", ("Neighbor",), memory=SearchMemory(search=OfflineCatalog()), excluded=())
         self.assertEqual([row["public_reference"] for row in leads], [("fixture", "night")])
         self.assertEqual(leads[0]["title"], "Open Skies")
+
+    def test_exact_feedback_uses_only_known_active_catalog_and_verified_aliases(self):
+        opener = exact_track('a', 'Opener', 'apple-music', '100')
+        blocked = exact_track('b', 'Blocked', 'apple-music', '101')
+        foreign = exact_track('c', 'Foreign', 'apple-music', '102', 'other-folder')
+        timeout = exact_track('d', 'Uncertain', 'apple-music', '103')
+        state = {'catalogFolder': {'id': 'active'}, 'candidates': [blocked, foreign, timeout],
+                 'recordingAvailability': [
+                     {'trackId': blocked['id'], 'code': 'provider-preview-only'},
+                     {'trackId': foreign['id'], 'code': 'native-stream-rejected'},
+                     {'trackId': timeout['id'], 'code': 'analysis-timeout'},
+                     {'trackId': 'virtualdj:' + 'f' * 64, 'code': 'recording-unavailable'}],
+                 'curatorRecordingLinks': [(opener['id'], ('itunes-store', '100')),
+                                           (blocked['id'], ('itunes-store', '101'))]}
+        feedback = exact_playback_constraints(state, [opener])
+        self.assertEqual(feedback.unavailable_recordings, {('apple-music', '101'), ('itunes-store', '101')})
+
+    @unittest.skipUnless(find_spec("hyphy_curator"), "optional Hyphy Curator is not installed")
+    def test_installed_curator_filters_exact_record_and_keeps_another_edition(self):
+        from hyphy_curator.catalog import Recording
+        from hyphy_curator.rolling import RollingCurator
+        from hyphy_curator.transition_evidence import PlaybackFeedback
+
+        class OfflineCatalog:
+            def search_artist(self, artist, *, limit):
+                return ()
+
+        opener = exact_track('a', 'Opener', 'apple-music', '100')
+        rows = [Recording('itunes-store', value, 'Shared Track', ('Neighbor',), '', ('house',), 124,
+                          version=edition) for value, edition in (('101', 'Radio Edit'), ('102', 'Extended Mix'))]
+        state = PlaybackConstraints(
+            frozenset({('itunes-store', '101')}),
+            ((opener['id'], ('itunes-store', '100')),))
+        observed = []
+        original = RollingCurator.refill
+
+        def observe(curator, now, **kwargs):
+            observed.append((kwargs['prefix'].selections[-1].recording.ref, kwargs['playback_feedback']))
+            return original(curator, now, **kwargs)
+
+        with patch.object(RollingCurator, 'refill', observe):
+            leads = propose([opener], 'house', (), memory=SearchMemory(
+                search=OfflineCatalog(), catalog={entry.ref: entry for entry in rows}), excluded=(),
+                constraints=state)
+        self.assertEqual(observed, [(('itunes-store', '100'),
+                                    PlaybackFeedback(state.unavailable_recordings))])
+        self.assertEqual(leads[0]['public_reference'], ('itunes-store', '102'))
+        self.assertNotIn(('itunes-store', '101'), [row['public_reference'] for row in leads])
 
     def test_activity_reports_each_current_lookup_once(self):
         order = [{'id':'one','title':'Song','artist':'Artist'}]
@@ -85,11 +143,41 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         self.assertEqual(worker.hints(state, order, 'gospel', ()), ({'artist':'Artist', 'title':'gospel'},))
         self.assertEqual(seen[0], (tuple(str(i) for i in range(10)), 'house', ('Related',)))
 
+    def test_new_native_failure_invalidates_an_unfinished_hint(self):
+        began, finish = Event(), Event()
+        self.addCleanup(finish.set)
+        calls = []
+        opener = exact_track('a', 'Opener', 'beatport', '100')
+        blocked = exact_track('b', 'Blocked', 'beatport', '101')
+        state = {'id': 'set', 'startedAt': 1, 'catalogFolder': {'id': 'active'}, 'candidates': [blocked]}
+
+        def lookup(order, style, neighbors, *, memory, excluded, constraints):
+            calls.append(constraints)
+            if not constraints.unavailable_recordings:
+                began.set()
+                if not finish.wait(2):
+                    raise TimeoutError('Fixture lookup did not finish.')
+                return ({'artist': 'Blocked', 'title': 'Old hint'},)
+            return ({'artist': 'New', 'title': 'Current hint'},)
+
+        worker = HyphyCuratorRefill(lookup, enabled=True)
+        self.assertFalse(worker.hints(state, [opener], 'house', ()))
+        self.assertTrue(began.wait(2))
+        prior = worker.future
+        state['recordingAvailability'] = [{'trackId': blocked['id'], 'code': 'native-stream-rejected'}]
+        self.assertFalse(worker.hints(state, [opener], 'house', ()))
+        finish.set()
+        prior.result(timeout=2)
+        self.assertFalse(worker.hints(state, [opener], 'house', ()))
+        worker.future.result(timeout=2)
+        self.assertEqual(worker.hints(state, [opener], 'house', ())[0]['title'], 'Current hint')
+        self.assertEqual(calls[-1].unavailable_recordings, {('beatport', '101')})
+
     def test_consumed_leads_rotate_without_forgetting_catalog_history(self):
         now = [0.]
         seen = []
 
-        def lookup(order, style, neighbors, *, memory, excluded):
+        def lookup(order, style, neighbors, *, memory, excluded, constraints):
             seen.append((memory, excluded))
             if excluded:
                 self.assertIn('already-searched', memory.searched_artists)
@@ -143,7 +231,7 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         now = [0.0]
         pages = []
 
-        def lookup(order, style, neighbors, *, memory, excluded):
+        def lookup(order, style, neighbors, *, memory, excluded, constraints):
             page = memory.genre_pages.get(style, 0)
             pages.append(page)
             memory.genre_pages[style] = page + 1
@@ -168,7 +256,7 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         refresh_at = origin + timedelta(minutes=2)
         calls = []
 
-        def lookup(order, style, neighbors, *, memory, excluded):
+        def lookup(order, style, neighbors, *, memory, excluded, constraints):
             calls.append(now[0])
             if memory.scheduled_lookup_due(origin + timedelta(seconds=now[0])):
                 return ({'artist': 'Neighbor', 'title': 'Fresh catalog recording'},)
@@ -199,7 +287,7 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         origin = datetime(2026, 11, 28, tzinfo=timezone.utc)
         calls = []
 
-        def lookup(order, style, neighbors, *, memory, excluded):
+        def lookup(order, style, neighbors, *, memory, excluded, constraints):
             calls.append(now[0])
             if not memory.lookup_retry_after:
                 memory.lookup_retry_after['genre:house'] = origin + timedelta(seconds=30)

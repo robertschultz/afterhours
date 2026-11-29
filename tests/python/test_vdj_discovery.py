@@ -17,13 +17,15 @@ class DiscoveryTests(unittest.TestCase):
         now = [0.0]
         job = CatalogSearch(session, ['Artist Song'], '', '', 110, 130, clock=lambda: now[0])
         job.set_rolling_seed('Artist', 'Song', version='Extended Mix', exact_credits=True,
-                             linked_provider_reference=('apple-music', '20'))
+                             linked_provider_reference=('apple-music', '20'),
+                             public_reference=('itunes-store', '20'))
         base = {'title': 'Song', 'artist': 'Artist', 'remix': 'Extended Mix', 'bpm': 122}
         variants = [
             {'catalog': {'provider': 'apple-music', 'track_id': '10'}},
             {'catalog': {'provider': 'apple-music', 'track_id': '20'}, 'artist': 'Artist & Other'},
             {'catalog': {'provider': 'apple-music', 'track_id': '20'}, 'remix': 'Radio Edit'},
             {'catalog': {'provider': 'apple-music', 'track_id': '20'}},
+            {'catalog': {'provider': 'beatport', 'track_id': '20'}},
         ]
         rows = [{'id': str(i), 'artist': variant.get('artist', 'Artist'),
                  'metadata': {**base, **variant, 'id': str(i)}} for i, variant in enumerate(variants)]
@@ -35,7 +37,8 @@ class DiscoveryTests(unittest.TestCase):
             job.step(None)
             for _ in rows:
                 job.step(None)
-        self.assertEqual(job.seen, {'3'})
+        self.assertEqual(job.seen, {'3', '4'})
+        self.assertEqual(job.resolved_references, {'3': ('itunes-store', '20')})
         self.assertEqual(session.snapshot()['order'], [])
 
     def test_paused_search_refreshes_deck_observation_without_transport(self):

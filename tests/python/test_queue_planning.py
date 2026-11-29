@@ -188,6 +188,40 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertNotEqual(self.session.state['queuedUpdate']['rollingTrackId'], miss)
         self.assertEqual(self.session.state['queuedUpdate']['protectedIds'], ['a','b'])
 
+    def test_ordinary_phrase_refill_replaces_only_a_measured_route_failure(self):
+        self.session.plan(['a', 'b'])
+        self.session.update(index=1, active=True, phase='playing', rollingQueue={'status': 'ready'},
+                            executionPlan={'id': 'live-plan', 'applied': True, 'targetBpm': 125})
+        roller = RollingQueue()
+        roller.tick(self.session, 25)
+        pending = self.session.state['queuedUpdate']
+        miss = pending['rollingTrackId']
+        pending.update(status='blocked', error='Native load remains unconfirmed.')
+        roller.tick(self.session, 25)
+        self.assertIs(self.session.state['queuedUpdate'], pending)
+
+        pending.update(measuredFitMissId=miss, error='No safe tempo route with the measured bars.')
+        roller.tick(self.session, 25)
+        replacement = self.session.state['queuedUpdate']
+        self.assertNotEqual(replacement['rollingTrackId'], miss)
+        self.assertEqual(replacement['protectedIds'], ['a', 'b'])
+        self.assertNotIn(miss, roller.missed)
+        self.assertEqual(roller.measured_fit_misses, {miss})
+
+        self.session.update(queuedUpdate=None, executionPlan={'id': 'new-route', 'applied': True, 'targetBpm': 125})
+        roller.tick(self.session, 25)
+        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'], miss)
+
+    def test_ordinary_phrase_refill_keeps_an_explicit_operator_revision(self):
+        self.session.plan(['a', 'b'])
+        self.session.update(index=1, active=True, phase='playing', rollingQueue={'status': 'ready'},
+                            executionPlan={'id': 'live-plan', 'applied': True, 'targetBpm': 125})
+        self.session.revise_queue(['a', 'b', 'c'], source='operator')
+        pending = self.session.state['queuedUpdate']
+        pending.update(status='blocked', measuredFitMissId='c', rollingTrackId='c')
+        RollingQueue().tick(self.session, 25)
+        self.assertIs(self.session.state['queuedUpdate'], pending)
+
     def test_timed_refill_prefetches_catalog_while_a_spare_decodes(self):
         self.session.plan(['a','b'])
         self.session.update(index=0,active=True,phase='playing',rollingQueue={'status':'ready'},

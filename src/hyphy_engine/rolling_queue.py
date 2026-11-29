@@ -29,6 +29,8 @@ class RollingQueue:
         self.missed = set()
         self.live_matches = set()
         self.missed_titles = set()
+        self.measured_fit_scope = None
+        self.measured_fit_misses = set()
         self.feedback_scope = None
         self.verified_references = {}
 
@@ -52,10 +54,21 @@ class RollingQueue:
             if slack < 4 or session.cancel.is_set():
                 return
             pending = state.get('queuedUpdate') or {}
+            order = state['order']
             timed_set = bool(state.get('entryCadence'))
+            fit_miss = pending.get('measuredFitMissId')
+            if not timed_set and (fit_miss or self.measured_fit_misses):
+                plan = state.get('executionPlan') or {}
+                scope = (*playback_feedback_scope(state), state['index'], plan.get('id'), plan.get('targetBpm'),
+                         (state.get('copilot') or {}).get('selectionEpoch'), order[-1]['id'] if order else None)
+                if self.measured_fit_scope != scope:
+                    self.measured_fit_scope = scope
+                    self.measured_fit_misses.clear()
             miss = pending.get('catalogMissId')
             if timed_set:
-                miss = miss or pending.get('analysisMissId') or pending.get('measuredFitMissId')
+                miss = miss or pending.get('analysisMissId') or fit_miss
+            elif not miss and pending.get('sourceById', {}).get(fit_miss) == 'planner':
+                miss = fit_miss
             quarantined = session.quarantined_preparation_decks() if state.get('resumeBlocked') else ()
             if quarantined:
                 # Keep an unresolved native Load off the retry path. A single
@@ -64,13 +77,19 @@ class RollingQueue:
             attempted = pending.get('rollingTrackIds') or [pending.get('rollingTrackId')]
             if (miss and pending.get('status')=='blocked' and miss in attempted
                     and (not state.get('resumeBlocked') or quarantined) and not session.background_job):
-                self.missed.add(miss)
-                if timed_set or quarantined:
+                route_rejected = not timed_set and miss == fit_miss and not pending.get('catalogMissId')
+                if route_rejected:
+                    self.measured_fit_misses.add(miss)
+                else:
+                    self.missed.add(miss)
+                if not route_rejected and (timed_set or quarantined):
                     rejected = next((t for t in pending.get('tracks', []) if t['id'] == miss), None)
                     if rejected:
                         self.missed_titles.add(song_identity(rejected)[0])
                 session.update(queuedUpdate=None,rollingQueue={'status':'searching'})
-                session.event('The next candidate did not prepare. Looking for another recording.', 'queue')
+                message = ('The next recording did not fit the measured transition. Checking another candidate.'
+                           if route_rejected else 'The next candidate did not prepare. Looking for another recording.')
+                session.event(message, 'queue')
                 pending={}
             if pending.get('status') == 'blocked' and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status': 'held'})
@@ -96,7 +115,6 @@ class RollingQueue:
                         self.search(session, state, staged, style, timed_set, lookahead=True)
                 return
 
-            order = state['order']
             # Two spare decks still prepare at most two recordings at once.
             # Start replenishing timed sets earlier so a slow decode or search
             # does not consume all of the upcoming 30-second slots.
@@ -125,6 +143,7 @@ class RollingQueue:
                           if (not timed_set or not folder or not track.get('engine', {}).get('folder_id')
                               or track['engine']['folder_id'] == folder)
                           and track['id'] not in unavailable and track['id'] not in ids and track['id'] not in self.missed
+                          and track['id'] not in self.measured_fit_misses
                           and song_identity(track)[0] not in titles
                           and finite(track.get('bpm')) and track['bpm'] > 0]
             style = style_for(state.get('agentDirection')) or style_for(tail.get('genre')) or 'house'

@@ -47,7 +47,7 @@ class RecordingLookupTests(unittest.TestCase):
         session.positions={TRACK['id']:{'query':'CamelPhat','position':position}}
         return session,browser
 
-    def run_lookup(self,session,browser,method='select'):
+    def run_lookup(self,session,browser,method='select',**kwargs):
         with patch('hyphy_engine.vdj_catalog.folder_state',side_effect=lambda c:browser.folder.copy()), \
              patch('hyphy_engine.vdj_catalog.selection',side_effect=browser.selected), \
              patch.object(session,'send',side_effect=browser.send), \
@@ -58,7 +58,7 @@ class RecordingLookupTests(unittest.TestCase):
              patch('hyphy_engine.vdj_catalog.paused_load_target',return_value={}), \
              patch.object(session.recordings,'find',return_value=None), \
              patch('hyphy_engine.vdj_catalog.load_selected',return_value={'verified':True}) as load:
-            getattr(session,method)(None,TRACK,*([2] if method=='load' else []))
+            getattr(session,method)(None,TRACK,*([2] if method=='load' else []),**kwargs)
             return load
 
     def test_provider_capped_artist_results_use_exact_title_before_long_walk(self):
@@ -76,6 +76,14 @@ class RecordingLookupTests(unittest.TestCase):
         s,b=self.setup_browser({'CamelPhat':[identity('other'),TRACK['engine']['selection_id']]},position=1)
         self.run_lookup(s,b,'load')
         self.assertEqual([c for c in b.commands if c.startswith('search ')],['search "CamelPhat"'])
+
+    def test_selected_exact_recording_skips_settle_and_still_runs_guarded_load(self):
+        s,b=self.setup_browser({'CamelPhat':[TRACK['engine']['selection_id']]})
+        b.query='CamelPhat'
+        load=self.run_lookup(s,b,'load',reuse_selected=True)
+        self.assertEqual(b.commands,[])
+        load.assert_called_once()
+        self.assertEqual(load.call_args.args[1:5],(2,TRACK['engine']['selection_id'],s.folder['id'],True))
 
     def test_title_matches_cannot_replace_an_exact_recording_or_poison_availability(self):
         s,b=self.setup_browser({'CamelPhat':[identity('different-recording')],
@@ -109,6 +117,24 @@ class RecordingLookupTests(unittest.TestCase):
             result=selected(client);b.folder={'id':identity('operator-changed-folder')};return result
         b.selected=moved
         with self.assertRaisesRegex(BridgeError,'folder changed'):self.run_lookup(s,b,'load')
+        self.assertEqual([c for c in b.commands if c.startswith('search ')],['search "CamelPhat"'])
+
+    def test_opener_selection_in_a_changed_folder_is_never_reused(self):
+        s,b=self.setup_browser({'CamelPhat':[TRACK['engine']['selection_id']]})
+        b.query='CamelPhat'
+        selected=b.selected
+        def moved(client):
+            result=selected(client);b.folder={'id':identity('operator-changed-folder')};return result
+        b.selected=moved
+        with self.assertRaisesRegex(BridgeError,'folder changed'):
+            self.run_lookup(s,b,'load',reuse_selected=True)
+        self.assertEqual(b.commands,[])
+
+    def test_manual_load_after_cancelled_opening_does_not_reuse_selected_row(self):
+        s,b=self.setup_browser({'CamelPhat':[TRACK['engine']['selection_id']]})
+        b.query='CamelPhat'
+        s.update(startup={'status':'loading','requestedIds':[TRACK['id']]})
+        self.run_lookup(s,b,'load')
         self.assertEqual([c for c in b.commands if c.startswith('search ')],['search "CamelPhat"'])
 
 

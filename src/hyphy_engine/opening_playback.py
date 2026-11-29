@@ -124,7 +124,7 @@ def start_and_prepare(session,client,requested):
             s.availability.require_track(first)
             same=(as_bool(s.read(client, 'loaded', 1)) and
                   s.read(client, 'selection_id', 1)==first['engine']['selection_id'])
-            if not same:s.load(client,first,1)
+            if not same:s.load(client,first,1,reuse_selected=True)
             if as_bool(s.read(client, 'load_error', 1)):raise BridgeError('The opening recording could not be loaded.')
             break
         except RecordingUnavailable as exc:

@@ -24,6 +24,29 @@ class PlaybackSession(ScenarioSession):
 
 
 class PlaybackRequestTests(unittest.TestCase):
+    def test_fresh_spoken_start_after_takeover_keeps_an_actionable_manual_mode_receipt(self):
+        session, agent, evaluator = self.make()
+        session.update(phase='stopped', copilot={'mode':'off'}, telemetry={'decks':[]}, setPins=['c'])
+        original=session.snapshot()
+        agent.enable(True, seconds=90, requests=4)
+        with patch.object(session,'new_set',wraps=session.new_set) as clear:
+            state = agent.message('Play Dom Dolla', source='voice', message_id='fresh-after-takeover',
+                                  approved=True, approve_preparation=True)
+            duplicates = agent.message('Play Dom Dolla', source='voice', message_id='fresh-after-takeover',
+                                       approved=True, approve_preparation=True)
+            clear.assert_not_called()
+        request = state['playbackRequest']
+        self.assertEqual((request['id'], request['status']), ('fresh-after-takeover','failed'))
+        self.assertEqual(request['message'], 'The booth is in manual mode. Turn on automatic selection and mixing before starting a new set.')
+        self.assertEqual(duplicates['messages'], state['messages'])
+        agent.tick(force=True)
+        self.assertEqual(agent.snapshot()['playbackRequest'], request)
+        after=session.snapshot()
+        for key in ('id','order','telemetry','phase','copilot','setPins'):
+            self.assertEqual(after[key], original[key])
+        self.assertEqual(session.calls, [])
+        evaluator.assert_not_called()
+
     def test_casual_start_uses_existing_queue_without_model_work(self):
         for text in ('go play some music', 'Can you go play some music?', 'go ahead and start the music'):
             with self.subTest(text=text):

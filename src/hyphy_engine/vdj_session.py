@@ -58,6 +58,10 @@ class NativeStreamRejected(BridgeError):
     """The playback adapter rejected a load on a paused deck."""
 
 
+class RollingContinuationHeld(BridgeError):
+    """The playing record has no verified continuation after a late refill."""
+
+
 class TrackMetadataChanged(BridgeError):
     def __init__(self, track):
         self.track=track
@@ -1035,6 +1039,16 @@ class DJSession:
                 self.state['copilot'].update(mode='off',held=False)
                 self.state.update(phase='takeover',message=message,lastError=None)
             self.event(message,'analysis',reason=str(exc))
+        except RollingContinuationHeld as exc:
+            message = (str(exc) if not cleanup_failed else
+                       'The rolling handoff is held and native cleanup is unconfirmed. Inspect the mixer.')
+            with self.lock:
+                control = self.state['copilot']
+                control.update(mode='off', held=False, selectionEpoch=control.get('selectionEpoch', 0)+1)
+                self.state.update(phase='error' if cleanup_failed else 'takeover',
+                                  rollingQueue={'status': 'held', 'reason': 'verified-exit'},
+                                  message=message, lastError=message if cleanup_failed else None)
+            self.event(message, 'queue', reason='verified-exit')
         except (BridgeError, OSError, ValueError) as exc:
             self.update(phase='error', message=str(exc), lastError=str(exc))
             with self.lock:
@@ -1670,11 +1684,13 @@ class DJSession:
             self.event('Background analysis retry requested. Playback keeps priority.','analysis')
             return self.snapshot()
 
-    def adopt_queue(self,index):
-        """Called only by the engine worker after a handoff and before preload."""
+    def adopt_queue(self,index, *, expected_revision=None):
+        """Commit a ready revision at the worker's safe boundary."""
         with self.lock:
             q=self.state.get('queuedUpdate')
             if not q or q['status']!='ready':return None
+            if expected_revision is not None and q['id'] != expected_revision:
+                return None
             old=self.state['order'];order=q.get('partialTracks') or q['tracks'];protected=max(index+1,len(q['protectedIds']))
             try:
                 for track in order[protected:]:self.availability.require_track(track)
@@ -2986,6 +3002,128 @@ class DJSession:
             resumed_index = index if resume else None
             return_to_verified_exit=False
             elapsed_loop_seconds = 0
+            rolling_continuation = None
+
+            def prepare_rolling_continuation(reading, actual_entry):
+                pending = self.snapshot()
+                queued = pending.get('queuedUpdate') or {}
+                if queued.get('status') != 'ready':
+                    return None
+                tracks = queued.get('partialTracks') or queued['tracks']
+                prepared = queued.get('partialPrepared') or queued['prepared']
+                protected = max(index+1, len(queued['protectedIds']))
+                if (len(tracks) <= index+1 or not prepared or
+                        [row['id'] for row in tracks[:protected]] != [row['id'] for row in order[:protected]]):
+                    return None
+                candidate_plan = {**prepared['executionPlan'], 'applied': True}
+                candidate = {**pending, 'analysis': prepared['analysis'], 'executionPlan': candidate_plan}
+                next_track = tracks[index+1]
+                next_recipe = copy.deepcopy(candidate_plan['transitions'][index])
+                refined = False
+
+                def choose_exit(outgoing):
+                    return copilot_commands.retime(candidate, outgoing, next_recipe['fadeBeats'],
+                        entry_interval=entry_cadence[index % len(entry_cadence)] if entry_cadence else None,
+                        actual_entry=actual_entry, elapsed_loop_seconds=elapsed_loop_seconds, continuation=True)
+
+                def revision_is_current():
+                    self.check()
+                    control = self.state['copilot']
+                    return ((self.state.get('queuedUpdate') or {}).get('id') == queued['id']
+                            and not control['held'] and (control.get('command') or {}).get('status') != 'pending')
+
+                try:
+                    outgoing, _ = copilot_commands.playing_pair({**pending, 'telemetry': reading})
+                    choose_exit(outgoing)
+                    self.verify_analysis_receipts({'tracks': prepared['analysis']['tracks'][index:index+2]})
+                    with self.lock:
+                        if not revision_is_current():
+                            return None
+                    try:
+                        ready(client,next_track,incoming,target,index+1,override=candidate_plan)
+                    except (CueGridOriginChanged, TrackMetadataChanged) as correction:
+                        with self.lock:
+                            if not revision_is_current():
+                                return None
+                        fresh = self.telemetry(client, clock_only=True)
+                        outgoing, _ = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
+                        choose_exit(outgoing)
+                        if isinstance(correction, CueGridOriginChanged):
+                            analysis, review = prepared['analysis'], prepared['aiReview']
+                            source = analysis['tracks'][index+1]
+                            source['cueCandidates'] = self.recheck_cue_grid(client,incoming,next_track,source,correction.offset)
+                            if not any(cue['id'] == candidate_plan['selections'][index+1]['id'] for cue in source['cueCandidates']):
+                                raise correction
+                            analysis['fingerprint'] = cue_planner.fingerprint(analysis['tracks'])
+                            review['analysisFingerprint'] = analysis['fingerprint']
+                            prepared['executionPlan'] = cue_planner.compile_plan(review,analysis,tracks,
+                                pending['secondsPerTrack'],pending['mixStyle'])
+                        else:
+                            tracks, prepared = self.refresh_key_plan({**candidate, 'order': tracks,
+                                'aiReview': prepared['aiReview'], 'tempoTargets': prepared['analysis'].get('tempoTargets')},
+                                correction.track,index+1)
+                            next_track = tracks[index+1]
+                        candidate_plan = {**prepared['executionPlan'], 'applied': True}
+                        candidate.update(analysis=prepared['analysis'], executionPlan=candidate_plan)
+                        next_recipe = copy.deepcopy(candidate_plan['transitions'][index])
+                        rows = candidate_plan.get('tempoSchedule')
+                        with self.lock:
+                            if not revision_is_current():
+                                return None
+                        self.prepare_deck(client,next_track,incoming,rows[index+1]['fromBpm'] if rows else target,
+                            cue=candidate_plan['selections'][index+1],checked=correction.track)
+                        refined = True
+                    fresh = self.telemetry(client, clock_only=True)
+                    outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
+                    choose_exit(outgoing)
+                    with self.lock:
+                        if not revision_is_current():
+                            return None
+                    rows = candidate_plan.get('tempoSchedule')
+                    incoming_target = rows[index]['toBpm'] if rows else outgoing['bpm']
+                    if abs(cued['bpm']-incoming_target) > .15:
+                        self.match_tempo(client,next_track,incoming,incoming_target)
+                    if self.mixer:
+                        self.mixer.arm(client,active,incoming,next_recipe)
+                    fresh = self.telemetry(client, clock_only=True)
+                    outgoing, _ = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
+                    next_window = choose_exit(outgoing)
+                except NativeStreamRejected as exc:
+                    attempted = queued.get('rollingTrackIds') or [queued.get('rollingTrackId')]
+                    if next_track['id'] not in attempted:
+                        raise
+                    with self.lock:
+                        if revision_is_current():
+                            self.availability.record(next_track['id'], 'native-stream-rejected', str(exc))
+                            self.state['queuedUpdate'].update(status='blocked', catalogMissId=next_track['id'], error=str(exc))
+                    return None
+                except (copilot_commands.NoVerifiedHandoff, CueGridOriginChanged, TrackMetadataChanged) as exc:
+                    with self.lock:
+                        if not revision_is_current():
+                            return None
+                        self.state['queuedUpdate'].update(status='blocked', error=str(exc))
+                    raise RollingContinuationHeld(str(exc)) from exc
+
+                with self.lock:
+                    if not revision_is_current():
+                        return None
+                    if refined:
+                        live = self.state['queuedUpdate']
+                        if live.get('partialTracks'):
+                            live.update(partialTracks=tracks, partialPrepared=prepared,
+                                tracks=[next_track if row['id']==next_track['id'] else row for row in live['tracks']])
+                        else:
+                            live.update(tracks=tracks, prepared=prepared)
+                    revised = self.adopt_queue(index, expected_revision=queued['id'])
+                if not revised:
+                    return None
+                if self.mixer:
+                    self.update(copilotTargets=self.mixer.targets())
+                    self.event(f"{next_recipe['label']} prepared · {next_recipe['reason']}", 'technique')
+                    self.event(next_recipe['leadControlNote'], 'technique')
+                self.event('Upcoming tracks are ready. Using the verified exit on the playing recording.', 'timing')
+                return revised, fresh, next_recipe, next_window
+
             while index<len(order):
                 track=order[index]
                 self.update(index=index)
@@ -2995,6 +3133,7 @@ class DJSession:
                 self.active_deck=active;self.pair_decks=(active,incoming)
                 recipe = None
                 intro = intro_cue_id = None
+                already_armed = rolling_continuation is not None
                 tempo_row=planned['tempoSchedule'][index] if planned and planned.get('tempoSchedule') and index != resumed_index else None
                 if tempo_row:
                     target=tempo_row['toBpm']
@@ -3007,22 +3146,26 @@ class DJSession:
                         cue = planned['selections'][index+1]
                         intro_cue_id = cue['id']
                         intro = self.incoming_loop_intro(expected, cue)
-                    recipe = copy.deepcopy(planned['transitions'][index]) if planned else transition_recipe(track,expected,snapshot['mixStyle'],snapshot['secondsPerTrack'],target,
-                        quick_blend_seconds=snapshot.get('quickBlendSeconds'))
+                    if already_armed:
+                        recipe, resume_window = rolling_continuation
+                        rolling_continuation = None
+                    else:
+                        recipe = copy.deepcopy(planned['transitions'][index]) if planned else transition_recipe(track,expected,snapshot['mixStyle'],snapshot['secondsPerTrack'],target,
+                            quick_blend_seconds=snapshot.get('quickBlendSeconds'))
                     if t['decks'][incoming-1].get('id') != expected['id'] or t['decks'][incoming-1]['playing']:
                         raise BridgeError('Incoming deck changed. No transition was sent.')
                     incoming_target=target if tempo_row else t['decks'][active-1]['bpm']
-                    if abs(t['decks'][incoming-1]['bpm']-incoming_target) > .15:
+                    if not already_armed and abs(t['decks'][incoming-1]['bpm']-incoming_target) > .15:
                         if not tempo_row and abs(incoming_target/target-1)>.02:
                             raise BridgeError('Playing deck tempo moved outside the set range. No transition was sent.')
                         self.match_tempo(client,expected,incoming,incoming_target)
                         t=self.telemetry(client)
-                    if self.mixer:
+                    if self.mixer and not already_armed:
                         self.mixer.arm(client,active,incoming,recipe)
                         self.update(copilotTargets=self.mixer.targets())
                         self.event(f"{recipe['label']} prepared · {recipe['reason']}", 'technique')
                         self.event(recipe['leadControlNote'], 'technique')
-                if resume and index == resumed_index:
+                if resume and index == resumed_index and not already_armed:
                     # The outgoing audio keeps advancing during silent-deck
                     # preparation and mixer arming. Choose a verified future
                     # exit from a new read, not the pre-preparation position.
@@ -3037,7 +3180,7 @@ class DJSession:
                     resume_window=copilot_commands.retime(self.snapshot(),current,recipe['fadeBeats'])
                     resume_window['basis']='measured-continuation-exit'
                     self.event('Upcoming tracks are ready. Using the next verified exit on the playing recording.', 'timing')
-                if entry_cadence and planned and not final and not resume:
+                if entry_cadence and planned and not final and not resume and not already_armed:
                     try:
                         resume_window = copilot_commands.retime(self.snapshot(), current, recipe['fadeBeats'],
                             entry_interval=entry_cadence[index % len(entry_cadence)],
@@ -3117,6 +3260,22 @@ class DJSession:
                     self.update(segmentProgress=max(0, min(1, (current['beatPosition'] - start_beat) / (window['endBeat']-start_beat))))
                     slack=(goal-current['beatPosition'])*60/max(40,current['bpm'])
                     runway=self.final_preparation_runway(track,index,current) if final and planned else 0
+                    final_rolling = bool(final and planned and rolling)
+                    if final_rolling:
+                        with self.lock:
+                            ready_to_preload = (self.state.get('queuedUpdate') or {}).get('status') == 'ready'
+                            exit_runway = copilot_commands.continuation_runway(self.state['analysis'], current)
+                        if ready_to_preload:
+                            continuation = prepare_rolling_continuation(t, window)
+                            if continuation:
+                                (order, planned), t, next_recipe, next_window = continuation
+                                entries[incoming] = round(t['decks'][incoming-1]['beatPosition'])
+                                rolling_continuation = next_recipe, next_window
+                                revised_final = True
+                                break
+                        if current['beatPosition'] >= goal and (runway or waiting_for_continuation):
+                            if not exit_runway or runway < 16:
+                                raise RollingContinuationHeld('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
                     if current['beatPosition']>=goal and runway>=16 and not waiting_for_continuation:
                         waiting_for_continuation=True
                         self.event('Keeping the current track playing while the upcoming handoff is verified.', 'queue')
@@ -3168,7 +3327,7 @@ class DJSession:
                         break
                     slack=max(slack,runway)
                     self.service_background(client,slack)
-                    if slack>=16 and (self.snapshot().get('queuedUpdate') or {}).get('status')=='ready':
+                    if not final_rolling and slack>=16 and (self.snapshot().get('queuedUpdate') or {}).get('status')=='ready':
                         revised=self.adopt_queue(index)
                         if revised:
                             order,planned=revised
@@ -3179,9 +3338,10 @@ class DJSession:
                                     entries[incoming]=round(t['decks'][incoming-1]['beatPosition'])
                                 return_to_verified_exit=bool(planned)
                                 revised_final=True;break
-                    if rolling:rolling.tick(self,slack)
-                    self.service_catalog(client,slack)
-                    self.service_dig(client,slack)
+                    discovery_slack = min(slack, exit_runway) if final_rolling else slack
+                    if rolling:rolling.tick(self,discovery_slack)
+                    self.service_catalog(client,discovery_slack)
+                    self.service_dig(client,discovery_slack)
                     job = self.background_job
                     if entry_cadence and job and not job.done and slack >= 14:
                         # With runway to spare, use the gap between deck

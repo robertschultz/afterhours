@@ -1,4 +1,5 @@
 """State and guard regressions. Synthetic engine; live evidence is separate."""
+from contextlib import nullcontext
 import copy
 import re
 import threading
@@ -435,17 +436,42 @@ class SessionTests(unittest.TestCase):
     def test_measured_set_keeps_playing_until_the_staged_handoff_is_verified(self):
         self.simulate_run(30,8,128,background=True,late_background=True)
 
+    def test_rolling_set_preloads_before_committing_and_uses_a_later_bar_in_the_same_outro(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='shifted')
+
+    def test_rolling_preload_refines_a_moved_grid_on_the_paused_record_before_commit(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='grid')
+
+    def test_rolling_set_never_commits_or_dispatches_when_preload_exhausts_the_verified_outro(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='exhausted')
+
+    def test_exhausted_rolling_handoff_releases_control_without_pausing_the_audible_deck(self):
+        from hyphy_engine.vdj_session import RollingContinuationHeld
+
+        session = DJSession(threading.Lock())
+        session.update(active=True, phase='playing', rollingQueue={'status': 'ranking'},
+                       telemetry={'decks': [{'id': 'playing', 'playing': True}, {'playing': False}]})
+        peer = Mock()
+        session.control_lock.acquire()
+        with patch.object(session, 'connect', return_value=nullcontext(peer)):
+            session._work(Mock(side_effect=RollingContinuationHeld('No verified handoff remains ahead.')))
+        state = session.snapshot()
+        self.assertEqual((state['phase'], state['copilot']['mode'], state['active']), ('takeover', 'off', False))
+        self.assertEqual(state['rollingQueue'], {'status': 'held', 'reason': 'verified-exit'})
+        self.assertTrue(state['telemetry']['decks'][0]['playing'])
+        self.assertEqual(peer.mock_calls, [])
+
     def test_measured_set_crossfades_on_time_when_stems_drop_before_play(self):
         self.simulate_run(30,8,128,control='stems-drop')
 
-    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False):
+    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None):
         """Deterministic peer simulation; this does not play or assess music."""
         s=DJSession(threading.Lock());pool=[{'id':str(i),'title':str(i),'bpm':155,'genre':'Drum & Bass','camelot':'2A'} for i in range(4)]
         s.update(candidates=pool);s.plan([t['id'] for t in pool],seconds=seconds)
         from test_cue_planner import fixture
         from hyphy_engine import ai_mix, cue_planner
         _,report,response=fixture(seconds=seconds)
-        if control == 'hold-go' or late_background:
+        if control == 'hold-go' or (late_background and not rolling_rescue):
             extended=report['tracks'][1 if late_background else 0]
             later=copy.deepcopy(extended['cueCandidates'][0])
             later.update(id='verified-later',entryBeat=128,exitBeat=192,endBeat=224,
@@ -509,6 +535,8 @@ class SessionTests(unittest.TestCase):
                 if key=='pitch':
                     d=decks[deck-1];d['bpm']=pool[int(d['id'])]['bpm']*(1+(controls[deck][key]-.5)*.16)
         def telemetry(c,**kwargs):
+            if rolling_rescue and s.state['index'] >= 2:
+                s.update(rollingQueue={'status':'held'})
             if late_background:
                 for deck in decks:
                     # Optional native controls timed out on the final playing
@@ -548,11 +576,22 @@ class SessionTests(unittest.TestCase):
             if quick_insert and track['id']=='3' and checked is None:
                 from hyphy_engine.vdj_session import TrackMetadataChanged
                 raise TrackMetadataChanged({**track,'camelot':'1A'})
+            rescue_load = rolling_rescue and track['id']=='2' and s.state['index']==1
+            if rescue_load:
+                self.assertEqual([row['id'] for row in s.state['order']], ['0','1'])
+                self.assertEqual(s.state['queuedUpdate']['status'], 'ready')
+            if rolling_rescue=='grid' and rescue_load and checked is not None:
+                self.assertEqual((checked['id'], cue['entryBeat']), ('2', 72))
+                decks[deck-1].update(beatPosition=cue['entryBeat'])
+                return
             loads.append((track['id'],deck))
-            s.wait_observed(c,5)
+            s.wait_observed(c,10 if rescue_load and rolling_rescue=='exhausted' else 5)
             if cue:self.assertEqual(cue['trackId'],track['id'])
             else:self.assertTrue(quick_insert)
             decks[deck-1].update(id=track['id'],bpm=target,playing=False,beatPosition=cue['entryBeat'] if cue else 64)
+            if rolling_rescue=='grid' and rescue_load:
+                from hyphy_engine.vdj_session import CueGridOriginChanged
+                raise CueGridOriginChanged(track, 8)
         def send(c,script):
             sent.append((script,now[0],copy.deepcopy(decks)))
             if script=='crossfader 0%':cross[0]=0
@@ -607,13 +646,22 @@ class SessionTests(unittest.TestCase):
                 self.revision=revision;self.cache={};self.done=False;self.error=None;self.result=copy.deepcopy(full_report['tracks'][2:])
             def step(self,c,slack):
                 self.done=(s.state['index']==1 and slack>=16
-                           and (not late_background or decks[1]['beatPosition']>mix_at+4))
+                           and (not late_background or decks[1]['beatPosition']>mix_at+(0 if rolling_rescue else 4)))
             def close(self,c):pass
             def snapshot(self):return {'status':'analyzing','message':'Synthetic preparation','completed':0,'total':2}
         from hyphy_engine.background_analysis import BackgroundAnalysis
         def launch(fn,phase):
             s.update(active=True)
             fn(Peer())
+        if rolling_rescue:
+            self.enterContext(patch('hyphy_engine.rolling_queue.RollingQueue'))
+        if rolling_rescue=='grid':
+            def replay_on_adjusted_grid(client, deck, track, source, offset):
+                self.assertEqual((deck, track['id'], offset), (1, '2', 8))
+                self.assertFalse(decks[deck-1]['playing'])
+                return [{**cue, **{key: cue[key]+offset for key in ('anchorBeat','entryBeat','exitBeat','endBeat')}}
+                        for cue in source['cueCandidates']]
+            self.enterContext(patch.object(s, 'recheck_cue_grid', side_effect=replay_on_adjusted_grid))
         with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),patch.object(s,'send',side_effect=send),patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
             if control in ('handback','paused-handback'):
                 from hyphy_engine.dj_agent import DJAgent
@@ -621,7 +669,19 @@ class SessionTests(unittest.TestCase):
                 agent.message('take back over' if control=='paused-handback' else 'go ahead and beat match into the next track',message_id='handback')
                 self.assertEqual(s.state['copilot']['command']['status'],'confirmed')
                 provider.assert_not_called()
-            else:s.start(resume=control=='resume')
+            elif rolling_rescue=='exhausted':
+                from hyphy_engine.vdj_session import RollingContinuationHeld
+                with self.assertRaisesRegex(RollingContinuationHeld, 'No verified handoff'):
+                    s.start(rolling_queue=True)
+                result = s.snapshot()
+                self.assertEqual([row['id'] for row in result['order']], ['0','1'])
+                self.assertIsNone(result['lastQueueApplication'])
+                self.assertEqual(result['queuedUpdate']['status'], 'blocked')
+                self.assertEqual(sync_sources, [(2,1)])
+                self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')], ['deck 1 pause'])
+                self.assertTrue(decks[1]['playing'])
+                return
+            else:s.start(resume=control=='resume', rolling_queue=bool(rolling_rescue))
         result=s.snapshot();self.assertEqual(result['phase'],'completed')
         if quick_insert:
             self.assertEqual(insertions,['2','3'])
@@ -646,7 +706,8 @@ class SessionTests(unittest.TestCase):
         if selected_spare:
             self.assertTrue(all(d['beatPosition']==0 and not d['playing'] for d in decks[2:]))
             self.assertFalse(any('deck 3 ' in command or 'deck 4 ' in command for command,_,_ in sent))
-        windows=([128,192,128] if late_background else [192,128,128] if control=='hold-go' else [mix_at]*3)
+        windows=([128,152,136 if rolling_rescue=='grid' else 128] if rolling_rescue else [128,192,128] if late_background else
+                 [192,128,128] if control=='hold-go' else [mix_at]*3)
         self.assertEqual([t['timing']['mixAtBeat'] for t in result['transitions']],windows)
         if late_background:
             self.assertEqual(result['transitions'][1]['timing']['basis'],'measured-continuation-exit')

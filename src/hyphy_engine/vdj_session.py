@@ -1518,7 +1518,9 @@ class DJSession:
 
     def service_background(self,client,seconds_available):
         """One bounded analysis slice between clock reads, never during a mix."""
-        q=self.snapshot().get('queuedUpdate');job=self.background_job
+        with self.lock:
+            q=copy.deepcopy(self.state.get('queuedUpdate'))
+        job=self.background_job
         if job and (not q or job.revision!=q['id']):
             if seconds_available<12:return
             self.analysis_cache.update(job.cache)
@@ -3248,7 +3250,9 @@ class DJSession:
                                 ready(client,order[index+1],incoming,target,index+1)
                                 t=self.telemetry(client);entries[incoming]=round(t['decks'][incoming-1]['beatPosition'])
                                 revised_final=True;break
-                    if self.snapshot()['copilot']['held']:
+                    with self.lock:
+                        held=self.state['copilot']['held']
+                    if held:
                         # Current music continues. Do not invent a loop, seek,
                         # substitute cue, or implicit handoff when Hold expires.
                         self.sleep(.12)
@@ -3336,7 +3340,9 @@ class DJSession:
                         break
                     slack=max(slack,runway)
                     self.service_background(client,slack)
-                    if not final_rolling and slack>=16 and (self.snapshot().get('queuedUpdate') or {}).get('status')=='ready':
+                    with self.lock:
+                        ready_to_adopt=(self.state.get('queuedUpdate') or {}).get('status')=='ready'
+                    if not final_rolling and slack>=16 and ready_to_adopt:
                         revised=self.adopt_queue(index)
                         if revised:
                             order,planned=revised

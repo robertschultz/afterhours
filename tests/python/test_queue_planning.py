@@ -23,6 +23,13 @@ def catalog_track(locator, title, artist, *, bpm=125, remix=None):
 
 
 class QueuePlanningTests(unittest.TestCase):
+    def test_idle_background_poll_does_not_copy_full_playback_history(self):
+        self.session.update(queuedUpdate=None)
+        client=Mock()
+        with patch.object(self.session,'snapshot',side_effect=AssertionError('Unneeded full playback history')):
+            self.session.service_background(client,30)
+        self.assertEqual(client.mock_calls,[])
+
     def setUp(self):
         self.session = DJSession(threading.Lock(), client_factory=Mock(side_effect=AssertionError('No native connection')))
         self.tracks = [track('a'), track('b', '4A'), track('c'), track('d'), track('x')]

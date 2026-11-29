@@ -202,16 +202,19 @@ class ExactRestoreTests(unittest.TestCase):
         self.assertFalse(peer.values['deck 2 play'])
         self.assertEqual(peer.variables['$hyphy_engine_restore_2'], '0.0')
 
-    def background(self):
-        session = self.session()
+    def background(self, session=None, *, native_lookup=False, track=TRACK):
+        session = session or self.session()
         peer = Peer(3)
-        job = BackgroundAnalysis(session, 'revision', [TRACK])
+        job = BackgroundAnalysis(session, 'revision', [track])
         job.owned = True
         job.baseline = {'volume': 1, 'pfl': False, 'effect': 'Flanger'}
         job.thread = Mock()
         job.wait = lambda _: None
-        restored = (ExactRecording(identity(LOCATOR), LOCATOR), paused_load_target(peer, 3))
-        helper = SimpleNamespace(folder=session.folder, locate_for_load=Mock(return_value=restored))
+        if native_lookup:
+            helper = session
+        else:
+            restored = (ExactRecording(identity(LOCATOR), LOCATOR), paused_load_target(peer, 3))
+            helper = SimpleNamespace(folder=session.folder, locate_for_load=Mock(return_value=restored))
         def request(kind, script, argument):
             response = queue.Queue()
             job.pending.put((kind, script, argument, response))
@@ -222,6 +225,106 @@ class ExactRestoreTests(unittest.TestCase):
             return result
         job.request = request
         return peer, job, helper
+
+    def test_spare_same_folder_prefers_exact_provider_locator_over_browser_selection(self):
+        beatport, apple_music = 'netsearch://bp317', 'netsearch://ap9317'
+        session = self.session(beatport)
+        database(session.recordings.database, [beatport, apple_music])
+        track = {**TRACK, 'id':'virtualdj:'+identity(beatport),
+                 'engine':{'selection_id':identity(beatport),'folder_id':session.folder['id']}}
+        peer, job, helper = self.background(session,native_lookup=True,track=track)
+        with (patch.object(session, 'select', side_effect=AssertionError('Browser could select another provider')),
+              patch.object(session.loader, 'dispatch_selected', side_effect=AssertionError('Unparameterized spare Load'))):
+            job.load(helper, peer, track, 3)
+        self.assertEqual([value for _,value in peer.sent], [beatport])
+        self.assertTrue(peer.values['deck 3 loaded'])
+        self.assertFalse(peer.values['deck 3 play'])
+        self.assertEqual(peer.values['deck 3 volume'],0)
+        self.assertFalse(peer.values['deck 3 pfl'])
+        self.assertEqual(job.loaded,track['engine']['selection_id'])
+        self.assertEqual(peer.variables['$hyphy_engine_restore_3'],'0.0')
+
+    def test_spare_does_not_replace_an_operator_load_during_database_lookup(self):
+        session = self.session()
+        peer, job, helper = self.background(session,native_lookup=True)
+        find = session.loader.find
+
+        def operator_loaded(digest):
+            peer.values.update({'deck 3 loaded':True,'deck 3 get_filepath':'netsearch://ap9317'})
+            return find(digest)
+
+        with (patch.object(session.loader,'find',side_effect=operator_loaded),
+              patch.object(session,'select') as select,
+              self.assertRaisesRegex(BridgeError,'target recording or controls changed')):
+            job.load(helper,peer,TRACK,3)
+        select.assert_not_called()
+        self.assertFalse(peer.sent)
+        self.assertEqual(job.load_dispatches,0)
+        self.assertEqual(peer.values['deck 3 get_filepath'],'netsearch://ap9317')
+
+    def test_spare_definite_database_miss_uses_one_guarded_browser_dispatch(self):
+        session = self.session('netsearch://bpSameTitle')
+        track = {**TRACK, 'engine': {**TRACK['engine'], 'folder_id': session.folder['id']}}
+        peer, job, helper = self.background(session, native_lookup=True)
+
+        def dispatch(connection, deck, digest, folder, *, before_dispatch):
+            self.assertIs(connection, peer)
+            self.assertEqual((deck,digest,folder),(3,track['engine']['selection_id'],session.folder['id']))
+            before_dispatch()
+            peer.values.update({'deck 3 loaded':True,'deck 3 get_filepath':LOCATOR})
+
+        with (patch.object(session,'select') as select,
+              patch.object(session.loader,'dispatch_selected',side_effect=dispatch) as selected,
+              patch.object(session.loader,'dispatch_restored') as restored):
+            job.load(helper,peer,track,3)
+        select.assert_called_once()
+        selected.assert_called_once()
+        restored.assert_not_called()
+        self.assertEqual(job.load_dispatches,1)
+        self.assertEqual(job.loaded,track['engine']['selection_id'])
+
+    def test_spare_browser_fallback_keeps_original_target_when_database_misses(self):
+        session = self.session('netsearch://ap9317')
+        track = {**TRACK, 'engine':{**TRACK['engine'], 'folder_id':session.folder['id']}}
+        peer, job, helper = self.background(session,native_lookup=True,track=track)
+        find = session.loader.find
+
+        def operator_loaded_during_miss(digest):
+            peer.values.update({'deck 3 loaded':True,'deck 3 get_filepath':'netsearch://ap9317'})
+            return find(digest)
+
+        with (patch.object(session.loader,'find',side_effect=operator_loaded_during_miss),
+              patch.object(session,'select') as select,
+              patch.object(session.loader,'dispatch_selected') as load,
+              self.assertRaisesRegex(BridgeError,'controls changed before browser load')):
+            job.load(helper,peer,track,3)
+        select.assert_called_once()
+        load.assert_not_called()
+        self.assertFalse(peer.sent)
+        self.assertEqual(job.load_dispatches,0)
+        self.assertEqual(peer.values['deck 3 get_filepath'],'netsearch://ap9317')
+
+    def test_spare_ambiguous_database_lookup_never_browses_or_dispatches(self):
+        session = self.session()
+        database(session.recordings.database,[LOCATOR,LOCATOR])
+        peer, job, helper = self.background(session,native_lookup=True)
+        with patch.object(session,'select') as select, self.assertRaisesRegex(BridgeError,'ambiguous duplicate'):
+            job.load(helper,peer,TRACK,3)
+        select.assert_not_called()
+        self.assertFalse(peer.sent)
+        self.assertEqual(job.load_dispatches,0)
+
+    def test_foreground_same_folder_still_prefers_exact_browser_selection(self):
+        session = self.session()
+        track = {**TRACK, 'engine': {**TRACK['engine'], 'folder_id': session.folder['id']}}
+        peer = Peer()
+        with (patch.object(session,'select') as select,
+              patch.object(session.loader,'find') as lookup,
+              patch.object(session.loader,'load_selected',return_value={'verified':True}) as load):
+            session.load(peer,track,2)
+        select.assert_called_once()
+        lookup.assert_not_called()
+        load.assert_called_once()
 
     def test_spare_deck_restoration_retains_exact_cleanup_ownership_without_browser_selection(self):
         peer, job, helper = self.background()
@@ -244,7 +347,7 @@ class ExactRestoreTests(unittest.TestCase):
         peer.after_send = uncertain
         with self.assertRaisesRegex(BridgeError, 'uncertain send'):
             job.load(helper, peer, TRACK, 3)
-        helper.locate_for_load.assert_called_once()
+        helper.locate_for_load.assert_called_once_with(peer, TRACK, 3, prefer_restored=True)
         self.assertEqual(len(peer.sent), 1)
         descriptor = job.cleanup_descriptors()[0]
         self.assertTrue(descriptor['loadPending'])

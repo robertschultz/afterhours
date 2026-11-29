@@ -2191,12 +2191,13 @@ class DJSession:
             return self.read(client, 'recording_id', deck) == track['id']
         return self.read(client, 'selection_id', deck) == track['engine']['selection_id']
 
-    def locate_for_load(self, client, track, deck, *, reuse_selected=False):
+    def locate_for_load(self, client, track, deck, *, reuse_selected=False, prefer_restored=False):
         """Return a private exact locator, or leave the exact browser row selected.
 
         An origin folder is provenance, not an assertion about provider identity.
         A retained recording can have a different opaque namespace from search
         results even when both were observed under the same provider folder.
+        A spare-deck browser fallback retains its original paused target.
         """
         self.availability.require_track(track)
         self.check()
@@ -2204,7 +2205,9 @@ class DJSession:
         sid = track['engine']['selection_id']
         attempted = False
         origin = track['engine'].get('folder_id')
-        if is_digest(origin) and origin != self.folder['id']:
+        # A native browser row can read back the right digest and still load
+        # a different streaming provider when Load has no explicit locator.
+        if prefer_restored or (is_digest(origin) and origin != self.folder['id']):
             target = self.loader.paused_target(client, deck)
             recording = self.loader.find(sid)
             attempted = True
@@ -2221,7 +2224,7 @@ class DJSession:
                 if recording:
                     return recording, target
             raise
-        return None
+        return (None, target) if prefer_restored else None
 
     def load(self, client, track, deck, *, reuse_selected=False):
         self.availability.require_track(track)

@@ -2287,12 +2287,17 @@ class DJSession:
 
     def load(self, client, track, deck, *, reuse_selected=False):
         self.availability.require_track(track)
+        authorize = getattr(self._preparation_authority, 'authorize', None)
+        dispatch = {}
+        if authorize is not None:
+            if getattr(self.loader, 'supports_scoped_load', False) is not True:
+                raise OpeningHandoffHeld('The recording loader cannot fence that provisional handoff.')
+            dispatch['dispatch'] = lambda script: self.send(client, script)
         restored = self.locate_for_load(client, track, deck, reuse_selected=reuse_selected)
         # Both paths keep their one-dispatch confirmation contract. A private
         # locator never falls back to a second Load after a lost/wrong readback.
         def before_dispatch():
             self.check()
-            authorize = getattr(self._preparation_authority, 'authorize', None)
             if authorize is not None:
                 authorize()
             self.availability.require_track(track)
@@ -2301,10 +2306,10 @@ class DJSession:
             recording, target = restored
             result = self.loader.load_restored(client, deck, recording, track['engine']['selection_id'],
                                           self.folder['id'], target, before_dispatch=before_dispatch,
-                                          wait=lambda seconds: self.wait_observed(client, seconds))
+                                          wait=lambda seconds: self.wait_observed(client, seconds), **dispatch)
         else:
             result = self.loader.load_selected(client, deck, track['engine']['selection_id'], self.folder['id'],
-                                   before_dispatch=before_dispatch, wait=lambda seconds: self.wait_observed(client, seconds))
+                                   before_dispatch=before_dispatch, wait=lambda seconds: self.wait_observed(client, seconds), **dispatch)
         if result.get('verified'):
             return
         # Downloads may outlast the immediate command budget. Read the same

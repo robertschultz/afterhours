@@ -88,6 +88,10 @@ class RecordingLoader(Protocol):
     load is never retried. Load methods return sent/verified booleans. For
     verified=True the adapter has confirmed the exact recording on the
     paused target. A loaded recording is not proof of full playable audio.
+
+    Adapters may advertise `supports_scoped_load = True` and accept `dispatch`
+    on both load methods. Use it for the final Load operation after
+    `before_dispatch`. Keep confirmation waits and private cleanup separate.
     """
 
     namespace: str

@@ -7,6 +7,7 @@ from unittest.mock import Mock,patch
 from hyphy_engine import ai_mix, copilot_commands, dj_agent
 from hyphy_engine import cue_planner
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.native_recording import ExactRecording
 from hyphy_engine.opening_playback import OpeningHandoffHeld,measured_plan,start_and_prepare
 from hyphy_engine.rolling_queue import RollingQueue
 from test_cue_planner import fixture
@@ -45,9 +46,10 @@ class OpeningTests(unittest.TestCase):
         genre=('Christian','Christian & Gospel','Contemporary Christian','Tech House','Christian')
         live_bpm=(117.9985,123.0063,120.0,118.1,118.1)
         folder_id=identity('fixture-catalog')
-        for i,(row,(title,artist),style,bpm) in enumerate(zip(report['tracks'],title_artist,genre,live_bpm)):
-            row.update(id='virtualdj:'+identity(str(i)),title=title,artist=artist,genre=style,bpm=bpm,
-                       engine={'selection_id':identity(str(i)),'folder_id':folder_id})
+        locators=('0','1','netsearch://bp123789','3','4')
+        for row,(title,artist),style,bpm,locator in zip(report['tracks'],title_artist,genre,live_bpm,locators):
+            row.update(id='virtualdj:'+identity(locator),title=title,artist=artist,genre=style,bpm=bpm,
+                       engine={'selection_id':identity(locator),'folder_id':folder_id})
         opener=report['tracks'][0]
         early=opener['cueCandidates'][0]
         early.update(entryBeat=0,exitBeat=60,endBeat=76,entrySeconds=0,
@@ -231,6 +233,84 @@ class OpeningTests(unittest.TestCase):
             self.assertEqual(trace.count('deck 1 play'),1)
             self.assertFalse(any(command.startswith('deck 2 ') for command in trace),trace)
             s.stop();s.worker.join(2)
+
+    def test_recovered_opening_yields_before_selected_or_restored_load_after_mix_acknowledgement(self):
+        for private_restore in (False,True):
+            with self.subTest(private_restore=private_restore):
+                s,report,trace,prepared,analysis,_arm,ready=self.forrest_opening()
+                original=[row['id'] for row in s.snapshot()['order']]
+                s.send=DJSession.send.__get__(s)
+                target={'loaded':False,'selectionId':None,'volume':1.0,'pitch':0.0,'pfl':False}
+                locator='netsearch://bp123789'
+                restoration=ExactRecording(identity(locator),locator)
+                s.locate_for_load=lambda *a,**k: (restoration,target) if private_restore else None
+                reached=threading.Event()
+                release=threading.Event()
+                self.addCleanup(release.set)
+                available=s.availability.require_track
+                target_id=report['tracks'][2]['id']
+                check_count=0
+                private_slot=[0]
+                clear="set_var '$hyphy_engine_restore_2' 0"
+                read="get_var '$hyphy_engine_restore_2'"
+
+                def availability(row):
+                    nonlocal check_count
+                    if prepared and row['id']==target_id:
+                        check_count+=1
+                        if check_count==2:
+                            reached.set()
+                            self.assertTrue(release.wait(3))
+                    return available(row)
+
+                def prepare(peer,row,deck,*a,**k):
+                    prepared.append(row['id'])
+                    query,send=peer.query,peer.send
+
+                    def read_native(script,kind=None):
+                        if script=='automix':return False
+                        if script==read:return private_slot[0]
+                        return query(script,kind)
+
+                    def send_native(script):
+                        if script==clear:private_slot[0]=0
+                        return send(script)
+
+                    peer.query,peer.send=read_native,send_native
+                    peer.send_text=lambda _script,value: private_slot.__setitem__(0,value)
+                    s.load(peer,row,deck)
+
+                s.prepare_deck=prepare
+                s.availability.require_track=availability
+                with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+                      patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analysis),
+                      patch('hyphy_engine.cue_planner.verify_receipts'),
+                      patch('hyphy_engine.vdj_catalog.require_selection',return_value={'id':identity(locator)}),
+                      patch('hyphy_engine.vdj_catalog.folder_state',return_value=s.folder),
+                      patch('hyphy_engine.vdj_catalog.paused_load_target',return_value=target),
+                      patch('hyphy_engine.vdj_catalog._confirm_loaded') as confirm):
+                    mixer.return_value.baselines={}
+                    s.start(initialize_mixer=True,immediate=True,rolling_queue=True,entry_cadence=[30])
+                    try:
+                        self.assertTrue(reached.wait(2),s.snapshot()['message'])
+                        s.copilot_command('mix','operator-load',copilot_commands.context(s.snapshot()))
+                        self.assertEqual(s.snapshot()['copilot']['mode'],'mix')
+                    finally:
+                        release.set()
+                    s.worker.join(3)
+                    state=s.snapshot()
+                    self.assertFalse(s.worker.is_alive())
+                    self.assertEqual(state['startup']['status'],'handoff-held')
+                    self.assertEqual([row['id'] for row in state['order']],original)
+                    self.assertTrue(state['telemetry']['decks'][0]['playing'])
+                    self.assertFalse(ready.is_set())
+                    self.assertEqual(prepared,[target_id])
+                    self.assertEqual(trace.count('deck 1 play'),1)
+                    self.assertFalse(any('deck 2 load' in command for command in trace),trace)
+                    self.assertEqual(trace.count(clear),int(private_restore))
+                    self.assertEqual(private_slot[0],0)
+                    confirm.assert_not_called()
+                    s.stop();s.worker.join(2)
 
     def test_recovered_opening_receipt_keeps_verified_adopted_prefix_and_exact_deferred_tail(self):
         s,_,_,_,analysis,arm,ready=self.forrest_opening(retained_tail=True)

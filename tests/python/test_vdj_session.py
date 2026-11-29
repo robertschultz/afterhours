@@ -445,6 +445,9 @@ class SessionTests(unittest.TestCase):
     def test_rolling_set_never_commits_or_dispatches_when_preload_exhausts_the_verified_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='exhausted')
 
+    def test_ordinary_rolling_replaces_missing_end_marker_after_the_original_exit(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='missing-end')
+
     def test_exhausted_rolling_handoff_releases_control_without_pausing_the_audible_deck(self):
         from hyphy_engine.vdj_session import RollingContinuationHeld
 
@@ -471,7 +474,7 @@ class SessionTests(unittest.TestCase):
         from test_cue_planner import fixture
         from hyphy_engine import ai_mix, cue_planner
         _,report,response=fixture(seconds=seconds)
-        if control == 'hold-go' or (late_background and not rolling_rescue):
+        if control == 'hold-go' or (late_background and rolling_rescue in (None, 'missing-end')):
             extended=report['tracks'][1 if late_background else 0]
             later=copy.deepcopy(extended['cueCandidates'][0])
             later.update(id='verified-later',entryBeat=128,exitBeat=192,endBeat=224,
@@ -497,6 +500,7 @@ class SessionTests(unittest.TestCase):
         if quick_insert:s.plan(['0','1'],seconds=seconds,excerpt_bars=0,mix_style='quick')
         now=[0.0];cross=[0.0];fade=[None];sent=[];reads=[];ramps={};revised=[False];steered=[];loads=[]
         insertions=[]
+        failed_scan_beat=[]
         master=[selected_spare or 1];sync_sources=[]
         from hyphy_engine import deck_rotation
         numbers=deck_rotation.FOUR if four else deck_rotation.TWO
@@ -568,6 +572,10 @@ class SessionTests(unittest.TestCase):
                 insertions.append('3')
             if background and not revised[0] and s.state['phase']=='playing':
                 revised[0]=True;ids=['0','1','2','3']
+                if rolling_rescue == 'missing-end':
+                    s.revise_queue(ids[:3], source='planner')
+                    s.state['queuedUpdate']['rollingTrackId'] = '2'
+                    return t
                 s.revise_queue(ids,mix_transitions=[{'fromId':a,'toId':b,'technique':'short-handoff',
                     'blendBeats':blend,'reason':'Synthetic new selections.'} for a,b in zip(ids,ids[1:])])
                 self.assertEqual(s.state['queuedUpdate']['status'],'needs-analysis')
@@ -644,16 +652,23 @@ class SessionTests(unittest.TestCase):
         class MeasuredJob:
             def __init__(self,session,revision,tracks,cache):
                 self.revision=revision;self.cache={};self.done=False;self.error=None;self.result=copy.deepcopy(full_report['tracks'][2:])
+                if rolling_rescue == 'missing-end':
+                    self.track_id = tracks[0]['id']
+                    self.result = [row for row in self.result if row['id'] == self.track_id]
             def step(self,c,slack):
                 self.done=(s.state['index']==1 and slack>=16
                            and (not late_background or decks[1]['beatPosition']>mix_at+(0 if rolling_rescue else 4)))
+                if self.done and rolling_rescue == 'missing-end' and self.track_id == '2':
+                    self.error = 'A native end-of-sound marker is required before scanning this recording.'
+                    self.end_marker_miss = self.track_id
+                    failed_scan_beat.append(decks[1]['beatPosition'])
             def close(self,c):pass
             def snapshot(self):return {'status':'analyzing','message':'Synthetic preparation','completed':0,'total':2}
         from hyphy_engine.background_analysis import BackgroundAnalysis
         def launch(fn,phase):
             s.update(active=True)
             fn(Peer())
-        if rolling_rescue:
+        if rolling_rescue and rolling_rescue != 'missing-end':
             self.enterContext(patch('hyphy_engine.rolling_queue.RollingQueue'))
         if rolling_rescue=='grid':
             def replay_on_adjusted_grid(client, deck, track, source, offset):
@@ -683,6 +698,15 @@ class SessionTests(unittest.TestCase):
                 return
             else:s.start(resume=control=='resume', rolling_queue=bool(rolling_rescue))
         result=s.snapshot();self.assertEqual(result['phase'],'completed')
+        if rolling_rescue == 'missing-end':
+            self.assertEqual(len(failed_scan_beat), 1)
+            self.assertGreater(failed_scan_beat[0], mix_at)
+            self.assertEqual([row['id'] for row in result['order']], ['0','1','3'])
+            self.assertEqual(loads, [('0',1),('1',2),('3',1)])
+            self.assertEqual([(row['from'], row['to']) for row in result['transitions']], [('0','1'),('1','3')])
+            self.assertEqual(result['transitions'][-1]['timing']['basis'], 'measured-continuation-exit')
+            self.assertLess(result['transitions'][-1]['timing']['mixAtBeat'], 224)
+            return
         if quick_insert:
             self.assertEqual(insertions,['2','3'])
             self.assertEqual(loads,[('0',1),('1',2),('2',1),('3',2)])

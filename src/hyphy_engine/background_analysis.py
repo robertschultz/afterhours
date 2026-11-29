@@ -15,7 +15,7 @@ import uuid
 from hyphy_engine.dj_bridge import BridgeError, as_bool
 from hyphy_engine.catalog import locator_digest as identity
 from hyphy_engine.catalog import LoadCleanupUnconfirmed
-from hyphy_engine.audio_analysis import AudioAnalysisTimeout, scan_track, restore_effect, PLUGIN, PLUGIN_BUNDLE
+from hyphy_engine.audio_analysis import AudioAnalysisTimeout, AudioEndMarkerMissing, scan_track, restore_effect, PLUGIN, PLUGIN_BUNDLE
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, track_analysis
 from hyphy_engine.vdj_mixing import loop_cleanup_descriptor
@@ -239,6 +239,7 @@ class BackgroundAnalysis:
         self.cancelled=threading.Event();self.done=False;self.error=None;self.analysis_timed_out=False;self.result=[]
         self.catalog_miss=None
         self.analysis_miss=None
+        self.end_marker_miss=None
         self.status='queued';self.message='Upcoming recordings waiting for background analysis.'
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
         self.owner_id=uuid.uuid4().hex;self.requested_load=None;self.cleanup_state={}
@@ -466,6 +467,8 @@ class BackgroundAnalysis:
                                      and self.owned and self.loaded==track['engine']['selection_id'])
             if isinstance(exc,SpareStreamRejected) or exact_analysis_failed:
                 self.analysis_miss=track['id']
+            if isinstance(exc, AudioEndMarkerMissing) and self.owned and self.loaded==track['engine']['selection_id']:
+                self.end_marker_miss=track['id']
             self.status='blocked';self.error=str(exc);self.message=str(exc)
         finally:self.done=True
     def close(self,client):

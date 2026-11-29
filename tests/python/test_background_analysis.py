@@ -140,6 +140,27 @@ class BackgroundTests(unittest.TestCase):
                 self.assertIs(type(failed.exception),error)
                 job.request.assert_called_once()
 
+    def test_missing_end_marker_requires_typed_failure_and_owned_loaded_identity(self):
+        from hyphy_engine.audio_analysis import AudioEndMarkerMissing
+
+        track = {'id': 'test', 'title': 'Test', 'engine': {'selection_id': identity('test')}}
+        message = 'A native end-of-sound marker is required before scanning this recording.'
+        for owned, loaded, error, expected in (
+                (True, identity('test'), AudioEndMarkerMissing(message), 'test'),
+                (True, identity('test'), BridgeError(message), None),
+                (False, identity('test'), AudioEndMarkerMissing(message), None),
+                (True, identity('other'), AudioEndMarkerMissing(message), None)):
+            with self.subTest(owned=owned, loaded=loaded, typed=type(error)):
+                job = BackgroundAnalysis(DJSession(threading.Lock()), 'revision', [track])
+                job.owned, job.loaded = owned, loaded
+                with patch.object(DJSession, 'analyze_deck', return_value=track), \
+                        patch('hyphy_engine.background_analysis.track_analysis', return_value={'tracks': [{'points': []}]}), \
+                        patch('hyphy_engine.background_analysis.scan_track', side_effect=error):
+                    job.run()
+                self.assertEqual(job.end_marker_miss, expected)
+                self.assertIsNone(job.analysis_miss)
+                self.assertIsNone(job.catalog_miss)
+
     def test_empty_work_list_reuses_evidence_without_reserving_deck(self):
         peer=Peer();job=BackgroundAnalysis(DJSession(threading.Lock()),'rev',[]);job.step(peer,40)
         self.assertTrue(job.done);self.assertFalse(peer.commands);self.assertFalse(peer.queries)

@@ -54,3 +54,21 @@ The rehearsal uses the selected live queue. Start it with the intended recording
 An analyzed phrase mix can place the bass swap at a sustained incoming bass entrance when the outgoing bass can support the overlap. Hyphy Engine checks the exact pair, phase, and incoming signal before it fades or cuts the outgoing lows. The playback adapter must provide the source signal reading. An older analyzed plan or insufficient arrangement evidence uses the existing fixed EQ timing. Verify the source meter while the incoming deck is playing and the crossfader is still on the outgoing side. If the meter or beat phase cannot be confirmed, Hyphy Engine holds the measured move.
 
 The [cue audition work item](https://github.com/robertschultz/hyphy-engine/issues/61) tracks connecting the preview to a model and verifying isolated audio routing.
+
+## Measure a recorded handoff
+
+Use the capture manifest and WAV from the same run as the verified handoff.
+The command reads those files locally and reports PCM measurements for that clip.
+
+```sh
+.venv/bin/python scripts/measure-native-handoff.py /path/to/captured-handoff
+```
+
+The run directory supplies `owned-handoff-private.json`,
+`owned-handoff-private.wav`, and `transition-evidence.jsonl`. The report checks the
+WAV digest, exact recording identities, run, and handoff timestamps. It compares
+matched solo regions using median 100 ms RMS, reports digital rail samples and
+quiet windows, and leaves the level step unknown if a solo is silent. The input
+manifest can record packet discontinuities. A missing packet receipt leaves that
+part of the evidence unverified. Room sound and listening judgments are separate
+measurements.

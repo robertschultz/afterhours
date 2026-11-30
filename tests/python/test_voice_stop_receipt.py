@@ -4,6 +4,7 @@ from hashlib import sha256
 import threading
 import time
 import unittest
+from unittest.mock import Mock
 
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.vdj_session import DJSession, Cancelled
@@ -127,6 +128,17 @@ class VoiceStopReceiptTests(unittest.TestCase):
         session, peer, release, _ = self.active()
         session.update(startRequestId='b' * 32)
         session.stop_voice('turn')
+        self.assertNotIn('voiceStop', self.finish(session, release))
+        self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
+
+    def test_voice_respects_a_session_override_of_public_stop(self):
+        session, peer, release, _ = self.active()
+        default_stop = session.stop
+        session.stop = Mock(return_value=session.snapshot())
+        session.stop_voice('turn')
+        session.stop.assert_called_once_with(pause=True)
+        self.assertIsNone(session._voice_stop)
+        default_stop()
         self.assertNotIn('voiceStop', self.finish(session, release))
         self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
 

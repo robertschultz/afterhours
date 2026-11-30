@@ -302,7 +302,9 @@ class RollingQueue:
                     self.measured_fit_misses.add(miss)
                 else:
                     self.missed.add(miss)
-                exact_scan_miss = miss == scan_miss and miss in (pending.get('durationMissId'), pending.get('metadataMissId'))
+                exact_scan_miss = miss == scan_miss and miss in (
+                    pending.get('durationMissId'), pending.get('metadataMissId'), pending.get('exactLoadMissId'),
+                )
                 if not exact_scan_miss and not route_rejected and (timed_set or quarantined):
                     rejected = next((t for t in pending.get('tracks', []) if t['id'] == miss), None)
                     if rejected:

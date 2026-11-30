@@ -367,6 +367,42 @@ class QueuePlanningTests(unittest.TestCase):
                 self.assertEqual([row['id'] for row in session.state['queuedUpdate']['tracks']],[a,b,c,d])
                 self.assertEqual(session.state['setPins'],[d])
 
+    def test_automatic_load_proof_miss_keeps_the_exact_alternate_and_any_pin(self):
+        for pinned in (False,True):
+            with self.subTest(pinned=pinned):
+                self.setUp()
+                rows = [{**track(key),'title':title,'artist':'Daft Punk'} for key,title in (
+                    ('a','One More Time'),('b','Around the World'),('c','Derezzed'),('d','Derezzed'))]
+                rows[2]['engine'] = {'selection_id':locator_digest('netsearch://va6649')}
+                rows[3]['engine'] = {'selection_id':locator_digest('netsearch://ap5540')}
+                rows[3]['catalog'] = {'provider':'apple-music','track_id':'5540'}
+                native = self.timed_set(['a','b'],rows=rows,seen=['c','d'],index=1)
+                a,b,c,d = (native[key]['id'] for key in 'abcd')
+                s = self.session
+                s.native_analysis = True
+                s.revise_queue([a,b,c],source='planner')
+                pending = s.state['queuedUpdate']
+                pending.update(rollingTrackId=c,timedScope=s.catalog_job.timed_scope)
+                if pinned:
+                    s.crate.upsert(native['c'])
+                    s.set_pins([c])
+                peer = Mock()
+                s.service_background(peer,35)
+                self.assertEqual(pending['exactLoadMissId'],c)
+                self.assertEqual(pending['status'],'blocked')
+                self.assertIsNone(s.background_job)
+                self.assertEqual(peer.mock_calls,[])
+                roller = RollingQueue()
+                roller.tick(s,35)
+                self.assertFalse(roller.missed_titles)
+                self.assertIsNone(s.availability.blocked(c))
+                if pinned:
+                    self.assertIs(s.state['queuedUpdate'],pending)
+                    self.assertFalse(roller.missed)
+                else:
+                    self.assertEqual(roller.missed,{c})
+                    self.assertEqual(s.state['queuedUpdate']['rollingTrackId'],d)
+
     def test_metadata_recheck_consumes_only_its_owned_failure_without_dropping_late_pins(self):
         from types import SimpleNamespace
         from hyphy_engine.queue_eligibility import automatic_scan_miss
@@ -429,11 +465,13 @@ class QueuePlanningTests(unittest.TestCase):
 
         previous = catalog_track('previous', "Acceptable In the 80's", 'Calvin Harris')
         current = catalog_track('warm', 'Warm Up', 'Dragosh')
-        rejected = catalog_track('tropical', 'Tropical Soundclash', 'DJ Gregory')
+        rejected_locator = '/Fixture/Music/Tropical Soundclash.flac'
+        rejected = catalog_track(rejected_locator, 'Tropical Soundclash', 'DJ Gregory')
         alternate = catalog_track('alternate', 'Different recording', 'Another artist')
         previous_id, current_id, rejected_id, alternate_id = (row['id'] for row in
                                                              (previous, current, rejected, alternate))
         session = self.session
+        session.recordings.remember_observed(rejected_locator)
         session.update(candidates=[previous, current, rejected, alternate])
         session.plan([previous_id, current_id])
         measured = {'tracks': [{'id': current_id, 'duration': 520.565, 'cueCandidates': [
@@ -452,7 +490,7 @@ class QueuePlanningTests(unittest.TestCase):
         peer = Peer()
         child.acquire(peer)
         child.loaded = rejected['engine']['selection_id']
-        peer.values.update({'deck 3 loaded': True, 'deck 3 get_filepath': 'tropical'})
+        peer.values.update({'deck 3 loaded': True, 'deck 3 get_filepath': rejected_locator})
         first_read={'tracks':[{'points':[]}]}
         if duration_miss:
             reads=[first_read,DecodedDurationMismatch(rejected['engine']['selection_id'])]

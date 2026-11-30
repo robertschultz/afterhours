@@ -2143,16 +2143,18 @@ class DJSession:
                     scan_miss=getattr(job,'analysis_miss',None)
                     end_marker_miss=getattr(job,'end_marker_miss',None)
                     duration_miss=getattr(job,'duration_miss',None)
+                    exact_load_miss=getattr(job,'exact_load_miss',None)
                     pending = self.state['queuedUpdate']
                     pending.pop('endMarkerMissId', None)
                     pending.pop('durationMissId', None)
+                    pending.pop('exactLoadMissId', None)
                     staged_ids = pending.get('rollingTrackIds') or [pending.get('rollingTrackId')]
                     fit_miss = staged_ids[0] if fitting and isinstance(exc,ValueError) and len(staged_ids)==1 else None
                     recheck = pending.get('metadataRecheckId')
                     if recheck:
                         for field in ('catalogMissId','analysisMissId','measuredFitMissId','metadataMissId'):
                             pending.pop(field,None)
-                        if not cleanup_failed and recheck in (miss,scan_miss,end_marker_miss,duration_miss,fit_miss):
+                        if not cleanup_failed and recheck in (miss,scan_miss,end_marker_miss,duration_miss,fit_miss,exact_load_miss):
                             pending['metadataMissId'] = recheck
                     else:
                         if not cleanup_failed and miss and miss in staged_ids:
@@ -2173,6 +2175,8 @@ class DJSession:
                         if (not cleanup_failed and isinstance(duration_miss,str) and duration_miss in staged_ids
                                 and pending.get('sourceById',{}).get(duration_miss)=='planner'):
                             pending['durationMissId']=duration_miss
+                        if not cleanup_failed and isinstance(exact_load_miss,str) and exact_load_miss in staged_ids:
+                            pending['exactLoadMissId']=exact_load_miss
                         if not cleanup_failed and fit_miss:
                             pending['measuredFitMissId'] = fit_miss
                     if failure:self.state['queuedUpdate']['failure']=failure
@@ -2192,6 +2196,7 @@ class DJSession:
             q.update(id=uuid.uuid4().hex,status='needs-analysis');q.pop('error',None);q.pop('failure',None)
             q.pop('endMarkerMissId', None)
             q.pop('durationMissId', None)
+            q.pop('exactLoadMissId', None)
             q.pop('metadataMissId', None)
             self.event('Background analysis retry requested. Playback keeps priority.','analysis')
             return self.snapshot()

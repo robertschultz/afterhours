@@ -35,7 +35,7 @@ def unprotected_automatic_choice(state, queued, track_id, *, keep_siblings=False
 def automatic_scan_miss(state):
     """Return the exact uncommitted automatic recording with a confirmed preparation failure."""
     queued = state.get('queuedUpdate') or {}
-    exact_miss = queued.get('durationMissId') or queued.get('metadataMissId')
+    exact_miss = queued.get('durationMissId') or queued.get('metadataMissId') or queued.get('exactLoadMissId')
     miss = exact_miss or (not state.get('entryCadence') and queued.get('endMarkerMissId'))
     copilot = state.get('copilot') or {}
     if (queued.get('status') != 'blocked' or state.get('resumeBlocked') or copilot.get('held')

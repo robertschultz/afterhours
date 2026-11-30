@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 from hyphy_engine.preparation_pool import PreparationPool
 from hyphy_engine.background_analysis import BackgroundAnalysis,allowed
+from hyphy_engine.catalog import locator_digest
 from hyphy_engine.vdj_session import DJSession
 from test_background_analysis import Peer
 
@@ -22,6 +23,64 @@ class PoolPeer(Peer):
 
 
 class PoolTests(unittest.TestCase):
+    @staticmethod
+    def track(locator, title, provider=None, native_id=None):
+        digest = locator_digest(locator)
+        return {'id':'virtualdj:'+digest,'title':title,'engine':{'selection_id':digest},
+                'catalog':{'provider':provider,'track_id':native_id}}
+
+    def draft(self, session, tracks, source='planner'):
+        ids = [row['id'] for row in tracks]
+        session.update(active=True,phase='playing',rollingQueue={'status':'preparing'},
+            queuedUpdate={'id':'exact-draft','status':'analyzing','tracks':tracks,'protectedIds':[],
+                          'sourceById':dict.fromkeys(ids,source),'rollingTrackIds':ids})
+        return PreparationPool(session,'exact-draft',tracks)
+
+    def test_opaque_or_forged_provider_handle_defers_before_any_spare_claim(self):
+        for provider, expected in ((None,None),('apple-music','44')):
+            with self.subTest(provider=provider):
+                s=DJSession(threading.Lock());peer=PoolPeer()
+                exact=self.track('netsearch://va6649','Derezzed',provider,expected)
+                pool=self.draft(s,[exact])
+                with patch.object(s.recordings,'find',side_effect=AssertionError('Playback worker must not read XML')):
+                    pool.step(peer,11.9)
+                    self.assertFalse(pool.done)
+                    pool.step(peer,35)
+                self.assertTrue(pool.done)
+                self.assertEqual(pool.exact_load_miss,exact['id'])
+                self.assertEqual(pool.jobs,[])
+                self.assertEqual((peer.queries,peer.commands),([],[]))
+                self.assertNotIn('netsearch',pool.snapshot()['message'])
+
+    def test_exact_apple_beatport_and_observed_local_handles_keep_spare_claims_disjoint(self):
+        s=DJSession(threading.Lock());peer=PoolPeer()
+        apple='netsearch://ap99';beatport='netsearch://bp99';local='/Fixture/Music/Original.flac'
+        records=[self.track(apple,'Original','apple-music','99'),self.track(beatport,'Same title','beatport','99'),
+                 self.track(local,'Local')]
+        s.recordings.remember_observed(local)
+        pool=self.draft(s,records)
+        with (patch.object(s.recordings,'find',side_effect=AssertionError('Playback worker must not read XML')),
+              patch.object(BackgroundAnalysis,'step',autospec=True)):
+            pool.step(peer,35)
+            self.assertEqual([job.deck for job in pool.jobs],[3])
+            pool.jobs[0].loaded=records[0]['engine']['selection_id']
+            pool.step(peer,35)
+            self.assertEqual([job.deck for job in pool.jobs],[3,4])
+        self.assertEqual([job.exact_preparation.value_for(records[i]['engine']['selection_id'])
+                          for i,job in enumerate(pool.jobs)],[apple,beatport])
+        self.assertEqual(pool.exact_handles[records[2]['id']].value_for(records[2]['engine']['selection_id']),local)
+        self.assertTrue(all(value not in str(pool.snapshot()) for value in (apple,beatport,local)))
+
+    def test_explicit_operator_legacy_selection_keeps_the_original_preparation_path(self):
+        s=DJSession(threading.Lock());peer=PoolPeer()
+        track=self.track('netsearch://va881','Manually selected')
+        pool=self.draft(s,[track],source='operator')
+        with patch.object(BackgroundAnalysis,'step',autospec=True) as step:
+            pool.step(peer,35)
+        step.assert_called_once()
+        self.assertIsNone(pool.exact_load_miss)
+        self.assertIsNone(pool.jobs[0].exact_preparation)
+
     def test_navigation_stays_owned_until_both_spare_loads_are_confirmed(self):
         session = DJSession(threading.Lock())
         pool = PreparationPool(session,'rev',[{'id':'first'},{'id':'second'}])

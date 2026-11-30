@@ -19,6 +19,7 @@ from hyphy_engine.audio_analysis import AudioAnalysisTimeout, AudioEndMarkerMiss
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.playback import PlaybackReadTimeout
+from hyphy_engine.vdj_catalog import AutomaticSpareOccupied, dispatch_empty_spare
 from hyphy_engine.vdj_mixing import loop_cleanup_descriptor
 
 class AnalysisCancelled(Exception):pass
@@ -259,6 +260,7 @@ class BackgroundAnalysis:
         self.analysis_miss=None
         self.end_marker_miss=None
         self.duration_miss=None
+        self.exact_preparation=None
         self.status='queued';self.message='Upcoming recordings waiting for background analysis.'
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
         self.owner_id=uuid.uuid4().hex;self.requested_load=None;self.cleanup_state={}
@@ -317,13 +319,29 @@ class BackgroundAnalysis:
             raise BridgeError(f'Deck {self.deck} needs an inactive effect slot for background analysis.')
         self.baseline={'volume':float(client.query(f'deck {self.deck} volume')),'pfl':as_bool(client.query(f'deck {self.deck} pfl','bool')),'effect':previous}
         def own():self.owned=True
-        self.send(client,f'deck {self.deck} play ? nothing : deck {self.deck} volume 0% & deck {self.deck} pfl off',before=own)
+        action = f'deck {self.deck} volume 0% & deck {self.deck} pfl off'
+        if self.exact_preparation:
+            _, claimed = dispatch_empty_spare(client,self.deck,action,
+                                               dispatch=lambda script:self.send(client,script,before=own))
+            if not claimed:
+                self.owned=False
+                raise AutomaticSpareOccupied('The automatic preparation deck became occupied before it was claimed.')
+        else:
+            self.send(client,f'deck {self.deck} play ? nothing : {action}',before=own)
         guard_isolation(client,self.deck)
         if previous=='':
             # A fresh VirtualDJ launch can leave spare slots empty. The host
             # does not restore an empty selection, so initialize only this
             # empty, owned slot with our inactive pass-through analyzer.
-            self.send(client,f'deck {self.deck} effect_select 1 "{PLUGIN}"')
+            action = f'deck {self.deck} effect_select 1 "{PLUGIN}"'
+            if self.exact_preparation:
+                _, selected = dispatch_empty_spare(client,self.deck,action,
+                                                    dispatch=lambda script:self.send(client,script))
+                if not selected:
+                    self.owned=False
+                    raise AutomaticSpareOccupied('The automatic preparation deck became occupied before effect selection.')
+            else:
+                self.send(client,action)
             deadline=time.monotonic()+3
             while True:
                 guard_isolation(client,self.deck)
@@ -397,8 +415,15 @@ class BackgroundAnalysis:
                         dispatch={'before_dispatch':None,'dispatch':lambda command: self.send(client,command,before=latch)}
                     recording,target=arg.get('located') or (None,None)
                     if recording is not None:
-                        loader.dispatch_restored(client,self.deck,recording,track['engine']['selection_id'],
-                                                 arg['folderId'],target,**dispatch)
+                        if self.exact_preparation:
+                            dispatch['require_empty'] = True
+                        try:
+                            loader.dispatch_restored(client,self.deck,recording,track['engine']['selection_id'],
+                                                     arg['folderId'],target,**dispatch)
+                        except AutomaticSpareOccupied:
+                            self.owned=False
+                            self.requested_load=None
+                            raise
                     else:
                         if target is not None and loader.paused_target(client,self.deck)!=target:
                             raise BridgeError('The target recording or controls changed before browser load; no load was sent.')
@@ -410,16 +435,24 @@ class BackgroundAnalysis:
             response.put(value)
     def load(self,helper,client,track,deck):
         self.session.availability.require_track(track)
-        for attempt in range(3):
+        for attempt in range(1 if self.exact_preparation else 3):
             epoch=self.browser_epoch
             dispatches=self.load_dispatches
             try:
-                located=helper.locate_for_load(client,track,deck,prefer_restored=True)
+                if self.exact_preparation:
+                    try:
+                        target=helper.loader.paused_target(client,deck,require_empty=True)
+                    except AutomaticSpareOccupied:
+                        self.owned=False
+                        raise
+                    located=(self.exact_preparation,target)
+                else:
+                    located=helper.locate_for_load(client,track,deck,prefer_restored=True)
                 self.request('load','',{'track':track,'browserEpoch':epoch,'folderId':helper.folder['id'],
                                         'located':located})
                 break
             except BridgeError as exc:
-                if (isinstance(exc,LoadCleanupUnconfirmed) or self.load_dispatches!=dispatches
+                if (self.exact_preparation or isinstance(exc,LoadCleanupUnconfirmed) or self.load_dispatches!=dispatches
                         or epoch==self.browser_epoch or attempt==2):raise
                 self.check()
         deadline=self.clock()+20

@@ -13,6 +13,7 @@ import threading
 import xml.etree.ElementTree as ET
 
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.native_sources import catalog_reference
 
 
 DATABASE = Path.home() / 'Library/Application Support/VirtualDJ/database.xml'
@@ -72,6 +73,24 @@ class NativeRecordings:
         self.lock = threading.Lock()
         self.signature = None
         self.cache = OrderedDict()
+        self.observed_lock = threading.Lock()
+        self.observed = OrderedDict()
+
+    def remember_observed(self, locator):
+        """Keep supported recordings private after a stable native observation."""
+        if not _supported(locator) or (not locator.startswith('/') and not catalog_reference(locator)[0]):
+            return
+        digest = _digest(locator)
+        with self.observed_lock:
+            self.observed[digest] = ExactRecording(digest, locator)
+            self.observed.move_to_end(digest)
+            while len(self.observed) > self.cache_size:
+                self.observed.popitem(last=False)
+
+    def observed_exact(self, selection_id):
+        """Bounded in-memory lookup. Never make the audio worker parse XML."""
+        with self.observed_lock:
+            return self.observed.get(selection_id)
 
     def find(self, selection_id):
         if not isinstance(selection_id, str) or not re.fullmatch(r'[a-f0-9]{64}', selection_id):
@@ -115,6 +134,8 @@ class NativeRecordings:
             except (OSError, UnicodeError) as exc:
                 raise BridgeError('The native recording database could not be read; exact restoration is unconfirmed.') from exc
             self.cache[selection_id] = found
+            if found:
+                self.remember_observed(found.value_for(selection_id))
             while len(self.cache) > self.cache_size:
                 self.cache.popitem(last=False)
             return found

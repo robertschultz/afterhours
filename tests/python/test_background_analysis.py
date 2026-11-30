@@ -46,6 +46,56 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(peer.values['deck 3 get_effect_name 1'],PLUGIN)
         self.assertFalse(peer.values['deck 3 effect_active 1'])
         self.assertFalse(any('deck 1' in c or 'deck 2' in c or 'effect_active 1 on' in c for c in peer.commands))
+
+    def test_automatic_claim_and_effect_initialization_do_not_touch_a_late_operator_load(self):
+        from hyphy_engine.native_recording import ExactRecording
+        from hyphy_engine.vdj_catalog import AutomaticSpareOccupied
+
+        marker = '$hyphy_engine_spare_gate_3'
+        claim = 'deck 3 volume 0% & deck 3 pfl off'
+
+        class GatePeer(Peer):
+            def __init__(self, takeover):
+                super().__init__()
+                self.takeover=takeover
+                self.receipt=0
+                self.foreign_controls={'deck 3 loaded':True,'deck 3 get_filepath':'operator recording',
+                    'deck 3 volume':.71,'deck 3 pfl':True,'deck 3 get_effect_name 1':'Filter'}
+                if takeover=='effect':
+                    self.values['deck 3 get_effect_name 1'] = ''
+
+            def query(self,script,kind=None):
+                if script==f"get_var '{marker}'":
+                    return self.receipt
+                return super().query(script,kind)
+
+            def send(self,script):
+                applied = 4 if self.receipt in (2,3) else 2
+                reject = f"set_var '{marker}' {applied+1}"
+                prefix = f"deck 3 play ? ( {reject} ) : deck 3 loaded ? ( {reject} ) : ( "
+                suffix = f" & set_var '{marker}' {applied} )"
+                if not (script.startswith(prefix) and script.endswith(suffix)):
+                    raise AssertionError(f'Automatic mutation did not guard paused and empty: {script}')
+                action = script[len(prefix):-len(suffix)]
+                if self.takeover==('claim' if action==claim else 'effect'):
+                    self.values.update(self.foreign_controls)
+                busy = self.values['deck 3 loaded'] or self.values['deck 3 play']
+                self.receipt = applied+int(busy)
+                if not busy:
+                    super().send(action)
+
+        for takeover in ('claim','effect'):
+            with self.subTest(takeover=takeover):
+                job=self.job()
+                job.exact_preparation=ExactRecording(identity('netsearch://ap20'),'netsearch://ap20')
+                peer=GatePeer(takeover)
+                with self.assertRaises(AutomaticSpareOccupied):
+                    job.acquire(peer)
+                self.assertFalse(job.owned)
+                self.assertEqual(job.cleanup_descriptors(),[])
+                job.close(peer)
+                self.assertEqual(peer.commands,[] if takeover=='claim' else [claim])
+                self.assertEqual({key:peer.values[key] for key in peer.foreign_controls},peer.foreign_controls)
     def test_changed_recording_or_level_is_not_unloaded_or_overwritten(self):
         for values in ({'deck 3 loaded':True,'deck 3 get_filepath':'operator'},{'deck 3 volume':.7},{'deck 3 play':True}):
             peer=Peer();job=self.job();job.acquire(peer);job.loaded=identity('test');peer.values.update(values);peer.commands.clear()

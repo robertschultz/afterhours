@@ -708,11 +708,29 @@ class SessionTests(unittest.TestCase):
     def test_measured_set_crossfades_on_time_when_stems_drop_before_play(self):
         self.simulate_run(30,8,128,control='stems-drop')
 
+    def test_slow_serial_mixer_readback_finishes_inside_the_alternating_handoff_windows(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer')
+
+    def test_slow_mixer_rechecks_controls_before_play_after_early_readback(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-takeover')
+
+    def test_slow_native_transport_uses_actual_play_timestamps_and_keeps_the_window(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-transport')
+
+    def test_timed_play_guard_rejects_transport_lateness_and_final_hardware_changes(self):
+        for control in ('slow-mixer-expired','slow-mixer-fader','slow-mixer-cue','slow-mixer-spare','slow-mixer-side'):
+            with self.subTest(control=control):
+                self.simulate_run(30,8,128,bpms=[120]*4,control=control)
+
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None):
         """Deterministic peer simulation; this does not play or assess music."""
+        slow_mixer = bool(control and control.startswith('slow-mixer'))
+        slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
         ramp_reserved=control in ('ramp-reserved','ramp-reserved-go','ramp-reserved-resume')
         ramp_command=control.removeprefix('ramp-reserved-') if control in ('ramp-reserved-go','ramp-reserved-resume') else None
         s=DJSession(threading.Lock());pool=[{'id':str(i),'title':str(i),'bpm':155,'genre':'Drum & Bass','camelot':'2A'} for i in range(4)]
+        for track in pool:
+            track['engine'] = {'selection_id':identity(track['id'])}
         s.update(candidates=pool);s.plan([t['id'] for t in pool],seconds=seconds)
         from test_cue_planner import fixture
         from hyphy_engine import ai_mix, cue_planner
@@ -729,6 +747,12 @@ class SessionTests(unittest.TestCase):
             for t,e,bpm in zip(pool,report['tracks'],bpms):
                 t.update(bpm=bpm,engine={'selection_id':identity(t['id'])});e['bpm']=bpm
             report['targetBpm']=bpms[0];report['fingerprint']=cue_planner.fingerprint(report['tracks'])
+        if slow_mixer:
+            for track, exit_beat in zip(report['tracks'], (124,184,124,128)):
+                cue = track['cueCandidates'][0]
+                cue.update(entrySeconds=32, introEndSeconds=48, exitBeat=exit_beat,
+                           exitSeconds=exit_beat/2, endBeat=exit_beat+32, endSeconds=(exit_beat+32)/2)
+            report['fingerprint'] = cue_planner.fingerprint(report['tracks'])
         for row in response['transitions']:
             row['blendBeats']=blend
             if blend==8:row['technique']='short-handoff'
@@ -755,6 +779,9 @@ class SessionTests(unittest.TestCase):
         numbers=deck_rotation.FOUR if four else deck_rotation.TWO
         controls={n:{'eq_low_freq':.5,'eq_mid_freq':.5,'eq_high_freq':.5,'level':1,'stem Vocal':.5,'stem Instru':.5} for n in numbers}
         decks=[{'deck':n,'loaded':True,'playing':False,'id':'','bpm':155,'beatPosition':64,'phase':0,'level':.2,'sync':True} for n in numbers]
+        changed_assignments = set()
+        if control=='slow-mixer-spare':
+            decks.extend({'deck':n,'playing':False,'id':f'spare-{n}','bpm':120,'beatPosition':0} for n in (3,4))
         if four:
             # C and D start as track preparation left them: fader down, filter off centre.
             for n in (3,4):controls[n].update(level=0,filter=.3)
@@ -913,17 +940,20 @@ class SessionTests(unittest.TestCase):
                     head,amount=command.rsplit(' ',1);_,deck,key=head.split(maxsplit=2)
                     controls[int(deck)][key]=float(amount.rstrip('%'))/100
         def query(c,script,kind=None):
+            if script=='get_decks':return len(decks)
             if script=='crossfader':return cross[0]
             if script=='mixermode':return True
             if script=='pitch_lock':return False
             if script in ('fake_eq','fake_mixer'):return False
             _,deck,key=script.split(maxsplit=2);deck=int(deck)
             if key=='masterdeck':return master[0]==deck
-            if key.startswith('cross_assign'):return key==("cross_assign 'left'" if deck%2 else "cross_assign 'right'")
+            if key.startswith('cross_assign'):
+                return deck not in changed_assignments and key==("cross_assign 'left'" if deck%2 else "cross_assign 'right'")
             if key.startswith('has_stems'):
                 return not (control=='stems-drop' and s.state['index']==0 and deck==2
                             and decks[0]['beatPosition']>=mix_at-9)
             if key=='get_beatpos':return decks[deck-1]['beatPosition']
+            if key=='get_bpm':return decks[deck-1]['bpm']
             if key=='get_bpm absolute':return pool[int(decks[deck-1]['id'])]['bpm']
             if key=='get_filepath':return decks[deck-1]['id']
             if key=='pitch_range':return .08
@@ -969,6 +999,38 @@ class SessionTests(unittest.TestCase):
                     sleep(1.4)
                 return decks[ramp.deck-1]['beatPosition']
             self.enterContext(patch.object(s,'timed_ramp_solo_beat',side_effect=solo_clock))
+        mixer_validations = []
+        if slow_mixer:
+            from hyphy_engine.vdj_mixing import NativeHandoff, TransitionMixer
+            validate_armed = TransitionMixer.validate_armed
+            read_field = NativeHandoff.read_field
+
+            def delayed_validation(mixer, client, *, check_stems=True):
+                mixer_validations.append(decks[mixer.outgoing-1]['beatPosition'])
+                sleep(.01 if slow_transport else .76)
+                if control=='slow-mixer-takeover' and len(mixer_validations)==2:
+                    controls[mixer.incoming]['eq_high_freq']=.75
+                return validate_armed(mixer,client,check_stems=check_stems)
+
+            self.enterContext(patch.object(TransitionMixer,'validate_armed',delayed_validation))
+            if slow_transport:
+                def delayed_transport_read(handoff, client, field, deck=None, argument=None):
+                    if not handoff.dispatched:
+                        sleep(.105)
+                        if handoff.prepared_transport is not None and field=='crossfader':
+                            if control=='slow-mixer-expired':
+                                sleep(5)
+                            if control=='slow-mixer-fader':
+                                cross[0]=.2
+                        if s.state['phase']=='playing' and field=='master_deck' and control=='slow-mixer-cue':
+                            decks[1]['beatPosition']=65
+                        if handoff.prepared_transport is not None and field=='master_deck' and control=='slow-mixer-spare':
+                            decks[2]['playing']=True
+                        if handoff.prepared_transport is not None and field=='crossfader_side' and control=='slow-mixer-side':
+                            changed_assignments.add(deck)
+                    return read_field(handoff,client,field,deck,argument)
+
+                self.enterContext(patch.object(NativeHandoff,'read_field',delayed_transport_read))
         wire = nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved else patch.object(s,'send',side_effect=send)
         with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),wire,patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
             if control in ('handback','paused-handback'):
@@ -1002,12 +1064,50 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(sync_sources,[(2,1)])
                 self.assertTrue(decks[1]['playing'])
                 return
+            elif control=='slow-mixer-takeover':
+                from hyphy_engine.vdj_mixing import MixerControlChanged
+                with self.assertRaisesRegex(MixerControlChanged,'Armed mixer controls changed'):
+                    s.start(entry_cadence=[30,60])
+                self.assertEqual(len(mixer_validations),2)
+                self.assertLess(mixer_validations[0],124)
+                self.assertEqual(sync_sources,[])
+                self.assertTrue(decks[0]['playing'])
+                self.assertFalse(decks[1]['playing'])
+                return
+            elif control in ('slow-mixer-expired','slow-mixer-fader','slow-mixer-cue','slow-mixer-spare','slow-mixer-side'):
+                from hyphy_engine.vdj_session import RollingContinuationHeld
+                from hyphy_engine.vdj_mixing import MixerControlChanged
+                with self.assertRaises(RollingContinuationHeld if control=='slow-mixer-expired' else MixerControlChanged):
+                    s.start(entry_cadence=[30,60])
+                self.assertEqual(sync_sources,[])
+                self.assertTrue(decks[0]['playing'])
+                self.assertFalse(decks[1]['playing'])
+                self.assertFalse(any('hyphy_engine_crossfade' in cmd for cmd,_,_ in sent))
+                return
+            elif slow_mixer:
+                s.start(entry_cadence=[30,60])
             elif changed_preload:
                 s.start(rolling_queue=True, entry_cadence=[30,60])
             elif ramp_reserved:
                 s.start(entry_cadence=[30])
             else:s.start(resume=control=='resume', rolling_queue=bool(rolling_rescue))
         result=s.snapshot();self.assertEqual(result['phase'],'completed')
+        if slow_mixer:
+            transitions = result['transitions']
+            self.assertEqual([row['timing']['mixAtBeat'] for row in transitions],[124,184,124])
+            self.assertTrue(all(row['verified'] and 0<=row['observedStartBeat']-row['timing']['mixAtBeat']<=1
+                                for row in transitions))
+            entries = [at for cmd,at,_ in sent if cmd.endswith((' play','play_sync'))]
+            for (start,end),requested in zip(zip(entries,entries[1:]),(30,60,30)):
+                self.assertAlmostEqual(end-start,requested,delta=.5)
+            self.assertEqual(sync_sources,[(2,1),(1,2),(2,1)])
+            self.assertGreaterEqual(len(mixer_validations),6)
+            self.assertFalse(any(row.get('missedBeat') for row in result['events']))
+            play_receipts = [(at,deck_state[1 if cmd.startswith('deck 1 ') else 0]['beatPosition'])
+                             for cmd,at,deck_state in sent if cmd.endswith(' play_sync')]
+            self.assertEqual(play_receipts,[(row['at'],row['observedStartBeat']) for row in transitions])
+            self.assertTrue(all(row['playConfirmedAt'] >= row['at'] for row in transitions))
+            return
         if ramp_reserved:
             actual=[cmd for cmd,_,_ in sent if cmd.startswith("deck 2 repeat_start_fade 'hyphy_engine_tempo'")]
             self.assertEqual(len(actual),1)

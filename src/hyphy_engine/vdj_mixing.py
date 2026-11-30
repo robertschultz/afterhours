@@ -135,9 +135,12 @@ class NativeHandoff(PlaybackAutomation):
         self.incoming_last_position = None
         self.incoming_last_master = None
         self.hold_loop = False
+        self.prepared_transport = None
+        self.play_receipt = None
+        self.play_confirmed_at = None
 
-    def dispatch(self, client, outgoing, incoming, beats, decks=deck_rotation.TWO, *, loop_recording=None,
-                 incoming_loop=None, incoming_recording=None, incoming_track_id=None, before_crossfade=None):
+    def prepare_transport(self, client, outgoing, incoming, beats, decks=deck_rotation.TWO):
+        """Configure the sync reference without starting or seeking either deck."""
         if self.dispatched:
             raise BridgeError('This transition was already dispatched. No repeat was sent.')
         if (decks not in (deck_rotation.TWO,deck_rotation.FOUR) or not deck_rotation.pair(outgoing,incoming,decks)
@@ -160,6 +163,22 @@ class NativeHandoff(PlaybackAutomation):
         self.execute(client, Action('set_master_deck', outgoing))
         if not as_bool(self.read_field(client, 'master_deck', outgoing)):
             raise BridgeError('The outgoing sync reference was not confirmed. Playback was not started.')
+        self.prepared_transport = ((outgoing,incoming,beats,decks),start)
+        return start
+
+    def dispatch(self, client, outgoing, incoming, beats, decks=deck_rotation.TWO, *, loop_recording=None,
+                 incoming_loop=None, incoming_recording=None, incoming_track_id=None, before_crossfade=None,
+                 play_guard=None):
+        if self.dispatched:
+            raise BridgeError('This transition was already dispatched. No repeat was sent.')
+        if play_guard is None:
+            start = self.prepare_transport(client,outgoing,incoming,beats,decks)
+        else:
+            if (not self.prepared_transport or self.prepared_transport[0] != (outgoing,incoming,beats,decks)
+                    or loop_recording is not None or incoming_loop is not None):
+                raise BridgeError('The guarded transition lost its prepared transport. No Play was sent.')
+            start = self.prepared_transport[1]
+        end=deck_rotation.crossfader_end(incoming)
         if loop_recording is not None and incoming_loop is not None:
             raise ValueError('Only one deck can be looped per handoff.')
         if incoming_loop is not None:
@@ -171,10 +190,17 @@ class NativeHandoff(PlaybackAutomation):
             master = float(self.read_field(client, 'beat_position', outgoing))
             if not -.2 <= master - self.incoming_plan.mix_master_beat <= RELEASE_DEADLINE_BEATS:
                 raise BridgeError('Loop preparation missed the launch beat. No Play was sent.')
-        self.dispatched=True
-        self.execute(client, Action('start_synced', incoming))
+        if play_guard is None:
+            self.dispatched=True
+            self.execute(client, Action('start_synced', incoming))
+        else:
+            with play_guard() as receipt:
+                self.dispatched=True
+                self.execute(client, Action('start_synced', incoming))
+                self.play_receipt = receipt
         for attempt in range(4):
             if as_bool(self.read_field(client, 'playing', incoming)):
+                self.play_confirmed_at = time.time()
                 break
             if attempt<3:self.sleep(.05)
         else:

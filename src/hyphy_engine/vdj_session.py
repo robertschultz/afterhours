@@ -1815,13 +1815,15 @@ class DJSession:
         if not isinstance(message_id, str) or not 1 <= len(message_id) <= 100:
             raise ValueError('A message ID is required.')
         digest = sha256(message_id.encode('utf-8', errors='surrogatepass')).hexdigest()
+        with self.lock:
+            scope = self._voice_stop_scope()
         request = self._voice_stop_request
-        previous = getattr(request, 'digest', None)
-        request.digest = digest
+        previous = getattr(request, 'intent', None)
+        request.intent = (digest, scope)
         try:
             return self.stop(pause=True)
         finally:
-            request.digest = previous
+            request.intent = previous
 
     def stop(self, pause=True, *, expected=_UNSCOPED_STOP):
         with self.lock:
@@ -1847,13 +1849,14 @@ class DJSession:
                 state['scopedStop'] = {**expected,'status':'pending'}
             elif not pause or not self.state['active'] or not self.cancel.is_set():
                 self.state.pop('scopedStop',None)
-            digest = (getattr(self._voice_stop_request, 'digest', None)
-                      if pause and expected is _UNSCOPED_STOP else None)
-            if (digest and state['active'] and not self.cancel.is_set()
+            voice = (getattr(self._voice_stop_request, 'intent', None)
+                     if pause and expected is _UNSCOPED_STOP else None)
+            if (voice and state['active'] and not self.cancel.is_set()
                     and state['phase'] in ('playing', 'mixing') and state.get('endedAt') is None):
+                digest, expected_scope = voice
                 scope = self._voice_stop_scope()
                 index = state['index']
-                if scope['startedAt'] and scope['startupId'] and index >= 0:
+                if scope == expected_scope and scope['startedAt'] and scope['startupId'] and index >= 0:
                     self._voice_stop = {'scope': scope, 'requestedAt': time.time(), 'requestIdDigest': digest,
                                         'recordings': {track['id'] for track in state['order'][index:index + 2]}}
             self._finish_cadence('cancelled', 'Playback control changed before the cadence took effect.')

@@ -152,6 +152,18 @@ class VoiceStopReceiptTests(unittest.TestCase):
         self.assertEqual(session.stop_voice('turn')['voiceStop']['status'], 'paused')
         self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
 
+    def test_voice_turn_cannot_inherit_a_replacement_startup(self):
+        session, peer, release, _ = self.active()
+        default_stop = session.stop
+        def stop_after_replacement(pause):
+            new_start = session.state['startedAt'] + .01
+            session.update(startedAt=new_start, startup={'id': 'b' * 32, 'playingAt': new_start})
+            return default_stop(pause=pause)
+        session.stop = stop_after_replacement
+        session.stop_voice('old-turn')
+        self.assertNotIn('voiceStop', self.finish(session, release))
+        self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
+
     def test_uncertain_evidence_never_earns_receipt_or_prevents_pause(self):
         for case in ('already-paused', 'timeout', 'foreign', 'changed-track',
                      'unconfirmed-pause', 'unbounded-adapter', 'unsupported-deadline',

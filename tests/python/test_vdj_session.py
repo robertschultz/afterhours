@@ -451,6 +451,9 @@ class SessionTests(unittest.TestCase):
     def test_ordinary_rolling_replaces_missing_end_marker_after_the_original_exit(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='missing-end')
 
+    def test_timed_rolling_replaces_changed_committed_cue_with_the_owned_measured_draft(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='changed-preload')
+
     def test_exhausted_rolling_handoff_releases_control_without_pausing_the_audible_deck(self):
         from hyphy_engine.vdj_session import RollingContinuationHeld
 
@@ -477,11 +480,12 @@ class SessionTests(unittest.TestCase):
         from test_cue_planner import fixture
         from hyphy_engine import ai_mix, cue_planner
         _,report,response=fixture(seconds=seconds)
-        if control == 'hold-go' or (late_background and rolling_rescue in (None, 'missing-end')):
+        if control == 'hold-go' or (late_background and rolling_rescue in (None, 'missing-end', 'changed-preload')):
             extended=report['tracks'][1 if late_background else 0]
             later=copy.deepcopy(extended['cueCandidates'][0])
-            later.update(id='verified-later',entryBeat=128,exitBeat=192,endBeat=224,
-                         entrySeconds=128*60/155,exitSeconds=192*60/155,endSeconds=224*60/155)
+            late_exit = 224 if rolling_rescue == 'changed-preload' else 192
+            later.update(id='verified-later',entryBeat=128,exitBeat=late_exit,endBeat=late_exit+32,
+                         entrySeconds=128*60/155,exitSeconds=late_exit*60/155,endSeconds=(late_exit+32)*60/155)
             extended['cueCandidates'].append(later)
             report['fingerprint']=cue_planner.fingerprint(report['tracks'])
         if bpms:
@@ -495,16 +499,20 @@ class SessionTests(unittest.TestCase):
         plan=cue_planner.compile_plan(review,report,pool,seconds);plan['applied']=True
         s.update(analysis=report,aiReview=review,executionPlan=plan)
         full_report=copy.deepcopy(report)
+        changed_preload = rolling_rescue == 'changed-preload'
         if background:
-            report=copy.deepcopy(report);report['tracks']=report['tracks'][:2];report['fingerprint']=cue_planner.fingerprint(report['tracks'])
-            response=copy.deepcopy(response);response['selections']=response['selections'][:2];response['transitions']=response['transitions'][:1]
-            review=ai_mix.validate_plan(response,report,seconds);plan=cue_planner.compile_plan(review,report,pool[:2],seconds);plan['applied']=True
-            s.update(order=pool[:2],analysis=report,aiReview=review,executionPlan=plan)
+            length = 3 if changed_preload else 2
+            report=copy.deepcopy(report);report['tracks']=report['tracks'][:length];report['fingerprint']=cue_planner.fingerprint(report['tracks'])
+            response=copy.deepcopy(response);response['selections']=response['selections'][:length];response['transitions']=response['transitions'][:length-1]
+            review=ai_mix.validate_plan(response,report,seconds);plan=cue_planner.compile_plan(review,report,pool[:length],seconds);plan['applied']=True
+            s.update(order=pool[:length],analysis=report,aiReview=review,executionPlan=plan,
+                     setlist={**s.state['setlist'],'sourceById':{t['id']:'planner' for t in pool[:length]}})
         if quick_insert:s.plan(['0','1'],seconds=seconds,excerpt_bars=0,mix_style='quick')
         now=[0.0];cross=[0.0];fade=[None];sent=[];reads=[];ramps={};revised=[False];steered=[];loads=[]
         insertions=[]
         failed_scan_beat=[]
         revoked_draft=[]
+        scan_jobs=[]
         master=[selected_spare or 1];sync_sources=[]
         from hyphy_engine import deck_rotation
         numbers=deck_rotation.FOUR if four else deck_rotation.TWO
@@ -576,6 +584,12 @@ class SessionTests(unittest.TestCase):
                 insertions.append('3')
             if background and not revised[0] and s.state['phase']=='playing':
                 revised[0]=True;ids=['0','1','2','3']
+                if changed_preload:
+                    from hyphy_engine.vdj_discovery import timed_catalog_scope
+                    s.revise_queue(ids, source='planner')
+                    q=s.state['queuedUpdate']
+                    q.update(rollingTrackId='3', timedScope=timed_catalog_scope(s.state,s.folder))
+                    return t
                 if rolling_rescue == 'missing-end':
                     s.revise_queue(ids[:3], source='planner')
                     s.state['queuedUpdate']['rollingTrackId'] = '2'
@@ -591,7 +605,7 @@ class SessionTests(unittest.TestCase):
             if quick_insert and track['id']=='3' and checked is None:
                 from hyphy_engine.vdj_session import TrackMetadataChanged
                 raise TrackMetadataChanged({**track,'camelot':'1A'})
-            rescue_load = rolling_rescue and track['id']=='2' and s.state['index']==1
+            rescue_load = rolling_rescue and not changed_preload and track['id']=='2' and s.state['index']==1
             if rescue_load:
                 self.assertEqual([row['id'] for row in s.state['order']], ['0','1'])
                 self.assertEqual(s.state['queuedUpdate']['status'], 'ready')
@@ -609,6 +623,12 @@ class SessionTests(unittest.TestCase):
             if cue:self.assertEqual(cue['trackId'],track['id'])
             else:self.assertTrue(quick_insert)
             decks[deck-1].update(id=track['id'],bpm=target,playing=False,beatPosition=cue['entryBeat'] if cue else 64)
+            if changed_preload and track['id']=='2':
+                from hyphy_engine.vdj_session import TrackMetadataChanged
+                self.assertIs(s.background_job,scan_jobs[0])
+                self.assertEqual(s.state['queuedUpdate']['status'],'analyzing')
+                self.assertTrue(decks[1]['playing'])
+                raise TrackMetadataChanged({**track,'bpm':153.25,'camelot':'6B','engineChecked':True})
             if rolling_rescue=='grid' and rescue_load:
                 from hyphy_engine.vdj_session import CueGridOriginChanged
                 raise CueGridOriginChanged(track, 8)
@@ -663,10 +683,14 @@ class SessionTests(unittest.TestCase):
             return decks[deck-1]['playing'] if key=='play' else controls[deck][key]
         class MeasuredJob:
             def __init__(self,session,revision,tracks,cache):
-                self.revision=revision;self.cache={};self.done=False;self.error=None;self.result=copy.deepcopy(full_report['tracks'][2:])
+                self.revision=revision;self.tracks=tracks;self.cache={};self.done=False;self.error=None
+                self.result=copy.deepcopy(full_report['tracks'][3 if changed_preload else 2:])
+                scan_jobs.append(self)
                 if rolling_rescue == 'missing-end':
                     self.track_id = tracks[0]['id']
                     self.result = [row for row in self.result if row['id'] == self.track_id]
+            def invalidate_cached_recording(self, track_id):
+                self.cache.pop(track_id,None)
             def step(self,c,slack):
                 self.done=(s.state['index']==1 and slack>=16
                            and (not late_background or decks[1]['beatPosition']>mix_at+(0 if rolling_rescue else 4)))
@@ -681,7 +705,7 @@ class SessionTests(unittest.TestCase):
             s.update(active=True)
             fn(Peer())
         if rolling_rescue and rolling_rescue != 'missing-end':
-            self.enterContext(patch('hyphy_engine.rolling_queue.RollingQueue'))
+            roller = self.enterContext(patch('hyphy_engine.rolling_queue.RollingQueue'))
         if rolling_rescue=='grid':
             def replay_on_adjusted_grid(client, deck, track, source, offset):
                 self.assertEqual((deck, track['id'], offset), (1, '2', 8))
@@ -722,8 +746,19 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(sync_sources,[(2,1)])
                 self.assertTrue(decks[1]['playing'])
                 return
+            elif changed_preload:
+                s.start(rolling_queue=True, entry_cadence=[30,60])
             else:s.start(resume=control=='resume', rolling_queue=bool(rolling_rescue))
         result=s.snapshot();self.assertEqual(result['phase'],'completed')
+        if changed_preload:
+            self.assertEqual(len(scan_jobs),1)
+            self.assertEqual(loads,[('0',1),('1',2),('2',1),('3',1)])
+            self.assertEqual([(t['from'],t['to']) for t in result['transitions']],[('0','1'),('1','3')])
+            self.assertTrue(all(t['verified'] for t in result['transitions']))
+            self.assertEqual(result['lastQueueApplication']['queueRevision'],scan_jobs[0].revision)
+            self.assertEqual(result['recordingAvailability'],[])
+            roller.return_value.missed.add.assert_called_once_with('2')
+            return
         if rolling_rescue == 'missing-end':
             self.assertEqual(len(failed_scan_beat), 1)
             self.assertGreater(failed_scan_beat[0], mix_at)

@@ -27,6 +27,13 @@ def catalog_track(locator, title, artist, *, bpm=125, remix=None):
 
 
 class QueuePlanningTests(unittest.TestCase):
+    def test_idle_background_poll_does_not_copy_full_playback_history(self):
+        self.session.update(queuedUpdate=None)
+        client=Mock()
+        with patch.object(self.session,'snapshot',side_effect=AssertionError('Unneeded full playback history')):
+            self.session.service_background(client,30)
+        self.assertEqual(client.mock_calls,[])
+
     def setUp(self):
         self.session = DJSession(threading.Lock(), client_factory=Mock(side_effect=AssertionError('No native connection')))
         self.tracks = [track('a'), track('b', '4A'), track('c'), track('d'), track('x')]
@@ -1107,12 +1114,12 @@ class QueuePlanningTests(unittest.TestCase):
         request={'status':'preparing','source':'voice','sessionId':state['id'],
                  'revision':agent.state['revision'],'orderIds':[t['id'] for t in state['order']],
                  'expiresAt':agent.clock()+60,'fastOpeningQuery':'daft punk'}
-        for scope in (None,'finite'):
+        for scope in ('ongoing',None,'finite'):
             with self.subTest(scope=scope):
                 agent.playback_request={**request,'scope':scope}
                 self.session.start.reset_mock()
                 self.assertTrue(agent.advance_playback())
-                self.assertEqual(self.session.start.call_args.kwargs.get('rolling_queue',False),scope is None)
+                self.assertEqual(self.session.start.call_args.kwargs.get('rolling_queue',False),scope!='finite')
 
     def test_voice_title_by_artist_starts_that_recording_with_a_distinct_followup(self):
         self.session.start=Mock()
@@ -1132,7 +1139,8 @@ class QueuePlanningTests(unittest.TestCase):
             'status':'complete','query':search,'foundIds':[item['id'] for item in candidates]})
         agent.tick(force=True)
         self.assertEqual([item['id'] for item in self.session.snapshot()['order']],['requested','next'])
-        self.session.start.assert_called_once_with(initialize_mixer=True,immediate=True,rolling_queue=True)
+        self.assertEqual(agent.playback_request['scope'],'finite')
+        self.session.start.assert_called_once_with(initialize_mixer=True,immediate=True)
         evaluator.assert_not_called()
 
     def test_next_track_prefers_a_verified_cue_between_key_matches(self):

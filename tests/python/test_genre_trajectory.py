@@ -3,6 +3,7 @@
 import copy
 import json
 import threading
+import time
 import unittest
 from unittest.mock import Mock
 
@@ -230,7 +231,11 @@ class GenreTrajectoryTests(unittest.TestCase):
             runtime = genre_trajectory.observe(runtime,99,index,track)
         session.update(genreTrajectory=runtime,genreTrajectoryDiscover=discover,startedAt=99,
                        phase='playing',active=True,index=2,candidates=rows if boogie else rows[:-1],
-                       order=order,executionPlan=committed_plan(order),rollingQueue={'status':'ready'})
+                       order=order,executionPlan=committed_plan(order),rollingQueue={'status':'ready'},
+                       telemetry={'sampledAt':time.time(),'crossfader':0,'decks':[
+                           {'deck':1,'id':order[2]['id'],'playing':True,'loaded':True},
+                           {'deck':2,'id':order[3]['id'],'playing':False,'loaded':True},
+                       ]})
         return session,rows
 
     def test_balanced_rank_counts_exact_cued_track_and_keeps_verified_order(self):
@@ -312,6 +317,37 @@ class GenreTrajectoryTests(unittest.TestCase):
                     session.update(index=3)
                 with self.assertRaises(RollingCatalogRevoked):
                     job.authorize()
+
+    def test_exact_probe_needs_the_same_fresh_native_pair_for_browser_operations(self):
+        for change in ('foreign-cue','crossfader','stopped','stale','new-roles'):
+            with self.subTest(change=change):
+                session, rows = self.weighted_phase(boogie=False)
+                rolling = RollingQueue()
+                rolling.tick(session,40,lookahead_seconds=40)
+                job = session.catalog_job
+                job.authorize()
+                telemetry = session.state['telemetry']
+                outgoing,incoming = telemetry['decks']
+                if change == 'foreign-cue':
+                    incoming['id'] = rows[0]['id']
+                elif change == 'crossfader':
+                    telemetry['crossfader'] = .6
+                elif change == 'stopped':
+                    outgoing['playing'] = False
+                elif change == 'stale':
+                    telemetry['sampledAt'] -= 4
+                else:
+                    telemetry['crossfader'] = 1
+                    outgoing['deck'],incoming['deck'] = 2,1
+                    telemetry['decks'] = [incoming,outgoing]
+                client = Mock()
+                session.service_catalog(client,40,lookahead_seconds=40)
+                self.assertTrue(job.done)
+                self.assertFalse(client.mock_calls)
+        session,rows = self.weighted_phase(boogie=False)
+        session.state['telemetry']['decks'][1]['id'] = rows[0]['id']
+        RollingQueue().tick(session,40,lookahead_seconds=40)
+        self.assertIsNone(session.catalog_job)
 
     def test_confirmed_weight_counters_follow_played_phase_without_enforcing_a_quota(self):
         session, rows = self.weighted_phase()

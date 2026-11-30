@@ -1264,8 +1264,13 @@ class RollingQueue:
         if trajectory and (not trajectory['canDiscover'] or not (state.get('catalogFolder') or {}).get('id')
                            or not ordinary_curator_allowed(state)):
             return False
-        if trajectory_member is not None and (not trajectory or trajectory_member not in trajectory['genres']):
-            return False
+        trajectory_roles = None
+        if trajectory_member is not None:
+            if not trajectory or trajectory_member not in trajectory['genres']:
+                return False
+            trajectory_roles = self.ordinary_peer_roles(session.state)
+            if trajectory_roles is None:
+                return False
         if timed_set and (not (style or exact_subject) or not scope[1] or not scope[2]):
             return False
         if exact_subject:
@@ -1365,8 +1370,7 @@ class RollingQueue:
                 job.rolling_accepts = lambda row: (row['id'] not in used and not previous & credit(row.get('artist'))
                     and timed_catalog_identity(row,folder,session.loader.namespace)
                     and genre_trajectory.genre_label(row.get('genre')) in allowed)
-                self.authorize_reserved_catalog(session,job,state,order,style,
-                                                exact_genre_slot=trajectory_member is not None)
+                self.authorize_reserved_catalog(session,job,state,order,style,trajectory_roles=trajectory_roles)
             elif (ordinary_reservation or only_leads is not None) and term in identified:
                 self.authorize_reserved_catalog(session,job,state,order,style)
             if timed_set:
@@ -1429,9 +1433,10 @@ class RollingQueue:
             return True
         return False
 
-    def authorize_reserved_catalog(self, session, job, state, order, style, *, exact_genre_slot=False):
+    def authorize_reserved_catalog(self, session, job, state, order, style, *, trajectory_roles=None):
         phase_scope = genre_trajectory.refill_scope(state.get('curatorGenrePhase'))
-        phase_context = genre_trajectory.draft_context(session.state,session.folder) if exact_genre_slot else None
+        phase_context = (genre_trajectory.draft_context(session.state,session.folder)
+                         if trajectory_roles is not None else None)
         expected = hint_key(state,order,style) if phase_scope is None else None
         selection_epoch = dj_settings.selection_epoch(state)
         command_id = (state['copilot'].get('command') or {}).get('id')
@@ -1455,10 +1460,12 @@ class RollingQueue:
                             or dj_settings.selection_epoch(current)!=selection_epoch
                             or (session.folder or {}).get('id')!=job.required_folder):
                         raise RollingCatalogRevoked()
-                    if exact_genre_slot and (phase_context is None or not phase_target['canDiscover']
-                            or current['phase']!='playing' or current.get('queuedUpdate')
-                            or genre_trajectory.draft_context(current,session.folder)!=phase_context):
-                        raise RollingCatalogRevoked()
+                    if trajectory_roles is not None:
+                        if (phase_context is None or not phase_target['canDiscover'] or current['phase']!='playing'
+                                or current.get('queuedUpdate')
+                                or genre_trajectory.draft_context(current,session.folder)!=phase_context
+                                or self.ordinary_peer_roles(current)!=trajectory_roles):
+                            raise RollingCatalogRevoked()
                     return
                 view = {**current, 'catalogFolder':session.folder,
                         'curatorRecordingLinks':tuple(self.verified_references.items()),

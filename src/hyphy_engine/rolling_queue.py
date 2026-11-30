@@ -266,12 +266,6 @@ class RollingQueue:
                     0 if track['id'] in live_matches else 1,
                     transition_cost(tail, track, {}) + (0 if track.get('engineChecked') else 3)),
                     set_slot=set_slot(str(state.get('agentDirection') or '')))
-                previous = credit(tail.get('artist'))
-                if previous and any(row['id'] in related_matches and credit(row.get('artist'))
-                                    and not previous & credit(row.get('artist')) for row in candidates):
-                    # Keep every candidate. If a distinct recording fails its
-                    # measured route, the existing caller still tries the rest.
-                    candidates.sort(key=lambda row: bool(previous & credit(row.get('artist'))))
             else:
                 candidates = sorted(candidates, key=score)
             if deferred:
@@ -285,24 +279,42 @@ class RollingQueue:
             upcoming = len(order) - state['index'] - 1
             batch_slack = 16 if upcoming >= 2 else 23
             batch = 2 if timed_set and upcoming > 0 and slack >= batch_slack else 1
-            for track in candidates:
-                if session.cancel.is_set():
-                    return
-                operator = track['id'] in operator_deferred
-                if picked:
-                    # Keep manual-only revisions distinct from autonomous failure recovery.
-                    if operator != (picked[0]['id'] in operator_deferred):
-                        break
-                    if not operator and repeats_work(track, work_history(picked)):
+            for _ in range(batch):
+                ranked = candidates
+                if timed_set:
+                    previous = credit((picked[-1] if picked else tail).get('artist'))
+
+                    def adjacency(row):
+                        if row['id'] in operator_deferred or not previous:
+                            return 0
+                        names = credit(row.get('artist'))
+                        # Favor a distinct confirmed credit. A same-credit
+                        # fallback remains available if no distinct cue fits.
+                        return 1 if names and not names & previous else 2
+
+                    ranked = sorted(candidates, key=adjacency)
+                for track in ranked:
+                    if session.cancel.is_set():
+                        return
+                    operator = track['id'] in operator_deferred
+                    if picked:
+                        # Keep manual-only revisions distinct from autonomous failure recovery.
+                        if operator != (picked[0]['id'] in operator_deferred):
+                            if operator:
+                                continue
+                            break
+                        if not operator and repeats_work(track, work_history(picked)):
+                            continue
+                    try:
+                        session.revise_queue(ids + [t['id'] for t in picked] + [track['id']],
+                                             reason=f"Continuing the set with {', '.join(t['title'] for t in picked+[track])}.",
+                                             source='operator' if operator else 'planner')
+                    except (ValueError, BridgeError):
                         continue
-                try:
-                    session.revise_queue(ids + [t['id'] for t in picked] + [track['id']],
-                                         reason=f"Continuing the set with {', '.join(t['title'] for t in picked+[track])}.",
-                                         source='operator' if operator else 'planner')
-                except (ValueError, BridgeError):
-                    continue
-                picked.append(track)
-                if len(picked) >= batch:
+                    picked.append(track)
+                    candidates = [row for row in candidates if row['id'] != track['id']]
+                    break
+                else:
                     break
             if picked:
                 selected = [t['id'] for t in picked]

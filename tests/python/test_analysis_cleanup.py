@@ -162,6 +162,92 @@ class AnalysisCleanupTests(unittest.TestCase):
                 self.assertEqual(p.commands,[]);self.assertTrue(s.state['resumeBlocked'])
                 self.assertEqual(len(s.state['cleanupPending']['analysis']),1)
 
+    def test_stop_retry_releases_only_restored_revoked_spares_without_writes(self):
+        s, peer, first = self.owned()
+        _, _, second = self.owned(4, peer, s)
+        # Match the deferred load state retained when a different recording was observed.
+        for job in (first, second):
+            job.requested_load, job.loaded = job.loaded, None
+            peer.values[f'deck {job.deck} get_filepath'] = 'operator'
+            with self.assertRaisesRegex(BridgeError, 'recording changed'):
+                job.close(peer)
+            s.remember_cleanup_failure('background', job)
+        self.assertTrue(all(row['loadPending'] and row['identityChanged']
+                            for row in s.state['cleanupPending']['analysis']))
+
+        peer.values.update({'deck 3 loaded':False,'deck 3 volume':1})
+        # Even the original recording may be a new operator selection.
+        peer.values['deck 4 get_filepath'] = 'test'
+        with self.assertRaisesRegex(BridgeError, 'Analysis deck 4 needs operator cleanup'):
+            s.retry_paused_cleanup(peer)
+        self.assertEqual([row['deck'] for row in s.state['cleanupPending']['analysis']], [4])
+        self.assertTrue(s.state['resumeBlocked'])
+        self.assertEqual(peer.commands, [])
+
+        peer.values.update({'deck 4 loaded':False,'deck 4 volume':1})
+        s.retry_paused_cleanup(peer)
+        self.assertFalse(s.state['resumeBlocked'])
+        self.assertIsNone(s.state['cleanupPending'])
+        self.assertEqual(peer.commands, [])
+
+    def test_revocation_first_seen_on_stop_survives_restart(self):
+        s, peer, job = self.owned()
+        self.latch(s, peer, job)
+        peer.values['deck 3 get_filepath'] = 'operator'
+        with self.assertRaisesRegex(BridgeError, 'recording changed'):
+            s.retry_paused_cleanup(peer)
+        self.assertTrue(s.state['cleanupPending']['analysis'][0]['identityChanged'])
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionRecovery(Path(directory) / 'queue.json')
+            for legacy in (False, True):
+                with self.subTest(legacy=legacy):
+                    if legacy:
+                        s.state['cleanupPending']['analysis'][0].pop('identityChanged')
+                    store.save(s)
+                    recovered = DJSession(threading.Lock())
+                    store.restore(recovered)
+                    peer.values['deck 3 get_filepath'] = 'test'
+                    with self.assertRaisesRegex(BridgeError, 'needs operator cleanup'):
+                        recovered.retry_paused_cleanup(peer)
+                    self.assertTrue(recovered.state['resumeBlocked'])
+                    self.assertEqual(peer.commands, [])
+
+    def test_revoked_spare_requires_a_complete_stable_readback(self):
+        for change in ('loading_error', 'active_effect', 'different_effect', 'different_pfl',
+                       'different_volume', 'boolean_volume', 'out_of_range_volume', 'alias',
+                       'nonfinite_layout', 'fractional_layout', 'outside_load', 'timeout'):
+            with self.subTest(change=change):
+                s, peer, job = self.owned()
+                descriptor = {**job.cleanup_descriptors()[0], 'identityChanged':True}
+                peer.values.update({'deck 3 loaded':False,'deck 3 volume':1})
+                differing = {'loading_error':('deck 3 deck_has_error',True),
+                             'active_effect':('deck 3 effect_active 1',True),
+                             'different_effect':('deck 3 get_effect_name 1','Echo'),
+                             'different_pfl':('deck 3 pfl',True),
+                             'different_volume':('deck 3 volume',0),
+                             'boolean_volume':('deck 3 volume',True),
+                             'out_of_range_volume':('deck 3 volume',1.000005),
+                             'alias':('deck 3 get_deck',1),
+                             'nonfinite_layout':('get_decks',float('nan')),
+                             'fractional_layout':('get_decks',4.5)}
+                if change in differing:
+                    key, value = differing[change]
+                    peer.values[key] = value
+                if change == 'timeout':
+                    peer.fail_query = 'deck 3 volume'
+                if change == 'outside_load':
+                    original_query = peer.query
+                    def late_load(script, kind=None):
+                        if script == 'deck 3 pfl':
+                            peer.values['deck 3 loaded'] = True
+                        return original_query(script, kind)
+                    peer.query = late_load
+                s.update(resumeBlocked=True, cleanupPending={'ramps':[],'analysis':[descriptor],'unknown':False})
+                with self.assertRaises(BridgeError):
+                    s.retry_paused_cleanup(peer)
+                self.assertTrue(s.state['resumeBlocked'])
+                self.assertEqual(peer.commands, [])
+
     def test_known_cleanup_never_clears_an_independent_old_unknown_latch(self):
         s,p,j=self.owned();s.update(resumeBlocked=True,cleanupPending={'ramps':[],'unknown':True})
         self.latch(s,p,j);s.retry_paused_cleanup(p)

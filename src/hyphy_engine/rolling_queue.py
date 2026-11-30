@@ -222,7 +222,7 @@ class RollingQueue:
         self.staged_native_supply = set()
         self.native_fallback_round = 0
 
-    def with_verified_references(self, state, catalog):
+    def refresh_verified_references(self, state, catalog):
         scope = playback_feedback_scope(state)
         if scope != self.feedback_scope:
             self.feedback_scope = scope
@@ -231,7 +231,6 @@ class RollingQueue:
             self.verified_references.update(catalog.resolved_references)
             while len(self.verified_references) > MAX_VERIFIED_REFERENCES:
                 self.verified_references.pop(next(iter(self.verified_references)))
-        return {**state, 'curatorRecordingLinks': tuple(self.verified_references.items())}
 
     def fresh_native_supply(self, state, order, style, folder, namespace):
         used = {row['id'] for row in order} | self.missed
@@ -257,12 +256,20 @@ class RollingQueue:
     def tick(self, session, slack, *, lookahead_seconds=0):
         with session.lock:
             session.retire_stale_queue_revision()
-            state = session.snapshot()
+            state = session.state
             if (not state.get('rollingQueue') or not state['active'] or state['phase'] != 'playing' or dj_settings.lead(state) != 'all'
                     or not state['setlist']['allowReorder'] or state['copilot'].get('held')):
                 return
             if slack < 4 or session.cancel.is_set():
                 return
+            # Ordinary sets wait until at most three committed tracks remain.
+            # A no-work tick still collects catalog evidence in its original scope.
+            if (not state.get('entryCadence') and not state.get('queuedUpdate')
+                    and not session.background_job and not state.get('resumeBlocked')
+                    and not self.measured_fit_misses and len(state['order']) - state['index'] > 3):
+                self.refresh_verified_references({**state, 'catalogFolder': session.folder}, session.catalog_job)
+                return
+            state = session.snapshot()
             pending = state.get('queuedUpdate') or {}
             order = state['order']
             timed_set = bool(state.get('entryCadence'))
@@ -374,7 +381,8 @@ class RollingQueue:
                                if timed_catalog_recording(row,scope[2],family,session.loader.namespace))
                     related_artists = related(tuple(anchors))
             same_scope = not timed_set or getattr(catalog,'timed_scope',None) == scope
-            state = self.with_verified_references(state, catalog if same_scope else None)
+            self.refresh_verified_references(state, catalog if same_scope else None)
+            state = {**state, 'curatorRecordingLinks': tuple(self.verified_references.items())}
             if pending or session.background_job:
                 if (timed_set and pending.get('status') == 'analyzing' and pending.get('rollingTrackId')
                         and slack >= 20 and session.background_job

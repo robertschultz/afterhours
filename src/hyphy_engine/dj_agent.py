@@ -493,6 +493,7 @@ def planning_request(packet, lookups=None, transcript=None):
             'windowId':{'type':'string','enum':list(dict.fromkeys(w['id'] for row in offered.values() for w in row['windows']))},
             'reason':STR})}]}
     compact_instructions=False
+    compact_lookups=False
     def instructions():
         return ((COMPACT_INSTRUCTIONS if compact_instructions else INSTRUCTIONS)+(START_INSTRUCTIONS if start_allowed else '')+
                 (prompt_plan.INSTRUCTIONS if operator_turn and packet.get('sessionPlanPolicy') else '')+
@@ -536,6 +537,15 @@ def planning_request(packet, lookups=None, transcript=None):
             elif len(surfaced)>SURFACED_FLOOR:
                 dropped=surfaced.pop(0)
                 if dropped not in keep:music['catalog']=[t for t in catalog if t['id']!=dropped]
+            elif packet.get('lookups') and not compact_lookups:
+                # Preserve the anchors and both measured counts before dropping
+                # a finding. Keep errors and other tool results verbatim.
+                compact_lookups=True
+                for index, row in enumerate(transcript):
+                    result=row.get('result') or {}
+                    if row.get('tool')=='suggest_next' and {'afterId','playable','compatibleKey'} <= result.keys():
+                        packet['lookups'][index]=(f"After {lookups.title(result['afterId'])}: "
+                                                  f"{result['playable']} fit tempo, {result['compatibleKey']} fit key")
             elif packet.get('lookups'):
                 packet['lookups'].pop(0)
                 if not packet['lookups']:

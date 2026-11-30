@@ -1138,6 +1138,186 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertIs(self.session.state['queuedUpdate'],queued)
         self.assertEqual(self.session.snapshot()['rollingQueue']['status'],'preparing')
 
+    def ordinary_curator_tail(self, index=1):
+        session = DJSession(threading.Lock(),client_factory=Mock(side_effect=AssertionError('No native connection')))
+        self.addCleanup(session.crate.close)
+        session.folder = {'id':locator_digest('ordinary tail catalog')}
+        order = [catalog_track(name,title,'Fixture Artist') for name,title in
+                 (('old','Previous recording'),('new','Playing tail'))]
+        for recording in order:
+            recording['engine']['folder_id'] = session.folder['id']
+        tail = order[-1]
+        session.update(candidates=order,order=order,index=index,active=True,phase='playing',startedAt=1,
+                       rollingQueue={'status':'ready'},executionPlan={'id':'plan','applied':True,'targetBpm':125},
+                       analysis={'tracks':[{**tail, 'duration':240,
+                           'cueCandidates':[{'exitBeat':256, 'endBeat':272, 'maxBlendBeats':16, 'replayVerified':True}]}]})
+        clock = [10]
+        relation_cache = Mock()
+        relation_cache.get.return_value.status = 'unavailable'
+        source = HyphyCuratorRefill(enabled=True, clock=lambda:clock[0], artist_relations=relation_cache)
+        roller = RollingQueue(source)
+        roller.searched.add('fixture artist')
+        return session, tail, source, roller, clock
+
+    def test_ordinary_tail_keeps_runway_for_the_exact_pending_curator_request(self):
+        session, tail, source, roller, clock = self.ordinary_curator_tail(index=0)
+        order = session.snapshot()['order']
+        next_track = catalog_track('late-successor','Next Recording','New Artist')
+        next_track['engine']['folder_id'] = session.folder['id']
+        selected = {'id':next_track['engine']['selection_id'], 'artist':'New Artist', 'metadata':next_track}
+        outgoing = {'id':tail['id'], 'position':27.36, 'beatPosition':57, 'bpm':125}
+        from hyphy_engine.copilot_commands import continuation_runway
+        verified = continuation_runway(session.state['analysis'],outgoing)
+        with patch('hyphy_engine.hyphy_curator_refill.Thread'):
+            roller.tick(session,25)
+            self.assertEqual(session.state['rollingQueue'], {'status':'searching','reason':'curator-pending'})
+            self.assertIsNone(session.catalog_job)
+            session.update(index=1)  # The same planned order advanced to its final recording.
+            clock[0] += 17
+            source.future.set_result(({'artist':'New Artist','title':'Next Recording'},))
+
+            roller.tick(session,5.88)
+            self.assertIsNone(session.catalog_job)  # The native search floor still applies.
+            runway = min(verified,session.final_preparation_runway(tail,1,outgoing))
+            self.assertGreater(runway,90)
+            roller.tick(session,runway)
+            self.assertEqual(session.catalog_job.terms,['New Artist Next Recording'])
+            session.catalog_job.clock = lambda:clock[0]
+            session.catalog_job.deadline = clock[0] + session.catalog_job.seconds
+            with (patch.object(session.catalog,'folder',return_value=session.folder),
+                  patch.object(session.catalog,'search'),
+                  patch.object(session.catalog,'reset'),
+                  patch.object(session.catalog,'selected',return_value=selected),
+                  patch.object(session.catalog,'advance'),
+                  patch.object(session,'send') as send):
+                for _ in range(8):
+                    session.service_catalog(None,runway)
+                    clock[0] += .4
+                    if session.catalog_job.done:
+                        break
+                roller.tick(session,runway)
+            send.assert_not_called()
+
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],next_track['id'])
+        self.assertEqual(session.state['queuedUpdate']['protectedIds'],[row['id'] for row in order])
+        self.assertEqual(session.state['order'],order)
+        self.assertEqual(session.state['index'],1)
+        self.assertEqual(session.state['phase'],'playing')
+
+    def test_ordinary_tail_rejects_an_expired_or_replaced_curator_reservation(self):
+        for change in ('expired','folder','run','direction','ownership','cleanup'):
+            with self.subTest(change=change), patch('hyphy_engine.hyphy_curator_refill.Thread'):
+                session, tail, source, roller, clock = self.ordinary_curator_tail(index=0)
+                roller.tick(session,25)
+                request = source.future
+                self.assertEqual(session.state['rollingQueue'].get('reason'),'curator-pending')
+                if change=='expired':
+                    clock[0] += PENDING_LOOKUP_SECONDS
+                    request.set_result(({'artist':'New Artist','title':'Next Recording'},))
+                elif change=='folder':
+                    session.folder = {'id':locator_digest('replacement catalog')}
+                elif change=='run':
+                    session.update(startedAt=2)
+                elif change=='direction':
+                    session.update(agentDirection='switch to deep house')
+                elif change=='ownership':
+                    session.state['copilot']['command'] = {'id':'go','action':'go','status':'pending'}
+                else:
+                    session.update(resumeBlocked=True)
+                roller.tick(session,25)
+                self.assertEqual(session.state['rollingQueue']['status'],'held')
+                self.assertIs(source.future,request)
+                self.assertEqual(session.final_preparation_runway(tail,1,{'position':27.36}),0)
+                if not request.done():
+                    request.set_result(({'artist':'New Artist','title':'Next Recording'},))
+                # The penultimate record still has native runway. Subsequent
+                # ticks must neither revive this request nor start one while
+                # an operator control or recovery check still owns the queue.
+                for _ in range(2):
+                    roller.tick(session,25)
+                    self.assertIsNone(session.catalog_job)
+                    self.assertIsNone(session.state['queuedUpdate'])
+                if change in ('ownership','cleanup'):
+                    self.assertIs(source.future,request)
+                else:
+                    self.assertIsNot(source.future,request)
+
+    def test_ordinary_reserved_native_job_rechecks_authority_before_search(self):
+        for change in ('cached folder','native folder','run','direction','ownership','confirmed control',
+                       'cleanup','hold','order','deadline'):
+            with self.subTest(change=change), patch('hyphy_engine.hyphy_curator_refill.Thread'):
+                session, _, source, roller, clock = self.ordinary_curator_tail(index=0)
+                roller.tick(session,25)
+                source.future.set_result(({'artist':'New Artist','title':'Next Recording'},))
+                roller.tick(session,25)
+                job = session.catalog_job
+                self.assertEqual(job.terms,['New Artist Next Recording'])
+                job.clock = lambda:clock[0]
+                job.deadline = clock[0] + job.seconds
+                native_folder = session.folder
+                changed_folder = {'id':locator_digest('replacement catalog')}
+                if change=='cached folder':
+                    session.folder = changed_folder
+                elif change=='native folder':
+                    native_folder = changed_folder
+                elif change=='run':
+                    session.update(startedAt=2)
+                elif change=='direction':
+                    session.update(agentDirection='switch to deep house')
+                elif change=='ownership':
+                    session.state['copilot']['command'] = {'id':'go','action':'go','status':'pending'}
+                elif change=='confirmed control':
+                    session.state['copilot']['command'] = {'id':'go','action':'go','status':'confirmed'}
+                elif change=='cleanup':
+                    session.update(resumeBlocked=True)
+                elif change=='hold':
+                    session.state['copilot']['held'] = True
+                elif change=='order':
+                    session.update(order=session.state['order'][:1])
+                else:
+                    clock[0] += job.seconds
+                with (patch.object(session.catalog,'folder',return_value=native_folder),
+                      patch.object(session.catalog,'search') as search,
+                      patch.object(session,'send') as send):
+                    session.service_catalog(None,25)
+                    search.assert_not_called()
+                    send.assert_not_called()
+                self.assertTrue(job.done)
+                self.assertIsNone(session.state['queuedUpdate'])
+
+    def test_expired_ordinary_reservation_leaves_an_independent_catalog_job(self):
+        session, _, source, roller, clock = self.ordinary_curator_tail(index=0)
+        with patch('hyphy_engine.hyphy_curator_refill.Thread'):
+            roller.tick(session,25)
+            session.discover_more('independent import')
+            job = session.catalog_job
+            source.future.set_result(({'artist':'New Artist','title':'Next Recording'},))
+            clock[0] += PENDING_LOOKUP_SECONDS
+            roller.tick(session,25)
+            roller.tick(session,25)
+        self.assertIs(session.catalog_job,job)
+        self.assertFalse(job.done)
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'search') as search):
+            session.service_catalog(None,25)
+        self.assertEqual(search.call_args.args[1],'independent import')
+
+    def test_ordinary_tail_does_not_act_on_a_completed_lookup_after_stop_or_hold(self):
+        for action in ('stop','hold'):
+            with self.subTest(action=action), patch('hyphy_engine.hyphy_curator_refill.Thread'):
+                session, _, source, roller, _ = self.ordinary_curator_tail()
+                roller.tick(session,25)
+                if action=='stop':
+                    session.stop()
+                else:
+                    session.state['copilot']['held'] = True
+                source.future.set_result(({'artist':'New Artist','title':'Next Recording'},))
+                with patch.object(session,'discover_more') as discover:
+                    roller.tick(session,25)
+                discover.assert_not_called()
+                self.assertIsNone(session.catalog_job)
+                self.assertIsNone(session.state['queuedUpdate'])
+
     def test_timed_final_record_waits_for_current_curator_hints_with_safe_runway(self):
         native = self.timed_set(['a', 'b'], index=1, seen=[])
         self.session.state['analysis'] = {'tracks': [{**native['b'], 'duration': 539.005}]}

@@ -28,7 +28,7 @@ from hyphy_engine import music_facts
 from hyphy_engine import copilot_commands
 from hyphy_engine import playback_requests
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS, OpeningArtistLookup, literal_match, verified_native_match
-from hyphy_engine import session_curation, queue_planning
+from hyphy_engine import opening_recovery, session_curation, queue_planning
 from hyphy_engine import prompt_plan
 from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
 from hyphy_engine.planner_journal import PlannerJournal, comparison
@@ -1855,26 +1855,15 @@ class DJAgent:
                     and not any(deck.get('playing') for deck in (s.get('telemetry') or {}).get('decks',[]))):
                 found=set(catalog.get('foundIds',[]))
                 correction=request.get('openingArtistCorrection')
-                opener_ids=None
+                query=correction['query'] if correction else request['fastOpeningQuery']
                 if correction:
                     scope=(s.get('catalogFolder') or {}).get('id')
                     if not self.opening_correction_current(request,s,scope,completed=True):
                         self.fail_planning('The catalog or operator control changed before the corrected artist could be confirmed.')
                         return
-                    links={tuple(link) for link in correction.get('recordingLinks',())}
-                    found={track['id'] for track in s['candidates'] if track['id'] in found
-                           and verified_native_match(track,correction['artist'],None if links else correction['source'],
-                                                     scope,self.session.loader.namespace)}
-                    if links:
-                        provider=correction['recordingProvider']
-                        found={track['id'] for track in s['candidates'] if track['id'] in found
-                               and (track.get('catalog') or {}).get('provider')==provider}
-                        opener_ids={track['id'] for track in s['candidates'] if track['id'] in found
-                                    and (provider,(track.get('catalog') or {}).get('track_id')) in links}
-                query=correction['query'] if correction else request['fastOpeningQuery']
-                pair=queue_planning.quick_opening(s,query,found,**(
-                    {'corrected_artist':correction['artist'],'requested_title':correction['title'],'opener_ids':opener_ids}
-                    if correction else {}))
+                    pair,confirmed=self.corrected_opening_pair(s,correction,catalog.get('foundIds',()))
+                else:
+                    pair=queue_planning.quick_opening(s,query,found)
                 if pair:
                     with self.session.lock if correction else nullcontext():
                         if correction:
@@ -1882,13 +1871,16 @@ class DJAgent:
                             selected=lambda state:{track['id']:track for track in state['candidates'] if track['id'] in pair}
                             if (not self.opening_correction_current(request,fresh,(fresh.get('catalogFolder') or {}).get('id'),
                                                                     completed=True)
-                                    or not set(pair)<=set(fresh['catalogSearch'].get('foundIds',()))
+                                    or fresh['catalogSearch'].get('foundIds')!=catalog.get('foundIds')
                                     or selected(fresh)!=selected(s)):
                                 self.fail_planning('The catalog or operator control changed before the corrected artist could be started.')
                                 return
                         try:
                             self.session.plan(pair,s.get('secondsPerTrack',30),0,s.get('maxTempoShift',8),'phrase')
-                        except (ValueError,OSError,BridgeError):
+                        except (ValueError,OSError,BridgeError) as exc:
+                            if correction:
+                                self.fail_planning(f'The corrected opening could not be planned. {exc}')
+                                return
                             pass  # The main planner can choose another safe opening.
                         else:
                             self.awaiting_catalog=False
@@ -1899,7 +1891,11 @@ class DJAgent:
                             self.advance_playback()
                             return
                 if correction:
-                    self.fail_planning(f'The catalog did not confirm an exact playable opening for {correction["artist"]}.')
+                    if confirmed:
+                        self.fail_planning(f'The catalog found an exact {correction["artist"]} recording but no distinct, '
+                                           'tempo-compatible successor in this search. Playback stayed paused.')
+                    else:
+                        self.fail_planning(f'The catalog did not confirm an exact playable opening for {correction["artist"]}.')
                     return
                 if self.check_opening_artist(s,catalog,request,found):
                     return
@@ -2364,6 +2360,45 @@ class DJAgent:
                 and catalog.get('openingNonce')==request['fastOpeningNonce']
                 and dj_discovery.normalized(catalog.get('query'))==dj_discovery.normalized(request['fastOpeningSearch']))
 
+    def corrected_opening_pair(self, snapshot, correction, found):
+        links={tuple(link) for link in correction.get('recordingLinks',())}
+        source=None if links else correction['source']
+        provider=correction.get('recordingProvider')
+        artist=dj_discovery.normalized(correction['artist'])
+        title=dj_discovery.normalized(correction['title'])
+        blocked={item['trackId'] for item in snapshot['recordingAvailability']}
+        native=[]
+        openers=set()
+        anchor=None
+        tracks={track['id']:track for track in snapshot['candidates']}
+        for identifier in found:
+            track=tracks.get(identifier)
+            if (not track or identifier in blocked
+                    or not verified_native_match(track,None,source,correction['folder'],self.session.loader.namespace)):
+                continue
+            catalog=track['catalog']
+            if links and catalog['provider']!=provider:
+                continue
+            native.append(track)
+            if (not queue_planning.finite(track.get('bpm')) or track['bpm']<=0 or exceeds_scan_duration(track)
+                    or artist not in dj_discovery.credit(track.get('artist'))
+                    or title and dj_discovery.normalized(track.get('title'))!=title
+                    or links and (provider,catalog.get('track_id')) not in links):
+                continue
+            family=opening_recovery.genre_family(track)
+            if anchor is None:
+                anchor=catalog['provider'],family
+                openers.add(identifier)
+            elif (not title and catalog['provider']==anchor[0]
+                    and (anchor[1] in opening_recovery.NON_SPECIFIC_GENRES or family==anchor[1])):
+                openers.add(identifier)
+        if not openers:
+            return None,False
+        pair=queue_planning.quick_opening({**snapshot,'candidates':native},correction['query'],
+                                        {track['id'] for track in native},corrected_artist=correction['artist'],
+                                        requested_title=correction['title'],opener_ids=openers)
+        return pair,True
+
     def check_opening_artist(self, session, catalog, request, found):
         nonce=request.get('fastOpeningNonce')
         folder=(session.get('catalogFolder') or {}).get('id')
@@ -2411,6 +2446,10 @@ class DJAgent:
                 if not self.opening_correction_current(request,current,(self.session.folder or {}).get('id')):
                     raise BridgeError('The pending artist correction no longer owns this request.')
 
+        def opening_ready(found):
+            pair,_=self.corrected_opening_pair(self.session.snapshot(compact=True),request['openingArtistCorrection'],found)
+            return pair is not None
+
         try:
             with self.session.lock:
                 current=self.session.state
@@ -2420,7 +2459,8 @@ class DJAgent:
                         or (self.session.folder or {}).get('id')!=folder
                         or dj_settings.selection_epoch(current)!=request['fastOpeningEpoch']):
                     raise BridgeError('The literal opening search no longer owns this request.')
-                self.session.discover_more(search,opening_nonce=next_nonce,required_folder=folder,authorize=authorize)
+                self.session.discover_more(search,opening_nonce=next_nonce,required_folder=folder,authorize=authorize,
+                                           opening_ready=opening_ready)
         except (ValueError,OSError,BridgeError) as exc:
             self.fail_planning('The exact corrected artist could not be searched: '+str(exc))
             return True

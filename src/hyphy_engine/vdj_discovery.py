@@ -31,11 +31,13 @@ def timed_refill_allowed(state):
 
 class CatalogSearch:
     def __init__(self, session, terms, artist, genre, bpm_min, bpm_max, clock=time.monotonic, recheck_missing=False,
-                 external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None):
+                 external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
+                 opening_ready=None):
         self.session=session;self.terms=terms;self.clock=clock;self.folder=None
         self.external_request_id=external_request_id;self.authorize=authorize;self.external_finish=finish
         self.opening_nonce=opening_nonce;self.required_folder=required_folder
         self.provisional_opening=required_folder is not None and authorize is not None
+        self.opening_ready=opening_ready if self.provisional_opening else None
         self.recheck_missing=recheck_missing
         self.artist=[v.strip().casefold() for v in artist.split(';') if v.strip()]
         self.genre=re.sub(r'[^a-z0-9]','',genre.casefold())
@@ -43,7 +45,7 @@ class CatalogSearch:
         self.filters={'artist':artist,'genre':genre,'bpmMin':bpm_min,'bpmMax':bpm_max}
         self.examined=0
         self.term_index=0;self.position=0;self.added=0;self.per_term=0
-        self.matched=0;self.seen=set()
+        self.matched=0;self.seen=set();self.opening_found=[]
         self.phase='begin';self.ready_at=0;self.deadline=None;self.done=False
         self.last_id=None;self.repeated=0
         self.latest=None
@@ -86,7 +88,8 @@ class CatalogSearch:
             **({'openingNonce':self.opening_nonce,'folder':self.folder['id'] if self.folder else None} if self.opening_nonce else {}),
             'term':self.terms[min(self.term_index,len(self.terms)-1)],'filters':copy.deepcopy(self.filters),
             'examined':self.examined,'added':self.added,'matched':self.matched,'latest':self.latest,
-            'foundIds':sorted(self.seen)[:32],'message':message,'updated':time.time()})
+            'foundIds':list(self.opening_found) if self.opening_ready else sorted(self.seen)[:32],
+            'message':message,'updated':time.time()})
         if self.external_finish and status in ('complete','error'):
             self.external_finish('confirmed' if status=='complete' else 'blocked',
                 'The engine recorded the catalog search outcome.',
@@ -113,7 +116,7 @@ class CatalogSearch:
             if self.deadline is None:self.deadline=now+self.seconds
             if now>=self.deadline:
                 self.finish('Search window ended. Keeping the recordings already found.');return
-            if self.timed_scope is not None and self.examined >= self.max_rows:
+            if (self.timed_scope is not None or self.opening_ready) and self.examined >= self.max_rows:
                 self.finish('Search row limit reached. Keeping the recordings already found.');return
         if self.phase=='settle' and now<self.ready_at:return
         current_folder=s.catalog.folder(client)
@@ -162,6 +165,9 @@ class CatalogSearch:
             matches=matches and not s.availability.blocked(track['id'])
         with guard:
             if scoped:self.authorize()
+            if self.opening_ready and self.clock()>=self.deadline:
+                self.finish('Search window ended. Keeping the recordings already found.')
+                return
             self.examined+=1
             if selected:
                 self.repeated=self.repeated+1 if selected['id']==self.last_id else 0;self.last_id=selected['id']
@@ -174,14 +180,26 @@ class CatalogSearch:
                     # Keep the archive record even if the working pool is full.
                     _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)
                     self.seen.add(track['id']);self.matched+=1
+                    if self.opening_ready:self.opening_found.append(track['id'])
                     self.per_term+=int(inserted or self.reuse_matches)
                     self.added+=int(inserted)
             self.publish('searching',f'{self.added} new recordings found. Existing queue kept.')
             self.position+=1
             progress=self.matched if self.reuse_matches else self.added
-            if self.repeated>=2 or self.position>=self.max_rows or self.per_term>=self.quota or progress>=self.target:
+            if self.opening_ready:
+                if matches and self.opening_ready(tuple(self.opening_found)):
+                    self.finish('The catalog supplied an exact opening and a compatible second recording.')
+                    return
+                if self.examined>=self.max_rows:
+                    self.finish('Search row limit reached. Keeping the recordings already found.')
+                    return
+                target_met=False
+            else:
+                target_met=progress>=self.target
+            term_done=self.repeated>=2 or self.position>=self.max_rows or (not self.opening_ready and self.per_term>=self.quota)
+            if term_done or target_met:
                 self.term_index+=1;self.position=0;self.per_term=0;self.repeated=0;self.last_id=None
-                if self.term_index>=len(self.terms) or progress>=self.target:self.finish();return
+                if self.term_index>=len(self.terms) or target_met:self.finish();return
                 self.phase='begin'
                 return
         s.catalog.advance(client, 1, send=browser_send)

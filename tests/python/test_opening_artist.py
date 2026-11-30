@@ -27,9 +27,9 @@ class OpeningArtistTests(unittest.TestCase):
         self.suggestion=SimpleNamespace(name='Forrest Frank',artist_id='public fixture identity',
                                         source='musicbrainz',basis='repeated-letter')
 
-    def row(self,label,title,artist,*,provider='fixture-playback',scope=None,track_id=None):
+    def row(self,label,title,artist,*,provider='fixture-playback',scope=None,track_id=None,bpm=120,genre=None):
         digest=locator_digest(label)
-        return {'id':recording_id('virtualdj',digest),'title':title,'artist':artist,'bpm':120,'camelot':'8A',
+        return {'id':recording_id('virtualdj',digest),'title':title,'artist':artist,'bpm':bpm,'genre':genre,'camelot':'8A',
                 'engine':{'selection_id':digest,'folder_id':scope or self.folder},
                 'catalog':{'provider':provider,'track_id':track_id}}
 
@@ -233,6 +233,130 @@ class OpeningArtistTests(unittest.TestCase):
         self.assertEqual(self.session.snapshot()['phase'],'stopped')
         self.assertTrue(self.session.cancel.is_set())
         self.assertEqual(agent.playback_request['status'],'failed')
+        self.session.start.assert_not_called()
+
+    def corrected_native_search(self, agent, terms=None):
+        self.speak(agent)
+        agent.opening_artist.future.result(1)
+        self.complete([])
+        agent.tick(force=True)
+        call=self.session.discover_more.call_args
+        self.session.catalog=Mock()
+        self.session.catalog.folder.return_value={'id':self.folder}
+        self.session.catalog.settle_seconds=0
+        search=CatalogSearch(self.session,terms or [call.args[0]],'','',40,300,clock=lambda:self.now,**call.kwargs)
+        search.phase='read'
+        return search
+
+    def select_native_rows(self, rows):
+        self.session.catalog.selected.side_effect=[
+            {'id':row['id'],'artist':row['artist'],'metadata':row} for row in rows
+        ]
+
+    def test_corrected_catalog_keeps_browsing_after_three_exact_rows_have_no_tempo_route(self):
+        agent=self.agent()
+        search=self.corrected_native_search(agent)
+        opening=self.row('lemonade','LEMONADE','Forrest Frank & The Figs',bpm=117.9985,genre='Christian')
+        good=self.row('new-related','A New Work','Another Performer',bpm=118.1,genre='Christian Pop')
+        rows=[opening,
+              self.row('way','YOUR WAY\'S BETTER','Forrest Frank',bpm=73.0016,genre='Christian'),
+              self.row('day','GOOD DAY','Forrest Frank',bpm=151.9988,genre='Christian'),
+              self.row('lofi','LEMONADE (Lo-Fi)','Forrest Frank',bpm=118,genre='Christian'),
+              self.row('dance','Closer BPM','Other Artist',bpm=118,genre='Deep House'),
+              self.row('dance remix','Another Rhythm','Forrest Frank',bpm=118,genre='Deep House'),
+              self.row('wrong','Right Style, Wrong Source','Another Artist',bpm=118,
+                       provider='other-provider',genre='Christian Pop'),
+              good]
+        self.select_native_rows(rows)
+        for _ in rows[:-1]:
+            search.step(Mock())
+            self.assertFalse(search.done)
+        search.step(Mock())
+        self.assertTrue(search.done)
+        self.assertEqual(search.examined,len(rows))
+        self.session.update(phase='catalog-ready')
+        agent.tick(force=True)
+        self.assertEqual([row['id'] for row in self.session.snapshot()['order']],[opening['id'],good['id']])
+        self.session.start.assert_called_once()
+        agent.evaluator.assert_not_called()
+
+    def test_corrected_catalog_row_budget_and_exact_opener_failure_are_explicit(self):
+        agent=self.agent()
+        search=self.corrected_native_search(agent)
+        rows=[self.row('opener','Exact Opener','Forrest Frank',bpm=118,genre='Christian')]
+        rows.extend(self.row(f'result-{i}','One Incompatible Work','Forrest Frank',bpm=143,genre='Christian')
+                    for i in range(12))
+        self.select_native_rows(rows)
+        for _ in range(12):
+            search.step(Mock())
+        self.assertTrue(search.done)
+        self.assertEqual(search.examined,12)
+        self.assertEqual(self.session.catalog.selected.call_count,12)
+        self.assertIn('row limit',self.session.snapshot()['catalogSearch']['message'])
+        self.session.update(phase='catalog-ready')
+        agent.tick(force=True)
+        self.assertIn('no distinct, tempo-compatible successor',agent.playback_request['message'])
+        self.session.start.assert_not_called()
+        agent.evaluator.assert_not_called()
+
+    def test_artist_only_correction_can_open_another_exact_compatible_recording_in_same_direction(self):
+        agent=self.agent()
+        search=self.corrected_native_search(agent)
+        first=self.row('lemonade','LEMONADE','Forrest Frank & The Figs',bpm=117.9985,genre='Christian')
+        exact=self.row('way','YOUR WAY\'S BETTER','Forrest Frank',bpm=73.0016,genre='Christian')
+        fast=self.row('day','GOOD DAY','Forrest Frank',bpm=151.9988,genre='Christian')
+        next_track=self.row('next','Different Track','Another Performer',bpm=75,genre='Christian & Gospel')
+        self.select_native_rows([first,exact,fast,next_track])
+        for _ in range(4):
+            search.step(Mock())
+        self.assertTrue(search.done)
+        self.session.update(phase='catalog-ready')
+        agent.tick(force=True)
+        self.assertEqual([row['id'] for row in self.session.snapshot()['order']],[exact['id'],next_track['id']])
+        self.session.start.assert_called_once()
+
+    def test_named_track_correction_does_not_replace_incompatible_requested_opening(self):
+        agent=self.agent()
+        self.speak(agent,'Play Lemonade by Forest Frank')
+        agent.opening_artist.future.result(1)
+        self.complete([])
+        agent.tick(force=True)
+        same_artist='Forrest Frank'
+        self.complete([self.row('lemonade','LEMONADE',same_artist,bpm=118),
+                       self.row('way','YOUR WAY\'S BETTER',same_artist,bpm=73),
+                       self.row('good','Other Song',same_artist,bpm=75)])
+        agent.tick(force=True)
+        self.assertIn('no distinct, tempo-compatible successor',agent.playback_request['message'])
+        self.session.start.assert_not_called()
+
+    def test_corrected_catalog_prefers_an_already_retained_compatible_different_performer(self):
+        agent=self.agent()
+        self.corrected_native_search(agent)
+        first=self.row('new opener','LEMONADE','Forrest Frank',bpm=118,genre='Christian')
+        same=self.row('same','Another Title','Forrest Frank',bpm=118,genre='Christian')
+        distinct=self.row('other-artist','Prefer Variety','Related Performer',bpm=119,genre='Christian & Gospel')
+        self.complete([first,same,distinct])
+        agent.tick(force=True)
+        self.assertEqual([row['id'] for row in self.session.snapshot()['order']],[first['id'],distinct['id']])
+
+    def test_corrected_catalog_does_not_adopt_a_read_that_passed_the_search_deadline(self):
+        agent=self.agent()
+        search=self.corrected_native_search(agent)
+        first=self.row('opener','Exact Opening','Forrest Frank')
+        second=self.row('late','Late Result','Forrest Frank')
+        def late(*_):
+            self.now=search.deadline+.05
+            return {'id':second['id'],'artist':second['artist'],'metadata':second}
+        self.session.catalog.selected.side_effect=[
+            {'id':first['id'],'artist':first['artist'],'metadata':first},]
+        search.step(Mock())
+        self.session.catalog.selected.side_effect=late
+        search.step(Mock())
+        self.assertTrue(search.done)
+        self.assertEqual(search.seen,{first['id']})
+        self.assertIsNone(self.session.crate.get(second['id']))
+        self.session.update(phase='catalog-ready')
+        agent.tick(force=True)
         self.session.start.assert_not_called()
 
     def apple_suggestion(self, links):

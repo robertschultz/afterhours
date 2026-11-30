@@ -29,7 +29,7 @@ def verified_native_match(track, artist, source, folder, namespace):
     if (not exact or identity.get('selection_id')!=exact or identity.get('folder_id')!=folder
             or not isinstance(provider,str) or not normalized(provider) or normalized(provider)==normalized(source)):
         return False
-    return normalized(artist) in credit(track.get('artist'))
+    return artist is None or normalized(artist) in credit(track.get('artist'))
 
 
 class OpeningArtistLookup:

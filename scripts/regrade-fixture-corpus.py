@@ -30,7 +30,7 @@ def main():
                 corpus_rows(before,old_hash),corpus_rows(after,new_hash))
         result['inputSHA256'] = {'contract':hashlib.sha256(contract).hexdigest(),
                                  'baseline':old_hash.hexdigest(),'candidate':new_hash.hexdigest()}
-    except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+    except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(result,indent=2,sort_keys=True,allow_nan=False))
     return int(any(row['before']=='pass' and row['after']=='fail'

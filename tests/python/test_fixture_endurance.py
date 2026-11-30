@@ -212,6 +212,12 @@ class CorpusComparisonTests(unittest.TestCase):
             invalid = subprocess.run(command,capture_output=True,text=True)
             self.assertEqual(invalid.returncode,2,invalid.stderr)
             self.assertIn('Archived case contract differs',invalid.stderr)
+            oversized = archive_row(engine='d')
+            oversized['evidence']['transport']['syntheticElapsedSeconds'] = 10 ** 310
+            after.write_text(json.dumps(oversized)+'\n')
+            invalid = subprocess.run(command,capture_output=True,text=True)
+            self.assertEqual(invalid.returncode,2,invalid.stderr)
+            self.assertNotIn('Traceback',invalid.stderr)
 
 
 if __name__=='__main__':

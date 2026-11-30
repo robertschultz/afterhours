@@ -82,6 +82,12 @@ OPENING_STYLES = frozenset((
     'disco', 'boogie', 'funk', 'soul', 'jazz', 'gospel', 'r and b', 'hip hop', 'pop', 'rock', 'reggae',
     'techno', 'trance', 'garage', 'uk garage', 'drum and bass', 'breakbeat', 'ambient', 'downtempo',
 ))
+GENRE_INSTRUCTION = re.compile(
+    r"\b(?:if|unless|until|when|upon|provided|condition|not|never|without|must|don t)\b|"
+    r"^(?:stop|pause|wait|continue|start|play|begin|end)\b|"
+    r"\b(?:stop|pause|continue|start|play|end) (?:the |this )?(?:set|music|playback|queue)\b|"
+    r"\bno (?:music|playback|more)\b"
+)
 
 
 def supported_count(number):
@@ -98,6 +104,12 @@ def genre_group(words, known):
                for link in re.finditer(r' (?:and|or) ', words))
 
 
+def catalog_genre_label(value):
+    """Catalog metadata can identify a style but cannot supply an instruction."""
+    label = genre_label(value)
+    return '' if GENRE_INSTRUCTION.search(label) else label
+
+
 def opening_track_phase(value, catalog):
     """Exempt only a complete affirmative opening-and-continuation instruction."""
     if not TALK_LIMIT_COMMAND.match(value):
@@ -108,7 +120,7 @@ def opening_track_phase(value, catalog):
     if not link:
         return False
     opening, following = body[:link.start()], body[link.end():]
-    known = OPENING_STYLES | {label for row in catalog if (label := genre_label(row.get('genre'))) and style(label)}
+    known = OPENING_STYLES | {label for row in catalog if (label := catalog_genre_label(row.get('genre'))) and style(label)}
     ratio = OPENING_RATIO.fullmatch(opening)
     if ratio:
         styles = {genre_label(ratio[side]) for side in ('left', 'right')}
@@ -179,12 +191,14 @@ def talk_scope(text,catalog=(),*,selected=()):
     if not clean:
         return 'ongoing' if opening_track_phase(value,catalog) else None
     titles={normalized(track.get('title')) for track in catalog}
-    topics={name for track in catalog for name in
-            {normalized(track.get('artist')),normalized(track.get('genre')),*credit(track.get('artist'))}}
+    topics={name for track in catalog for name in {normalized(track.get('artist')),*credit(track.get('artist'))}}
+    topics.update(normalized(track['genre']) for track in catalog if catalog_genre_label(track.get('genre')))
     if clean in titles & topics:
         return None
     if clean in titles or (' by ' in query and any(talk_track_matches(text,row) for row in catalog)):
         return 'finite'
+    if OPENING_COUNT.search(value):
+        return 'ongoing' if opening_track_phase(value,catalog) else None
     broad=re.sub(r'^(?:some music by |something (?:by|from) |music (?:by|from) |some )','',clean)
     if clean in topics or (broad and broad in topics and broad not in titles):
         return 'ongoing'

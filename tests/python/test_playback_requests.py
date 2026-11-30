@@ -201,6 +201,29 @@ class PlaybackRequestTests(unittest.TestCase):
                 self.assertEqual(session.calls, [])
                 self.assertEqual(agent.playback_request['status'], 'failed')
 
+    def test_catalog_genre_metadata_cannot_admit_conditional_or_negated_openings(self):
+        for text, tag in (
+            (SHORT_OPENING[:-1] + ' if I ask.', 'Soulful House If I Ask'),
+            (SHORT_OPENING.replace('soulful house', 'do not continue'), 'Do Not Continue'),
+            (SHORT_OPENING.replace('disco', 'house until I ask'), 'House Until I Ask'),
+            (SHORT_OPENING[:-1] + ' provided I ask.', SHORT_OPENING[5:-1] + ' provided I ask'),
+        ):
+            with self.subTest(text=text, tag=tag):
+                session = Session()
+                session.update(order=[], phase='idle')
+                session.state['candidates'][0]['genre'] = tag
+                evaluator = Mock()
+                agent = DJAgent(session,evaluator=evaluator)
+                agent.enable(True)
+                agent.message(text, source='voice', message_id='invalid-genre', approved=True)
+                settled(agent)
+                evaluator.assert_not_called()
+                self.assertEqual(session.calls, [])
+                self.assertEqual(agent.playback_request['status'], 'failed')
+
+        niche = [{'title':'After Dark','genre':'No Wave'}]
+        self.assertEqual(talk_scope(SHORT_OPENING.replace('soulful house', 'No Wave'), niche), 'ongoing')
+
     def test_literal_catalog_names_do_not_trigger_spoken_constraint_inference(self):
         catalog=[{'title':'Just Fine','artist':'Nothing But Thieves','genre':'Rock'},
                  {'title':'You Only','artist':'Fixture','genre':'Rock'}]

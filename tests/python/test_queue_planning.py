@@ -327,6 +327,40 @@ class QueuePlanningTests(unittest.TestCase):
                 self.setUp()
                 self.check_missing_end_marker_after_cleanup(pinned=pinned,duration_miss=True)
 
+    def test_timed_duration_miss_keeps_distinct_work_with_the_same_title(self):
+        rows = [{**track(key), 'title':title, 'artist':artist} for key,title,artist in (
+            ('a','Warm up','Artist A'),('b','Current','Artist B'),
+            ('c','Home','Rejected Artist'),('d','Home','Distinct Artist'))]
+        tracks = self.timed_set(['a','b'],rows=rows,seen=['c','d'],index=1)
+        a,b,c,d = (tracks[key]['id'] for key in 'abcd')
+        session = self.session
+        session.revise_queue([a,b,c],source='planner')
+        session.state['queuedUpdate'].update(status='blocked',rollingTrackId=c,durationMissId=c,
+                                             timedScope=session.catalog_job.timed_scope)
+        roller = RollingQueue()
+        roller.tick(session,35)
+        revision = session.state['queuedUpdate']
+        self.assertEqual(roller.missed,{c})
+        self.assertFalse(roller.missed_titles)
+        self.assertEqual([row['id'] for row in revision['tracks']],[a,b,d])
+
+    def test_timed_duration_miss_does_not_drop_an_uncommitted_pinned_sibling(self):
+        tracks = self.timed_set(['a','b'],seen=['c','d','x'],index=1)
+        a,b,c,d = (tracks[key]['id'] for key in 'abcd')
+        session = self.session
+        session.revise_queue([a,b,c,d],source='planner')
+        session.crate.upsert(tracks['d'])
+        session.set_pins([d])
+        revision = session.state['queuedUpdate']
+        revision.update(status='blocked',rollingTrackId=c,rollingTrackIds=[c,d],durationMissId=c,
+                        timedScope=timed_catalog_scope(session.snapshot(),session.folder))
+        roller = RollingQueue()
+        roller.tick(session,35)
+        self.assertFalse(roller.missed)
+        self.assertEqual(session.state['queuedUpdate']['status'],'blocked')
+        self.assertEqual([row['id'] for row in session.state['queuedUpdate']['tracks']],[a,b,c,d])
+        self.assertEqual(session.state['setPins'],[d])
+
     def check_missing_end_marker_after_cleanup(self, *, pinned, duration_miss=False):
         from hyphy_engine.audio_analysis import DecodedDurationMismatch
         from hyphy_engine import copilot_commands

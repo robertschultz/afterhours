@@ -206,7 +206,8 @@ class RollingQueue:
                 if self.measured_fit_scope != scope:
                     self.measured_fit_scope = scope
                     self.measured_fit_misses.clear()
-            miss = pending.get('catalogMissId') or automatic_scan_miss(state)
+            scan_miss = automatic_scan_miss(state)
+            miss = pending.get('catalogMissId') or scan_miss
             if timed_set:
                 miss = miss or pending.get('analysisMissId') or fit_miss
             elif not miss:
@@ -227,7 +228,8 @@ class RollingQueue:
                     self.measured_fit_misses.add(miss)
                 else:
                     self.missed.add(miss)
-                if not route_rejected and (timed_set or quarantined):
+                duration_miss = miss == scan_miss == pending.get('durationMissId')
+                if not duration_miss and not route_rejected and (timed_set or quarantined):
                     rejected = next((t for t in pending.get('tracks', []) if t['id'] == miss), None)
                     if rejected:
                         self.missed_titles.add(song_identity(rejected)[0])

@@ -30,6 +30,14 @@ def automatic_scan_miss(state):
             or any(track['id'] == miss for track in state.get('order', []))
             or not any(track['id'] == miss for track in queued.get('tracks', []))):
         return None
+    if miss == queued.get('durationMissId'):
+        committed = {row['id'] for row in state.get('order', [])}
+        retained = set(queued.get('protectedIds', ())) | set(state.get('setPins', ()))
+        retained.update(state.get('setlist', {}).get('lockedIds', ()))
+        retained.update(track_id for track_id, source in queued.get('sourceById', {}).items()
+                        if source == 'operator')
+        if any(row['id'] not in committed and row['id'] in retained for row in queued['tracks']):
+            return None  # Retiring this draft must not discard another protected choice.
     return miss
 
 

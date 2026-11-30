@@ -163,7 +163,15 @@ class ActiveCadenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'different'):
             self.request(session, intervals=[60])
         self.request(session, request_id='newer')
-        self.assertEqual(self.request(session, expected=scope)['status'], 'superseded')
+        previous = session.cadence_receipt('new')
+        self.assertEqual(previous['status'], 'superseded')
+        self.assertEqual(previous, self.request(session, expected=scope))
+        previous['intervals'].append(180)
+        previous['status'] = 'confirmed'
+        self.assertEqual(session.cadence_receipt('new')['intervals'], [60, 30])
+        self.assertEqual(session.cadence_receipt('new')['status'], 'superseded')
+        self.assertEqual(session.state['cadenceControl']['id'], 'newer')
+        self.assertIsNone(session.cadence_receipt('unknown'))
         self.assertTrue(session.cancel_cadence('newer'))
         self.assertEqual(self.request(session, request_id='newer', expected=scope)['status'], 'cancelled')
         retained = following(session)

@@ -574,6 +574,14 @@ class DJSession:
             state.update(cadenceControl=receipt, updated=now)
             return copy.deepcopy(receipt)
 
+    def cadence_receipt(self, request_id):
+        """Read the exact request even after another cadence supersedes it."""
+        if not isinstance(request_id, str):
+            return None
+        with self.lock:
+            request = self.cadence_requests.get(request_id)
+            return copy.deepcopy(request['receipt']) if request is not None else None
+
     def cancel_cadence(self, request_id):
         """Revoke this exact pending change, without touching the mixer."""
         with self.lock:

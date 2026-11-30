@@ -50,7 +50,7 @@ from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RE
                                         timed_catalog_scope, timed_refill_allowed, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import (
-    automatic_scan_miss, unprotected_automatic_choice, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message,
+    automatic_scan_miss, ordinary_tail_scope, unprotected_automatic_choice, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message,
 )
 
 
@@ -62,11 +62,11 @@ CUE_DURATION_MATCH_SECONDS = .05
 MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
 
 
-GENRE_DRAFT_SCOPES = ('genreRedirectScope','genreTrajectoryScope')
+SCOPED_DRAFT_CHOICES = ('genreRedirectScope','genreTrajectoryScope','ordinaryTailScope')
 
 
 def automatic_queue_revision(pending):
-    return any(pending.get(field) for field in ('timedScope','rollingTrackId','rollingTrackIds',*GENRE_DRAFT_SCOPES))
+    return any(pending.get(field) for field in ('timedScope','rollingTrackId','rollingTrackIds',*SCOPED_DRAFT_CHOICES))
 
 
 class TimedRefillRevoked(BridgeError):
@@ -2157,13 +2157,14 @@ class DJSession:
         genre_search = isinstance(getattr(job,'genre_redirect',None),str)
         trajectory_search = (getattr(job,'trajectory_probe',False) is True
                                  or isinstance(getattr(job,'genre_page',None),tuple))
+        tail_retry = getattr(job,'ordinary_tail_retry',False) is True
         exact_peer = getattr(job,'ordinary_curator_peer',False) is True
-        if (early_native or genre_search or trajectory_search or exact_peer
+        if (early_native or tail_retry or genre_search or trajectory_search or exact_peer
                 or isinstance(getattr(job,'related_prefetch',None),RelatedArtist)):
             if early_native and (self.state.get('queuedUpdate') or {}).get('status') == 'needs-analysis':
                 job.finish('Preparation takes priority over the early catalog search.')
                 return
-            self.service_related_artist(client,job,lookahead_seconds)
+            self.service_related_artist(client,job,seconds_available if tail_retry else lookahead_seconds)
             return
         if isinstance(getattr(job,'timed_scope',None),tuple):
             try:job.authorize()
@@ -2205,7 +2206,8 @@ class DJSession:
             genre_search = isinstance(getattr(job,'genre_redirect',None),str)
             trajectory_search = (getattr(job,'trajectory_probe',False) is True
                                  or isinstance(getattr(job,'genre_page',None),tuple))
-            exact_peer = getattr(job,'ordinary_curator_peer',False) is True
+            exact_peer = (getattr(job,'ordinary_curator_peer',False) is True
+                          or getattr(job,'ordinary_tail_retry',False) is True)
             reserve = (TIMED_CATALOG_RESERVE_SECONDS if trajectory_search or exact_peer else
                        genre_redirect.CATALOG_RESERVE_SECONDS if genre_search else RELATED_PREFETCH_YIELD_SECONDS)
             margin = seconds_available - reserve
@@ -2286,7 +2288,7 @@ class DJSession:
                     remember_work(history, row)
             prepared=cue_planner.revise_prepared_queue(s,order,mix_transitions,reason,protected,tempo_targets,cue_choices=cue_choices) if mix_transitions and not quick else None
             previous_draft = s.get('queuedUpdate') or {}
-            genre_scopes = {field:scope for field in GENRE_DRAFT_SCOPES if (scope:=previous_draft.get(field))
+            scoped_choices = {field:scope for field in SCOPED_DRAFT_CHOICES if (scope:=previous_draft.get(field))
                             and scope['trackId'] in ids and scope['trackId'] not in committed_ids}
             provenance = {}
             if source:
@@ -2297,13 +2299,13 @@ class DJSession:
                     previous_tail = previous_draft.get('tracks', ())[len(previous_draft.get('protectedIds', ())):]
                     inherited = {row['id']: previous_sources.get(row['id'], 'planner')
                                  for row in previous_tail}
-                inherited.update({scope['trackId']:'planner' for scope in genre_scopes.values()})
+                inherited.update({scope['trackId']:'planner' for scope in scoped_choices.values()})
                 provenance = {'source': source,
                               'sourceById': {tid: inherited.get(tid, source) for tid in ids if tid not in committed_ids}}
             self.state['queuedUpdate']={'id':uuid.uuid4().hex,'tracks':order,'protectedIds':old[:protected],
                 'status':'ready' if prepared or quick else 'needs-analysis','reason':reason,'prepared':prepared,
                 **({'quick':True} if quick else {}),
-                **genre_scopes,
+                **scoped_choices,
                 **provenance,
                 'mixTransitions':copy.deepcopy(mix_transitions),'tempoTargets':copy.deepcopy(tempo_targets),
                 'cueChoices':copy.deepcopy(cue_choices) if cue_choices else None,
@@ -2374,6 +2376,9 @@ class DJSession:
         phase_scope = pending.get('genreTrajectoryScope')
         if phase_scope and not genre_trajectory.draft_authorized(phase_scope,self.state,self.folder):
             return False
+        tail = pending.get('ordinaryTailScope')
+        if tail and tuple(tail['scope'])!=ordinary_tail_scope(self.state,self.folder):
+            return False
         stamp = pending.get('timedScope')
         return stamp is None or (timed_scope_matches(stamp,self.state,self.folder) and timed_refill_allowed(self.state))
 
@@ -2394,7 +2399,10 @@ class DJSession:
             stale_redirect = redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder)
             phase_scope = pending.get('genreTrajectoryScope')
             phase_current = not phase_scope or genre_trajectory.draft_authorized(phase_scope,self.state,self.folder)
-            if rolling and phase_current and not stale_redirect and timed_scope_matches(pending.get('timedScope'),self.state,self.folder):
+            tail = pending.get('ordinaryTailScope')
+            tail_current = not tail or tuple(tail['scope'])==ordinary_tail_scope(self.state,self.folder)
+            if (rolling and phase_current and tail_current and not stale_redirect
+                    and timed_scope_matches(pending.get('timedScope'),self.state,self.folder)):
                 recheck = pending.get('metadataRecheckId')
                 if recheck and not unprotected_automatic_choice(self.state, pending, recheck, keep_siblings=True):
                     job = self.background_job
@@ -2416,11 +2424,14 @@ class DJSession:
                 if (receipt.get('status')=='preparing' and receipt.get('requestId')==redirect['requestId']
                         and redirect['trackId'] not in committed):
                     self.state['genreRedirect'] = {**receipt, 'status':'cancelled'}
-                replacement = self.remove_stale_genre_choice(pending,'genreRedirectScope',message)
+                replacement = self.remove_stale_scoped_choice(pending,'genreRedirectScope',message)
             elif not phase_current:
                 message = ('The genre choices lost their current playback authority. The playing and cued recordings were kept.'
                            if rolling else 'Automatic queueing ended. The playing queue was kept.')
-                replacement = self.remove_stale_genre_choice(pending,'genreTrajectoryScope',message)
+                replacement = self.remove_stale_scoped_choice(pending,'genreTrajectoryScope',message)
+            elif not tail_current:
+                message = 'The final-record lookup lost playback authority. The playing queue was kept.'
+                replacement = self.remove_stale_scoped_choice(pending,'ordinaryTailScope',message)
             elif not rolling:
                 message = 'Automatic queueing ended. The playing queue was kept.'
             else:
@@ -2429,7 +2440,7 @@ class DJSession:
                         backgroundAnalysis={'revision':pending['id'],'status':'cancelled','message':message})
             self.event(message,'queue')
 
-    def remove_stale_genre_choice(self, pending, field, message):
+    def remove_stale_scoped_choice(self, pending, field, message):
         # An operator can edit a queue that already contains a planner draft.
         # Refit the surviving picks from the committed route without that row.
         state = self.state
@@ -2765,7 +2776,7 @@ class DJSession:
                     remaining['rollingTrackId'] = outstanding[0]
                     if len(outstanding) > 1:
                         remaining['rollingTrackIds'] = outstanding
-                for field in GENRE_DRAFT_SCOPES:
+                for field in SCOPED_DRAFT_CHOICES:
                     scope = remaining.get(field)
                     if scope and scope['trackId'] in committed_ids:
                         remaining.pop(field,None)
@@ -5177,7 +5188,11 @@ class DJSession:
                                 revised_final=True;break
                     discovery_slack = min(slack, exit_runway) if final_rolling else slack
                     if rolling:
-                        rolling.tick(self,discovery_slack,lookahead_seconds=lookahead_slack-(time.monotonic()-observed_at))
+                        clock_elapsed = time.monotonic()-observed_at
+                        options = {'lookahead_seconds':lookahead_slack-clock_elapsed}
+                        if can_budget_catalog and keep_rolling_tail and not timed_rolling:
+                            options['tail_runway'] = max(0,exit_runway-clock_elapsed)
+                        rolling.tick(self,discovery_slack,**options)
                     self.service_catalog(client,discovery_slack,
                                          lookahead_seconds=lookahead_slack-(time.monotonic()-observed_at))
                     self.service_dig(client,discovery_slack)

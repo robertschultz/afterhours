@@ -1352,6 +1352,130 @@ class QueuePlanningTests(unittest.TestCase):
         roller.searched.add('fixture artist')
         return session, tail, source, roller, clock
 
+    def expired_ordinary_tail(self):
+        session, tail, source, roller, clock = self.ordinary_curator_tail()
+        session.loader = Mock(namespace='virtualdj',supports_scoped_load=True)
+        order = session.state['order']
+        session.state['executionPlan']['selections'] = [
+            {'id':f"cue-{i}",'trackId':row['id'],'replayVerified':True} for i,row in enumerate(order)]
+        session.update(telemetry={'sampledAt':time.time(),'crossfader':1,'decks':[
+            {'deck':1,'id':order[0]['id'],'loaded':True,'playing':False},
+            {'deck':2,'id':tail['id'],'loaded':True,'playing':True},
+        ]})
+        roller.tick(session,25)
+        self.assertEqual(session.state['rollingQueue'].get('reason'),'curator-pending')
+        old = source.future
+        clock[0] += PENDING_LOOKUP_SECONDS+.1
+        return session,source,roller,clock,old
+
+    def test_expired_tail_renews_one_exact_request_without_using_the_stale_result(self):
+        with patch('hyphy_engine.hyphy_curator_refill.Thread') as worker:
+            session,source,roller,clock,old = self.expired_ordinary_tail()
+            old_memory = source.memory
+            roller.tick(session,80,tail_runway=80)
+            fresh = source.future
+            self.assertIsNot(fresh,old)
+            self.assertIsNot(source.memory,old_memory)
+            old.set_result(({'artist':'Stale Artist','title':'Never Use This'},))
+            roller.tick(session,80,tail_runway=80)
+            self.assertIsNone(session.catalog_job)
+            fresh.set_result(())
+            for _ in range(4):
+                clock[0] += 9
+                roller.tick(session,70,tail_runway=70)
+            self.assertIs(source.future,fresh)
+            self.assertEqual(worker.call_count,2)
+            self.assertIsNone(session.catalog_job)
+            self.assertIsNone(session.state['queuedUpdate'])
+            self.assertEqual(session.state['rollingQueue']['status'],'held')
+            self.assertTrue(session.state['telemetry']['decks'][1]['playing'])
+
+    def test_expired_tail_refuses_unsafe_or_changed_renewal(self):
+        for change in ('short runway','folder','direction','foreign cue','foreign plan','fader','paused',
+                       'hold','pending control','new confirmed control','mix','off','detached','unsafe loader'):
+            with self.subTest(change=change), patch('hyphy_engine.hyphy_curator_refill.Thread') as worker:
+                session,source,roller,_,old = self.expired_ordinary_tail()
+                state = session.state
+                control = state['copilot']
+                reading = state['telemetry']
+                if change=='folder': session.folder = {'id':locator_digest('new folder')}
+                if change=='direction': session.update(agentDirection='Play something different.')
+                if change=='foreign cue': state['executionPlan']['selections'][1]['trackId'] = 'different track'
+                if change=='foreign plan': state['executionPlan']['id'] = 'different plan'
+                if change=='fader': reading['crossfader'] = .4
+                if change=='paused': reading['decks'][1]['playing'] = False
+                if change=='hold': control['held'] = True
+                if change=='pending control': control['command'] = {'id':'go','status':'pending'}
+                if change=='new confirmed control': control['command'] = {'id':'go','status':'confirmed'}
+                if change in ('mix','off'): control['mode'] = change
+                if change=='detached': session.update(rollingQueue=None)
+                if change=='unsafe loader': session.loader.supports_scoped_load = False
+                roller.tick(session,80,tail_runway=25 if change=='short runway' else 80)
+                self.assertIs(source.future,old)
+                self.assertEqual(worker.call_count,1)
+                self.assertIsNone(session.catalog_job)
+                self.assertIsNone(session.state['queuedUpdate'])
+                if change=='hold': self.assertTrue(control['held'])
+                if change=='detached': self.assertIsNone(state['rollingQueue'])
+
+    def test_renewed_tail_catalog_rechecks_physical_and_operator_ownership(self):
+        from functools import partial
+
+        for change in ('folder race','direction','hold','fader','paused','detached'):
+            with self.subTest(change=change), patch('hyphy_engine.hyphy_curator_refill.Thread'):
+                session,source,roller,clock,_ = self.expired_ordinary_tail()
+                with patch('hyphy_engine.vdj_session.CatalogSearch',partial(CatalogSearch,clock=lambda:clock[0])):
+                    roller.tick(session,80,tail_runway=80)
+                    source.future.set_result(({'artist':'New Artist','title':'Exact Recording'},))
+                    roller.tick(session,80,tail_runway=80)
+                job = session.catalog_job
+                self.assertEqual(job.terms,['New Artist Exact Recording'])
+                self.assertAlmostEqual(job.deadline,clock[0]+8)
+                if change=='direction': session.update(agentDirection='A different set.')
+                if change=='hold': session.state['copilot']['held'] = True
+                if change=='fader': session.state['telemetry']['crossfader'] = 0
+                if change=='paused': session.state['telemetry']['decks'][1]['playing'] = False
+                if change=='detached': session.update(rollingQueue=None)
+                folder = {'id':locator_digest('different folder')} if change=='folder race' else session.folder
+                client = Mock(catalog_step_budget=lambda seconds:nullcontext())
+                with (patch.object(session.catalog,'folder',return_value=folder),
+                      patch.object(session.catalog,'search') as search,
+                      patch.object(session,'execute') as execute):
+                    session.service_catalog(client,80)
+                self.assertTrue(job.done)
+                search.assert_not_called()
+                execute.assert_not_called()
+                self.assertIsNone(session.state['queuedUpdate'])
+
+    def test_renewed_tail_draft_revokes_without_removing_an_operator_sibling(self):
+        with patch('hyphy_engine.hyphy_curator_refill.Thread'):
+            session,source,roller,_,_ = self.expired_ordinary_tail()
+            roller.tick(session,80,tail_runway=80)
+            source.future.set_result(({'artist':'Fresh Artist','title':'Fresh Recording'},))
+            roller.tick(session,80,tail_runway=80)
+            fresh = catalog_track('fresh-tail','Fresh Recording','Fresh Artist')
+            manual = catalog_track('manual-tail','Operator Recording','Operator Artist')
+            for row in (fresh,manual):
+                row['engine']['folder_id'] = session.folder['id']
+            session.update(candidates=[*session.state['order'],fresh,manual])
+            session.catalog_job.seen.add(fresh['id'])
+            session.catalog_job.done = True
+            roller.tick(session,80,tail_runway=80)
+            draft = session.state['queuedUpdate']
+            self.assertEqual(draft['ordinaryTailScope']['trackId'],fresh['id'])
+            committed = [row['id'] for row in session.state['order']]
+            session.revise_queue([*committed,fresh['id'],manual['id']], source='operator')
+            edited = session.state['queuedUpdate']
+            self.assertEqual(edited['sourceById'],{fresh['id']:'planner',manual['id']:'operator'})
+            self.assertTrue(session.queue_revision_authorized(edited))
+            session.update(agentDirection='Play a different style.')
+            self.assertFalse(session.queue_revision_authorized(edited))
+            session.retire_stale_queue_revision()
+            remaining = session.state['queuedUpdate']
+            self.assertEqual([row['id'] for row in remaining['tracks']],[*committed,manual['id']])
+            self.assertEqual(remaining['sourceById'],{manual['id']:'operator'})
+            self.assertNotIn('ordinaryTailScope',remaining)
+
     def test_ordinary_tail_keeps_runway_for_the_exact_pending_curator_request(self):
         session, tail, source, roller, clock = self.ordinary_curator_tail(index=0)
         order = session.snapshot()['order']

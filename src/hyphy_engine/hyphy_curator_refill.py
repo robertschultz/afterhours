@@ -204,6 +204,8 @@ class HyphyCuratorRefill:
         self.scope = None
         self.memory = None
         self.requested_at = -float('inf')
+        self.requested_command = None
+        self.requested_plan = None
         self.search_position = None
         self.artist_relations = artist_relations if artist_relations is not None else artist_relation_cache() if self.enabled else None
         self.relation_worker = None
@@ -279,6 +281,23 @@ class HyphyCuratorRefill:
             self.pending_key = None
             self.key = None
 
+    def renew_expired_hints(self, state, order, style, *, activity=None, searched=()):
+        """Start a new request only for the exact expired reservation."""
+        key = hint_key(state, order, style)
+        age = self.clock() - self.requested_at
+        command = ((state.get('copilot') or {}).get('command') or {}).get('id')
+        plan = (state.get('executionPlan') or {}).get('id')
+        if (not self.enabled or self.pending_key != key or self.requested_command != command or self.requested_plan != plan
+                or not PENDING_LOOKUP_SECONDS <= age < float('inf')):
+            return None
+        # An expired worker may still be mutating its private pagination cache.
+        # The replacement cannot see its results or share any of that memory.
+        self.retire_pending_hints()
+        self.future = None
+        self.scope = None
+        self.hints(state, order, style, (), activity=activity, searched=searched)
+        return self.future
+
     def hints(self, state, order, style, neighbors, *, activity=None, searched=()):
         if not self.enabled or not order or not style:
             return ()
@@ -328,6 +347,8 @@ class HyphyCuratorRefill:
         self.key = (key,neighbors)
         self.pending_key = key
         self.requested_at = now
+        self.requested_command = ((state.get('copilot') or {}).get('command') or {}).get('id')
+        self.requested_plan = (state.get('executionPlan') or {}).get('id')
         self.search_position = self.memory.position()
         self.reported = False
         self.future = future = Future()

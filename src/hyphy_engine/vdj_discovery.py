@@ -179,7 +179,8 @@ class CatalogSearch:
         """One bounded browser operation; the music worker chooses a safe gap."""
         s=self.session;now=self.clock();s.check()
         if self.done:return
-        exact_peer = getattr(self,'ordinary_curator_peer',False) is True
+        exact_peer = (getattr(self,'ordinary_curator_peer',False) is True
+                      or getattr(self,'ordinary_tail_retry',False) is True)
         scoped = self.rolling or self.timed_scope is not None or self.provisional_opening
         guard = s.lock if scoped else nullcontext()
 

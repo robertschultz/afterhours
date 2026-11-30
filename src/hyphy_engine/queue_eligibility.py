@@ -5,6 +5,7 @@ recordings survive, in the same order; later cue fitting still has to succeed.
 """
 import copy
 
+from hyphy_engine import copilot_commands, dj_settings, genre_redirect, genre_trajectory
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.recording_availability import PREVIEW_ONLY
 
@@ -42,6 +43,36 @@ def automatic_scan_miss(state):
             or copilot.get('mode') == 'off' or (copilot.get('command') or {}).get('status') == 'pending'):
         return None
     return miss if unprotected_automatic_choice(state, queued, miss, keep_siblings=bool(exact_miss)) else None
+
+
+def ordinary_tail_scope(state, folder):
+    """Exact operator, plan and observed deck authority for a final-record retry."""
+    control = state['copilot']
+    command = control.get('command') or {}
+    plan = state.get('executionPlan') or {}
+    order, index = state['order'], state['index']
+    folder_id = (folder or {}).get('id')
+    if (not folder_id or not state.get('startedAt') or not state.get('rollingQueue') or not state['active']
+            or state['phase']!='playing' or state.get('resumeBlocked') or state.get('entryCadence')
+            or state['mixStyle']!='phrase' or control.get('mode')!='leading' or control.get('held')
+            or command.get('status')=='pending' or not state['setlist']['allowReorder']
+            or not plan.get('applied') or not order or index!=len(order)-1
+            or genre_redirect.active(state) or genre_redirect.crate_only(state)
+            or genre_trajectory.refill_target(state)):
+        return None
+    try:
+        outgoing, _ = copilot_commands.playing_pair(state)
+    except ValueError:
+        return None
+    selections = plan.get('selections') or ()
+    cue = selections[index] if len(selections)>index else {}
+    if (cue.get('replayVerified') is not True or cue.get('trackId')!=outgoing['id'] or not cue.get('id')
+            or outgoing.get('loaded') is not True or any(row.get('playing') is not False
+                for row in state['telemetry']['decks'] if row['deck']!=outgoing['deck'])):
+        return None
+    return (state['id'], state['startedAt'], folder_id, state.get('agentDirection'),
+            dj_settings.selection_epoch(state), command.get('id'), command.get('status'), plan.get('id'),
+            index, cue['id'], outgoing['id'], outgoing['deck'])
 
 
 def preview_failure(availability, tracks, reason=None):

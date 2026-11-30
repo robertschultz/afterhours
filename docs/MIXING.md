@@ -67,8 +67,8 @@ The command reads those files locally and reports PCM measurements for that clip
 The run directory supplies `owned-handoff-private.json`,
 `owned-handoff-private.wav`, and `transition-evidence.jsonl`. The report checks the
 WAV digest, exact recording identities, run, and handoff timestamps. It compares
-matched solo regions using median 100 ms RMS, reports digital rail samples and
+matched solo regions using median 100 ms RMS, reports handoff and whole-clip digital rail samples and
 quiet windows, and leaves the level step unknown if a solo is silent. The input
-manifest can record packet discontinuities. A missing packet receipt leaves that
-part of the evidence unverified. Room sound and listening judgments are separate
+manifest can report packet discontinuities. The archived WAV alone leaves packet
+continuity unverified. Reported poll lag does not narrow the legacy timing bound. Room sound and listening judgments are separate
 measurements.

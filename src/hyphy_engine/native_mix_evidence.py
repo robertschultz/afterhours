@@ -34,7 +34,7 @@ def bind_handoff(manifest, transitions):
             or not all(finite(t) for t in (started, start, end)) or not 0 < started <= start < end
             or not all(is_recording_id(item) for item in pair) or pair[0] == pair[1]):
         raise ValueError('The capture manifest needs an exact run, recording pair and ordered handoff timestamps.')
-    matching = [row for row in transitions if row.get('type', 'transition') == 'transition'
+    matching = [row for row in transitions if row.get('type') == 'transition'
                 and row.get('verified') is True and (row.get('owner'), row.get('startedAt'), row.get('at'))
                 == (owner, started, start)]
     if len(matching) != 1:
@@ -43,8 +43,8 @@ def bind_handoff(manifest, transitions):
     if recording_pair(handoff) != pair or handoff.get('completedAt') != end:
         raise ValueError('The captured recording pair or native completion does not match.')
     request = run.get('startRequestId')
-    if request is not None and (not isinstance(request, str) or not request.strip()
-                                or request != handoff.get('startRequestId')):
+    if (request != handoff.get('startRequestId')
+            or (request is not None and (not isinstance(request, str) or not request.strip()))):
         raise ValueError('The capture request does not match the handoff owner.')
     return {'owner': owner, 'startedAt': started, 'from': pair[0], 'to': pair[1],
             'at': start, 'completedAt': end, **({'startRequestId': request} if request else {})}
@@ -62,9 +62,9 @@ def read_capture(path, manifest):
         rate, frame_count = source.getframerate(), source.getnframes()
         if source.getnchannels() != 2 or source.getsampwidth() != 2 or not 8000 <= rate <= 192000 or rate % 10:
             raise ValueError('Expected stereo PCM16 with a sample rate divisible into 100 ms windows.')
-        pcm = source.readframes(frame_count)
+        pcm = source.readframes(frame_count + 1)
     if len(pcm) != frame_count * 4:
-        raise ValueError('The PCM payload is truncated.')
+        raise ValueError('The PCM payload is truncated or has a partial stereo frame.')
     duration = manifest['windowSeconds']
     if not finite(duration) or abs(frame_count / rate - duration) > 1 / rate:
         raise ValueError('The audio frame count does not match the capture receipt.')
@@ -78,8 +78,9 @@ def alignment(manifest, blend, duration):
         raise ValueError('The observed mix position must be inside the capture.')
     if lag is not None and (not finite(lag) or not 0 <= lag <= MAX_OBSERVATION_LAG_SECONDS):
         raise ValueError('The observed mix lag is outside the capture protocol.')
-    earliest = observed - (MAX_OBSERVATION_LAG_SECONDS if lag is None else lag)
-    latest = observed - (0 if lag is None else lag)
+    # A reported polling lag is descriptive. The legacy receipt has no
+    # independent sample-clock anchor with which to narrow this interval.
+    earliest, latest = observed - MAX_OBSERVATION_LAG_SECONDS, observed
     before_end = earliest - GUARD_SECONDS
     after_start = latest + blend + GUARD_SECONDS
     return earliest, latest, {
@@ -118,7 +119,10 @@ def measure_native_handoff(manifest, wav_path, transitions):
     rms = 20 * np.log10(np.maximum(1e-6, np.sqrt(np.mean(signal**2, axis=(1, 2)))))
     levels = section_levels(rms, ranges)
     medians = {key: row['medianRmsDbfs'] for key, row in levels.items()}
-    quiet = rms < SILENCE_DBFS
+    first_frame = math.floor((earliest - GUARD_SECONDS) * 10)
+    last_frame = math.ceil((latest + blend + GUARD_SECONDS) * 10)
+    handoff_rms = rms[first_frame:last_frame]
+    quiet = handoff_rms < SILENCE_DBFS
     edges = np.flatnonzero(np.diff(np.r_[False, quiet, False]))
     rails = (stereo <= -32767) | (stereo >= 32767)
     audible_solos = min(medians['outgoing'], medians['incoming']) >= SILENCE_DBFS
@@ -132,10 +136,13 @@ def measure_native_handoff(manifest, wav_path, transitions):
         'gapThresholdDbfs': SILENCE_DBFS,
         'maximumGapMs': int(np.max(edges[1::2] - edges[::2], initial=0)) * 100,
         'quietWindows': int(np.sum(quiet)),
-        'clippedSamples': int(np.sum(rails)),
+        'clippedSamples': int(np.sum(rails[first_frame * width:last_frame * width])),
+        'clipDiagnostic': {'quietWindows': int(np.sum(rms < SILENCE_DBFS)),
+                           'clippedSamples': int(np.sum(rails))},
         'railBasis': 'absolute-pcm16-at-or-above-32767',
-        'masterSignalObserved': bool(np.max(rms) >= SILENCE_DBFS),
-        'packetContinuity': 'observed-contiguous' if discontinuities == 0 else 'unverified',
+        'masterSignalObserved': bool(np.max(handoff_rms) >= SILENCE_DBFS),
+        'packetContinuity': 'unverified',
+        'reportedPacketDiscontinuities': discontinuities,
         'signalInAllRegions': min(medians.values()) >= SILENCE_DBFS,
         'levelMeasurement': 'median-rms-100ms',
         'levelStepDb': medians['incoming'] - medians['outgoing'] if audible_solos else None,
@@ -146,6 +153,7 @@ def measure_native_handoff(manifest, wav_path, transitions):
         'incomingWindowCount': levels['incoming']['windowCount'],
         'levels': levels,
         'alignment': {'earliestEntrySeconds': earliest, 'latestEntrySeconds': latest,
-                      'observedLagSeconds': manifest.get('observedMixingLagSeconds'),
+                      'reportedLagSeconds': manifest.get('observedMixingLagSeconds'),
+                      'handoffStartFrame100ms': first_frame, 'handoffEndFrame100ms': last_frame,
                       'guardSeconds': GUARD_SECONDS, 'soloSeconds': SOLO_SECONDS},
     }

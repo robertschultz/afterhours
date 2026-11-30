@@ -20,7 +20,7 @@ def main():
         with (root / 'transition-evidence.jsonl').open() as source:
             capture = measure_native_handoff(manifest, root / 'owned-handoff-private.wav',
                                              (json.loads(line) for line in source if line.strip()))
-    except (KeyError, OSError, TypeError, ValueError, wave.Error) as error:
+    except (EOFError, KeyError, OSError, TypeError, ValueError, wave.Error) as error:
         parser.error(str(error))
     print(json.dumps(capture, indent=2, allow_nan=False))
 

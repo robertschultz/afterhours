@@ -41,7 +41,9 @@ class NativeMixEvidenceTests(unittest.TestCase):
         return measure_native_handoff(self.manifest, self.path, [self.receipt])
 
     def test_guarded_equal_solos_and_separate_digests(self):
-        self.samples[2 * 2 * self.rate:2 * 2 * self.rate + self.rate // 5] = 0
+        self.samples[4 * 2 * self.rate:4 * 2 * self.rate + self.rate // 5] = 0
+        self.samples[:self.rate] = 0
+        self.samples[-1] = 32767
         self.samples[9 * self.rate * 2:9 * self.rate * 2 + 3] = (32767, -32767, -32768)
         self.manifest['packetDiscontinuities'] = 0
         self.write()
@@ -51,7 +53,9 @@ class NativeMixEvidenceTests(unittest.TestCase):
         self.assertEqual(result['clippedSamples'], 3)
         self.assertEqual(result['outgoingWindowCount'], 20)
         self.assertEqual(result['incomingWindowCount'], 20)
-        self.assertEqual(result['packetContinuity'], 'observed-contiguous')
+        self.assertEqual(result['packetContinuity'], 'unverified')
+        self.assertEqual(result['reportedPacketDiscontinuities'], 0)
+        self.assertEqual(result['clipDiagnostic'], {'quietWindows': 6, 'clippedSamples': 4})
         self.assertIs(result['signalInAllRegions'], True)
         self.assertEqual(result['binding']['pcmSha256'], sha256(self.samples.tobytes()).hexdigest())
         self.assertNotEqual(result['binding']['pcmSha256'], result['binding']['wavSha256'])
@@ -65,7 +69,7 @@ class NativeMixEvidenceTests(unittest.TestCase):
         self.assertIsNone(result['overlapAboveLouderSoloDb'])
         self.assertIs(result['masterSignalObserved'], False)
         self.assertIs(result['signalInAllRegions'], False)
-        self.assertEqual(result['maximumGapMs'], 20000)
+        self.assertEqual(result['maximumGapMs'], 13000)
         self.assertEqual(result['packetContinuity'], 'unverified')
 
     def test_wrong_run_request_pair_or_duplicate_receipt_cannot_grade(self):
@@ -76,6 +80,10 @@ class NativeMixEvidenceTests(unittest.TestCase):
         for changed, reason in cases:
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, reason):
                 measure_native_handoff(self.manifest, self.path, [{**self.receipt, **changed}])
+        self.manifest['run'].pop('startRequestId')
+        with self.assertRaisesRegex(ValueError, 'request'):
+            self.grade()
+        self.manifest['run']['startRequestId'] = 'request'
         with self.assertRaisesRegex(ValueError, 'one matching'):
             measure_native_handoff(self.manifest, self.path, [self.receipt, self.receipt])
 
@@ -91,4 +99,19 @@ class NativeMixEvidenceTests(unittest.TestCase):
         self.path.write_bytes(self.path.read_bytes()[:-4])
         self.manifest['wavSha256'] = sha256(self.path.read_bytes()).hexdigest()
         with self.assertRaisesRegex(ValueError, 'truncated'):
+            self.grade()
+
+    def test_partial_trailing_stereo_frame_and_unverified_lag(self):
+        self.write()
+        self.manifest['observedMixingLagSeconds'] = 0
+        result = self.grade()
+        self.assertEqual(result['alignment']['earliestEntrySeconds'], 5)
+        self.assertEqual(result['alignment']['latestEntrySeconds'], 8)
+        malformed = bytearray(self.path.read_bytes())
+        for offset in (4, 40):
+            malformed[offset:offset + 4] = (int.from_bytes(malformed[offset:offset + 4], 'little') + 2).to_bytes(4, 'little')
+        malformed.extend(b'\xff\x7f')
+        self.path.write_bytes(malformed)
+        self.manifest['wavSha256'] = sha256(malformed).hexdigest()
+        with self.assertRaisesRegex(ValueError, 'partial stereo frame'):
             self.grade()

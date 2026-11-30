@@ -20,9 +20,15 @@ from hyphy_engine.vdj_mixing import CONTROLS, NativeHandoff, TransitionMixer, tr
 RATE = 24_000
 TICK = 1 / 16
 TARGET_RMS_DBFS = -23.0
+PCM_RAIL = .999969
 PREROLL = POSTROLL = 8
 ARMS = ('straight', 'outgoing-loop', 'incoming-loop', 'arrangement-bass')
 STEM_CONTROLS = CONTROLS[:3]
+STAGING_SOURCE_STEP_DB = 6.33
+STAGING_MAX_CUT_DB = 6.0
+STAGING_DEADBAND_DB = 1.5
+STAGING_SOLO_BEATS = 4
+STAGING_MARGIN_BEATS = 1
 
 
 @dataclass(frozen=True)
@@ -523,7 +529,7 @@ def event_metrics(events, samples, fixture, timing, arm, loop):
 
 
 def write_wav(path, audio, sample_rate=RATE):
-    pcm = np.rint(np.clip(audio, -.999969, .999969) * 32767).astype('<i2')
+    pcm = np.rint(np.clip(audio, -PCM_RAIL, PCM_RAIL) * 32767).astype('<i2')
     with wave.open(str(path), 'wb') as handle:
         handle.setnchannels(2)
         handle.setsampwidth(2)
@@ -536,7 +542,97 @@ def fixture_sources(fixture, timing):
     return {number: fixture_audio(fixture, number, beats) for number in (1, 2)}
 
 
-def run(output: Path, *, arms=ARMS, fixtures=FIXTURES):
+def rms_frames_dbfs(audio):
+    """100 ms RMS on all channels, with the incomplete last frame dropped."""
+    size = RATE // 10
+    blocks = audio[:len(audio) // size * size].reshape((-1, size, *audio.shape[1:]))
+    power = np.mean(np.square(blocks, dtype=np.float64), axis=tuple(range(1, blocks.ndim)))
+    return 10 * np.log10(np.maximum(power, 1e-18))
+
+
+def staging_level_metrics(audio):
+    frames = rms_frames_dbfs(audio)
+    return {
+        'medianRmsDbfs': round(float(np.median(frames)), 3),
+        'quietest100msDbfs': round(float(np.min(frames)), 3),
+        'quiet100msWindowsBelowMinus65Dbfs': int(np.count_nonzero(frames < -65)),
+        'windowCount': len(frames),
+        'peakDbfs': round(db(np.max(np.abs(audio))), 3),
+        'prePcmRailSamples': int(np.count_nonzero(np.abs(audio) >= PCM_RAIL)),
+    }
+
+
+def staged_level_pair(output, fixture, timing, sources):
+    """Replay one control curve with the same master gain and a pre-cue trim."""
+    period = 60 / fixture.bpm
+    lead = STAGING_MARGIN_BEATS
+    length = STAGING_SOLO_BEATS
+    fade = fixture.fade_beats
+    exit_beat = timing['mixAtBeat']
+
+    def sample(beat):
+        return round(beat * period * RATE)
+
+    source_windows = {'outgoing': (1, sample(exit_beat - lead - length), sample(exit_beat - lead)),
+                      'incoming': (2, sample(fade + lead), sample(fade + lead + length))}
+
+    def decoded_levels(material):
+        # The outgoing cue window and the incoming post-intro body window are
+        # available in the decoded buffers before the mixer begins the handoff.
+        levels = []
+        for deck, start, end in source_windows.values():
+            mono = material[deck][:, start:end].sum(axis=0)
+            levels.append(float(np.median(rms_frames_dbfs(mono))))
+        return levels
+
+    outgoing, incoming = decoded_levels(sources)
+    material = {1: sources[1], 2: sources[2] * 10 ** ((STAGING_SOURCE_STEP_DB - incoming + outgoing) / 20)}
+    # Keep the synthetic decoded sources within digital headroom without
+    # changing their level difference.
+    source_peak = max(float(np.max(np.abs(stems.sum(axis=0)))) for stems in material.values())
+    if source_peak > .96:
+        material = {deck: stems * (.96 / source_peak) for deck, stems in material.items()}
+
+    outgoing, incoming = decoded_levels(material)
+    step = incoming - outgoing
+    trim_db = -min(step, STAGING_MAX_CUT_DB) if step > STAGING_DEADBAND_DB else 0.
+    prepared = {1: material[1], 2: material[2] * 10 ** (trim_db / 20)}
+    samples, _, _, _, _ = simulate(fixture, timing, material)
+    windows = {'outgoing': (PREROLL - lead - length, PREROLL - lead),
+               'overlap': (PREROLL, PREROLL + fade),
+               'incoming': (PREROLL + fade + lead, PREROLL + fade + lead + length)}
+    windows = {name: (sample(start), sample(end)) for name, (start, end) in windows.items()}
+    baseline_audio, _ = render(fixture, samples, material)
+    start, end = windows['outgoing']
+    reference = float(np.median(rms_frames_dbfs(baseline_audio[start:end])))
+    master_gain = 10 ** ((TARGET_RMS_DBFS - reference) / 20)
+    prepared_audio, _ = render(fixture, samples, prepared)
+    arms = {}
+    for name, audio, trim in (('baseline', baseline_audio, 0.), ('prepared', prepared_audio, trim_db)):
+        audio *= master_gain
+        levels = {phase: staging_level_metrics(audio[start:end]) for phase, (start, end) in windows.items()}
+        levels['entireRender'] = staging_level_metrics(audio)
+        solo_step = levels['incoming']['medianRmsDbfs'] - levels['outgoing']['medianRmsDbfs']
+        filename = f'{fixture.name}-level-staging-{name}.wav'
+        write_wav(output / filename, audio)
+        arms[name] = {'audio': filename, 'incomingPreCueTrimDb': trim,
+                      'incomingMinusOutgoingMedianRmsDb': round(solo_step, 3), 'levels': levels}
+    return {
+        'scope': 'Synthetic recordings and straight mixer controls, with one shared master gain for both renders.',
+        'configuredSourceStepDb': STAGING_SOURCE_STEP_DB,
+        'decodedSoloMedianRmsDbfs': {'outgoing': round(outgoing, 3), 'incoming': round(incoming, 3)},
+        'commonMasterGainDb': round(db(master_gain), 3),
+        'outgoingReferenceMedianRmsDbfs': TARGET_RMS_DBFS,
+        'preCuePolicy': {'maxAttenuationDb': STAGING_MAX_CUT_DB, 'deadbandDb': STAGING_DEADBAND_DB},
+        'decodedMeasurementWindows': {name: {'deck': deck, 'startSample': start, 'endSample': end}
+                                      for name, (deck, start, end) in source_windows.items()},
+        'measurementWindows': {name: {'startSample': start, 'endSample': end}
+                               for name, (start, end) in windows.items()},
+        'arms': arms,
+    }
+
+
+def run(output: Path, *, arms=ARMS, fixtures=FIXTURES, include_level_staging=False):
     output.mkdir(parents=True, exist_ok=False)
     report = {
         'schemaVersion': 1,
@@ -587,6 +683,8 @@ def run(output: Path, *, arms=ARMS, fixtures=FIXTURES):
                     'lowBandDropoutBeatDelta': (measured['lowBandBeatsBelowMinus48Dbfs']
                                                 - pinned['lowBandBeatsBelowMinus48Dbfs']),
                 }
+        if include_level_staging:
+            result['levelStaging'] = staged_level_pair(output, fixture, timing, sources)
         report['fixtures'].append(result)
     (output / 'comparison.json').write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
     return report

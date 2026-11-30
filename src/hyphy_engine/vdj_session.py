@@ -36,6 +36,7 @@ from hyphy_engine import ai_mix
 from hyphy_engine import tempo_planner
 from hyphy_engine import copilot_commands
 from hyphy_engine import dj_settings
+from hyphy_engine import genre_redirect
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
@@ -367,7 +368,7 @@ class DJSession:
     def rolling_queue_snapshot(self):
         """Detach the inputs to refill selection, including exact earlier recordings."""
         fields = ('id', 'startedAt', 'index', 'active', 'phase', 'order', 'candidates', 'entryCadence',
-                  'agentDirection', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
+                  'agentDirection', 'genreRedirect', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
                   'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm')
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
@@ -1993,7 +1994,7 @@ class DJSession:
         if (rolling is True or isinstance(getattr(job,'timed_scope',None),tuple)) and not self.state.get('rollingQueue'):
             job.finish(str(RollingCatalogRevoked()))
             return
-        if isinstance(getattr(job,'related_prefetch',None),RelatedArtist):
+        if isinstance(getattr(job,'related_prefetch',None),RelatedArtist) or getattr(job,'genre_redirect',None):
             self.service_related_artist(client,job,lookahead_seconds)
             return
         if isinstance(getattr(job,'timed_scope',None),tuple):
@@ -2028,11 +2029,14 @@ class DJSession:
             try:job.authorize()
             except BridgeError as error:
                 job.finish(str(error));return
-            margin = seconds_available-RELATED_PREFETCH_YIELD_SECONDS
+            genre_search = bool(getattr(job,'genre_redirect',None))
+            reserve = genre_redirect.CATALOG_RESERVE_SECONDS if genre_search else RELATED_PREFETCH_YIELD_SECONDS
+            margin = seconds_available - reserve
             remaining = job.deadline - job.clock()
             if (not callable(limit) or not math.isfinite(margin) or margin <= 0
                     or (self.background_job is not None and not self.background_job.navigation_idle()) or remaining <= 0):
-                job.finish('Related-artist search yielded to the next measured handoff.')
+                purpose = 'Genre' if genre_search else 'Related-artist'
+                job.finish(f'{purpose} search yielded to the next measured handoff.')
                 return
             job.related_prefetch_running=True
         try:

@@ -228,7 +228,7 @@ class CatalogSearch:
                         self.resolved_references[track['id']] = self.public_reference
                 if matches and track['id'] not in self.seen:
                     usable = True
-                    if self.related_prefetch:
+                    if self.related_prefetch or getattr(self, 'genre_redirect', None):
                         # The speculative window has no spare budget for
                         # SQLite contention. Normal analysis archives accepted rows.
                         witness = related_catalog_witness(track)
@@ -237,7 +237,8 @@ class CatalogSearch:
                         inserted = False
                         if usable:
                             inserted=s.keep_catalog_candidate(track,term,self.position)
-                            self.related_witnesses[track['id']] = witness
+                            if self.related_prefetch:
+                                self.related_witnesses[track['id']] = witness
                     else:
                         # Keep the archive record even if the working pool is full.
                         _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)

@@ -1,9 +1,10 @@
 """Append compatible recordings within the running set's native worker."""
 from dataclasses import dataclass
 from itertools import combinations
+from time import monotonic
 import re
 
-from hyphy_engine import dj_settings
+from hyphy_engine import dj_settings, genre_redirect
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.hyphy_curator_refill import RelatedArtist, hint_key
@@ -23,6 +24,9 @@ MAX_VERIFIED_REFERENCES = 128
 NATIVE_MISSES_BEFORE_FALLBACK = 2
 ORDINARY_RELATED_SEARCH_SECONDS = 4
 ORDINARY_RELATED_MAX_ROWS = 4
+GENRE_REDIRECT_SECONDS = 5
+GENRE_REDIRECT_QUERIES = 2
+GENRE_REDIRECT_CATALOG_ROWS = 16
 CHRISTIAN_GENRES = frozenset(('christian','christian gospel','christian and gospel','christian contemporary',
                               'contemporary christian','christian pop','ccm'))
 UNSPECIFIED_GENRES = frozenset(('', 'other', 'unknown', 'music', 'dance', 'electronic', 'dance electronic',
@@ -244,6 +248,7 @@ class RollingQueue:
         self.last_exact_search = None
         self.staged_native_supply = set()
         self.native_fallback_round = 0
+        self.redirect_window = None
 
     def refresh_verified_references(self, state, catalog):
         scope = playback_feedback_scope(state)
@@ -280,6 +285,7 @@ class RollingQueue:
         with session.lock:
             session.retire_stale_queue_revision()
             state = session.state
+            self.observe_genre_redirect(session, state)
             rolling = state.get('rollingQueue') or {}
             ordinary_reservation = not state.get('entryCadence') and rolling.get('reason')=='curator-pending'
             if ordinary_reservation and (session.cancel.is_set() or not state['active']
@@ -511,6 +517,7 @@ class RollingQueue:
                 # reservation. Revoke it before reading or acting on the lead.
                 self.release_curator_reservation(session)
                 return
+            redirect = genre_redirect.active(state)
             if (not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
                     and len(order) - state['index'] - 1 <= 2):
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
@@ -537,6 +544,16 @@ class RollingQueue:
             else:
                 candidates = sorted((row for row in candidates if row['id'] in operator_deferred
                     or ordinary_affinity(row, style, (order[0], tail), related_artists)), key=score)
+            if redirect:
+                exact = [row for row in candidates if self.matches_redirect(row, redirect, session.loader.namespace)]
+                if not exact and not operator_deferred and self.reserve_genre_redirect(
+                        session, state, order, redirect, related_artists, lookahead_seconds):
+                    return
+                if not exact and not operator_deferred:
+                    self.finish_genre_redirect(session, redirect)
+                    redirect = None
+                exact_ids = {row['id'] for row in exact}
+                candidates = exact + [row for row in candidates if row['id'] not in exact_ids]
             if deferred:
                 ranked = {t['id']: t for t in candidates}
                 requested = [ranked[t['id']] for t in deferred if t['id'] in ranked]
@@ -574,7 +591,7 @@ class RollingQueue:
                             break
                         if not operator and repeats_work(track, work_history(picked)):
                             continue
-                    if (not timed_set and not quick and not operator and tail_credit & credit(track.get('artist'))
+                    if (not timed_set and not quick and not operator and not redirect and tail_credit & credit(track.get('artist'))
                             and self.prefetch_distinct(session, state, order, style, related_artists, lookahead_seconds)):
                         return
                     try:
@@ -614,6 +631,13 @@ class RollingQueue:
                                       musicEvidence=evidence)
                         predecessor = track
                 session.update(rollingQueue={'status': 'preparing', 'next': picked[0]['title']})
+                if redirect and selected[0] not in operator_deferred:
+                    if self.matches_redirect(picked[0], redirect, session.loader.namespace):
+                        session.update(genreRedirect={**redirect, 'status': 'preparing', 'trackId': selected[0]})
+                        session.event(f"Preparing {redirect['genre']} for a measured handoff.",
+                                      'queue', trackId=selected[0], stage='genre-redirect-preparing')
+                    else:
+                        self.finish_genre_redirect(session, redirect)
                 return
 
             if timed_set:
@@ -635,6 +659,86 @@ class RollingQueue:
             if not searching and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
+
+    @staticmethod
+    def matches_redirect(row, redirect, namespace):
+        return (genre_redirect.style(row.get('genre')) == redirect['genre']
+                and timed_catalog_identity(row, redirect['context']['folderId'], namespace))
+
+    def finish_genre_redirect(self, session, redirect):
+        session.update(genreRedirect={**redirect, 'status': 'fallback'})
+        session.event(f"No compatible {redirect['genre']} recording was verified in time. Keeping the prepared set.",
+                      'queue', stage='genre-redirect-fallback')
+
+    def observe_genre_redirect(self, session, state):
+        request = state.get('genreRedirect') or {}
+        if request.get('status') != 'preparing':
+            return
+        if (state.get('id'), state.get('startedAt')) != (
+                request['context']['sessionId'], request['context']['startedAt']):
+            return
+        target = request['trackId']
+        if any(row['id'] == target for row in state['order'][request['context']['index']+2:]):
+            session.update(genreRedirect={**request, 'status': 'queued'})
+            session.event(f"A measured {request['genre']} recording is queued.", 'queue',
+                          trackId=target, stage='genre-redirect-queued')
+            return
+        queued = state.get('queuedUpdate') or {}
+        if queued.get('status') == 'blocked' and any(row['id'] == target for row in queued['tracks']):
+            self.finish_genre_redirect(session, request)
+
+    def reserve_genre_redirect(self, session, state, order, redirect, relations, lookahead):
+        if (not finite(lookahead) or lookahead <= genre_redirect.CATALOG_RESERVE_SECONDS
+                or state['index']+1 >= len(order)):
+            return False
+        request = redirect['requestId']
+        clock = getattr(self.hyphy_curator, 'clock', monotonic)
+        window = self.redirect_window
+        if not window or window['requestId'] != request:
+            window = {'requestId':request, 'index':state['index'], 'deadline':clock()+GENRE_REDIRECT_SECONDS,
+                      'searched':set(), 'attempts':0}
+            self.redirect_window = window
+        elif window['index'] != state['index'] and redirect['status'] == 'queued':
+            window.update(index=state['index'], deadline=clock()+GENRE_REDIRECT_SECONDS, attempts=0)
+            # A genre query can now yield an unheard successor. Exact
+            # artist/title leads remain single-use for this request.
+            window['searched'].discard(redirect['genre'])
+        if clock() >= window['deadline']:
+            return False
+        job = session.catalog_job
+        if job and not job.done:
+            return True
+        if window['attempts'] >= GENRE_REDIRECT_QUERIES:
+            return False
+        if self.search(session,state,order,redirect['genre'],False,relations=relations,
+                       genre_request=redirect, genre_window=window):
+            session.event(f"Checking the native catalog for {redirect['genre']}.",
+                          'hyphy-curator-discovery', stage='genre-redirect-search')
+            return True
+        pending = getattr(self.hyphy_curator, 'pending_hints', None)
+        return bool(callable(pending) and pending(state, order, redirect['genre']))
+
+    def authorize_genre_catalog(self, session, job, redirect, state, window):
+        context = genre_redirect.context(state)
+        job.genre_redirect = redirect['requestId']
+        job.required_folder = context['folderId']
+        job.deadline = min(job.clock()+GENRE_REDIRECT_SECONDS, window['deadline'])
+        job.target = job.quota = 1
+        job.max_rows = GENRE_REDIRECT_CATALOG_ROWS
+        job.reuse_matches = True
+        available = self.fresh_native_supply(state, state['order'], timed_genre(redirect['genre']),
+                                             context['folderId'], session.loader.namespace)
+
+        def authorize():
+            with session.lock:
+                current = {**session.state, 'catalogFolder':session.folder}
+                if (session.cancel.is_set() or session.catalog_job is not job or genre_redirect.active(current) != redirect
+                        or genre_redirect.context(current)!=context or job.clock()>=job.deadline):
+                    raise RollingCatalogRevoked()
+
+        job.authorize = authorize
+        job.rolling_accepts = lambda row: (available(row)
+                and self.matches_redirect(row,redirect,session.loader.namespace))
 
     def prefetch_distinct(self, session, state, order, style, relations, seconds):
         """Give one exact peer a chance before using the same-credit fallback."""
@@ -781,7 +885,8 @@ class RollingQueue:
         session.update(rollingQueue={'status':'held'})
 
     def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False,
-               low_reserve=False, direction_limit=None, ordinary_reservation=False):
+               low_reserve=False, direction_limit=None, ordinary_reservation=False,
+               genre_request=None, genre_window=None):
         tail = order[-1]
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         exact_subject = direction_limit and direction_limit.kind != 'genre'
@@ -798,8 +903,9 @@ class RollingQueue:
             terms = [str(track.get('artist') or '').strip() for track in reversed(order[-3:])]
         sourced = tuple(row for row in relations if not exact_subject and isinstance(row, RelatedArtist) and row.public_seed_id()
                         and any(artist_matches(anchor,row.anchor) for anchor in (order[0],order[-1])))
+        excluded = self.searched | genre_window['searched'] if genre_request else self.searched
         leads = () if exact_subject or (not timed_set and not ordinary_curator_allowed(state)) else self.hyphy_curator.hints(
-            state, order, style, sourced, activity=session.event, searched=self.searched)
+            state, order, style, sourced, activity=session.event, searched=excluded)
         if direct_neighbor and sourced and self.search_related(session,state,order,style,sourced,None):
             return True
         identified = {f"{lead['artist']} {lead['title']}": lead for lead in leads}
@@ -820,12 +926,17 @@ class RollingQueue:
         fallback = ()
         if timed_set and not exact_subject and low_reserve and self.exact_native_misses>=NATIVE_MISSES_BEFORE_FALLBACK:
             fallback = self.native_fallbacks(order,style,scope,session.loader.namespace,sourced,leads)
+        # Use the same native search owner for exact Curator leads and the
+        # bounded explicit genre fallback.
+        if genre_request:
+            terms = [style]
         standard = [(term,None) for term in (*identified,*terms)]
+        searched = genre_window['searched'] if genre_request else self.searched
         for term, kind in (*fallback,*standard):
             key = normalized(term)
-            if not key or key in self.searched or len(term) > 95 or ';' in term:
+            if not key or key in searched or len(term) > 95 or ';' in term:
                 continue
-            self.searched.add(key)
+            searched.add(key)
             target = state.get('quickTargetBpm') or tail['bpm']
             try:
                 session.discover_more(term, bpm_min=max(40, target * .90), bpm_max=min(300, target * 1.11))
@@ -839,8 +950,11 @@ class RollingQueue:
                 job.set_rolling_seed(lead['artist'], lead['title'], version=lead.get('version'),
                                      exact_credits=True, linked_provider_reference=linked,
                                      public_reference=lead.get('public_reference'))
-                if ordinary_reservation:
+                if ordinary_reservation and not genre_request:
                     self.authorize_reserved_catalog(session,job,state,order,style)
+            if genre_request:
+                genre_window['attempts'] += 1
+                self.authorize_genre_catalog(session,job,genre_request,state,genre_window)
             if timed_set:
                 expected_order = tuple(row['id'] for row in order) if kind else ()
 
@@ -887,7 +1001,7 @@ class RollingQueue:
             if not lookahead:
                 session.update(rollingQueue={'status': 'searching', 'term': term, **reason})
             return True
-        if (not exact_subject and not lookahead
+        if (not exact_subject and not lookahead and not genre_request
                 and self.pending_curator(state,order,style,timed_set,low_reserve)):
             # The exact current lookup still owns time. Keep the measured
             # tail's preparation runway available while waiting for its leads.

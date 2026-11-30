@@ -38,7 +38,7 @@ from hyphy_engine import agent_loop
 from hyphy_engine import dj_settings, dj_discovery
 from hyphy_engine import set_plan
 from hyphy_engine import learned_preferences
-from hyphy_engine import native_settings
+from hyphy_engine import native_settings, genre_redirect
 from hyphy_engine import guest_coordinator
 from hyphy_engine import crowd_choice
 from hyphy_engine.agent_mentions import validate_handoff
@@ -80,6 +80,7 @@ SCHEMA = ai_mix.obj({
     'reply':STR, 'direction':STR,
     'queueControl':{'anyOf':[{'type':'null'},ai_mix.obj({
         'requestId':STR,'action':{'type':'string','enum':['hold','resume']}})]},
+    'genreRedirect':{'anyOf':[{'type':'null'},ai_mix.obj({'requestId':STR,'genre':STR})]},
     'cadenceChange':{'anyOf':[{'type':'null'},ai_mix.obj({
         'requestId':STR,'intervalsSeconds':{'type':'array','minItems':1,'maxItems':8,
             'items':{'type':'integer','minimum':30,'maximum':180}}})]},
@@ -556,6 +557,10 @@ def planning_request(packet, lookups=None, transcript=None):
             raise ValueError('This cadence change does not match the approved operator turn.')
         schema['properties']['cadenceChange']['anyOf'][1]['properties']['requestId']['enum']=[cadence['requestId']]
     else:schema['properties']['cadenceChange']={'type':'null'}
+    redirect=packet.get('genreRedirectPolicy')
+    if redirect and operator_turn and operator and redirect['requestId']==operator.get('id'):
+        schema['properties']['genreRedirect']['anyOf'][1]['properties']['requestId']['enum']=[redirect['requestId']]
+    else:schema['properties']['genreRedirect']={'type':'null'}
     handoff_allowed=operator_turn and bool(packet.get('mentionedAgents'))
     performance_allowed=operator_turn and (packet.get('performanceContext') or {}).get('ready') is True
     if not handoff_allowed:schema['properties']['handoff']={'type':'null'}
@@ -585,6 +590,7 @@ def planning_request(packet, lookups=None, transcript=None):
         return ((COMPACT_INSTRUCTIONS if compact_instructions else INSTRUCTIONS)+(START_INSTRUCTIONS if start_allowed else '')+
                 (prompt_plan.INSTRUCTIONS if operator_turn and packet.get('sessionPlanPolicy') else '')+
                 (CADENCE_INSTRUCTIONS if cadence else '')+
+                (genre_redirect.INSTRUCTIONS if redirect else '')+
                 (HANDOFF_INSTRUCTIONS if handoff_allowed else '')+
                 (PERFORMANCE_INSTRUCTIONS if performance_allowed else
                  '\nVideo actions unavailable: performance=null. For a requested visible action, explain video must be enabled; nothing was saved or executed.' if operator_turn else '')+
@@ -823,7 +829,7 @@ def evaluate(packet, opener=urlopen, lookups=None, on_step=None, allowed=None, s
 
 def validate_decision(result, session):
     # Older saved proposals and local fixtures predate performance directions.
-    if isinstance(result,dict):result={'queueControl':None,'cadenceChange':None,'playbackAction':None,'sessionScope':None,'sessionPlan':None,'performance':None,'handoff':None,'deferredTracks':None,'tempoTargets':None,'selectionReview':None,'requestVerdicts':None,'crowdChoice':None,'cueChoices':None,'trackInsertion':None,**result}
+    if isinstance(result,dict):result={'queueControl':None,'cadenceChange':None,'genreRedirect':None,'playbackAction':None,'sessionScope':None,'sessionPlan':None,'performance':None,'handoff':None,'deferredTracks':None,'tempoTargets':None,'selectionReview':None,'requestVerdicts':None,'crowdChoice':None,'cueChoices':None,'trackInsertion':None,**result}
     if not isinstance(result,dict) or set(result)!=set(SCHEMA['properties']):
         raise ValueError('AI direction has an invalid format.')
     control=result['queueControl']
@@ -843,6 +849,10 @@ def validate_decision(result, session):
                        if field not in ('cadenceChange','reply','direction','reason','trackIds'))):
             raise ValueError('A cadence change must identify one operator request and leave other actions empty.')
         validate_entry_cadence(cadence['intervalsSeconds'])
+    redirect=genre_redirect.parse(result['genreRedirect'])
+    if redirect and (result.get('trackIds') or any(value is not None for field,value in result.items()
+            if field not in ('genreRedirect','reply','direction','reason','trackIds'))):
+        raise ValueError('A genre change cannot be combined with another queue or transport action.')
     insertion=result['trackInsertion']
     conflicting=('trackIds','search','mixTransitions','tempoTargets','cueChoices','selectionReview',
                  'crowdChoice','sessionScope','sessionPlan','playbackAction','handoff','performance')
@@ -863,6 +873,7 @@ def validate_decision(result, session):
         if not isinstance(result[key],str) or not (0 if key=='direction' else 1)<=len(result[key])<=1600:
             raise ValueError('AI direction text is invalid.')
     result=copy.deepcopy(result)
+    result['genreRedirect']=redirect
     result['sessionPlan']=prompt_plan.validate(result['sessionPlan'])
     action=result['playbackAction']
     if action is not None and (not isinstance(action,dict) or set(action)!={'requestId','action'} or
@@ -1015,6 +1026,7 @@ class DJAgent:
         self.preparation_requests=[]
         self.playback_request=None;self.session_scope=None;self.clarification=None;self.start_candidate=None
         self.queue_control_request=None
+        self.genre_redirect_request=None
         self.cadence_request=None
         self.cadence_delivery=None
         self.prompt_plan_request=None
@@ -1148,6 +1160,7 @@ class DJAgent:
         """Discard unaccepted choices; keep the already accepted audio pipeline."""
         self.generation+=1
         self.queue_control_request=None
+        self.genre_redirect_request=None
         self.cadence_request=None
         self.planner.cancel_evaluating(message)
         self.awaiting_catalog=False;self.search_rounds=0;self.searches=set()
@@ -1195,6 +1208,8 @@ class DJAgent:
         return reply_id
 
     def cancel_cadence_turn(self, *, voice_only=False):
+        if self.genre_redirect_request and (not voice_only or self.genre_redirect_request['source']=='voice'):
+            self.genre_redirect_request=None
         if self.cadence_request and (not voice_only or self.cadence_request['source']=='voice'):
             self.cadence_request=None
         delivery=self.cadence_delivery
@@ -1978,6 +1993,7 @@ class DJAgent:
             self.performance_context=copy.deepcopy(context)
             self.mentioned_agents=mentions
             self.state['revision']+=1
+            self.genre_redirect_request=None
             self.cadence_request=None
             self.planner.cancel_evaluating('A newer direction replaced this evaluation.')
             # New clients disclose the combined selection + preparation ceiling.
@@ -2054,6 +2070,11 @@ class DJAgent:
                     self.cadence_request={'id':message_id,'source':source,
                         'context':scope,'expiresAt':self.deadline,
                         'revision':self.state['revision'],'generation':self.generation}
+            if (not self.queue_control_request and approved is True and source in ('typed','voice')
+                    and queue_mode=='steer' and surface in (None,'set') and transport is None):
+                context=genre_redirect.context(self.session.snapshot())
+                if context:
+                    self.genre_redirect_request={'id':message_id,'source':source,'context':context}
             self.prompt_plan_request=None
             if (source=='typed' and approved is True and approve_preparation is True and
                     surface in (None,'set') and queue_mode in ('steer','fresh-start')):
@@ -2308,6 +2329,10 @@ class DJAgent:
             if queue_control:
                 book=None
                 packet['queueControlPolicy']={'requestId':queue_control['id'],'action':queue_control['action']}
+            redirect=self.genre_redirect_request
+            if (pending and operator and redirect and operator['id']==redirect['id'] and not queue_control
+                    and genre_redirect.context(s)==redirect['context']):
+                packet['genreRedirectPolicy']={'requestId':redirect['id']}
             if cadence and pending and operator and operator['id']==cadence['id'] and not queue_control:
                 packet['cadencePolicy']={'requestId':cadence['id'],
                                          'currentIntervalsSeconds':list(s.get('entryCadence') or [])}
@@ -2402,9 +2427,14 @@ class DJAgent:
                     with self.lock:self.planner.lookup(round_id,*step)
                 def wanted():
                     with self.lock:
+                        current=self.session.snapshot()
+                        offered=packet.get('genreRedirectPolicy') or {}
+                        redirect=self.genre_redirect_request
+                        same_redirect_pair=bool(redirect and offered.get('requestId')==redirect['id']
+                                                and genre_redirect.context(current)==redirect['context'])
                         return (rev==self.state['revision'] and generation==self.generation and
                                 (not curation_token or self.curation.accepts(curation_token)) and
-                                key==context_key(self.session.snapshot()))
+                                (same_redirect_pair or key==context_key(current)))
                 runway=queue_planning.runway(s,self.clock()) if packet['reason']!='operator message' and s.get('active') else None
                 budget=min(LOOP_SECONDS,max(0,runway-HANDOFF_PREPARATION_SECONDS)) if runway is not None else None
                 try:
@@ -2553,7 +2583,9 @@ class DJAgent:
                     self.save();return
                 if opening_refinement_nonce and not self.owns_opening_search(observed,opening_refinement_nonce):
                     raise ValueError('The opening search no longer owns this request. No new search was started.')
-                if key!=context_key(observed):
+                redirect_grant=self.genre_redirect_request if result['genreRedirect'] else None
+                same_redirect_pair=bool(redirect_grant and genre_redirect.context(observed)==redirect_grant['context'])
+                if key!=context_key(observed) and not same_redirect_pair:
                     self.overtaken(packet,s,key,round_id,curation_token);return
                 if packet['reason']=='operator message' and not any(result.get(k) for k in ('search','trackIds','performance','handoff','tempoTargets','sessionPlan')):
                     latest=next((m['text'] for m in reversed(packet.get('messages',[])) if m.get('role')=='user'),'')
@@ -2561,6 +2593,16 @@ class DJAgent:
                     if facts:
                         result.update(reply=facts,direction=packet.get('direction',''),deferredTracks=None,
                                       reason='Answered from observed recording metadata and the current and staged queues.')
+                redirect=result['genreRedirect']
+                if redirect:
+                    request=self.genre_redirect_request
+                    if (not request or (packet.get('genreRedirectPolicy') or {}).get('requestId')!=redirect['requestId']
+                            or request['id']!=redirect['requestId'] or genre_redirect.context(observed)!=request['context']):
+                        raise ValueError('The approved genre request changed. The current and cued tracks were kept.')
+                    self.genre_redirect_request=None
+                    target=redirect['genre']
+                    redirect={**redirect,'context':request['context'],'status':'pending'}
+                    result.update(direction=f'Move to {target}', reply=f'Checking for {target} after the prepared handoff.')
                 plan_edit=self.prepare_session_plan(result,rev,generation,observed,packet)
                 self.accept_playback_action(result,rev,generation,observed,packet)
                 if plan_edit:
@@ -2572,8 +2614,14 @@ class DJAgent:
                 self.accept_session_scope(result,rev,observed,packet)
                 self.planner.finish(round_id,result,s,receipt,supplied_ids);self.overtaken_runs=0
                 if (not result['performance'] and not change) or result['search'] or result['trackIds']:
+                    previous_redirect=observed.get('genreRedirect') or {}
+                    if packet['reason']!='operator message' and previous_redirect.get('status') in ('pending','preparing','queued'):
+                        result['direction']=observed['agentDirection']
                     self.state['direction']=result['direction']
-                    self.session.update(agentDirection=result['direction'])
+                    changes={'agentDirection':result['direction']}
+                    if redirect:
+                        changes['genreRedirect']=redirect
+                    self.session.update(**changes)
                 if result['deferredTracks'] is not None:
                     by_id={t['id']:t for t in s.get('candidates',[])}
                     previous={t['trackId']:t for t in self.state['deferredTracks']}

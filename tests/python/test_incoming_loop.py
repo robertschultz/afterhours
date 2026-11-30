@@ -335,6 +335,29 @@ class IncomingLoopTests(unittest.TestCase):
         self.assertTrue(decks.looping)
         self.assertNotIn('exit_loop', decks.kinds())
 
+    def test_unconfirmed_arm_cleanup_needs_a_fresh_paused_marker_and_identity_proof(self):
+        for status in ('owned', 'changed-markers', 'changed-mode', 'playing'):
+            with self.subTest(status=status):
+                decks = LoopDecks()
+                decks.looping = True
+                saved = loop_cleanup_descriptor({'kind': 'incoming', 'deck': 2, 'recording': RECORDING,
+                    'beats': 4, 'startMs': None, 'endMs': None,
+                    'plannedMarkers': {'startMs': 1000, 'endMs': 3000}})
+                cleanup = NativeHandoff(None, None, lambda _: None)
+                cleanup.loop = saved
+                if status == 'changed-markers':
+                    decks.loop_end += 200
+                elif status == 'changed-mode':
+                    decks.roll = True
+                elif status == 'playing':
+                    decks.playing[2] = True
+                if status == 'playing':
+                    with self.assertRaisesRegex(PlaybackError, 'Pause the incoming deck'):
+                        cleanup.release_loop(decks)
+                else:
+                    self.assertEqual(cleanup.release_loop(decks), 'released' if status == 'owned' else 'ownership-changed')
+                self.assertEqual(decks.kinds(), ['exit_loop'] if status == 'owned' else [])
+
     def test_existing_incoming_loop_is_left_for_the_operator(self):
         decks = LoopDecks()
         decks.looping = True

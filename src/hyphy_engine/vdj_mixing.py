@@ -128,6 +128,14 @@ def loop_cleanup_descriptor(value):
                                 or start is None or not start < end <= 86_400_000):
             raise BridgeError('Invalid retained incoming loop endpoint.')
         result.update(kind='incoming', endMs=end)
+        if 'plannedMarkers' in value:
+            planned = value['plannedMarkers']
+            if (start is not None or end is not None or not isinstance(planned, dict)
+                    or set(planned) != {'startMs', 'endMs'}
+                    or any(type(marker) not in (int, float) or not math.isfinite(marker) for marker in planned.values())
+                    or not 0 <= planned['startMs'] < planned['endMs'] <= 86_400_000):
+                raise BridgeError('Invalid retained incoming loop plan.')
+            result['plannedMarkers'] = dict(planned)
     return result
 
 
@@ -381,7 +389,8 @@ class NativeHandoff(PlaybackAutomation):
                 if time.monotonic() >= cutoff:
                     raise BridgeError('Loop activation missed the launch window. No Play was sent.')
                 self.loop = {'kind': 'incoming', 'deck': incoming, 'recording': recording, 'beats': plan.beats,
-                             'startMs': None, 'endMs': None}
+                             'startMs': None, 'endMs': None,
+                             'plannedMarkers': {'startMs': plan.start_ms, 'endMs': plan.end_ms}}
                 self.execute(client, Action('enter_continuous_loop_if_paused', incoming, (plan.beats,)))
                 if not as_bool(self.read_field(client, 'loop_active', incoming)):
                     self.loop = None
@@ -397,6 +406,7 @@ class NativeHandoff(PlaybackAutomation):
         except (BridgeDeadlineReached, PlaybackReadTimeout) as error:
             raise BridgeError('Loop activation was not verified in the launch window. No Play was sent.') from error
         self.loop.update(startMs=actual['startMs'], endMs=actual['endMs'])
+        self.loop.pop('plannedMarkers', None)
         self.incoming_plan = plan
         self.incoming_outgoing = outgoing
         self.incoming_outgoing_id = outgoing_id
@@ -516,13 +526,28 @@ class NativeHandoff(PlaybackAutomation):
                 or not as_bool(read_playback(client, Reading('loop_active', deck)))):
             self.loop = None
             return 'already-inactive'
-        if loop['startMs'] is None:
+        planned = loop.get('plannedMarkers') if loop.get('kind') == 'incoming' and loop['startMs'] is None else None
+        if planned is not None:
+            # Play was never sent. A matching plan is only cleanable after a
+            # new paused-deck proof, including both native marker readbacks.
+            if timed or as_bool(read_playback(client, Reading('playing', deck))):
+                raise BridgeError('Pause the incoming deck before checking its retained loop.')
+            markers = self.loop_markers(client, deck)
+            if (not self.continuous_mode(client, deck) or markers['beats'] != loop['beats']
+                    or abs(markers['startMs'] - planned['startMs']) > 35
+                    or abs(markers['endMs'] - planned['endMs']) > 45
+                    or read_playback(client, Reading('selection_id', deck)) != loop['recording']):
+                self.loop = None
+                return 'ownership-changed'
+            if as_bool(read_playback(client, Reading('playing', deck))):
+                raise BridgeError('Pause the incoming deck before checking its retained loop.')
+        elif loop['startMs'] is None:
             raise BridgeError('Outgoing loop ownership is unconfirmed. Inspect the deck.')
-        if (float(read_playback(client, Reading('loop_beats', deck))) != loop['beats']
+        elif (float(read_playback(client, Reading('loop_beats', deck))) != loop['beats']
                 or abs(float(read_playback(client, Reading('loop_start_ms', deck)))-loop['startMs']) > 3):
             self.loop = None
             return 'ownership-changed'
-        if loop.get('kind') == 'incoming':
+        if loop.get('kind') == 'incoming' and planned is None:
             markers = self.loop_markers(client, deck)
             if (not self.continuous_mode(client, deck) or loop.get('endMs') is None
                     or abs(markers['endMs'] - loop['endMs']) > 3):

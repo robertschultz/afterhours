@@ -21,6 +21,108 @@ class Routes(unittest.TestCase):
             self.assertLessEqual(abs(row['toBpm']-row['fromBpm']),row['durationBeats']*1/32+1e-6)
             self.assertLessEqual(row['startOffsetBeats']+row['durationBeats'],56)
 
+    def test_timed_measured_opening_holds_shared_pitch_and_fits_replayed_exit(self):
+        samples, report, _ = fixture()
+        pool = report['tracks']
+        opener_bpm = 117.99850463867188
+        for track, bpm in zip(pool, (opener_bpm, 120, 120, 120)):
+            track['bpm'] = bpm
+        pool[0]['title'] = 'LEMONADE'
+        pool[1]['title'] = 'joy.'
+        report['targetBpm'] = opener_bpm
+        cues = []
+        for entry in (32, 16):
+            seconds = 60 / opener_bpm
+            native = {'entryBeat': entry, 'entrySeconds': entry * seconds,
+                      'introEndSeconds': (entry + 32) * seconds,
+                      'exitBeat': entry + 64, 'exitSeconds': (entry + 64) * seconds,
+                      'endBeat': entry + 96, 'endSeconds': (entry + 96) * seconds}
+            cue = cue_planner.candidate(pool[0], samples, native,
+                {'spanBeats': 64, 'blendBeats': 32, 'medianRmsDb': -14})
+            cues.append({**cue, 'replayVerified': True})
+        pool[0]['cueCandidates'] = cues
+        snapshot = {'analysis': report, 'executionPlan': {'orderIds': [], 'targetBpm': opener_bpm},
+                    'aiReview': {'decision': 'propose', 'secondsBetweenEntries': 30,
+                                 'selections': [{'trackId': '0', 'candidateId': cues[0]['id']}], 'transitions': []},
+                    'secondsPerTrack': 30, 'mixStyle': 'phrase', 'rollingQueue': True}
+
+        def compile_opening(state):
+            return cue_planner.complete_background_queue(state, pool, [], 'Opening buffer', 0)
+
+        ordinary = compile_opening(snapshot)['executionPlan']
+        self.assertEqual(ordinary['tempoSchedule'][0]['durationBeats'], 52)
+        self.assertAlmostEqual(ordinary['tempoSchedule'][0]['toBpm'], 119.623505, places=6)
+        prepared = compile_opening({**snapshot, 'entryCadence': [30, 60]})
+        plan = prepared['executionPlan']
+        self.assertEqual([row['durationBeats'] for row in plan['tempoSchedule']], [0, 0, 0, 0])
+        self.assertEqual(plan, cue_planner.compile_plan(prepared['aiReview'], prepared['analysis'], pool, 30))
+        self.assertEqual(plan['targetBpm'], 120)
+        current = {'id': '0', 'bpm': plan['targetBpm'], 'beatPosition': 36}
+        state = {**prepared, 'executionPlan': {**plan, 'applied': True}, 'index': 0}
+        window = copilot_commands.retime(state, current, plan['transitions'][0]['fadeBeats'], entry_interval=30)
+        self.assertEqual(window['mixAtBeat'], 92)
+        self.assertAlmostEqual(window['plannedEntryInterval'], 30, places=3)
+
+    def test_timed_hold_preserves_intent_pitch_limits_and_frozen_rows(self):
+        cues = [{'entryBeat': 32, 'exitBeat': 96}] * 3
+        blends = [{'fadeBeats': 8}] * 2
+        for tempos, limit, targets in [
+                ([118, 120, 120], 8, [{'trackId': '1', 'bpm': 120}]),
+                ([118, 120, 126], 8, None),
+                ([118, 120, 120], 1, None)]:
+            with self.subTest(tempos=tempos, limit=limit, targets=targets):
+                pool = tracks(tempos)
+                options = {'limit': limit, 'targets': targets}
+                existing = schedule(pool, cues, blends, **options)
+                self.assertGreater(existing[0]['durationBeats'], 0)
+                self.assertEqual(schedule(pool, cues, blends, shared_tempo_seconds=30, **options), existing)
+        pool = tracks([118, 120, 120])
+        existing = schedule(pool, cues, blends)
+        frozen = existing[:1]
+        route = schedule(pool, cues, blends, frozen=frozen, shared_tempo_seconds=30)
+        self.assertEqual(route[:1], frozen)
+        self.assertEqual(route[1]['fromBpm'], frozen[0]['toBpm'])
+        self.assertEqual(route, existing)
+
+    def test_timed_opening_retains_append_after_two_or_three_protected_records(self):
+        for count in (2, 3):
+            with self.subTest(count=count):
+                pool = tracks([117.99850463867188] + [120] * (count - 1) + [130])
+                cues = [{'entryBeat': 32, 'exitBeat': 96}] * count
+                blends = [{'fadeBeats': 16}] * (count - 1)
+                legacy = schedule(pool[:count], cues, blends)
+                opening = schedule(pool[:count], cues, blends, shared_tempo_seconds=30)
+                launch = opening[0]['fromBpm']
+                self.assertEqual(launch, legacy[-1]['toBpm'])
+                self.assertTrue(all(row['fromBpm'] == row['toBpm'] == launch for row in opening))
+                ids = [track['id'] for track in pool]
+                self.assertEqual(validate_order(ids, pool, frozen=opening, opening=launch), pool)
+
+    def test_timed_opening_retains_interior_departure_for_partial_queue_replacement(self):
+        pool = tracks([120, 118, 118, 120])
+        cues = [{'entryBeat': 32, 'exitBeat': 96}] * 4
+        blends = [{'fadeBeats': 8}] * 3
+        legacy = schedule(pool, cues, blends)
+        route = schedule(pool, cues, blends, shared_tempo_seconds=30)
+        self.assertEqual(route, legacy)
+        self.assertEqual([row['toBpm'] for row in route[:2]], [118.375, 118])
+        replacement = pool[:2] + tracks([120, 118, 110])[2:]
+        self.assertEqual(validate_order([t['id'] for t in replacement], replacement,
+                                        frozen=route[:2], opening=route[0]['fromBpm']), replacement)
+
+    def test_shared_opening_preserves_future_estimated_excerpt_length(self):
+        pool = tracks([96.25, 94, 94])
+        cues = [{'entryBeat': 32, 'exitBeat': 96}] * 3
+        blends = [{'fadeBeats': 8}] * 2
+        legacy = schedule(pool, cues, blends)
+        route = schedule(pool, cues, blends, shared_tempo_seconds=30)
+        self.assertEqual(route, legacy)
+        self.assertEqual(cue_planner.excerpt_beats(30, route[0]['fromBpm']), 64)
+        self.assertEqual(cue_planner.excerpt_beats(30, route[-1]['toBpm']), 32)
+        extended = pool + tracks([96.25, 94, 94, 86.5])[3:]
+        self.assertEqual(validate_order([t['id'] for t in extended], extended,
+                                        frozen=route[:2], opening=route[0]['fromBpm']), extended)
+
     def test_long_route_can_progress_from_120_to_150_without_overpitch(self):
         pool=tracks([120,124,128,132,136,140,144,148,150])
         route=estimate(pool,300)

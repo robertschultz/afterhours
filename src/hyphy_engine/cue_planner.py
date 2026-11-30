@@ -238,7 +238,12 @@ def compile_plan(review, report, order, seconds, style='phrase'):
             'musicalAcceptance':'not-auditioned','applied':False}
     if report.get('tempoVersion')==tempo_planner.VERSION:
         result['tempoSchedule']=tempo_planner.schedule(order,cues,recipes,report['targetBpm'],
-            report.get('maxPitchPercent',8),report.get('tempoTargets'),report.get('frozenTempo'))
+            report.get('maxPitchPercent',8),report.get('tempoTargets'),report.get('frozenTempo'),
+            shared_tempo_seconds=seconds if report.get('entryCadence') else None)
+        if report.get('entryCadence') and not report.get('tempoTargets') and not report.get('frozenTempo'):
+            launch = result['tempoSchedule'][0]['fromBpm']
+            if launch != round(result['targetBpm'], 6):
+                result['targetBpm'] = launch
     result['id']=fingerprint(result)
     return result
 
@@ -308,6 +313,8 @@ def revise_prepared_queue(snapshot, order, transitions, reason, protected, tempo
     selected={s['trackId']:s for s in review['selections']}
     revised_report=copy.deepcopy(report);revised_report['tracks']=[copy.deepcopy(evidence[i]) for i in ids]
     revised_report['tempoTargets']=tempo_targets
+    revised_report['entryCadence']=copy.deepcopy(snapshot.get('entryCadence'))
+    if protected:revised_report['targetBpm']=old['targetBpm']
     if old.get('tempoSchedule'):revised_report['frozenTempo']=copy.deepcopy(old['tempoSchedule'][:protected])
     revised_report['fingerprint']=fingerprint(revised_report['tracks'])
     revised_review=copy.deepcopy(review)
@@ -355,6 +362,7 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
         # short preference can tighten it; a long preference cannot bypass it.
         preferred_beats=min(16,style_context(standing_style)['preferredBlendBeats'])
     old=snapshot['executionPlan'];report=copy.deepcopy(snapshot['analysis'])
+    if protected:report['targetBpm']=old['targetBpm']
     evidence={t['id']:copy.deepcopy(t) for t in report['tracks']}
     evidence.update({t['id']:copy.deepcopy(t) for t in measured})
     review=copy.deepcopy(snapshot['aiReview']);selected={s['trackId']:s for s in review['selections']}
@@ -441,7 +449,7 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
             'reason':'Local measured transition. '+recipe['reason']+reason_detail})
     report['tracks']=[evidence[i] for i in ids];report['fingerprint']=fingerprint(report['tracks'])
     report.update(tempoVersion=tempo_planner.VERSION,tempoTargets=tempo_targets,
-                  maxPitchPercent=snapshot.get('maxTempoShift',8))
+                  maxPitchPercent=snapshot.get('maxTempoShift',8), entryCadence=copy.deepcopy(snapshot.get('entryCadence')))
     # Legacy fixed-tempo playback is also frozen; new tracks may ramp later.
     report['frozenTempo']=copy.deepcopy(old.get('tempoSchedule') or [
         {'trackId':t,'fromBpm':old['targetBpm'],'toBpm':old['targetBpm'],'startOffsetBeats':4,

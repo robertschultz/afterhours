@@ -4,9 +4,9 @@ from unittest.mock import Mock,patch
 from hyphy_engine.tempo_planner import schedule,estimate,TempoRouteError,TempoRamp
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.dj_bridge import BridgeError
-from hyphy_engine.vdj_session import Cancelled,DJSession,validate_order,TempoFitError
+from hyphy_engine.vdj_session import Cancelled,DJSession,RollingContinuationHeld,validate_order,TempoFitError
 from test_cue_planner import fixture
-from hyphy_engine import ai_mix, cue_planner
+from hyphy_engine import ai_mix, copilot_commands, cue_planner
 
 def tracks(bpms):
     return [{'id':str(i),'title':f'Track {i}','bpm':b,'engine':{'selection_id':identity(str(i))}} for i,b in enumerate(bpms)]
@@ -196,6 +196,92 @@ class NativeRamp(unittest.TestCase):
         with session.timed_preload_ramp(self.client,0):
             self.assertTrue(self.ramp.running)
             self.assertEqual(len(self.sent),1)
+
+    def native_zero_slack_session(self):
+        session,current,following=self.preload_session(53.)
+        first,second=session.state['order']
+        first.update(bpm=121.42799377441406);second.update(bpm=126.76056671142578)
+        current['bpm']=121.22158813476562
+        plan=session.state['executionPlan']
+        cue=plan['selections'][0]
+        cue.update(entryBeat=47.999939,entrySeconds=23.657,exitBeat=111.999939,exitSeconds=55.11,
+                   endBeat=143.999939,endSeconds=70.922)
+        row=plan['tempoSchedule'][0]
+        row.update(fromBpm=121.25,toBpm=122.625,durationBeats=44)
+        self.ramp.arm(first,1,row,cue['entryBeat'])
+        self.readings['deck 1 get_bpm absolute']=first['bpm']
+        return session,current,following,cue
+
+    def test_timed_native_zero_slack_ramp_keeps_all_44_beats_and_reserves_a_verified_exit(self):
+        session,current,_,cue=self.native_zero_slack_session()
+        observe=session.read.side_effect
+        fresh=[62.15]
+        session.read.side_effect=lambda client,field,deck: fresh[0] if field=='beat_position' else observe(client,field,deck)
+        with session.timed_preload_ramp(self.client,0):
+            current['beatPosition']=60.12
+            session.wait_observed(self.client,0)
+            self.assertFalse(self.sent)
+            self.assertFalse(self.ramp.running)
+            self.assertIsNone(self.ramp.reserved_exit)
+            current['beatPosition']=64.11;fresh[0]=64.25
+            session.wait_observed(self.client,0)
+        self.assertTrue(self.ramp.running)
+        self.assertEqual(self.ramp.start,64.25)
+        self.assertEqual(len(self.sent),1)
+        self.assertIn('44bt & deck 1 pitch',self.sent[0])
+        original=copilot_commands.retime(session.snapshot(),current,8,entry_interval=30)
+        foreground=copilot_commands.retime(session.snapshot(),current,8,entry_interval=30,
+                                           minimum_exit_beat=self.ramp.reserved_exit)
+        self.assertAlmostEqual(original['mixAtBeat'],111.999939)
+        self.assertAlmostEqual(foreground['mixAtBeat'],119.999939)
+        self.assertAlmostEqual(foreground['mixAtBeat'],self.ramp.reserved_exit)
+        self.assertGreaterEqual(self.ramp.reserved_exit,self.ramp.start+44+8)
+        self.assertEqual((foreground['requestedEntryInterval'],foreground['entryBeat']),(30,cue['entryBeat']))
+
+    def test_late_ramp_holds_without_compressing_outside_bounded_verified_timing(self):
+        for obstruction in ('late-sample','no-later-bar','only-distant-bar','unverified-bar'):
+            with self.subTest(obstruction=obstruction):
+                session,current,following,cue=self.native_zero_slack_session()
+                if obstruction!='late-sample':
+                    cue.update(maxBlendBeats=8,endBeat=119.999939)
+                    if obstruction in ('only-distant-bar','unverified-bar'):
+                        exit_beat=123.999939 if obstruction=='only-distant-bar' else 119.999939
+                        session.state['analysis']['tracks'][0]['cueCandidates'].append({**cue,'id':'second',
+                            'exitBeat':exit_beat,'endBeat':exit_beat+8,
+                            'replayVerified':obstruction=='only-distant-bar'})
+                current['beatPosition']=68.1 if obstruction=='late-sample' else 64.25
+                reading={'crossfader':0.,'decks':[current,following]}
+                with self.assertRaisesRegex(RollingContinuationHeld,'current track keeps playing'):
+                    session.start_timed_ramp(self.client,session.snapshot(),reading,self.ramp,current,following,0)
+                self.assertTrue(current['playing'])
+                self.assertFalse(self.sent)
+                self.assertIsNone(self.ramp.reserved_exit)
+
+    def test_later_exit_never_authorizes_a_ramp_after_operator_or_mixer_change(self):
+        for action in ('hold','stop','other-deck','crossfader'):
+            with self.subTest(action=action):
+                session,current,following,_=self.native_zero_slack_session()
+                read_pitch=self.ramp.q
+                observe=session.read.side_effect
+                moving_fader=[False]
+                def interrupt(client,script,kind=None):
+                    if script=='deck 1 get_filepath':
+                        if action=='hold':session.state['copilot']['held']=True
+                        if action=='stop':session.stop()
+                        if action=='other-deck':following['playing']=True
+                        if action=='crossfader':moving_fader[0]=True
+                    return read_pitch(client,script,kind)
+                self.ramp.q=interrupt
+                session.read.side_effect=lambda client,field,deck: .5 if field=='crossfader' and moving_fader[0] else observe(client,field,deck)
+                with session.timed_preload_ramp(self.client,0):
+                    current['beatPosition']=64.25
+                    if action=='stop':
+                        with self.assertRaises(Cancelled):session.wait_observed(self.client,0)
+                    else:
+                        session.wait_observed(self.client,0)
+                self.assertFalse(self.sent)
+                self.assertFalse(self.ramp.running)
+                self.assertIsNone(self.ramp.reserved_exit)
 
     def test_timed_preload_never_shortens_or_dispatches_when_last_read_misses_the_window(self):
         session,_,_=self.preload_session(80.2)

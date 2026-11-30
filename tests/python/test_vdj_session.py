@@ -454,6 +454,14 @@ class SessionTests(unittest.TestCase):
     def test_timed_rolling_replaces_changed_committed_cue_with_the_owned_measured_draft(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='changed-preload')
 
+    def test_timed_worker_uses_the_verified_exit_reserved_by_the_late_ramp(self):
+        self.simulate_run(30,8,128,bpms=[121.25,121.25,122.625,122.625],control='ramp-reserved')
+
+    def test_timed_worker_hold_then_go_or_resume_keeps_the_shifted_verified_exit(self):
+        for control in ('ramp-reserved-go','ramp-reserved-resume'):
+            with self.subTest(control=control):
+                self.simulate_run(30,8,128,bpms=[121.25,121.25,122.625,122.625],control=control)
+
     def test_exhausted_rolling_handoff_releases_control_without_pausing_the_audible_deck(self):
         from hyphy_engine.vdj_session import RollingContinuationHeld
 
@@ -475,6 +483,8 @@ class SessionTests(unittest.TestCase):
 
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None):
         """Deterministic peer simulation; this does not play or assess music."""
+        ramp_reserved=control in ('ramp-reserved','ramp-reserved-go','ramp-reserved-resume')
+        ramp_command=control.removeprefix('ramp-reserved-') if control in ('ramp-reserved-go','ramp-reserved-resume') else None
         s=DJSession(threading.Lock());pool=[{'id':str(i),'title':str(i),'bpm':155,'genre':'Drum & Bass','camelot':'2A'} for i in range(4)]
         s.update(candidates=pool);s.plan([t['id'] for t in pool],seconds=seconds)
         from test_cue_planner import fixture
@@ -560,6 +570,17 @@ class SessionTests(unittest.TestCase):
                     deck.update(position=deck['beatPosition']*60/155,controls={})
             t={'decks':copy.deepcopy(decks[:4 if four else 2]),'crossfader':cross[0],'sampledAt':now[0]}
             s.update(telemetry=t);reads.append(now[0])
+            if ramp_command and s.state['phase']=='playing' and s.state['index']==1:
+                from hyphy_engine.copilot_commands import context
+                active_beat=decks[1]['beatPosition']
+                if not steered and active_beat>=108:
+                    held=s.copilot_command('hold','reserved-hold',context(s.snapshot()))
+                    self.assertTrue(held['copilot']['held']);steered.append('hold')
+                elif steered==['hold'] and active_beat>=124:
+                    s.copilot_command(ramp_command,'reserved-steer',context(s.snapshot()))
+                    steered.append(ramp_command)
+                elif steered==['hold',ramp_command] and active_beat>=128:
+                    self.assertFalse(s.state['copilot']['held'],s.state['copilot']['command']['message'])
             if control in ('hold-go','skip') and s.state['phase']=='playing' and s.state['index']==0:
                 from hyphy_engine.copilot_commands import context
                 if not steered and decks[0]['beatPosition']>=80:
@@ -713,7 +734,15 @@ class SessionTests(unittest.TestCase):
                 return [{**cue, **{key: cue[key]+offset for key in ('anchorBeat','entryBeat','exitBeat','endBeat')}}
                         for cue in source['cueCandidates']]
             self.enterContext(patch.object(s, 'recheck_cue_grid', side_effect=replay_on_adjusted_grid))
-        wire = nullcontext() if rolling_rescue=='revoked-scope' else patch.object(s,'send',side_effect=send)
+        late_ramp_read=[]
+        if ramp_reserved:
+            def solo_clock(client,ramp):
+                if not late_ramp_read:
+                    late_ramp_read.append(decks[ramp.deck-1]['beatPosition'])
+                    sleep(1.4)
+                return decks[ramp.deck-1]['beatPosition']
+            self.enterContext(patch.object(s,'timed_ramp_solo_beat',side_effect=solo_clock))
+        wire = nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved else patch.object(s,'send',side_effect=send)
         with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),wire,patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
             if control in ('handback','paused-handback'):
                 from hyphy_engine.dj_agent import DJAgent
@@ -748,8 +777,28 @@ class SessionTests(unittest.TestCase):
                 return
             elif changed_preload:
                 s.start(rolling_queue=True, entry_cadence=[30,60])
+            elif ramp_reserved:
+                s.start(entry_cadence=[30])
             else:s.start(resume=control=='resume', rolling_queue=bool(rolling_rescue))
         result=s.snapshot();self.assertEqual(result['phase'],'completed')
+        if ramp_reserved:
+            actual=[cmd for cmd,_,_ in sent if cmd.startswith("deck 2 repeat_start_fade 'hyphy_engine_tempo'")]
+            self.assertEqual(len(actual),1)
+            self.assertIn('44bt & deck 2 pitch',actual[0])
+            reservation=next(e for e in result['events'] if e.get('reservedExitBeat'))
+            self.assertGreater(reservation['rampStartBeat'],late_ramp_read[0]+2)
+            self.assertEqual(reservation['reservedExitBeat'],136)
+            handoff=result['transitions'][1]
+            self.assertTrue(handoff['verified'])
+            self.assertEqual(handoff['timing']['mixAtBeat'],136)
+            self.assertEqual(handoff['timing']['fadeBeats'],8)
+            if ramp_command:
+                self.assertEqual(steered,['hold',ramp_command])
+                self.assertEqual(result['copilot']['command']['status'],'confirmed')
+                self.assertFalse(result['copilot']['held'])
+            else:
+                self.assertEqual(handoff['timing']['requestedEntryInterval'],30)
+            return
         if changed_preload:
             self.assertEqual(len(scan_jobs),1)
             self.assertEqual(loads,[('0',1),('1',2),('2',1),('3',1)])

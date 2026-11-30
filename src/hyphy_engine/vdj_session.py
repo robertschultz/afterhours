@@ -1478,18 +1478,27 @@ class DJSession:
         with self.lock:
             if not self.owns_timed_play_window(expired.scope,pair):
                 return None
+
+        def same_silent_pair():
+            return (self.matches_recording(client,expired.tracks[0],outgoing)
+                    and self.matches_recording(client,expired.tracks[1],incoming)
+                    and all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck)))
+                            for deck in pair)
+                    and as_bool(self.read(client,'playing',outgoing))
+                    and not any(as_bool(self.read(client,'playing',deck)) for deck in expired.decks if deck!=outgoing)
+                    and abs(number(self.read(client,'crossfader'),0,1)-deck_rotation.crossfader_end(outgoing))<=.02)
+
+        cutoff = time.monotonic()+2
         try:
-            with deadline(time.monotonic()+2):
-                controls = mixer.unstarted_arm_readback(client,expired.recipe)
+            with deadline(cutoff):
+                if not same_silent_pair():
+                    return None
+                # Mixer controls are read serially. Timestamp the start of the
+                # sample and verify the same silent pair on both sides of it.
                 sampled_at = time.time()
                 sampled_mono = time.monotonic()
-                if (not controls or not self.matches_recording(client,expired.tracks[0],outgoing)
-                        or not self.matches_recording(client,expired.tracks[1],incoming)
-                        or not all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck)))
-                                   for deck in (outgoing,incoming))
-                        or not as_bool(self.read(client,'playing',outgoing))
-                        or any(as_bool(self.read(client,'playing',deck)) for deck in expired.decks if deck!=outgoing)
-                        or abs(number(self.read(client,'crossfader'),0,1)-deck_rotation.crossfader_end(outgoing))>.02):
+                controls = mixer.unstarted_arm_readback(client,expired.recipe)
+                if not controls or time.monotonic()>=cutoff or not same_silent_pair() or time.monotonic()>=cutoff:
                     return None
         except (Cancelled,BridgeError,OSError,ValueError):
             return None  # No diagnosis without a fresh, exact native readback.
@@ -1500,9 +1509,9 @@ class DJSession:
     def _work(self, fn):
         client = None
         cleanup_failed = False
+        expired_window = None
         try:
             with self.connect(timeout=.45) as client:
-                expired_window = None
                 try:
                     fn(client)
                 except TimedHandoffWindowExpired as exc:
@@ -1627,9 +1636,9 @@ class DJSession:
                             if self.handoff:
                                 try:stopped_crossfader=number(read_playback(stop, Reading('crossfader')),0,1)
                                 except (BridgeError,OSError):pass
-                        if paused and self.mixer:
-                            # Restore only while confirmed paused. This cleanup
-                            # deliberately bypasses the canceled worker checks.
+                        # Pausing after a terminal pre-Play miss does not
+                        # establish ownership of the current mixer controls.
+                        if paused and self.mixer and expired_window is None:
                             for deck,controls in self.mixer.baselines.items():
                                 execute_playback(stop, *(Action('set_control', deck, (name, v)) for name, v in controls.items()))
                         if paused:

@@ -4105,12 +4105,16 @@ class DJSession:
                     slack=(goal-current['beatPosition'])*60/max(40,current['bpm'])
                     runway=self.final_preparation_runway(track,index,current) if final and planned else 0
                     attempted_revision = None
+                    keep_rolling_tail = False
                     if final_rolling:
                         with self.lock:
                             queued = self.state.get('queuedUpdate') or {}
                             if queued.get('status') == 'ready':
                                 attempted_revision = queued['id']
                             exit_runway = copilot_commands.continuation_runway(self.state['analysis'], current)
+                            keep_rolling_tail = (current['beatPosition'] >= goal
+                                                 and dj_settings.lead(self.state) == 'all'
+                                                 and self.state['setlist']['allowReorder'])
                         if attempted_revision:
                             continuation = prepare_rolling_continuation(t, window)
                             if continuation:
@@ -4119,7 +4123,18 @@ class DJSession:
                                 rolling_continuation = next_recipe, next_window
                                 revised_final = True
                                 break
-                        if current['beatPosition'] >= goal and (runway or waiting_for_continuation):
+                        if keep_rolling_tail:
+                            # A draft failure can remove preparation budget. It
+                            # cannot turn this provisional exit into a set end.
+                            self.check()
+                            if not exit_runway:
+                                raise RollingContinuationHeld('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
+                            if not waiting_for_continuation:
+                                message = 'The next handoff is unverified. The current track keeps playing.'
+                                self.update(message=message)
+                                self.event(message,'queue')
+                                waiting_for_continuation = True
+                        elif current['beatPosition'] >= goal and (runway or waiting_for_continuation):
                             if not exit_runway or runway < 16:
                                 raise RollingContinuationHeld('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
                     if current['beatPosition']>=goal and runway>=16 and not waiting_for_continuation:
@@ -4174,7 +4189,7 @@ class DJSession:
                             self.event('Mixer readback arrived late. Waiting for a nearby verified bar.', 'timing',
                                 missedBeat=missed_goal, observedBeat=observed, readbackSeconds=duration)
                             continue
-                    if current['beatPosition'] >= goal and runway<16:
+                    if current['beatPosition'] >= goal and runway<16 and not keep_rolling_tail:
                         if current['beatPosition'] - goal > 1 and not waiting_for_continuation:
                             if planned:
                                 raise BridgeError('The analyzed transition window was missed. Scheduling stopped; no substitute cue was used.')

@@ -72,7 +72,9 @@ def recording_ref(track):
 
 
 def hint_scope(state, style):
-    return (*playback_feedback_scope(state), dj_settings.selection_epoch(state), style)
+    phase = state.get('curatorGenrePhase') or {}
+    return (*playback_feedback_scope(state), dj_settings.selection_epoch(state), style,
+            phase.get('requestId'), phase.get('phaseIndex'), phase.get('genres'))
 
 
 def exact_playback_constraints(state, order):
@@ -122,7 +124,7 @@ class SearchMemory:
         )
 
 
-def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints()):
+def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints(), phase_genres=()):
     """Translate the full existing queue into a Hyphy Curator continuation brief."""
     from hyphy_curator.catalog import ArtistRadio, Recording
     from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
@@ -139,7 +141,7 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
     seed = (full_credit if any(normalized(row.anchor) == normalized(full_credit) for row in verified)
             else next(iter(seed_names.values())))
     family = 'christian' if style in GENRE_FAMILIES['christian'] else style
-    genres = GENRE_FAMILIES.get(family, (style,))
+    genres = phase_genres or GENRE_FAMILIES.get(family, (style,))
     brief = SetBrief(seed, (len(order) + 4) * 150, genres=genres)
     selections = []
     aliases = dict(constraints.public_references)
@@ -300,11 +302,13 @@ class HyphyCuratorRefill:
         snapshot = tuple({**row, 'catalog':dict(row.get('catalog') or {})} for row in order)
         neighbor_snapshot = tuple(neighbors)
         memory = self.memory
+        phase_genres = (state.get('curatorGenrePhase') or {}).get('genres')
+        phase_options = {'phase_genres':phase_genres} if phase_genres else {}
 
         def work():
             try:
                 future.set_result(self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded,
-                                              constraints=constraints))
+                                              constraints=constraints, **phase_options))
             except Exception as exc:
                 LOG.debug('Hyphy Curator lookup unavailable: %s', type(exc).__name__)
                 future.set_exception(exc)

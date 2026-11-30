@@ -30,6 +30,7 @@ from hyphy_engine import playback_requests
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS, OpeningArtistLookup, literal_match, verified_native_match
 from hyphy_engine import opening_recovery, session_curation, queue_planning
 from hyphy_engine import prompt_plan
+from hyphy_engine import genre_trajectory
 from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
 from hyphy_engine.planner_journal import PlannerJournal, comparison
 from hyphy_engine import conversation_feed
@@ -87,6 +88,7 @@ SCHEMA = ai_mix.obj({
     'playbackAction':{'anyOf':[{'type':'null'},ai_mix.obj({'requestId':STR,'action':{'type':'string','enum':['start-now']}})]},
     'sessionScope':{'anyOf':[{'type':'null'},ai_mix.obj({'mode':{'type':'string','enum':['ongoing','finite','clarify']},'message':STR})]},
     'sessionPlan':prompt_plan.SCHEMA,
+    'genreTrajectory':genre_trajectory.SCHEMA,
     'search':{'anyOf':[{'type':'null'},ai_mix.obj({'query':STR,'artist':STR,'genre':STR,
         'bpmMin':{'type':'number'},'bpmMax':{'type':'number'}})]},
     'trackIds':{'type':'array','items':STR}, 'reason':STR,
@@ -573,6 +575,16 @@ def planning_request(packet, lookups=None, transcript=None):
     else:schema['properties']['playbackAction']={'type':'null'}
     if not (operator_turn and (packet.get('sessionPlanPolicy') or {}).get('canSetPlan') is True):
         schema['properties']['sessionPlan']={'type':'null'}
+    trajectory = packet.get('genreTrajectoryPolicy')
+    if trajectory is not None:
+        if (packet.get('reason') not in ('operator message','choose from catalog results')
+                or not isinstance(trajectory,dict) or set(trajectory)!={'requestId'}
+                or not operator or operator.get('role')!='user' or not isinstance(operator.get('id'),str)
+                or not 1<=len(operator['id'])<=100 or operator['id']!=trajectory['requestId']):
+            raise ValueError('The genre trajectory does not match the approved operator turn.')
+        schema['properties']['genreTrajectory']['anyOf'][1]['properties']['requestId']['enum']=[operator['id']]
+    else:
+        schema['properties']['genreTrajectory']={'type':'null'}
     if not packet.get('canInsertTrack'):schema['properties']['trackInsertion']={'type':'null'}
     if music.get('preparedCuesOmitted'):schema['properties']['mixTransitions']={'type':'null'}
     if not packet.get('searchPolicy',{}).get('canSearch',True):schema['properties']['search']={'type':'null'}
@@ -589,6 +601,7 @@ def planning_request(packet, lookups=None, transcript=None):
     def instructions():
         return ((COMPACT_INSTRUCTIONS if compact_instructions else INSTRUCTIONS)+(START_INSTRUCTIONS if start_allowed else '')+
                 (prompt_plan.INSTRUCTIONS if operator_turn and packet.get('sessionPlanPolicy') else '')+
+                (genre_trajectory.INSTRUCTIONS if trajectory else '')+
                 (CADENCE_INSTRUCTIONS if cadence else '')+
                 (genre_redirect.INSTRUCTIONS if redirect else '')+
                 (HANDOFF_INSTRUCTIONS if handoff_allowed else '')+
@@ -829,7 +842,7 @@ def evaluate(packet, opener=urlopen, lookups=None, on_step=None, allowed=None, s
 
 def validate_decision(result, session):
     # Older saved proposals and local fixtures predate performance directions.
-    if isinstance(result,dict):result={'queueControl':None,'cadenceChange':None,'genreRedirect':None,'playbackAction':None,'sessionScope':None,'sessionPlan':None,'performance':None,'handoff':None,'deferredTracks':None,'tempoTargets':None,'selectionReview':None,'requestVerdicts':None,'crowdChoice':None,'cueChoices':None,'trackInsertion':None,**result}
+    if isinstance(result,dict):result={'queueControl':None,'cadenceChange':None,'genreRedirect':None,'playbackAction':None,'sessionScope':None,'sessionPlan':None,'genreTrajectory':None,'performance':None,'handoff':None,'deferredTracks':None,'tempoTargets':None,'selectionReview':None,'requestVerdicts':None,'crowdChoice':None,'cueChoices':None,'trackInsertion':None,**result}
     if not isinstance(result,dict) or set(result)!=set(SCHEMA['properties']):
         raise ValueError('AI direction has an invalid format.')
     control=result['queueControl']
@@ -855,7 +868,7 @@ def validate_decision(result, session):
         raise ValueError('A genre change cannot be combined with another queue or transport action.')
     insertion=result['trackInsertion']
     conflicting=('trackIds','search','mixTransitions','tempoTargets','cueChoices','selectionReview',
-                 'crowdChoice','sessionScope','sessionPlan','playbackAction','handoff','performance')
+                 'crowdChoice','sessionScope','sessionPlan','genreTrajectory','playbackAction','handoff','performance')
     if insertion is not None and (not isinstance(insertion,dict) or set(insertion)!={'trackId'}
             or not isinstance(insertion['trackId'],str) or not insertion['trackId']
             or any(result.get(key) for key in conflicting)):
@@ -875,6 +888,7 @@ def validate_decision(result, session):
     result=copy.deepcopy(result)
     result['genreRedirect']=redirect
     result['sessionPlan']=prompt_plan.validate(result['sessionPlan'])
+    result['genreTrajectory']=genre_trajectory.validate(result['genreTrajectory'])
     action=result['playbackAction']
     if action is not None and (not isinstance(action,dict) or set(action)!={'requestId','action'} or
             action['action']!='start-now' or not isinstance(action['requestId'],str) or not 1<=len(action['requestId'])<=100):
@@ -1030,6 +1044,7 @@ class DJAgent:
         self.cadence_request=None
         self.cadence_delivery=None
         self.prompt_plan_request=None
+        self.trajectory_request=None
         self.text_turn=False;self.queue_mode='steer';self.performance_context={}
         self.audience_requests=[]
         self.guest_requests=None;self.guest_considered={};self.crowd_polls=None
@@ -1576,6 +1591,7 @@ class DJAgent:
             self.awaiting_catalog=False;self.search_rounds=0;self.searches=set();self.last_refill=None
             self.pipeline=None
             self.playback_request=None;self.session_scope=None;self.clarification=None;self.start_candidate=None
+            self.trajectory_request=None
             self.preparation_grant=None;self.auto_prepare_turn=False;self.suspended_preparation=None
             self.queue_control_request=None
             self.cancel_cadence_turn()
@@ -2079,6 +2095,16 @@ class DJAgent:
                 if context:
                     self.genre_redirect_request={'id':message_id,'source':source,'context':context}
             self.prompt_plan_request=None
+            self.trajectory_request=None
+            if (source in ('voice','typed') and approved is True and (source=='voice' or approve_preparation is True)
+                    and surface in (None,'set') and queue_mode in ('steer','fresh-start')
+                    and not self.queue_control_request and not self.cadence_request):
+                current=self.session.snapshot()
+                if (not current.get('order') and dj_settings.lead(current)=='all'
+                        and not any(d.get('playing') for d in (current.get('telemetry') or {}).get('decks',[]))):
+                    self.trajectory_request={'id':message_id,'text':text.strip(),'source':source,
+                        'sessionId':current['id'],'revision':self.state['revision'],'generation':self.generation,
+                        'expiresAt':min(self.deadline,self.clock()+180)}
             if (source=='typed' and approved is True and approve_preparation is True and
                     surface in (None,'set') and queue_mode in ('steer','fresh-start')):
                 current=self.session.snapshot()
@@ -2177,6 +2203,9 @@ class DJAgent:
                     and request.get('openingArtistCorrection') and catalog.get('openingNonce')!=request.get('fastOpeningNonce')):
                 self.fail_planning('The corrected catalog search was replaced before its exact credits could be confirmed.')
                 return
+            if (catalog_ready and catalog.get('status')=='complete' and request.get('genreTrajectory')
+                    and self.try_trajectory_opening(request)):
+                return
             if (catalog_ready and catalog.get('status')=='complete' and request.get('fastOpeningQuery')
                     and catalog.get('openingNonce')==request.get('fastOpeningNonce')
                     and dj_discovery.normalized(catalog.get('query'))==dj_discovery.normalized(request.get('fastOpeningSearch') or request['fastOpeningQuery'])
@@ -2259,6 +2288,7 @@ class DJAgent:
             recheck=(s.get('active') and s.get('phase')=='playing' and upcoming>=3 and
                      not s.get('queuedUpdate') and self.seen_context is not None and key!=self.seen_context)
             if not pending and not catalog_ready and (self.playback_request or {}).get('scope')=='finite':return
+            if not pending and not catalog_ready and genre_trajectory.refill_target(s):return
             if not pending and not catalog_ready and not refill and not recheck and not guest_work:return
             if not pending and not catalog_ready and not self.state['direction']:return
             if use_curation and (s.get('copilot') or {}).get('held'):return
@@ -2361,6 +2391,9 @@ class DJAgent:
                     self.clock()<plan_request.get('decisionExpiresAt',0) and
                     not s.get('active') and not any(d.get('playing') for d in (s.get('telemetry') or {}).get('decks',[]))),
                     'minMinutes':prompt_plan.MIN_MINUTES,'maxMinutes':prompt_plan.MAX_MINUTES}
+            if ((pending or catalog_ready) and self.trajectory_current(self.trajectory_request,operator,s,rev,generation)
+                    and not request.get('genreTrajectory')):
+                packet['genreTrajectoryPolicy']={'requestId':operator['id']}
             if (pending and candidate.get('id')==(operator or {}).get('id') and
                     candidate.get('revision')==rev and candidate.get('generation')==generation and
                     candidate.get('sessionId')==s['id'] and self.clock()<candidate.get('decisionExpiresAt',0) and
@@ -2590,7 +2623,7 @@ class DJAgent:
                 same_redirect_pair=bool(redirect_grant and genre_redirect.context(observed)==redirect_grant['context'])
                 if key!=context_key(observed) and not same_redirect_pair:
                     self.overtaken(packet,s,key,round_id,curation_token);return
-                if packet['reason']=='operator message' and not any(result.get(k) for k in ('search','trackIds','performance','handoff','tempoTargets','sessionPlan')):
+                if packet['reason']=='operator message' and not any(result.get(k) for k in ('search','trackIds','performance','handoff','tempoTargets','sessionPlan','genreTrajectory')):
                     latest=next((m['text'] for m in reversed(packet.get('messages',[])) if m.get('role')=='user'),'')
                     facts=music_facts.answer(latest,observed,self.clock())
                     if facts:
@@ -2610,7 +2643,11 @@ class DJAgent:
                     result.update(direction=f'Move to {target}',
                                   reply=f'Checking for {target}{search_area} after the prepared handoff.')
                 plan_edit=self.prepare_session_plan(result,rev,generation,observed,packet)
+                trajectory=self.prepare_trajectory(result,rev,generation,observed,packet)
                 self.accept_playback_action(result,rev,generation,observed,packet)
+                if trajectory:
+                    self.playback_request['genreTrajectory']=trajectory
+                    self.trajectory_request=None
                 if plan_edit:
                     plan_change,expected,interpretation,now=plan_edit
                     self.settings.state['plan']=plan_change['value']
@@ -2627,6 +2664,9 @@ class DJAgent:
                     changes={'agentDirection':result['direction']}
                     if redirect:
                         changes['genreRedirect']=redirect
+                        running_trajectory=observed.get('genreTrajectory')
+                        if running_trajectory and not running_trajectory.get('supersededBy'):
+                            changes['genreTrajectory']={**running_trajectory,'supersededBy':redirect['requestId']}
                     self.session.update(**changes)
                     if redirect:
                         self.session.retire_stale_queue_revision()
@@ -2672,6 +2712,9 @@ class DJAgent:
                                        **({'externalRequestId':external.id} if external else {})}
                 self.state.update(status='ready',message='Direction updated. Selection is ready to review.',lastEvaluation=receipt)
                 self.save()
+                if (trajectory and not result['search'] and not result['trackIds']
+                        and self.try_trajectory_opening(self.playback_request)):
+                    return
                 audible=any(d.get('playing') for d in (s.get('telemetry') or {}).get('decks',[]))
                 manual_takeover=s.get('phase')=='takeover' and audible
                 if (result['search'] or result['trackIds']) and (external or not manual_takeover):
@@ -2921,8 +2964,14 @@ class DJAgent:
                 if self.search_rounds>=2 or (query in self.searches and not narrower):
                     raise ValueError('This search has already been tried. The queue was kept; give a more specific direction to search again.')
                 if external:external.consume('discovery')
+                request=self.playback_request or {}
+                trajectory=request.get('genreTrajectory')
+                nonce=uuid.uuid4().hex if trajectory else None
                 self.session.discover_more(q['query'],q['artist'],q['genre'],q['bpmMin'],q['bpmMax'],
-                    **({'external_request_id':external.id,'authorize':external.check} if external else {}))
+                    **({'external_request_id':external.id,'authorize':external.check} if external else {}),
+                    **({'opening_nonce':nonce} if nonce else {}))
+                if nonce:
+                    request['trajectoryCatalogNonce']=nonce
                 # Search completion still needs a selection decision under this
                 # same grant; it must not terminalize the overall music receipt.
                 self.searches.add(query);self.search_rounds+=1;self.awaiting_catalog=True;self.search_from_turn=self.evaluation_from_turn
@@ -3087,9 +3136,89 @@ class DJAgent:
     def cancel_playback(self,message):
         self.start_candidate=None
         self.prompt_plan_request=None
+        self.trajectory_request=None
         if self.playback_request and self.playback_request['status'] in ('choosing','preparing','clarifying'):
             self.playback_request.update(status='cancelled',message=message)
             self.clarification=None
+
+    def trajectory_current(self,candidate,operator,session,revision,generation):
+        if not candidate or not operator:
+            return False
+        latest=next((m for m in reversed(self.state['messages']) if m.get('role')=='user'),{})
+        return (all(candidate.get(key)==operator.get(key)==latest.get(key) for key in ('id','text','source'))
+                and candidate['sessionId']==session['id'] and candidate['revision']==revision
+                and candidate['generation']==generation and self.clock()<candidate['expiresAt']
+                and not session.get('active') and not session.get('order') and not session.get('resumeBlocked')
+                and dj_settings.lead(session)=='all'
+                and not any(d.get('playing') for d in (session.get('telemetry') or {}).get('decks',[])))
+
+    def prepare_trajectory(self,result,revision,generation,session,packet):
+        value=result.get('genreTrajectory')
+        request=self.playback_request or {}
+        if value:
+            operator=packet.get('operatorRequest')
+            if ((packet.get('genreTrajectoryPolicy') or {}).get('requestId')!=value['requestId']
+                    or not self.trajectory_current(self.trajectory_request,operator,session,revision,generation)
+                    or (result.get('sessionScope') or {}).get('mode')!='ongoing'
+                    or not self.settings.state['discover']
+                    or (not result.get('playbackAction') and not (
+                        request.get('id')==value['requestId'] and request.get('status')=='choosing'))):
+                raise ValueError('The genre trajectory needs the current approved request to start a fresh ongoing set.')
+            if not (result.get('search') or result.get('trackIds')):
+                pair = (packet['reason']=='choose from catalog results'
+                        and self.trajectory_opening_pair(session,request,value))
+                if not pair:
+                    query = '; '.join(value['phases'][0]['genres'])
+                    if self.search_rounds>=2 or query in self.searches:
+                        raise ValueError('The requested opening genres did not supply a compatible pair.')
+                    result['search']={'query':query,'artist':'','genre':'','bpmMin':40,'bpmMax':300}
+        selected_trajectory = value
+        if not selected_trajectory and request.get('status')=='choosing':
+            selected_trajectory = request.get('genreTrajectory')
+        if (selected_trajectory and (result.get('sessionScope') or {}).get('mode','ongoing')!='ongoing'):
+            raise ValueError('A genre trajectory can only continue as an ongoing set.')
+        if selected_trajectory and result.get('trackIds'):
+            opening=selected_trajectory['phases'][0]['genres']
+            known={row['id']:genre_trajectory.genre_label(row.get('genre')) for row in session['candidates']}
+            if any(known.get(track_id) not in opening for track_id in result['trackIds']):
+                raise ValueError('The opening queue must stay in the first requested genre phase.')
+        return value
+
+    def trajectory_opening_pair(self,session,request,trajectory):
+        catalog = session.get('catalogSearch') or {}
+        folder = (session.get('catalogFolder') or {}).get('id')
+        nonce = request.get('trajectoryCatalogNonce') or request.get('fastOpeningNonce')
+        literal = request.get('fastOpeningSearch') or request.get('fastOpeningQuery')
+        if (catalog.get('status')!='complete' or not folder
+                or (catalog.get('openingNonce')!=nonce if nonce else
+                    not literal or dj_discovery.normalized(catalog.get('query'))!=dj_discovery.normalized(literal))):
+            return None
+        found = set(catalog.get('foundIds',()))
+        exact = {row['id'] for row in session['candidates'] if row['id'] in found
+                 and (row.get('engine') or {}).get('folder_id')==folder}
+        return queue_planning.quick_opening(session,'',exact,
+                                            phase_genres=trajectory['phases'][0]['genres'])
+
+    def try_trajectory_opening(self,request):
+        with getattr(self.session,'lock',nullcontext()):
+            session=self.session.snapshot()
+            if (request.get('status')!='choosing' or request.get('sessionId')!=session['id']
+                    or request.get('revision')!=self.state['revision'] or self.clock()>=request['expiresAt']
+                    or session.get('active') or session.get('order') or session.get('resumeBlocked')
+                    or not self.settings.state['discover'] or dj_settings.lead(session)!='all'
+                    or any(d.get('playing') for d in (session.get('telemetry') or {}).get('decks',[]))):
+                return False
+            pair=self.trajectory_opening_pair(session,request,request['genreTrajectory'])
+            if not pair:
+                return False
+            try:
+                self.session.plan(pair,session.get('secondsPerTrack',30),0,session.get('maxTempoShift',8),'phrase')
+            except (ValueError,OSError,BridgeError):
+                return False
+            self.awaiting_catalog=False
+            self.bind_playback()
+            self.advance_playback()
+            return True
 
     def prepare_session_plan(self,result,revision,generation,session,packet):
         """Preflight once before either settings or start intent can be applied."""
@@ -3431,7 +3560,9 @@ class DJAgent:
             request['startupId']=options['startup_id']=uuid.uuid4().hex
         rolling=(request.get('source')=='voice' and request.get('scope')!='finite' and self.settings.state['discover']
                  and (request.get('scope')=='ongoing' or bool(request.get('fastOpeningQuery'))))
-        if rolling:options['rolling_queue']=True
+        trajectory=request.get('genreTrajectory')
+        if rolling or trajectory:options['rolling_queue']=True
+        if trajectory:options['trajectory']=trajectory
         try:self.session.start(initialize_mixer=True,immediate=True,**options)
         except (ValueError,OSError,BridgeError) as exc:return fail(str(exc))
         self.state.update(status='starting',message='Starting the opening recording. Waiting for deck confirmation.')

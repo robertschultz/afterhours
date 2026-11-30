@@ -37,7 +37,7 @@ from hyphy_engine import ai_mix
 from hyphy_engine import tempo_planner
 from hyphy_engine import copilot_commands
 from hyphy_engine import dj_settings
-from hyphy_engine import genre_redirect
+from hyphy_engine import genre_redirect, genre_trajectory
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
@@ -370,7 +370,7 @@ class DJSession:
         """Detach the inputs to refill selection, including exact earlier recordings."""
         fields = ('id', 'startedAt', 'index', 'active', 'phase', 'order', 'candidates', 'entryCadence',
                   'agentDirection', 'genreRedirect', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
-                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm')
+                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'genreTrajectory')
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
             selected['catalogFolder'] = self.folder
@@ -2204,6 +2204,9 @@ class DJSession:
             return False
         redirect = pending.get('genreRedirectScope')
         if redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder):
+            return False
+        phase_scope = pending.get('genreTrajectoryScope')
+        if phase_scope and tuple(phase_scope)!=genre_trajectory.refill_scope(genre_trajectory.refill_target(self.state)):
             return False
         stamp = pending.get('timedScope')
         return stamp is None or (timed_scope_matches(stamp,self.state,self.folder) and timed_refill_allowed(self.state))
@@ -4100,7 +4103,7 @@ class DJSession:
 
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
               held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
-              request_id=None, expected=None, *, startup_id=None):
+              request_id=None, expected=None, *, startup_id=None, trajectory=None):
         from hyphy_engine.rolling_queue import RollingQueue
 
         if ((request_id is not None or expected is not None)
@@ -4116,6 +4119,10 @@ class DJSession:
             self.require_recording_identity(track)
         self.dig_restart()
         entry_cadence = validate_entry_cadence(entry_cadence)
+        if trajectory is not None:
+            trajectory = genre_trajectory.validate(trajectory)
+            if resume or not rolling_queue or entry_cadence or snapshot['mixStyle']!='phrase':
+                raise ValueError('A new genre trajectory needs an ordinary rolling phrase set.')
         cadence_anchor = 0
         if loop_strategy is None:
             loop_strategy = 'outgoing' if loop_handoffs else snapshot.get('loopStrategy', 'none') if resume else 'none'
@@ -4237,6 +4244,7 @@ class DJSession:
             nonlocal order,planned,entry_cadence,cadence_anchor
             self.update(rollingQueue={'status': 'ready'} if rolling else None,
                         entryCadence=entry_cadence, entryCadenceAnchor=0, entryCadenceRevision=None,
+                        genreTrajectory=snapshot.get('genreTrajectory') if resume else genre_trajectory.begin(trajectory) if trajectory else None,
                         loopHandoffs=loop_strategy == 'outgoing',
                         loopStrategy=loop_strategy, timedContinuation=[])
             if not immediate and not resume:self.update(startup=None)
@@ -4343,6 +4351,8 @@ class DJSession:
                     self.check()
                 self.update(phase='playing', startedAt=self.state.get('startedAt') if immediate or resume else time.time(),
                             endedAt=None, message=f"Playing {order[index]['title']}")
+                if not resume:
+                    self.observe_trajectory_entry(index,order[index])
                 self.state['copilot'].update(mode='mix' if self.state['copilot']['mode']=='mix' else 'leading', held=False)
             self.event(f"Set {'resumed' if resume else 'started'} · {order[index]['title']}", 'playing')
             resumed_index = index if resume else None
@@ -5532,7 +5542,10 @@ class DJSession:
                     self.execute(client, Action('unload_if_paused', active))
                 active = incoming
                 self.active_deck=active;self.pair_decks=(active,nxt(active))
-                self.update(phase='playing', index=index+1, transitionControl=None, activeHandoff=None, copilotTargets=None, message=f"Playing {expected['title']}")
+                with self.lock:
+                    self.update(phase='playing', index=index+1, transitionControl=None, activeHandoff=None, copilotTargets=None,
+                                message=f"Playing {expected['title']}")
+                    self.observe_trajectory_entry(index+1,expected)
                 revised=self.adopt_queue(index+1)
                 if revised:order,planned=revised
                 if planned and planned.get('tempoSchedule'):
@@ -5568,6 +5581,17 @@ class DJSession:
             else:
                 self.state.pop('startRequestId',None)
         return self.snapshot()
+
+    def observe_trajectory_entry(self, index, track):
+        before = self.state.get('genreTrajectory')
+        after = genre_trajectory.observe(before,self.state.get('startedAt'),index,track)
+        if after is before:
+            return
+        self.update(genreTrajectory=after)
+        if after['phaseStarts']!=before['phaseStarts']:
+            phase = after['phases'][after['phaseIndex']]
+            self.event(f"{track['title']} confirmed the next genre phase.",'genre-phase',
+                       phaseIndex=after['phaseIndex'],trackId=track['id'],genres=phase['genres'],basis=phase['basis'])
 
     def console_control(self, data):
         from hyphy_engine.vdj_controls import validate_control

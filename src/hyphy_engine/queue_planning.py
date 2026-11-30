@@ -40,7 +40,7 @@ def correction_successor(first, incoming, requested_artist):
     return requested_artist in credit(incoming.get('artist'))
 
 
-def quick_opening(session, query, found, *, corrected_artist=None, requested_title=None, opener_ids=None):
+def quick_opening(session, query, found, *, corrected_artist=None, requested_title=None, opener_ids=None, phase_genres=()):
     """Use an exact live match and a feasible next slot before audio analysis."""
     wanted=normalized(query)
     title,artist=(requested_title,corrected_artist) if corrected_artist else named_recording(query)
@@ -48,6 +48,10 @@ def quick_opening(session, query, found, *, corrected_artist=None, requested_tit
     blocked={item['trackId'] for item in session.get('recordingAvailability',[])}
     candidates=[row for row in session.get('candidates',[])
                 if row['id'] in found and row['id'] not in blocked and finite(row.get('bpm')) and row['bpm']>0]
+    if phase_genres:
+        from hyphy_engine.genre_trajectory import genre_label
+        candidates = sorted((row for row in candidates if genre_label(row.get('genre')) in phase_genres),
+                            key=lambda row: phase_genres.index(genre_label(row.get('genre'))))
     for first in candidates:
         if opener_ids is not None and first['id'] not in opener_ids:
             continue
@@ -57,14 +61,15 @@ def quick_opening(session, query, found, *, corrected_artist=None, requested_tit
         if corrected_artist:
             if not (qualified if title else artist in first_artists):
                 continue
-        elif wanted!=first_title and wanted not in first_artists and not qualified:
+        elif not phase_genres and wanted!=first_title and wanted not in first_artists and not qualified:
             continue
         used_work = work_history([first])
         followups=sorted((row for row in candidates if row['id']!=first['id']
                           and not repeats_work(row, used_work)
                           and (not qualified or normalized(row.get('title'))!=first_title)
                           and (not corrected_artist or correction_successor(first,row,artist))),
-                         key=lambda row:(bool(corrected_artist and first_artists & credit(row.get('artist'))),
+                         key=lambda row:(bool(phase_genres and genre_label(row.get('genre'))==genre_label(first.get('genre'))),
+                                         bool((corrected_artist or phase_genres) and first_artists & credit(row.get('artist'))),
                                          abs(first['bpm']-row['bpm'])))
         for second in followups:
             pair=[first['id'],second['id']]

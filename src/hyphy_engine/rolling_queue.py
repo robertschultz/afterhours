@@ -4,7 +4,7 @@ from itertools import combinations
 from time import monotonic
 import re
 
-from hyphy_engine import dj_settings, genre_redirect
+from hyphy_engine import copilot_commands, dj_settings, genre_redirect
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.hyphy_curator_refill import RelatedArtist, hint_key
@@ -249,6 +249,7 @@ class RollingQueue:
         self.staged_native_supply = set()
         self.native_fallback_round = 0
         self.redirect_window = None
+        self.early_native_slot = None
 
     def refresh_verified_references(self, state, catalog):
         scope = playback_feedback_scope(state)
@@ -363,6 +364,7 @@ class RollingQueue:
             catalog = session.catalog_job
             related_artists = ()
             related_matches = {}
+            early_matches = set()
             live_matches = self.live_matches
             if timed_set:
                 scope = timed_catalog_scope(state,session.folder)
@@ -392,7 +394,11 @@ class RollingQueue:
                 if catalog and getattr(catalog,'timed_scope',None) == scope:
                     self.observe_exact_native_search(catalog,state)
                     relation = getattr(catalog,'related_prefetch',None)
-                    if relation:
+                    early = getattr(catalog,'early_native_authority',None)
+                    if isinstance(early,tuple):
+                        if self.early_native_authority(session) == early:
+                            early_matches = catalog.seen
+                    elif relation:
                         self.related_matches.update((key,(relation,witness)) for key,witness in catalog.related_witnesses.items())
                     else:
                         self.live_matches.update(catalog.seen)
@@ -400,7 +406,7 @@ class RollingQueue:
                     proof = self.related_matches.get(row['id'])
                     if proof and proof[1]==related_catalog_witness(row):
                         related_matches[row['id']] = proof[0]
-                live_matches = self.live_matches | related_matches.keys()
+                live_matches = self.live_matches | related_matches.keys() | early_matches
                 if ((not self.timed_limit or self.timed_limit.kind == 'unresolved')
                         and EXPLICIT_ROTATION_LIMIT.search(normalized(state.get('agentDirection')))):
                     observed = [row for row in state['candidates'] if row['id'] in live_matches]
@@ -665,9 +671,16 @@ class RollingQueue:
             if crate_only_redirect or slack < (9 if quick else TIMED_CATALOG_RESERVE_SECONDS):
                 return
             prioritize_neighbor = timed_set and upcoming <= 2 and lookahead_seconds > RELATED_PREFETCH_START_SECONDS
+            early_authority = (self.early_native_authority(session)
+                          if timed_set and upcoming == 2 and self.exact_native_misses >= NATIVE_MISSES_BEFORE_FALLBACK
+                          and lookahead_seconds > RELATED_PREFETCH_START_SECONDS
+                          else None)
+            if early_authority and early_authority[0] == self.early_native_slot:
+                early_authority = None
             searching = self.search(session,state,order,style,timed_set,relations=related_artists,
                                     direct_neighbor=prioritize_neighbor, low_reserve=upcoming<=1,
-                                    direction_limit=direction_limit, ordinary_reservation=ordinary_reservation)
+                                    direction_limit=direction_limit, ordinary_reservation=ordinary_reservation,
+                                    early_authority=early_authority)
             if not searching and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
@@ -883,6 +896,26 @@ class RollingQueue:
         # Fresh public performer names must not monopolize fallback attempts.
         return (*genres,*anchors,*artists) if self.native_fallback_round%2 else (*artists,*genres,*anchors)
 
+    def early_native_authority(self, session):
+        """Bind an early catalog step to the fresh native pair and the prepared route."""
+        state = session.state
+        if (not timed_refill_allowed(state) or state['phase'] != 'playing' or state.get('resumeBlocked')
+                or not session.native_analysis or getattr(session.loader,'supports_scoped_load',False) is not True):
+            return None
+        index = state['index']
+        upcoming = tuple(row['id'] for row in state['order'][index:])
+        plan = session.state.get('executionPlan') or {}
+        if len(upcoming) != 3 or not plan.get('applied') or tuple(plan.get('orderIds', ())[index:]) != upcoming:
+            return None
+        try:
+            current, cued = copilot_commands.playing_pair(state)
+        except ValueError:
+            return None
+        slot = timed_catalog_scope(state,session.folder),index,upcoming
+        command = state['copilot'].get('command') or {}
+        return (slot,plan.get('id'),current['deck'],cued['deck'],command.get('id'),command.get('status'),
+                tuple(state['entryCadence']),state.get('entryCadenceAnchor'),state.get('entryCadenceRevision'))
+
     def pending_curator(self, state, order, style, timed_set, low_reserve):
         if not timed_set and (not low_reserve or state['mixStyle']!='phrase'
                 or state.get('startedAt') is None or not (state.get('catalogFolder') or {}).get('id')
@@ -900,7 +933,7 @@ class RollingQueue:
 
     def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False,
                low_reserve=False, direction_limit=None, ordinary_reservation=False,
-               genre_request=None, genre_window=None):
+               genre_request=None, genre_window=None, early_authority=None):
         tail = order[-1]
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         exact_subject = direction_limit and direction_limit.kind != 'genre'
@@ -938,7 +971,7 @@ class RollingQueue:
         else:
             terms = [row.name for row in sourced] + terms
         fallback = ()
-        if timed_set and not exact_subject and low_reserve and self.exact_native_misses>=NATIVE_MISSES_BEFORE_FALLBACK:
+        if timed_set and not exact_subject and (low_reserve or early_authority) and self.exact_native_misses>=NATIVE_MISSES_BEFORE_FALLBACK:
             fallback = self.native_fallbacks(order,style,scope,session.loader.namespace,sourced,leads)
         # Use the same native search owner for exact Curator leads and the
         # bounded explicit genre fallback.
@@ -981,6 +1014,8 @@ class RollingQueue:
                                      or current['index']!=state['index']
                                      or tuple(row['id'] for row in current['order'])!=expected_order):
                             raise BridgeError('The native fallback lost its playback window. The playing queue was kept.')
+                        if kind and early_authority and self.early_native_authority(session) != early_authority:
+                            raise RollingCatalogRevoked()
 
                 job.authorize = authorize
                 job.timed_scope = scope
@@ -1009,6 +1044,10 @@ class RollingQueue:
                 job.target = job.quota = 2
                 job.max_rows = 8
                 job.seconds = 12
+                if early_authority:
+                    self.early_native_slot = early_authority[0]
+                    job.early_native_authority = early_authority
+                    job.deadline = job.clock() + job.seconds
                 reason = {'reason':f'native-{kind}-after-exact-misses'}
                 session.event(f'Exact leads yielded no ready successor. Searching the native catalog for {term}.',
                               'hyphy-curator-discovery',stage=reason['reason'])

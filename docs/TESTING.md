@@ -32,6 +32,18 @@ To compare the tempo-and-key ranker with the readiness-aware ranker, save a disp
 
 The preview reports both shortlists, verified queue runway when the snapshot contains enough evidence, and possible insertion slots. It reads the saved snapshot without contacting VirtualDJ or a provider.
 
+### Fixture endurance comparison
+
+Use the original case contract and two saved fixture corpora to compare how long sets kept playing, which handoffs completed, and why each run ended.
+
+```sh
+.venv/bin/python scripts/regrade-fixture-corpus.py /path/to/cases.json /path/to/baseline.jsonl /path/to/candidate.jsonl
+```
+
+The comparison checks that every included lane used the same case, runner, Curator, and wall budget. It reports omitted lanes from the supplied contract. A measured pass-to-fail change exits with status 1. Invalid input exits with status 2. A wall timeout appears as a runner error, and missing or contradictory evidence stays unverified. Keep case files and captured results local.
+
+The results cover simulated playback. Native playback, audio continuity, and AI mix quality require their own evidence.
+
 ### Continuous process monitoring
 
 Use `scripts/observe-live-stack.py` during live trials. Pass process names with

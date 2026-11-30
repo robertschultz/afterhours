@@ -41,7 +41,7 @@ from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.vdj_discovery import (CatalogSearch, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
-                                        timed_refill_allowed, timed_scope_matches)
+                                        timed_catalog_scope, timed_refill_allowed, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import automatic_end_marker_miss, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message
 
@@ -85,6 +85,14 @@ class CueGridOriginChanged(BridgeError):
     def __init__(self, track, offset):
         self.track = track
         self.offset = offset
+        super().__init__('The selected cue moved after analysis. Prepare and plan again; playback was not started.')
+
+
+class CueReplayMismatch(BridgeError):
+    """The exact cue replay disagrees with the verified beat or absolute position."""
+    def __init__(self, track, cue_id):
+        self.track = track
+        self.cue_id = cue_id
         super().__init__('The selected cue moved after analysis. Prepare and plan again; playback was not started.')
 
 
@@ -870,6 +878,9 @@ class DJSession:
     def check(self):
         if self.cancel.is_set():
             raise Cancelled()
+        deadline = getattr(self._preparation_authority, 'deadline', None)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise BridgeDeadlineReached('The verified cue replacement window ended.')
 
     @contextmanager
     def preparation_authority(self, authorize):
@@ -884,8 +895,11 @@ class DJSession:
             scope.authorize = previous
 
     def sleep(self, seconds):
-        if self.cancel.wait(seconds):
-            raise Cancelled()
+        deadline = getattr(self._preparation_authority, 'deadline', None)
+        if deadline is not None:
+            seconds = min(seconds, max(0, deadline-time.monotonic()))
+        self.cancel.wait(seconds)
+        self.check()
 
     def service_telemetry(self, client, *, refresh=False):
         """The active worker refreshes the display while holding the OSC lock."""
@@ -900,7 +914,7 @@ class DJSession:
         except (BridgeError, OSError):
             return  # Real read failures still expire; never invent a live clock.
         ramp=self.tempo_ramp
-        if ramp and ramp.row:
+        if ramp and ramp.row and getattr(self._preparation_authority, 'deadline', None) is None:
             active=ramp.deck
             current=reading['decks'][active-1]
             incoming=reading['decks'][deck_rotation.following(active,self.decks)-1]
@@ -2757,7 +2771,7 @@ class DJSession:
         self.update(telemetry=result)
         return result
 
-    def analyze_deck(self, client, track, deck, clock=None):
+    def analyze_deck(self, client, track, deck, clock=None, *, require_loaded=False):
         self.require_recording_identity(track)
         self.availability.require_track(track)
         self.crate.upsert(track,source='analysis',analysis='attempted')
@@ -2765,6 +2779,8 @@ class DJSession:
         already_loaded = as_bool(self.read(client,'loaded', deck))
         same = already_loaded and self.matches_recording(client, track, deck)
         if not same:
+            if require_loaded:
+                raise BridgeError('The exact paused replacement is no longer loaded.')
             self.load(client, track, deck)
         self.execute(client, Action('key_lock', deck))
         # New streaming loads can initially expose catalog values before native
@@ -2949,7 +2965,7 @@ class DJSession:
             if abs(position-cue['entrySeconds'])<=.2 and offset and abs(delta-offset)<=.2:
                 raise CueGridOriginChanged(actual, offset)
             if abs(beat-cue['entryBeat'])>.2 or abs(position-cue['entrySeconds'])>.2:
-                raise BridgeError('The selected cue moved after analysis. Prepare and plan again; playback was not started.')
+                raise CueReplayMismatch(actual, cue.get('id'))
         self.match_tempo(client, track, deck, target_bpm)
         self.event(f"Deck {deck_rotation.letter(deck)} ready · {track['title']} at {target_bpm:.1f} BPM", 'loaded')
 
@@ -3053,8 +3069,9 @@ class DJSession:
         self.verify_analysis_receipts(prepared['analysis'])
         return order,prepared
 
-    def substitute_rejected_preload(self, index, *, metadata_change=None):
+    def substitute_rejected_preload(self, index, *, metadata_change=None, cue_mismatch=None):
         """Remove a rejected planner pick and refit the existing measured tail."""
+        correction = cue_mismatch or metadata_change
         with self.lock:
             state = self.snapshot()
             order = state['order']
@@ -3067,51 +3084,62 @@ class DJSession:
                     or policy.get('sourceById', {}).get(track_id) == 'operator'
                     or any(track['id'] in policy['lockedIds'] for track in order[index:])
                     or (queued and not queued.get('rollingTrackId'))):
-                if metadata_change is not None:
-                    raise metadata_change
+                if correction is not None:
+                    raise correction
                 raise NativeStreamRejected('The playback software reports a streamed-track error.')
             retained = order[:index] + order[index+1:]
             targets = state.get('tempoTargets')
             if targets:
                 targets = [row for row in targets if row['trackId'] != track_id]
             pending = None
-            if metadata_change is None:
+            if correction is None:
                 reason = f"{rejected['title']} was rejected by the playback software. Keeping the playing track and refitting the remaining queue."
             else:
                 self.check()
-                actual = metadata_change.track
+                actual = correction.track
+                execution = state.get('executionPlan') or {}
+                selected = execution.get('selections', [])
                 if (actual['id'] != track_id or actual.get('engineChecked') is not True
                         or not timed_refill_allowed(state) or state.get('resumeBlocked')
                         or policy.get('sourceById', {}).get(track_id) != 'planner'
-                        or any(track['id'] in state.get('setPins', ()) for track in order[index:])):
-                    raise metadata_change
+                        or any(track['id'] in state.get('setPins', ()) for track in order[index:])
+                        or (cue_mismatch and (not execution.get('applied') or index >= len(selected)
+                            or selected[index]['trackId'] != track_id or selected[index]['id'] != cue_mismatch.cue_id))):
+                    raise correction
                 # A new recording or an audible deck invalidates the failed-cue proof.
                 copilot_commands.playing_pair(state)
                 if self.background_job and any(row['id']==track_id for row in self.background_job.tracks):
-                    raise metadata_change
+                    raise correction
                 if queued:
-                    pending = self.rebase_preload_draft(queued, order, metadata_change)
+                    pending = self.rebase_preload_draft(queued, order, correction)
                 self.analysis_cache.pop(track_id,None)
                 if self.background_job:
                     self.background_job.invalidate_cached_recording(track_id)
-                reason = (f"{rejected['title']} changed on the playback deck. Keeping the playing track "
-                          "and fitting the remaining verified cues.")
+                if cue_mismatch:
+                    reason = (f"{rejected['title']} no longer matches its verified cue on the paused deck. "
+                              "Keeping the playing track and refitting the queue.")
+                else:
+                    reason = (f"{rejected['title']} changed on the playback deck. Keeping the playing track "
+                              "and fitting the remaining verified cues.")
             prepared = cue_planner.complete_background_queue(state,retained,[],reason,index,tempo_targets=targets)
             self.verify_analysis_receipts(prepared['analysis'])
             plan = prepared['executionPlan']
             plan['applied'] = True
-            with self.availability.lock if metadata_change is not None else nullcontext():
+            with self.availability.lock if correction is not None else nullcontext():
                 facts = {}
-                if metadata_change is None:
+                if correction is None:
                     self.availability.record(track_id,'native-stream-rejected',reason)
                 else:
                     if index < len(retained):
                         successor=retained[index]
                         self.require_available([successor['id']])
                         self.availability.require_track(successor)
-                    facts = {'basis': 'native-metadata-changed', 'previousBpm': rejected['bpm'],
-                             'checkedBpm': actual['bpm'], 'previousKey': rejected.get('camelot'),
-                             'checkedKey': actual.get('camelot')}
+                    if cue_mismatch:
+                        facts = {'basis': 'native-cue-mismatch', 'cueId': cue_mismatch.cue_id}
+                    else:
+                        facts = {'basis': 'native-metadata-changed', 'previousBpm': rejected['bpm'],
+                                 'checkedBpm': actual['bpm'], 'previousKey': rejected.get('camelot'),
+                                 'checkedKey': actual.get('camelot')}
                 policy['sourceById'].pop(track_id, None)
                 self.update(order=retained,setlist=policy,queuedUpdate=pending,tempoTargets=targets,
                             rollingQueue=state['rollingQueue'] if pending else {'status':'ready'},
@@ -3119,9 +3147,9 @@ class DJSession:
             self.event(reason,'queue-skipped',trackId=track_id,**facts)
             return retained,plan
 
-    def rebase_preload_draft(self, queued, order, metadata_change):
+    def rebase_preload_draft(self, queued, order, correction):
         """Keep an independent timed scan while dropping its stale protected cue."""
-        track_id = metadata_change.track['id']
+        track_id = correction.track['id']
         ids = [row['id'] for row in order]
         protected = queued.get('protectedIds', [])
         staged = queued.get('rollingTrackIds') or [queued.get('rollingTrackId')]
@@ -3133,7 +3161,7 @@ class DJSession:
                 or track_id in staged
                 or any(source != 'planner' for source in queued.get('sourceById', {}).values())
                 or (job and (job.revision != queued['id'] or any(row['id'] == track_id for row in job.tracks)))):
-            raise metadata_change
+            raise correction
         rebased = {**queued, 'status': 'analyzing' if job else 'needs-analysis', 'prepared': None,
                    'tracks': [row for row in queued['tracks'] if row['id'] != track_id],
                    'protectedIds': [tid for tid in protected if tid != track_id],
@@ -3145,6 +3173,58 @@ class DJSession:
         for key in ('partialTracks', 'partialPrepared', 'mixTransitions', 'error', 'failure'):
             rebased.pop(key, None)
         return rebased
+
+    def prepare_preload_replacement(self, client, current, current_track, rejected, replacement, deck, cue, target,
+                                    last_beat, deadline, authorize):
+        """One bounded catalog load, followed by native cue verification on the paused deck."""
+        native_deadline = getattr(client, 'native_deadline', None)
+        if (not self.folder or not callable(native_deadline)
+                or getattr(self.loader, 'supports_scoped_load', False) is not True):
+            raise RollingContinuationHeld('The replacement is queued. Bounded native preparation is unavailable; the current track keeps playing.')
+        self.require_recording_identity(replacement)
+        active = current['deck']
+
+        def require_pair(incoming):
+            authorize()
+            count = number(self.read(client,'deck_count'), 0, 99)
+            cross = number(self.read(client,'crossfader'), 0, 1)
+            if (count not in (2,4) or max(self.decks) > count
+                    or abs(cross-deck_rotation.crossfader_end(active)) > .02
+                    or not as_bool(self.read(client,'playing',active))
+                    or not self.matches_recording(client,current_track,active)
+                    or any(as_bool(self.read(client,'playing',other))
+                           for other in range(1,int(count)+1) if other!=active)
+                    or not self.matches_recording(client,incoming,deck)):
+                raise RollingContinuationHeld('The native decks changed during cue recovery. The replacement stays queued.')
+            beat = number(self.read(client,'beat_position',active), -10000, 100000)
+            if beat >= last_beat or beat < current['beatPosition']-.2:
+                raise RollingContinuationHeld('The current deck left the verified replacement window. The replacement stays queued.')
+            authorize()
+
+        def dispatch_load(script):
+            with self.lock:
+                require_pair(rejected)
+                return self.send(client,script)
+
+        scope = self._preparation_authority
+        previous = getattr(scope, 'deadline', None)
+        scope.deadline = deadline if previous is None else min(deadline, previous)
+        try:
+            with native_deadline(scope.deadline), self.preparation_authority(authorize):
+                with self.lock:
+                    require_pair(rejected)
+                self.select(client,replacement,reuse_selected=True)
+                self.availability.require_track(replacement)
+                result = self.loader.load_selected(client,deck,replacement['engine']['selection_id'],self.folder['id'],
+                    before_dispatch=authorize,dispatch=dispatch_load,wait=lambda seconds:self.wait_observed(client,seconds))
+                if result.get('verified') is not True:
+                    raise RollingContinuationHeld('The replacement Load was unconfirmed. No second Load was sent; the current track keeps playing.')
+                with self.preparation_authority(lambda:require_pair(replacement)):
+                    checked = self.analyze_deck(client,replacement,deck,require_loaded=True)
+                    self.prepare_deck(client,replacement,deck,target,cue=cue,checked=checked)
+                    require_pair(replacement)
+        finally:
+            scope.deadline = previous
 
     def refresh_preparing_queue(self, order):
         """Refit cues after a native key update without rescanning unchanged candidates."""
@@ -3417,8 +3497,20 @@ class DJSession:
                 self.refresh_preparing_queue(revised)
                 order,planned=revised,newplan
                 self.event(f"{track['title']}: native key refined; upcoming handoff recalculated locally.",'analysis')
+        hold_after_cue_mismatch = None
+
+        def preload_owner():
+            state = self.state
+            return (timed_catalog_scope(state,self.folder), state['index'],
+                    (state.get('executionPlan') or {}).get('id'),
+                    tuple(row['id'] for row in state['order']))
+
         def preload_following(client,deck,target,index):
-            nonlocal order,planned
+            nonlocal order,planned,hold_after_cue_mismatch
+            owner = None
+            if rolling and entry_cadence:
+                with self.lock:
+                    owner = preload_owner()
             try:
                 ready(client,order[index],deck,target,index)
             except NativeStreamRejected:
@@ -3429,6 +3521,62 @@ class DJSession:
                 self.telemetry(client,clock_only=True)
                 order,planned = self.substitute_rejected_preload(index,metadata_change=exc)
                 rolling.missed.add(exc.track['id'])
+            except CueReplayMismatch as exc:
+                if owner is None:
+                    raise
+                observed_at = time.monotonic()
+                fresh = self.telemetry(client,clock_only=True)
+                with self.lock:
+                    self.check()
+                    if owner != preload_owner() or not timed_refill_allowed(self.state):
+                        raise
+                    playing, paused = copilot_commands.playing_pair({**self.state, 'telemetry': fresh})
+                    if (playing['deck'] != self.active_deck or paused['deck'] != deck
+                            or paused['id'] != exc.track['id']
+                            or any(row.get('playing') is not False for row in fresh['decks']
+                                   if row['deck'] != playing['deck'])):
+                        raise
+                    order,planned = self.substitute_rejected_preload(index,cue_mismatch=exc)
+                    rolling.missed.add(exc.track['id'])
+                    replacement_owner = preload_owner()
+                    if index == len(order):
+                        if not self.state.get('queuedUpdate'):
+                            raise RollingContinuationHeld(
+                                'The next cue changed and no verified replacement is ready. The current track keeps playing.'
+                            ) from exc
+                        hold_after_cue_mismatch = playing['id']
+                        return
+
+                def require_replacement_owner():
+                    with self.lock:
+                        self.check()
+                        if (replacement_owner != preload_owner() or self.state.get('resumeBlocked')
+                                or not timed_refill_allowed(self.state)):
+                            raise RollingContinuationHeld(
+                                'Automatic cue replacement lost its playback authority. The current track keeps playing.'
+                            )
+
+                try:
+                    route = planned.get('tempoSchedule')
+                    tempo = route[index-1] if route else None
+                    reserved = self.reserved_tempo_exit(self.snapshot(),playing)
+                    loop_seconds = getattr(self._preparation_authority, 'timed_preload_loop_seconds', 0) or 0
+                    window = copilot_commands.retime(self.snapshot(),playing,planned['transitions'][index-1]['fadeBeats'],
+                        entry_interval=entry_cadence[(index-1) % len(entry_cadence)], elapsed_loop_seconds=loop_seconds,
+                        minimum_exit_beat=reserved, latest_beat=reserved)
+                    last_beat = window['mixAtBeat']-copilot_commands.HANDOFF_LEAD_BEATS
+                    max_bpm = max(playing['bpm'],tempo['fromBpm'],tempo['toBpm']) if tempo else playing['bpm']
+                    deadline = observed_at+min(12,(last_beat-playing['beatPosition'])*60/max_bpm)
+                    self.prepare_preload_replacement(client,playing,order[index-1],exc.track,order[index],deck,
+                        planned['selections'][index],route[index]['fromBpm'] if route else target,
+                        last_beat,deadline,require_replacement_owner)
+                except RollingContinuationHeld:
+                    raise
+                except (BridgeError, ValueError, OSError) as replacement:
+                    raise RollingContinuationHeld(
+                        f'The replacement stays queued. The current track keeps playing. {replacement}'
+                    ) from replacement
+                return
             else:
                 return
             if index < len(order):
@@ -3855,7 +4003,8 @@ class DJSession:
                                 rolling_continuation = next_recipe, next_window
                                 revised_final = True
                                 break
-                        if current['beatPosition'] >= goal and (runway or waiting_for_continuation):
+                        if current['beatPosition'] >= goal and (runway or waiting_for_continuation
+                                                                or current['id']==hold_after_cue_mismatch):
                             if not exit_runway or runway < 16:
                                 raise RollingContinuationHeld('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
                     if current['beatPosition']>=goal and runway>=16 and not waiting_for_continuation:

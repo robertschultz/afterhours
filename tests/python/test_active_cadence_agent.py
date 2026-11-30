@@ -129,6 +129,30 @@ class ActiveCadenceAgentTests(unittest.TestCase):
         self.assertEqual(previous['status'],'superseded')
         self.assertEqual(session.state['cadenceControl']['id'],'direct-change')
 
+    def test_conversation_preserves_the_older_receipt_after_another_talk_request(self):
+        for succeeds in (False, True):
+            with self.subTest(succeeds=succeeds):
+                session=CadenceSession()
+
+                def reply(packet):
+                    identifier=packet['cadencePolicy']['requestId']
+                    if identifier=='second-cadence' and not succeeds:identifier='unapproved'
+                    return cadence_decision(packet,request_id=identifier)
+
+                agent=DJAgent(session,evaluator=reply)
+                agent.message(CORRECTION,source='voice',message_id='first-cadence',approved=True)
+                self.assertEqual(settled(agent)['copilotControl']['status'],'pending')
+                agent.message(CORRECTION,source='voice',message_id='second-cadence',approved=True)
+                second=settled(agent)['copilotControl']
+                if not succeeds:
+                    session.state['cadenceControl'].update(status='confirmed',message='First change applied.')
+                state=agent.snapshot()
+                first=next(row for row in state['messages'] if row['id']=='first-cadence-reply')
+                self.assertEqual(first['text'],session.cadence_receipt('first-cadence')['message'])
+                first_turn=next(row for row in state['conversation']['turns'] if row['id']=='control:first-cadence')
+                self.assertEqual(first_turn['status'],'superseded' if succeeds else 'confirmed')
+                self.assertEqual(state['copilotControl'],second)
+
     def test_model_schema_only_exposes_cadence_to_an_exact_operator_turn(self):
         packet={'reason':'operator message','operatorRequest':{'role':'user','id':'my-cadence','text':CORRECTION},
                 'cadencePolicy':{'requestId':'my-cadence','currentIntervalsSeconds':[30,60]}}

@@ -1202,17 +1202,24 @@ class DJAgent:
             self.cadence_delivery=None
             self.session.cancel_cadence(delivery['id'])
             receipt=self.session.cadence_receipt(delivery['id'])
-            if receipt and (self.state.get('copilotControl') or {}).get('id')==delivery['id']:
-                self.refresh_control_reply(receipt)
+            if receipt:self.refresh_control_reply(receipt)
+
+    def reconcile_cadence_delivery(self):
+        if self.cadence_delivery:
+            receipt=self.session.cadence_receipt(self.cadence_delivery['id'])
+            if receipt and receipt['status']!='pending':self.refresh_control_reply(receipt)
 
     def refresh_control_reply(self, receipt):
         if (self.cadence_delivery and self.cadence_delivery['id']==receipt['id']
                 and receipt['status']!='pending'):
             self.cadence_delivery=None
-        self.state['copilotControl']=copy.deepcopy(receipt)
         reply=next((entry for entry in self.state['messages'] if entry['id']==receipt['id']+'-reply'),None)
         if reply:reply['text']=receipt['message']
-        self.state['message']=receipt['message']
+        if (self.state.get('copilotControl') or {}).get('id')==receipt['id']:
+            self.state['copilotControl']=copy.deepcopy(receipt)
+            self.state['message']=receipt['message']
+        self.state['conversationHistory']=conversation_feed.control(
+            self.state['conversationHistory'],receipt,self.state['messages'],self.clock())
 
     def apply_cadence_change(self, raw, packet, round_id, revision, generation, evaluation_receipt):
         with self.lock:
@@ -1239,6 +1246,7 @@ class DJAgent:
                 receipt=self.session.request_cadence(choice['intervalsSeconds'],request['id'],request['context'])
                 if receipt.get('id')!=request['id'] or receipt.get('action')!='cadence':
                     raise ValueError('The engine did not acknowledge this cadence request.')
+                self.reconcile_cadence_delivery()
                 if receipt['status']=='pending':
                     self.cadence_delivery={'id':request['id'],'source':request['source']}
             except (ValueError,BridgeError) as exc:
@@ -1439,6 +1447,7 @@ class DJAgent:
         with self.lock:
             if native_settings.expire(self.state,self.clock(),self.session.snapshot().get('id')):self.save()
             self.stamp_status()
+            self.reconcile_cadence_delivery()
             control = self.state.get('copilotControl')
             if control:
                 receipt=(self.session.cadence_receipt(control['id']) if control.get('action')=='cadence' else

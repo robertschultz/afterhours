@@ -9,7 +9,8 @@ from hyphy_engine import cue_planner
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.native_recording import ExactRecording
 from hyphy_engine.opening_playback import OpeningHandoffHeld,measured_plan,start_and_prepare
-from hyphy_engine.rolling_queue import RollingQueue
+from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
+from hyphy_engine.vdj_discovery import CatalogSearch
 from test_cue_planner import fixture
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession,TrackMetadataChanged
@@ -354,11 +355,13 @@ class OpeningTests(unittest.TestCase):
             with self.subTest(source=source):
                 s,report,_,_,_=self.setup_session()
                 tracks=s.snapshot()['order']
+                s.folder={'id':identity('test catalog')}
+                for row in tracks:row['genre']='House'
                 tracks[0].update(title='House + Disco = Love',artist='Fixture Producer')
                 edition={**tracks[0],'id':'edition','title':'House + Disco = Love (Extended Remix)',
                          'engine':{'selection_id':identity('edition')}}
-                alternative={**tracks[0],'id':'other','title':'Another Work','artist':'Another Producer',
-                             'engine':{'selection_id':identity('other')}}
+                alternative={**tracks[0],'id':'virtualdj:'+identity('other'),'title':'Another Work','artist':'Another Producer',
+                             'engine':{'selection_id':identity('other'),'folder_id':s.folder['id']}}
                 s.update(candidates=[*tracks,edition,alternative])
                 s.plan([row['id'] for row in [*tracks,edition]],source='operator' if source=='operator' else 'planner')
                 s.update(entryCadence=[30,60],rollingQueue={'status':'ready'})
@@ -378,13 +381,15 @@ class OpeningTests(unittest.TestCase):
                 committed=state['queuedUpdate']['tracks']
                 s.update(order=committed,index=2,active=True,queuedUpdate=None,timedContinuation=deferred)
                 roller=RollingQueue()
-                roller.live_matches.update((edition['id'],alternative['id']))
+                catalog=CatalogSearch(s,['Another Producer'],'','',40,300)
+                catalog.timed_scope=timed_catalog_scope(s.snapshot(),s.folder)
+                catalog.done=True;catalog.seen={alternative['id']};s.catalog_job=catalog
                 roller.tick(s,25)
                 pending=s.snapshot()['queuedUpdate']
-                chosen='edition' if source=='operator' else 'other'
+                chosen='edition' if source=='operator' else alternative['id']
                 self.assertEqual([row['id'] for row in pending['tracks']],['0','1','2',chosen])
                 self.assertEqual(pending['sourceById'][chosen],'operator' if source=='operator' else 'planner')
-                self.assertEqual(pending.get('rollingTrackId'),None if source=='operator' else 'other')
+                self.assertEqual(pending.get('rollingTrackId'),None if source=='operator' else alternative['id'])
 
     def check_opening(self,mode):
         s,report,trace,playing,beat=self.setup_session()

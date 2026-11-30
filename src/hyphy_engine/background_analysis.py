@@ -261,6 +261,17 @@ class BackgroundAnalysis:
         if self.cancelled.is_set():raise AnalysisCancelled()
         if time.monotonic()-self.started>900:raise BridgeError('Background preparation exceeded its time limit; the active set was kept.')
         if self.authorize:self.authorize()
+
+    def send(self,client,script,*,before=None):
+        def dispatch():
+            if before:before()
+            return client.send(script)
+        if self.authorize is None:
+            self.check()
+            return dispatch()
+        with self.session.lock:
+            self.check()
+            return dispatch()
     def wait(self,seconds):
         self.check()
         if self.cancelled.wait(seconds):raise AnalysisCancelled()
@@ -284,16 +295,14 @@ class BackgroundAnalysis:
                 as_bool(client.query(f'deck {self.deck} effect_active 1','bool'))):
             raise BridgeError(f'Deck {self.deck} needs an inactive effect slot for background analysis.')
         self.baseline={'volume':float(client.query(f'deck {self.deck} volume')),'pfl':as_bool(client.query(f'deck {self.deck} pfl','bool')),'effect':previous}
-        self.check()
-        self.owned=True
-        client.send(f'deck {self.deck} play ? nothing : deck {self.deck} volume 0% & deck {self.deck} pfl off')
+        def own():self.owned=True
+        self.send(client,f'deck {self.deck} play ? nothing : deck {self.deck} volume 0% & deck {self.deck} pfl off',before=own)
         guard_isolation(client,self.deck)
         if previous=='':
             # A fresh VirtualDJ launch can leave spare slots empty. The host
             # does not restore an empty selection, so initialize only this
             # empty, owned slot with our inactive pass-through analyzer.
-            self.check()
-            client.send(f'deck {self.deck} effect_select 1 "{PLUGIN}"')
+            self.send(client,f'deck {self.deck} effect_select 1 "{PLUGIN}"')
             deadline=time.monotonic()+3
             while True:
                 guard_isolation(client,self.deck)
@@ -342,8 +351,7 @@ class BackgroundAnalysis:
                             float(client.query(f'deck {self.deck} volume'))!=0):
                         raise BridgeError('The preparation deck changed while its recording loaded.')
                     if as_bool(client.query(f'deck {self.deck} pfl','bool')):
-                        self.check()
-                        client.send(f'deck {self.deck} play ? nothing : deck {self.deck} pfl off')
+                        self.send(client,f'deck {self.deck} play ? nothing : deck {self.deck} pfl off')
                     guard_isolation(client,self.deck)
                     value=None
                 elif kind=='load':
@@ -359,20 +367,22 @@ class BackgroundAnalysis:
                         self.requested_load=track['engine']['selection_id']
                         self.loaded=None
                         self.load_dispatches+=1
+                    loader = self.session.loader
+                    dispatch = {'before_dispatch':latch}
+                    if self.authorize is not None:
+                        if getattr(loader,'supports_scoped_load',False) is not True:
+                            raise BridgeError('The recording loader cannot guard a provisional timed Load.')
+                        dispatch={'before_dispatch':None,'dispatch':lambda command: self.send(client,command,before=latch)}
                     recording,target=arg.get('located') or (None,None)
                     if recording is not None:
-                        self.session.loader.dispatch_restored(client,self.deck,recording,track['engine']['selection_id'],
-                                            arg['folderId'],target,before_dispatch=latch)
+                        loader.dispatch_restored(client,self.deck,recording,track['engine']['selection_id'],
+                                                 arg['folderId'],target,**dispatch)
                     else:
-                        if target is not None and self.session.loader.paused_target(client,self.deck)!=target:
+                        if target is not None and loader.paused_target(client,self.deck)!=target:
                             raise BridgeError('The target recording or controls changed before browser load; no load was sent.')
-                        self.session.loader.dispatch_selected(client,self.deck,track['engine']['selection_id'],
-                                                              arg['folderId'],before_dispatch=latch)
+                        loader.dispatch_selected(client,self.deck,track['engine']['selection_id'],arg['folderId'],**dispatch)
                     value=None
-                elif kind=='send':
-                    self.check()
-                    value=client.send(script)
-                else:value=client.query(script,arg)
+                else:value=client.query(script,arg) if kind=='query' else self.send(client,script)
                 self.serviced+=1
             except Exception as exc:value=exc
             response.put(value)

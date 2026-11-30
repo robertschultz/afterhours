@@ -387,10 +387,12 @@ class VirtualDJRecordingLoader:
         return load_exact_recording(connection, deck, handle, digest, scope, target, wait=wait,
                                     before_dispatch=before_dispatch, dispatch=dispatch)
 
-    def dispatch_selected(self, connection, deck, digest, scope, *, before_dispatch):
+    def dispatch_selected(self, connection, deck, digest, scope, *, before_dispatch, dispatch=None):
         require_selection(connection, digest, scope)
-        before_dispatch()
-        return connection.send(f"deck {deck} play ? nothing : deck {deck} load")
+        if before_dispatch:
+            before_dispatch()
+        return (dispatch or connection.send)(f"deck {deck} play ? nothing : deck {deck} load")
 
-    def dispatch_restored(self, connection, deck, handle, digest, scope, target, *, before_dispatch):
-        return dispatch_exact_load(connection, deck, handle, digest, scope, target, before_dispatch=before_dispatch)
+    def dispatch_restored(self, connection, deck, handle, digest, scope, target, *, before_dispatch, dispatch=None):
+        return dispatch_exact_load(connection, deck, handle, digest, scope, target,
+                                   before_dispatch=before_dispatch, dispatch=dispatch)

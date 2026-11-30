@@ -173,6 +173,141 @@ class CueTests(unittest.TestCase):
         self.assertEqual(entry['id'], 'okay-32')
         self.assertAlmostEqual(timing['plannedEntryInterval'], 60.4878, places=3)
 
+    def rolling_tail_fixture(self, exits, legacy_entry, *, bpm=120, cadence=(30,60)):
+        state, order = self.cadence_fixture()
+        state.update(active=True,index=0,entryCadence=list(cadence))
+        state['analysis']['targetBpm'] = state['executionPlan']['targetBpm'] = bpm
+        state['executionPlan']['orderIds'] = [track['id'] for track in order[:2]]
+        state['aiReview']['selections'] = state['aiReview']['selections'][:2]
+        for track in order:
+            track['bpm'] = bpm
+        tail = order[2]
+        prototype = tail['cueCandidates'][0]
+        tail['cueCandidates'] = []
+        for exit_beat in exits:
+            entry = exit_beat-64
+            cue = copy.deepcopy(prototype)
+            cue.update(id=f'tail-{entry}',entryBeat=entry,exitBeat=exit_beat,endBeat=exit_beat+32,
+                       entrySeconds=1+entry*60/bpm,introEndSeconds=1+(entry+32)*60/bpm,
+                       exitSeconds=1+exit_beat*60/bpm,endSeconds=1+(exit_beat+32)*60/bpm)
+            cue['entry']['levelVariationDb'] = 0 if entry==legacy_entry else 1+entry/100
+            tail['cueCandidates'].append(cue)
+        scope = ('fixture-set',1,'fixture-catalog','Christian',0)
+        queued = {'reason':'Measured rolling refill','rollingTrackId':tail['id'],'timedScope':scope,
+                  'tracks':order[:3],'sourceById':{tail['id']:'planner'}}
+        state['queuedUpdate'] = queued
+        return state,order,queued
+
+    def test_rolling_tail_keeps_a_verified_exit_before_successor_arrives(self):
+        # Replayed native exit bands from the recorded Forrest 30/60 rehearsal.
+        cases = (
+            ('Even If', (96,112,128,144,160,176,192,288,320,416),224,118.625,(30,60)),
+            ("Say I Won't", (80,96,112,128,144,160,176,336,384,416),16,120,(30,60)),
+            ('Do It All Alone', (64,80,96,112,128,144,160,192,272,304),64,120,(60,30)),
+        )
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        for title,exits,legacy_entry,bpm,cadence in cases:
+            with self.subTest(title=title):
+                state,order,queued = self.rolling_tail_fixture(exits,legacy_entry,bpm=bpm,cadence=cadence)
+                tail = order[2]
+                tail['title'] = title
+                legacy = cp.complete_background_queue(state,order[:3],[],queued['reason'],2)
+                _,prepared = session.fit_background_tracks(state,queued,order[:3],[],2)
+                plan = prepared['executionPlan']
+                self.assertEqual(legacy['executionPlan']['selections'][2]['entryBeat'],legacy_entry)
+                self.assertNotEqual(plan['selections'][2]['entryBeat'],legacy_entry)
+                self.assertEqual(plan['selections'][:2],legacy['executionPlan']['selections'][:2])
+                self.assertEqual(plan['tempoSchedule'][:2],legacy['executionPlan']['tempoSchedule'][:2])
+                self.assertEqual(plan['orderIds'],[track['id'] for track in order[:3]])
+                self.assertTrue(prepared['aiReview']['selections'][2]['provisionalCadence'])
+                self.assertLess(max(cp._verified_cadence_error(plan,2,tail['cueCandidates'],cadence[0],fade_beats=fade)
+                                    for fade in (8,16)),.5)
+
+    def test_rolling_tail_scores_only_fades_the_replayed_outros_can_support(self):
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        # The independent beat-92 outro gives the beat-32 entrance an exact 30-second fit.
+        exits = (80,92,96,112,128,144,160,176,336,384,416)
+        for limit in ('maximum blend','measured span','unverified longer span','verified longer span'):
+            with self.subTest(limit=limit):
+                state,order,queued = self.rolling_tail_fixture(exits,16)
+                tail = order[2]
+                tail['title'] = "Say I Won't"
+                for cue in tail['cueCandidates']:
+                    if limit == 'measured span':
+                        cue.update(endBeat=cue['exitBeat']+8, endSeconds=cue['exitSeconds']+4)
+                    elif limit == 'unverified longer span' and cue['exitBeat']==416:
+                        cue['replayVerified'] = False
+                    elif limit == 'verified longer span' and cue['exitBeat']==80:
+                        cue['maxBlendBeats'] = 16
+                    else:
+                        cue['maxBlendBeats'] = 8
+                _,prepared = session.fit_background_tracks(state,queued,order[:3],[],2)
+                plan = prepared['executionPlan']
+                eight_only = limit != 'verified longer span'
+                self.assertEqual(plan['selections'][2]['entryBeat'],32 if eight_only else 16)
+                self.assertTrue(prepared['aiReview']['selections'][2]['provisionalCadence'])
+                self.assertEqual(cp._verified_cadence_error(plan,2,tail['cueCandidates'],30,fade_beats=8),0 if eight_only else 2)
+                self.assertEqual(cp._verified_cadence_error(plan,2,tail['cueCandidates'],30,fade_beats=16),float('inf') if eight_only else 2)
+
+    def test_rolling_tail_only_reconsiders_the_exact_unprotected_provisional_cue(self):
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        for policy in ('automatic','protected','cued','pinned','locked','pending operator','operator','explicit',
+                       'existing choice','stale executable cue','successor already known'):
+            with self.subTest(policy=policy):
+                state,order,queued = self.rolling_tail_fixture((64,80,96,128,160,272),0)
+                tail = order[2]
+                # A newly measured successor permits an eight-beat fade. The
+                # original single-track publication had only its incumbent cue.
+                tail['camelot'] = order[3]['camelot'] = None
+                evidence = copy.deepcopy(tail['cueCandidates'])
+                tail['cueCandidates'] = evidence[:1]
+                _,partial = session.fit_background_tracks(state,queued,order[:3],[],2)
+                self.assertTrue(partial['aiReview']['selections'][2]['provisionalCadence'])
+                self.assertEqual(partial['executionPlan']['selections'][2]['entryBeat'],0)
+                queued.update(tracks=order,rollingTrackId=order[3]['id'],
+                              sourceById={order[3]['id']:'planner'})
+                state.update(**partial,setlist={'sourceById':{tail['id']:'planner'}},queuedUpdate=queued)
+                measured = [{**tail,'cueCandidates':evidence},order[3]]
+                protected = 2
+                if policy=='protected':
+                    protected = 3
+                elif policy=='cued':
+                    state['index'] = 1
+                elif policy=='pinned':
+                    state['setPins'] = [tail['id']]
+                elif policy=='locked':
+                    state['setlist']['lockedIds'] = [tail['id']]
+                elif policy=='pending operator':
+                    queued['sourceById'][tail['id']] = 'operator'
+                elif policy=='operator':
+                    state['setlist']['sourceById'][tail['id']] = 'operator'
+                elif policy=='explicit':
+                    queued['cueChoices'] = [{'trackId':tail['id'],'windowId':'tail-0','reason':'Requested cue'}]
+                elif policy=='existing choice':
+                    partial['aiReview']['selections'][2].pop('provisionalCadence')
+                elif policy=='stale executable cue':
+                    partial['executionPlan']['selections'][2]['id']='different-cue'
+                elif policy=='successor already known':
+                    partial['executionPlan']['orderIds'].append(order[3]['id'])
+                _,prepared = session.fit_background_tracks(state,queued,order,measured,protected)
+                plan = prepared['executionPlan']
+                self.assertEqual(plan['selections'][:2],partial['executionPlan']['selections'][:2])
+                self.assertEqual(plan['tempoSchedule'][:2],partial['executionPlan']['tempoSchedule'][:2])
+                self.assertNotIn('provisionalCadence',prepared['aiReview']['selections'][2])
+                self.assertEqual(plan['selections'][2]['entryBeat'],16 if policy=='automatic' else 0)
+
+    def test_rolling_tail_keeps_incumbent_when_no_verified_cue_fits(self):
+        state,order,queued = self.rolling_tail_fixture((80,176,256),16,cadence=(60,30))
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        without_fit = cp.complete_background_queue(state,order[:3],[],queued['reason'],2)
+        _,prepared = session.fit_background_tracks(state,queued,order[:3],[],2)
+        self.assertEqual(prepared['executionPlan'],without_fit['executionPlan'])
+        self.assertTrue(prepared['aiReview']['selections'][2]['provisionalCadence'])
+
     def test_limited_audio_needs_verified_sound_extent_and_native_marker_agreement(self):
         rows,report,_=fixture();t=report['tracks'][0]
         t['points']=[{'label':'realEnd','seconds':30}]

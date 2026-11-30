@@ -666,6 +666,9 @@ class SessionTests(unittest.TestCase):
     def test_rolling_set_preloads_before_committing_and_uses_a_later_bar_in_the_same_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='shifted')
 
+    def test_verified_timed_successor_gets_the_next_transport_slice_before_catalog_work(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='ready-priority')
+
     def test_rolling_preload_refines_a_moved_grid_on_the_paused_record_before_commit(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='grid')
 
@@ -805,6 +808,8 @@ class SessionTests(unittest.TestCase):
         final_runway = short_eq and control.startswith('short-eq-final-runway-')
         late_index = 1 if control=='short-eq-final-runway-b' else 0
         final_runway_delay = []
+        ready_priority = rolling_rescue == 'ready-priority'
+        before_preload = []
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
         arm_expiry = bool(control and control.startswith('slow-mixer-expired-arm'))
@@ -943,6 +948,12 @@ class SessionTests(unittest.TestCase):
                     # Optional native controls timed out on the final playing
                     # deck while the next waveform was still being measured.
                     deck.update(position=deck['beatPosition']*60/155,controls={})
+            if (ready_priority and s.state['index']==1 and ('2',1) not in loads
+                    and (s.state.get('queuedUpdate') or {}).get('status') == 'ready'):
+                clock_only = kwargs.get('clock_only', False)
+                before_preload.append(('deck-clock',clock_only))
+                if not clock_only:
+                    sleep(.7)  # Optional console, cue and EQ reads.
             t={'decks':copy.deepcopy(decks[:4 if four else 2]),'crossfader':cross[0],'sampledAt':now[0]}
             s.update(telemetry=t);reads.append(now[0])
             if ramp_command and s.state['phase']=='playing' and s.state['index']==1:
@@ -993,7 +1004,7 @@ class SessionTests(unittest.TestCase):
                 s.revise_queue(ids,mix_transitions=[{'fromId':a,'toId':b,'technique':'short-handoff',
                     'blendBeats':blend,'reason':'Synthetic new selections.'} for a,b in zip(ids,ids[1:])])
                 self.assertEqual(s.state['queuedUpdate']['status'],'needs-analysis')
-                if rolling_rescue=='revoked-scope':
+                if ready_priority or rolling_rescue=='revoked-scope':
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
@@ -1148,8 +1159,9 @@ class SessionTests(unittest.TestCase):
             def invalidate_cached_recording(self, track_id):
                 self.cache.pop(track_id,None)
             def step(self,c,slack):
+                ready_beat = 121 if ready_priority else mix_at+(0 if rolling_rescue else 4)
                 self.done=(s.state['index']==1 and slack>=16
-                           and (not late_background or decks[1]['beatPosition']>mix_at+(0 if rolling_rescue else 4)))
+                           and (not late_background or decks[1]['beatPosition']>ready_beat))
                 if self.done and rolling_rescue == 'missing-end' and self.track_id == '2':
                     self.error = 'A native end-of-sound marker is required before scanning this recording.'
                     self.end_marker_miss = self.track_id
@@ -1167,6 +1179,13 @@ class SessionTests(unittest.TestCase):
             fn(Peer())
         if rolling_rescue and rolling_rescue != 'missing-end':
             roller = self.enterContext(patch('hyphy_engine.rolling_queue.RollingQueue'))
+        if ready_priority:
+            def catalog_slice(client, slack, *, lookahead_seconds):
+                if (s.state['index']==1 and ('2',1) not in loads
+                        and (s.state.get('queuedUpdate') or {}).get('status') == 'ready'):
+                    before_preload.append(('catalog',slack))
+                    sleep(1.6)  # A bounded search step that can wait for the next slice.
+            self.enterContext(patch.object(s,'service_catalog',side_effect=catalog_slice))
         if rolling_rescue=='grid':
             def replay_on_adjusted_grid(client, deck, track, source, offset):
                 self.assertEqual((deck, track['id'], offset), (1, '2', 8))
@@ -1473,6 +1492,8 @@ class SessionTests(unittest.TestCase):
                 return
             elif slow_mixer or short_eq:
                 s.start(entry_cadence=[30,60])
+            elif ready_priority:
+                s.start(rolling_queue=True, entry_cadence=[60,30])
             elif changed_preload:
                 s.start(rolling_queue=True, entry_cadence=[30,60])
             elif ramp_reserved:
@@ -1541,6 +1562,17 @@ class SessionTests(unittest.TestCase):
                 self.assertFalse(result['copilot']['held'])
             else:
                 self.assertEqual(handoff['timing']['requestedEntryInterval'],30)
+            return
+        if ready_priority:
+            self.assertEqual(loads,[('0',1),('1',2),('2',1),('3',2)])
+            self.assertEqual([(t['from'],t['to']) for t in result['transitions']],[('0','1'),('1','2'),('2','3')])
+            continuation = result['transitions'][1]
+            self.assertTrue(continuation['verified'])
+            self.assertEqual(continuation['timing']['requestedEntryInterval'],30)
+            self.assertEqual(continuation['timing']['mixAtBeat'],144)
+            self.assertAlmostEqual(continuation['at']-result['transitions'][0]['at'],80*60/155,delta=.3)
+            self.assertEqual(before_preload,[('deck-clock',True)])
+            self.assertEqual(result['lastQueueApplication']['queueRevision'],scan_jobs[0].revision)
             return
         if changed_preload:
             self.assertEqual(len(scan_jobs),1)

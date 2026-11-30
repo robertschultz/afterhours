@@ -2,25 +2,35 @@
 import re
 from difflib import SequenceMatcher
 
-from hyphy_engine.dj_discovery import credit, normalized, style_for
+from hyphy_engine.dj_discovery import HOUSE_STYLES, credit, normalized
+from hyphy_engine.genre_redirect import style
+from hyphy_engine.genre_trajectory import genre_label
 
 
 NAMED_PLAY = re.compile(r'^(?:play|start playing|start (?:a |the )?(?:new )?(?:dj )?(?:session|set|mix) (?:based on|inspired by|with|of|around|featuring))\s+(\S.*)$')
 # Detect only clear limits this automatic Talk entry point cannot enforce.
+UNITS = r"one|two|three|four|five|six|seven|eight|nine"
+COUNT_NUMBER = (
+    rf"(?:{UNITS}|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    rf"(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:{UNITS}))?|\d+)"
+)
+DURATION = rf"(?:(?:half )?an?|{COUNT_NUMBER}) (?:seconds?|minutes?|hours?)(?: and a half)?"
+TRACK_KIND = r"(?:songs?|tracks?|recordings?|picks?)"
 TRACK_COUNT = (
-    r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
-    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|\d+) "
+    rf"{COUNT_NUMBER} "
     r"(?:more )?(?:(?!(?:seconds?|minutes?|hours?|per)\b)[\w'-]+ ){0,3}"
-    r"(?:songs?|tracks?|recordings?|picks?)(?![\w -]*\bevery\b)"
+    rf"{TRACK_KIND}(?![\w -]*\bevery\b)"
 )
 SPOKEN_BOUND = re.compile(
     r"\b(?:and then stop|then stop|keep it to|stick to|only play|play only|only$|exclusively$|"
     r"(?:play|start) (?:the |this |whole |full )?album|the (?:whole|entire) album|album$|"
     r"from start to finish|front to back|until (?:noon|midnight|\d)|"
     rf"(?P<count>{TRACK_COUNT})|"
-    r"(?:for |don't exceed |no more than )(?:(?:half )?an?|\d+|one|two|three|ten) "
-    r"(?:minutes?|hours?)(?!\s+(?:per|each)\b)|\d+[- ](?:seconds?|minutes?|hours?) (?:set|mix))\b"
+    rf"(?:for |don't exceed |no more than |capped at ){DURATION}(?!\s+(?:per|each)\b)|"
+    rf"{COUNT_NUMBER}[- ]{TRACK_KIND}[- ](?:set|mix|session|queue)|"
+    r"\d+[- ](?:seconds?|minutes?|hours?) (?:set|mix))\b"
 )
+BARE_DURATION = re.compile(rf"(?:play(?: me)?|start playing|put on) (?:for )?{DURATION}")
 TALK_LIMIT_COMMAND = re.compile(
     r"^(?:(?:i (?:only )?want|i'd like) to )?(?:(?:only|just) )?"
     r"(?:play|start|put|hear|keep|stick|open|begin|kick off)\b"
@@ -35,19 +45,23 @@ NEXT_MUSICAL_PHASE = re.compile(
     r"(?:(?:use|play|add) [^.!?;,]+? (?:to|before) )?"
     r"(?:bridge|blend|mov(?:e|ing)|shift|transition(?:ing)?|segue|ease|head|switch|tak(?:e|ing) (?:me|us))"
     r"(?: (?:gradually|slowly|through [^.!?;,]+?))? (?:into|to|towards?)|"
-    r"continue with|follow (?:it|that) up with|(?P<direct_play>play))|(?P<followed_by>followed by)) "
+    r"continue with|follow (?:it|that) up with|play)|followed by) "
     r"(?P<destination>[^.!?;,]+)"
 )
 OPENING_EXCLUSIONS = re.compile(
     r"\b(?:only|exactly|exclusively|at most|no more than|up to|in total|total|overall|"
+    r"cap(?:ped)? (?:at|to)|limit(?:ed)? to|maximum|no longer than|"
     r"(?:end|finish|close) (?:the|this) set|album|playlist|tracklist|in (?:the original|order))\b|"
-    r"(?:\b(?:and|then) |[.!?;,]\s*)(?:stop|pause|end (?:the )?(?:music|playback))\b"
+    r"\b(?:stop|pause|end|finish|wrap up) (?:after|at|by|there)\b|"
+    r"(?:\b(?:and|then) |[.!?;,]\s*)(?:stop|pause|end|wrap up)\b"
 )
-VAGUE_DESTINATION = re.compile(
-    r"^(?:something|anything|whatever|another|a different|more of|the (?:rest|next|plan)|"
-    r"(?:some |more )?music|silence|\d+)\b"
-)
-EXACT_DESTINATION = re.compile(r'["“”]|\b(?:by|title[ds]?|version)\b')
+CONDITIONAL_PHASE = re.compile(r"\b(?:if|unless|until|when|once|later|tomorrow|tonight|not|never|don't|wait)\b")
+# Catalog genres cover niche styles. These exact common styles also work with an empty crate.
+OPENING_STYLES = frozenset((
+    *HOUSE_STYLES, 'soulful house', 'disco house', 'funky house', 'afro house', 'progressive house', 'acid house',
+    'disco', 'boogie', 'funk', 'soul', 'jazz', 'gospel', 'r and b', 'hip hop', 'pop', 'rock', 'reggae',
+    'techno', 'trance', 'garage', 'uk garage', 'drum and bass', 'breakbeat', 'ambient', 'downtempo',
+))
 
 
 def opening_track_phase(value, catalog):
@@ -60,16 +74,16 @@ def opening_track_phase(value, catalog):
     continuation = NEXT_MUSICAL_PHASE.search(value, opening.end())
     if not continuation:
         return False
-    destination = continuation['destination'].strip()
-    if VAGUE_DESTINATION.match(destination) or EXACT_DESTINATION.search(destination):
-        return False
-    target = normalized(destination)
-    genre = style_for(target) or any(normalized(row.get('genre')) == target for row in catalog)
-    if ((continuation['direct_play'] or continuation['followed_by']) and not genre
-            or any(normalized(row.get('title')) == target for row in catalog)):
+    target = genre_label(continuation['destination'])
+    if (not style(target) or not (target in OPENING_STYLES or any(genre_label(row.get('genre')) == target for row in catalog))
+            or any(genre_label(row.get('title')) == target for row in catalog)):
         return False
     opening_end = CLAUSE_END.search(value, opening.end(), continuation.start())
     opening_end = opening_end.start() if opening_end else continuation.start()
+    # Availability may qualify the choice of an opening recording, not whether playback continues.
+    opening_words = re.sub(r'\bwhen available(?=[, ]*$)', '', value[opening.start():opening_end])
+    if any(CONDITIONAL_PHASE.search(part) for part in (value[:opening.start()], opening_words, value[opening_end:])):
+        return False
     phases = ((opening.start(), opening_end), (continuation.start(), continuation.start('destination')))
     # Counts in other clauses and every existing non-count limit still apply.
     return all(bound.lastgroup == 'count' and any(lo <= bound.start() and bound.end() <= hi for lo, hi in phases)
@@ -82,8 +96,8 @@ def explicit_talk_limit(text,catalog=(),*,clarification=False):
         return False
     if clarification and re.fullmatch(r'(?:just |only )?(?:a few|a couple|[1-9]|one|two|three|four)',value):
         return True
-    return bool(TALK_LIMIT_COMMAND.match(value)
-                and (SPOKEN_BOUND.search(value) or value.startswith('i only want ')))
+    return bool(TALK_LIMIT_COMMAND.match(value) and (
+        BARE_DURATION.fullmatch(value) or SPOKEN_BOUND.search(value) or value.startswith('i only want ')))
 
 
 def named_query(text):
@@ -208,6 +222,7 @@ def normalized_intent(text):
 def fresh_voice_request(text, snapshot):
     command=normalized_intent(text)
     if not command or queue_intent(command):return False
+    if opening_track_phase(command,snapshot.get('candidates',[])):return False
     meaning=intent(text)
     if meaning not in ('start','select-and-start','fresh-start'):return False
     if meaning=='select-and-start' and not named_query(text):return False

@@ -480,6 +480,13 @@ class RollingQueue:
                     style = timed_genre(tail.get('genre')) or style
                 landing_style = timed_genre(style)
                 landing_families = destination or ordinary_families(style)
+            ordinary_reservation = not timed_set and state['rollingQueue'].get('reason')=='curator-pending'
+            if (ordinary_reservation
+                    and not self.pending_curator(state,order,style,False,len(order)-state['index']<=2)):
+                # This slice's runway may have been calculated under the old
+                # reservation. Revoke it before reading or acting on the lead.
+                session.update(rollingQueue={'status':'held'})
+                return
             if not timed_set and self.hyphy_curator.enabled and len(order) - state['index'] - 1 <= 2:
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
                 anchors = (order[0], tail)
@@ -487,8 +494,11 @@ class RollingQueue:
                     related_artists = tuple(edge for edge in lookup(anchors)
                         if isinstance(edge, RelatedArtist) and edge.public_seed_id()
                         and any(artist_matches(anchor, edge.anchor) for anchor in anchors))
-                self.hyphy_curator.hints(state, order, style, related_artists,
-                                         activity=session.event, searched=self.searched)
+                # Do not consume a reserved result in a slice too short
+                # to resolve it in the native catalog.
+                if not ordinary_reservation or slack >= TIMED_CATALOG_RESERVE_SECONDS:
+                    self.hyphy_curator.hints(state, order, style, related_artists,
+                                             activity=session.event, searched=self.searched)
             if timed_set:
                 eligible_ids = live_matches | deferred_ids
                 candidates = [track for track in candidates if track['id'] in operator_deferred or (
@@ -730,6 +740,14 @@ class RollingQueue:
         # Fresh public performer names must not monopolize fallback attempts.
         return (*genres,*anchors,*artists) if self.native_fallback_round%2 else (*artists,*genres,*anchors)
 
+    def pending_curator(self, state, order, style, timed_set, low_reserve):
+        if not timed_set and (not low_reserve or state['mixStyle']!='phrase'
+                or state.get('startedAt') is None or not (state.get('catalogFolder') or {}).get('id')
+                or state.get('resumeBlocked') or (state['copilot'].get('command') or {}).get('status')=='pending'):
+            return False
+        pending = getattr(self.hyphy_curator, 'pending_hints', None)
+        return callable(pending) and pending(state,order,style) is True
+
     def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False,
                low_reserve=False, direction_limit=None):
         tail = order[-1]
@@ -835,11 +853,10 @@ class RollingQueue:
             if not lookahead:
                 session.update(rollingQueue={'status': 'searching', 'term': term, **reason})
             return True
-        pending_hints = getattr(self.hyphy_curator, 'pending_hints', None)
-        if (timed_set and not exact_subject and not lookahead and callable(pending_hints)
-                and pending_hints(state, order, style) is True):
-            # The same catalog request has remaining time and will be read on
-            # the next tick, even if no more local terms are available now.
+        if (not exact_subject and not lookahead
+                and self.pending_curator(state,order,style,timed_set,low_reserve)):
+            # The exact current lookup still owns time. Keep the measured
+            # tail's preparation runway available while waiting for its leads.
             session.update(rollingQueue={'status': 'searching', 'reason': 'curator-pending'})
             return True
         return False

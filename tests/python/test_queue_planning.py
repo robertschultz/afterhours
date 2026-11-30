@@ -1044,11 +1044,96 @@ class QueuePlanningTests(unittest.TestCase):
     def test_artist_only_subject_preserves_open_and_genre_only_directions(self):
         from hyphy_engine.rolling_queue import timed_artist_limit
 
-        self.assertEqual(timed_artist_limit('Could you play music by The House Crew, and no one else, please?'),
+        native = [{'artist':'Forrest Frank','genre':'Christian Pop'},
+                  {'artist':'The House Crew','genre':'House'},{'artist':'Jazz','genre':'Jazz'}]
+        self.assertEqual(timed_artist_limit('Could you play music by The House Crew, and no one else, please?',[]),
                          'the house crew')
-        self.assertEqual(timed_artist_limit('Play only Forrest Frank'),'forrest frank')
-        self.assertIsNone(timed_artist_limit('Play Forrest Frank'))
-        self.assertIsNone(timed_artist_limit('House only'))
+        self.assertEqual(timed_artist_limit('The House Crew only',native),'the house crew')
+        self.assertEqual(timed_artist_limit('Play only Forrest Frank',native),'forrest frank')
+        self.assertIsNone(timed_artist_limit('Play only Forrest Frank',[]))
+        self.assertIsNone(timed_artist_limit('Play Forrest Frank',native))
+        self.assertIsNone(timed_artist_limit('Jazz only',native))
+        self.assertIsNone(timed_artist_limit('House only',native))
+
+    def test_genre_only_direction_keeps_distinct_automatic_catalog_supply(self):
+        cases = (('Christian pop music only','Christian Pop'),('house music only','House'),('jazz only','Jazz'),
+                 ('progressive house only','Progressive House'),('country only','Country'))
+        for direction,genre in cases:
+            with self.subTest(direction=direction):
+                self.session.crate.close()
+                self.setUp()
+                rows = [{**track(key),'artist':artist,'genre':genre} for key,artist in (
+                    ('a','Opening Artist'),('b','Tail Artist'),('c','Distinct Artist'),
+                )]
+                native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+                session = self.session
+                session.update(agentDirection=direction)
+                session.catalog_job = None
+                curator = Mock(enabled=True)
+                curator.related_artists.return_value = ()
+                curator.hints.return_value = ({'artist':native['c']['artist'],'title':native['c']['title']},)
+                roller = RollingQueue(curator)
+                roller.tick(session,35,lookahead_seconds=28)
+                job = session.catalog_job
+                self.assertEqual(job.terms,[f"{native['c']['artist']} {native['c']['title']}"])
+                self.assertIsNone(roller.timed_artist)
+                job.phase = 'read'
+                self.read_timed_catalog_rows([native['c']])
+                self.assertEqual(job.seen,{native['c']['id']})
+                job.finish()
+
+                roller.tick(session,35)
+                self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['c']['id'])
+                self.assertEqual(session.state['queuedUpdate']['protectedIds'],[native[key]['id'] for key in ('a','b')])
+
+    def test_bare_artist_limit_needs_a_native_witness_in_the_current_scope(self):
+        for provenance in ('current','different folder','unseen'):
+            with self.subTest(provenance=provenance):
+                self.session.crate.close()
+                self.setUp()
+                rows = [{**track(key),'artist':artist,'genre':'Christian Pop'} for key,artist in (
+                    ('a','Opening Artist'),('b','Tail Artist'),('c','Forrest Frank'),('d','Other Artist'),
+                )]
+                native = self.timed_set(['a','b'],rows=rows,seen=[] if provenance=='unseen' else ['c'],index=1)
+                session = self.session
+                session.update(agentDirection='Forrest Frank only')
+                broad = session.catalog_job
+                broad.timed_scope = timed_catalog_scope(session.snapshot(),session.folder)
+                broad.rolling = True
+                broad.done = False
+                if provenance=='different folder':
+                    next(row for row in session.state['candidates'] if row['id']==native['c']['id'])['engine']['folder_id'] = 'different'
+                roller = RollingQueue()
+                roller.tick(session,35)
+                self.assertEqual(roller.timed_artist,'forrest frank' if provenance=='current' else None)
+                self.assertEqual(broad.done,provenance=='current')
+                if provenance=='current':
+                    self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['c']['id'])
+                else:
+                    self.assertIsNone(session.state['queuedUpdate'])
+
+    def test_unresolved_explicit_performer_search_does_not_widen(self):
+        native = self.timed_set(['a','b'],seen=['c'],index=1)
+        session = self.session
+        session.update(agentDirection='Play music by An Unresolved Artist only')
+        session.catalog_job.timed_scope = timed_catalog_scope(session.snapshot(),session.folder)
+        curator = Mock(enabled=True)
+        roller = RollingQueue(curator)
+        roller.tick(session,35,lookahead_seconds=30)
+        job = session.catalog_job
+        self.assertEqual(job.terms,['an unresolved artist'])
+        curator.hints.assert_not_called()
+        curator.related_artists.assert_not_called()
+        self.assertIsNone(session.state['queuedUpdate'])
+        job.phase = 'read'
+        self.read_timed_catalog_rows([native['c']])
+        self.assertEqual(job.seen,set())
+        job.finish()
+
+        roller.tick(session,35)
+        self.assertIs(session.catalog_job,job)
+        self.assertIsNone(session.state['queuedUpdate'])
+        self.assertEqual(session.state['rollingQueue']['status'],'held')
 
     def test_explicit_artist_only_limits_both_final_lookup_and_automatic_admission(self):
         for direction in ('Play Forrest Frank and no one else','Forrest Frank only'):

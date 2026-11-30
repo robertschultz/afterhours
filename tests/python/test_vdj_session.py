@@ -940,6 +940,7 @@ class SessionTests(unittest.TestCase):
                     head,amount=command.rsplit(' ',1);_,deck,key=head.split(maxsplit=2)
                     controls[int(deck)][key]=float(amount.rstrip('%'))/100
         def query(c,script,kind=None):
+            if script=='get_decks':return len(decks)
             if script=='crossfader':return cross[0]
             if script=='mixermode':return True
             if script=='pitch_lock':return False

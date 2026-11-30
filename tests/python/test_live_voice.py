@@ -42,6 +42,17 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(body['session']['audio']['output']['voice'],'gleam')
         self.assertEqual(self.voice.status()['voice'],'gleam')
 
+    def test_only_voice_stop_passes_the_request_identity_to_playback(self):
+        session = self.agent.session
+        session.stop_voice = Mock()
+        session.stop = Mock()
+        self.agent.message('Stop the music', source='voice', message_id='spoken')
+        session.stop_voice.assert_called_once_with('spoken')
+        session.stop.assert_not_called()
+        self.agent.message('Stop the music', source='typed', message_id='typed')
+        session.stop.assert_called_once_with(pause=True)
+        session.stop_voice.assert_called_once_with('spoken')
+
     def test_startup_history_keeps_useful_facts_and_bounds_escaped_text(self):
         messages=[{'role':'user','text':'🪩'*5000} for _ in range(10)]
         messages.append({'role':'assistant','text':'The next blend is scheduled.'})

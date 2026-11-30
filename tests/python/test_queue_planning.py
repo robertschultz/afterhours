@@ -296,6 +296,38 @@ class QueuePlanningTests(unittest.TestCase):
                     self.assertEqual(fallback['protectedIds'], ['a','b'])
                     self.assertEqual(fallback['status'], 'needs-analysis')
 
+    def test_trusted_related_artist_does_not_override_the_ordinary_mix_style(self):
+        scenarios = (
+            ('Techno', '', 'c'),
+            ('Unknown', '', 'c'),
+            ('Deep House', '', 'd'),
+            ('Techno', 'switch to techno', 'd'),
+        )
+        edge = RelatedArtist('Neighbor', '00000000-0000-0000-0000-000000000002',
+            'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
+            'Seed', datetime.now(timezone.utc))
+        self.assertTrue(edge.public_seed_id())
+        for genre, direction, expected in scenarios:
+            with self.subTest(genre=genre, direction=direction):
+                opener = {**track('a'), 'artist':'Seed', 'genre':'House'}
+                tail = {**opener, **track('b')}
+                repeat = {**opener, **track('c')}
+                related = {**track('d', bpm=126), 'artist':'Neighbor', 'genre':genre}
+                self.session.update(candidates=[opener, tail, repeat, related], active=False, queuedUpdate=None)
+                self.session.plan(['a','b'])
+                self.session.update(active=True, phase='playing', index=1, agentDirection=direction,
+                                    rollingQueue={'status':'ready'},
+                                    executionPlan={'id':'plan','applied':True,'targetBpm':125})
+                curator = Mock(enabled=True)
+                curator.related_artists.return_value = (edge,)
+                curator.hints.return_value = ()
+                RollingQueue(curator).tick(self.session, 30)
+                curator.hints.assert_called_once()
+                self.assertEqual(curator.hints.call_args.args[3], (edge,))
+                queued = self.session.snapshot()['queuedUpdate']
+                self.assertEqual([row['id'] for row in queued['tracks']], ['a','b',expected])
+                self.assertEqual(queued['protectedIds'], ['a','b'])
+
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')
         self.assertEqual(result['ids'], ['a', 'b', 'c', 'x', 'd'])

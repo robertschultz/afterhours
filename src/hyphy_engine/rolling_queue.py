@@ -14,7 +14,7 @@ from hyphy_engine.queue_eligibility import automatic_scan_miss
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         related_catalog_witness, timed_catalog_scope, timed_refill_allowed)
-from hyphy_engine.vdj_mixing import transition_recipe
+from hyphy_engine.vdj_mixing import camelot_compatible
 from hyphy_engine.vdj_session import song_identity
 from hyphy_engine.track_metadata import repeats_work, work_history
 
@@ -450,10 +450,11 @@ class RollingQueue:
                 names = credit(candidate.get('artist'))
                 distinct = bool(names and tail_credit and not names & tail_credit)
                 exact_style = bool(destination and timed_genre(candidate.get('genre')) == requested_family)
-                matches_direction = bool(destination and destination & ordinary_families(candidate.get('genre')))
-                # Within the requested style, prefer distinct credits with compatible keys.
-                # The existing queue admission and measured cue proof still decide whether it can play.
-                preferred_credit = distinct and transition_recipe(tail, candidate)['harmonicCompatible']
+                families = ordinary_families(candidate.get('genre'))
+                matches_direction = bool(destination & families)
+                # A related artist can be a useful lead without being in this mix's style.
+                preferred_credit = (distinct and bool(landing_families & families)
+                                    and camelot_compatible(tail.get('camelot'), candidate.get('camelot')))
                 return not exact_style, not matches_direction, not preferred_credit, musical_cost, not distinct, candidate['id']
 
             folder = ((session.folder if timed_set else state.get('catalogFolder')) or {}).get('id')
@@ -469,6 +470,7 @@ class RollingQueue:
                 requested_style = direction if redirect or direction in DIRECTED_GENRES else ''
                 requested_family = timed_genre(requested_style)
                 destination = ordinary_families(requested_style)
+                landing_families = destination or ordinary_families(tail.get('genre'))
                 if requested_style:
                     style = requested_style
                 elif state['setlist'].get('sourceById', {}).get(tail['id']) == 'operator':

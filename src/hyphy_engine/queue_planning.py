@@ -8,7 +8,7 @@ from hyphy_engine.opening_recovery import NON_SPECIFIC_GENRES, genre_family
 from hyphy_engine.playback_requests import named_recording
 from hyphy_engine.program_timeline import BeatTime
 from hyphy_engine.track_metadata import repeats_work, work_history
-from hyphy_engine.vdj_mixing import transition_recipe
+from hyphy_engine.vdj_mixing import camelot_compatible
 from hyphy_engine.vdj_session import validate_order
 
 
@@ -17,9 +17,9 @@ def finite(value):
 
 
 def transition_cost(outgoing, incoming, cues):
-    recipe = transition_recipe(outgoing, incoming)
-    keys_known = outgoing.get('camelot') and incoming.get('camelot')
-    cost = (0 if recipe['harmonicCompatible'] else 3 if keys_known else 1)
+    outgoing_key, incoming_key = outgoing.get('camelot'), incoming.get('camelot')
+    keys_known = outgoing_key and incoming_key
+    cost = (0 if camelot_compatible(outgoing_key, incoming_key) else 3 if keys_known else 1)
     cost += abs(math.log2(outgoing['bpm'] / incoming['bpm'])) * 24
     exit_window = cues.get(outgoing['id'], {}).get('exit') or {}
     entry_window = cues.get(incoming['id'], {}).get('entry') or {}

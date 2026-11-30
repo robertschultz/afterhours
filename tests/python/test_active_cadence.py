@@ -30,7 +30,10 @@ def running():
         for tid in 'abcd'
     ]
     tracks = [{**track, 'cueCandidates': [cue]} for track, cue in zip(tracks, cues)]
-    plan = {'id': 'plan', 'applied': True, 'selections': copy.deepcopy(cues)}
+    tempo = [{'trackId': tid, 'fromBpm': 120, 'toBpm': 120, 'startOffsetBeats': 4,
+              'durationBeats': 0, 'settleBeats': 8, 'maxPitchPercent': 8}
+             for tid in 'abcd']
+    plan = {'id': 'plan', 'applied': True, 'selections': copy.deepcopy(cues), 'tempoSchedule': tempo}
     timing = {'basis': 'cadence-measured-exit', 'entryBeat': 4, 'entrySeconds': 2, 'mixAtBeat': 64,
               'endBeat': 72, 'segmentBeats': 68, 'fadeBeats': 8, 'requestedEntryInterval': 30}
     session = DJSession(threading.Lock())
@@ -60,8 +63,11 @@ class ActiveCadenceTests(unittest.TestCase):
         session = running()
         before = session.state['timing'].copy()
         scope = copilot_commands.cadence_context(session.state)
+        compact_scope = session.snapshot(compact=True)['cadenceContext']
+        self.assertEqual(compact_scope, scope)
+        session.state['executionPlan']['id'] = 'same-triplet-before-model-reply'
         with patch.object(session, 'execute') as execute, patch.object(session, 'send') as send:
-            pending = self.request(session)
+            pending = self.request(session, expected=scope)
             self.assertEqual((pending['status'], pending['effectiveIndex']), ('pending', 1))
             self.assertEqual(self.request(session, expected=scope), pending)
             self.assertIsNone(session.service_cadence(deck_reading(0), before, 0))
@@ -93,7 +99,8 @@ class ActiveCadenceTests(unittest.TestCase):
             lambda s: s.state['copilot'].update(held=True),
             lambda s: s.state['executionPlan']['selections'][2].update(replayVerified=False),
             lambda s: s.state['telemetry']['decks'][0].update(bpm=0),
-            lambda s: s.state['executionPlan'].update(id='new-plan'),
+            lambda s: s.state['executionPlan']['selections'][2].update(id='new-cue'),
+            lambda s: s.state['executionPlan']['tempoSchedule'][1].update(settleBeats=32),
             lambda s: s.state['copilot'].update(selectionEpoch=4),
         ):
             session = running()
@@ -110,6 +117,7 @@ class ActiveCadenceTests(unittest.TestCase):
             lambda s: s.state['transitions'][0].update(verified=False),
             lambda s: s.state['transitions'][0].update(completedAt=None),
             lambda s: s.state['executionPlan']['selections'][2].update(id='replacement'),
+            lambda s: s.state['executionPlan']['tempoSchedule'][1].update(durationBeats=24),
             lambda s: s.state['order'][2].update(id='replacement'),
             lambda s: s.state['copilot'].update(command={'id': 'go', 'status': 'confirmed'}),
             lambda s: s.state['telemetry']['decks'][1].update(beatPosition=120),
@@ -127,6 +135,17 @@ class ActiveCadenceTests(unittest.TestCase):
                 self.assertEqual(session.state['entryCadence'], [30, 60])
                 self.assertEqual(session.state['timing'], retained)
                 self.assertIsNone(session.service_cadence(deck_reading(1), retained, 0))
+
+    def test_following_pair_keeps_its_incompatible_tempo_reservation(self):
+        session = running()
+        self.request(session)
+        retained = following(session)
+        with patch.object(session, 'reserved_tempo_exit', return_value=64), \
+                patch.object(session, 'execute') as execute:
+            self.assertIsNone(session.service_cadence(deck_reading(1), retained, 0))
+        execute.assert_not_called()
+        self.assertEqual(session.state['cadenceControl']['status'], 'blocked')
+        self.assertEqual(session.state['timing'], retained)
 
     def test_requested_interval_needs_a_verified_full_blend_near_the_target(self):
         session = running()

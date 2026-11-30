@@ -76,9 +76,19 @@ def context(snapshot):
             'trackIds': [t['id'] for t in snapshot.get('order', [])[max(0, index):max(0, index)+2]]}
 
 
-def cadence_context(snapshot):
-    """The operator must address the active pair and its current cadence."""
-    return {**context(snapshot), 'selectionEpoch': (snapshot.get('copilot') or {}).get('selectionEpoch', 0),
+def cadence_context(snapshot, *, index=None):
+    """Bind the incumbent handoff and its successor, independent of refills."""
+    index = snapshot.get('index', -1) if index is None else index
+    protected = slice(max(0, index), max(0, index) + 3)
+    plan = snapshot.get('executionPlan') or {}
+    tempo_keys = ('trackId', 'fromBpm', 'toBpm', 'startOffsetBeats', 'durationBeats', 'settleBeats',
+                  'maxPitchPercent')
+    return {'sessionId': snapshot.get('id'), 'startedAt': snapshot.get('startedAt'), 'index': index,
+            'trackIds': [track['id'] for track in snapshot.get('order', [])[protected]],
+            'cueIds': [cue.get('id') for cue in plan.get('selections', [])[protected]],
+            'tempoRoute': [{key: row.get(key) for key in tempo_keys}
+                           for row in plan.get('tempoSchedule', [])[protected]],
+            'selectionEpoch': (snapshot.get('copilot') or {}).get('selectionEpoch', 0),
             'cadenceRevision': snapshot.get('entryCadenceRevision')}
 
 

@@ -341,6 +341,7 @@ class DJSession:
                     source['queuedUpdate'] = {key: queued.get(key) for key in ('id','tracks','status','reason')}
             result = copy.deepcopy(source)
             result['catalogFolder'] = copy.deepcopy(self.folder)
+            result['cadenceContext'] = copilot_commands.cadence_context(self.state)
         result['copilotContext'] = copilot_commands.context(result)
         result['copilot']['supportedCommands'] = ['hold', 'go', 'skip', 'off', 'on', 'mix', 'resume']
         result['copilot']['leadMode'] = {'leading':'all','mix':'mix','off':'off'}[result['copilot']['mode']]
@@ -562,8 +563,7 @@ class DJSession:
                        'intervals':list(pattern), 'effectiveIndex':index+1,
                        'message':'The current handoff stays scheduled. Checking the cadence for the following pair.'}
             self._finish_cadence('superseded', 'A newer cadence request replaced this change.')
-            request = {'expected':copy.deepcopy(expected), 'receipt':receipt, 'trackIds':ids,
-                       'cueIds':tuple(cue['id'] for cue in cues),
+            request = {'expected':copy.deepcopy(expected), 'receipt':receipt,
                        'decks':(cued['deck'], deck_rotation.following(cued['deck'], self.decks)),
                        'command':copy.deepcopy(control.get('command')),
                        'expiresAt':time.monotonic()+min(240, max(30, remaining+30))}
@@ -608,16 +608,12 @@ class DJSession:
             cues = selection.get('selections', ())[first:first + 3]
             if (time.monotonic() >= request['expiresAt'] or self.cancel.is_set() or not state['active']
                     or state['phase'] != 'playing' or state.get('resumeBlocked')
-                    or (state['id'], state.get('startedAt')) != (context['sessionId'], context['startedAt'])
                     or control['mode'] not in ('leading', 'mix') or control['held']
                     or control.get('command') != request['command']
-                    or control.get('selectionEpoch', 0) != context['selectionEpoch']
-                    or state.get('entryCadenceRevision') != context['cadenceRevision']
                     or index not in (first, expected_index)
                     or not selection.get('applied') or not selection.get('id')
-                    or tuple(track['id'] for track in state['order'][first:first + 3]) != request['trackIds']
-                    or tuple(cue.get('trackId') for cue in cues) != request['trackIds']
-                    or tuple(cue.get('id') for cue in cues) != request['cueIds']
+                    or copilot_commands.cadence_context(state, index=first) != context
+                    or [cue.get('trackId') for cue in cues] != context['trackIds']
                     or any(cue.get('replayVerified') is not True for cue in cues)):
                 self._finish_cadence('blocked', 'The verified pair or control changed before the new cadence could start. Ask again.')
                 return None
@@ -626,7 +622,7 @@ class DJSession:
             try:
                 old = (state.get('transitions') or [{}])[-1]
                 completed_at = old.get('completedAt')
-                if (old.get('verified') is not True or (old.get('from'), old.get('to')) != request['trackIds'][:2]
+                if (old.get('verified') is not True or [old.get('from'), old.get('to')] != context['trackIds'][:2]
                         or type(completed_at) not in (int, float) or not math.isfinite(completed_at)
                         or completed_at < receipt['at']):
                     raise ValueError('The preceding handoff was not confirmed.')

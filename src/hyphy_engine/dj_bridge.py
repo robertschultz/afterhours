@@ -174,13 +174,8 @@ class VirtualDJ:
     def catalog_step_budget(self, seconds):
         if type(seconds) not in (int,float) or not math.isfinite(seconds) or not 0 < seconds <= 1:
             raise ValueError('A speculative catalog step needs up to one second.')
-        with self.native_deadline(time.monotonic()+seconds):
-            yield
-
-    @contextmanager
-    def native_deadline(self, cutoff):
-        """Bound all OSC reads/writes on this connection by a monotonic deadline."""
         prior, socket_timeout = self.deadline, self.sock.gettimeout()
+        cutoff = time.monotonic()+seconds
         self.deadline = min(cutoff,prior) if prior is not None else cutoff
         try:
             yield

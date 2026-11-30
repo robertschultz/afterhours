@@ -128,6 +128,233 @@ class SessionTests(unittest.TestCase):
             s.select(None,track)
         self.assertEqual(s.positions['record']['position'],1)
 
+    def test_guarded_stop_requires_exact_active_session_timestamp_and_nonce(self):
+        for phase, started in (('loading', None), ('playing', 100.0)):
+            with self.subTest(phase=phase):
+                session = DJSession(threading.Lock())
+                nonce = 'a'*32
+                session.update(phase=phase,active=True,startedAt=started,startRequestId=nonce)
+                owner = {'sessionId':session.state['id'],'startedAt':started,'startRequestId':nonce}
+                invalid = [None, {**owner,'sessionId':'foreign'}, {**owner,'startRequestId':'b'*32},
+                           {**owner,'startedAt':101.0},{**owner,'startedAt':True}]
+                if phase=='loading':invalid += [{'sessionId':owner['sessionId'],'startedAt':None}]
+                before = session.snapshot()
+                for expected in invalid:
+                    with self.assertRaisesRegex(ValueError,'No control was sent'):
+                        session.stop(expected=expected)
+                    self.assertEqual(session.snapshot(),before)
+                    self.assertFalse(session.cancel.is_set())
+                    self.assertFalse(session.stop_audio)
+                if phase=='playing':
+                    session.update(phase='loading')
+                    with self.assertRaisesRegex(ValueError,'owner changed'):
+                        session.stop(expected=owner)
+                    session.update(phase=phase)
+                session.stop(expected=owner)
+                self.assertTrue(session.cancel.is_set())
+                self.assertTrue(session.stop_audio)
+                session.cancel.clear()
+                session.update(active=False,phase='takeover')
+                with patch.object(session,'_launch') as launch:
+                    with self.assertRaisesRegex(ValueError,'owner changed'):
+                        session.stop(expected=owner)
+                    launch.assert_not_called()
+                self.assertFalse(session.cancel.is_set())
+
+    def test_guarded_pending_stop_uses_the_native_pause_readback_without_inventing_run_end(self):
+        commands = []
+        class Peer:
+            def __enter__(self):return self
+            def __exit__(self,*_args):pass
+            def send(self,script):commands.append(script)
+            def query(self,_script,_kind=None):return False
+
+        session = DJSession(threading.Lock(),client_factory=lambda *args,**kwargs:Peer())
+        nonce = 'a'*32
+        session.update(startedAt=None,endedAt=None,startRequestId=nonce,
+                       telemetry={'decks':[{'deck':1,'playing':False},{'deck':2,'playing':False}]})
+        waiting = threading.Event()
+
+        def pending(_client):
+            waiting.set()
+            session.cancel.wait(1)
+            session.check()
+
+        session._launch(pending,'loading')
+        self.assertTrue(waiting.wait(1))
+        owner = {'sessionId':session.state['id'],'startedAt':None,'startRequestId':nonce}
+        session.stop(expected=owner)
+        session.worker.join(2)
+        state = session.snapshot()
+        self.assertEqual(commands,['deck 1 pause & deck 2 pause'])
+        self.assertIsNone(state['endedAt'])
+        stamp = state['scopedStop']['confirmedAt']
+        self.assertIsInstance(stamp,float)
+        self.assertEqual(state['scopedStop'],{**owner,'status':'paused','confirmedAt':stamp,'decks':[1,2]})
+        self.assertEqual(state['phase'],'stopped')
+
+    def test_scoped_opening_clock_failure_pauses_only_the_exact_owned_native_recording(self):
+        for case in ('exact','foreign','operator','unconfirmed-pause','ambiguous-play'):
+            with self.subTest(case=case):
+                commands = []
+                native = {'playing':False,'selected':'exact'}
+
+                class Peer:
+                    def __enter__(self):return self
+                    def __exit__(self,*args):pass
+                    def send(self,script):
+                        commands.append(script)
+                        if script == 'deck 1 play':
+                            native['playing'] = True
+                            if case == 'ambiguous-play':
+                                raise BridgeError('Play dispatch returned no confirmation')
+                        if script == 'deck 1 pause' and case != 'unconfirmed-pause':
+                            native['playing'] = False
+
+                session = DJSession(threading.Lock(),client_factory=lambda *args,**kwargs:Peer())
+                track = {**tracks()[0],'engine':{'selection_id':'exact'}}
+                owner = {'sessionId':session.state['id'],'startRequestId':'a'*32,'startedAt':None}
+                session.update(startRequestId=owner['startRequestId'],startedAt=None,order=[track])
+
+                def read(_client, field, deck=None):
+                    if field == 'deck_count':return 4
+                    if field == 'selection_id':return native['selected']
+                    if field == 'playing':return native['playing'] if deck == 1 else deck == 4 and case == 'operator'
+                    self.fail((field,deck))
+
+                def fail_confirmation(*_):
+                    if case == 'foreign':native['selected'] = 'different'
+                    raise BridgeError('The native opening clock did not advance')
+
+                with (patch.object(session,'read',side_effect=read),
+                      patch('hyphy_engine.vdj_session.confirm_started',side_effect=fail_confirmation)):
+                    session._launch(lambda client:session.confirm_scoped_opening(client,track,0,owner),'loading')
+                    session.worker.join(2)
+                state = session.snapshot()
+                self.assertFalse(state['active'])
+                self.assertEqual(state['phase'],'error')
+                self.assertIsNone(state['startedAt'])
+                self.assertEqual(commands.count('deck 1 play'),1)
+                self.assertEqual(commands[1:],['deck 1 pause'] if case in ('exact','unconfirmed-pause') else [])
+                self.assertEqual(state['scopedStartCleanup']['status'],'paused' if case=='exact' else 'manual-attention')
+                self.assertEqual(state['scopedStartCleanup']['recordingId'],track['id'])
+                with self.assertRaisesRegex(ValueError,'owner changed'):
+                    session.stop(expected=owner)
+
+    def test_control_state_copies_native_telemetry_with_its_current_start_scope(self):
+        session = DJSession(threading.Lock())
+        telemetry = {'sampledAt':101.0,'decks':[{'deck':1,'playing':True}]}
+        session.update(startRequestId='a'*32,startedAt=100.0,telemetry=telemetry)
+        witness = session.control_state(include_scope=True)
+        session.update(startRequestId='b'*32,startedAt=102.0,telemetry=None)
+        self.assertEqual(witness,{'sessionId':session.state['id'],'startedAt':100.0,
+                                  'startRequestId':'a'*32,'telemetry':telemetry})
+
+    def test_scoped_stop_and_the_first_native_play_dispatch_share_the_same_lock(self):
+        sending = threading.Event()
+        probed = threading.Event()
+        stopped = threading.Event()
+        dispatches = []
+        admission = []
+
+        class Peer:
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def query(self,_script,_kind=None):return False
+            def send(self,script):
+                if script == 'deck 1 play':
+                    sending.set()
+                    probed.wait(1)
+                dispatches.append((script,session.cancel.is_set()))
+
+        session = DJSession(threading.Lock(),client_factory=lambda *args,**kwargs:Peer())
+        track = tracks()[0]
+        owner = {'sessionId':session.state['id'],'startRequestId':'d'*32,'startedAt':None}
+        session.update(startRequestId=owner['startRequestId'],startedAt=None,order=[track])
+
+        def operator():
+            if not sending.wait(1):return
+            took_lock = session.lock.acquire(blocking=False)
+            if took_lock:session.lock.release()
+            admission.append(took_lock)
+            probed.set()
+            session.stop(expected=owner)
+            stopped.set()
+
+        def confirm(*_):
+            stopped.wait(1)
+            session.check()
+
+        thread = threading.Thread(target=operator)
+        thread.start()
+        with patch('hyphy_engine.vdj_session.confirm_started',side_effect=confirm):
+            session._launch(lambda client:session.confirm_scoped_opening(client,track,0,owner),'loading')
+            session.worker.join(2)
+        thread.join(2)
+        self.assertEqual(admission,[False])
+        self.assertEqual(dispatches,[('deck 1 play',False),('deck 1 pause & deck 2 pause',True)])
+        self.assertEqual(session.snapshot()['scopedStop']['status'],'paused')
+
+    def test_guarded_start_admits_only_current_prepared_plan_and_publishes_nonce_atomically(self):
+        session = DJSession(threading.Lock())
+        session.update(candidates=tracks()[:2])
+        session.plan(['a','b'],mix_style='quick')
+        session.update(executionPlan={'id':'plan','applied':True},analysis={'cueVersion':'fixture'},
+                       aiReview={'selection':'fixture'},startedAt=99.0)
+        expected = {'sessionId':session.state['id'],'planId':'plan','trackIds':['a','b']}
+        nonce = 'c'*32
+        started = []
+
+        def worker(_work):
+            started.append(session.snapshot())
+            session.control_lock.release()
+
+        with (patch.object(session,'_work',side_effect=worker),
+              patch.object(session,'verify_analysis_receipts'),
+              patch('hyphy_engine.cue_planner.compile_plan',return_value={'id':'plan'})):
+            with self.assertRaisesRegex(ValueError,'prepared set changed'):
+                session.start(request_id=nonce,expected={**expected,'trackIds':['b','a']})
+            self.assertFalse(session.snapshot()['active'])
+            self.assertFalse(started)
+            response = session.start(request_id=nonce,expected=expected)
+            session.worker.join(1)
+        self.assertEqual(response['startRequestId'],nonce)
+        self.assertEqual(len(started),1)
+        self.assertIsNone(started[0]['startedAt'])
+        self.assertEqual(started[0]['startRequestId'],nonce)
+
+    def test_guarded_start_worker_passes_admitted_owner_to_native_opening(self):
+        peer = Mock()
+        peer.status.return_value = {'automix':False,'decks':[{'playing':False},{'playing':False}]}
+        session = DJSession(threading.Lock())
+        session.update(candidates=tracks()[:2])
+        session.plan(['a','b'],mix_style='quick')
+        plan = {'id':'plan','applied':True,'selections':[{},{}],'targetBpm':120}
+        session.update(executionPlan=plan,analysis={'cueVersion':'fixture'},aiReview={'selection':'fixture'})
+        expected = {'sessionId':session.state['id'],'planId':'plan','trackIds':['a','b']}
+        nonce = 'a'*32
+        telemetry = {'crossfader':0,'decks':[
+            {'deck':1,'id':'a','beatPosition':8},{'deck':2,'id':'b','beatPosition':0},
+        ]}
+        work = []
+
+        def admit(operation, phase):
+            session.update(active=True,phase=phase)
+            work.append(operation)
+
+        with (patch.object(session,'_launch',side_effect=admit),
+              patch.object(session,'choose_rotation',return_value=(1,2)),
+              patch.object(session,'prepare_deck'),
+              patch.object(session,'telemetry',return_value=telemetry),
+              patch.object(session,'verify_analysis_receipts'),
+              patch('hyphy_engine.cue_planner.compile_plan',return_value=plan),
+              patch.object(session,'confirm_scoped_opening',side_effect=BridgeError('Native checkpoint')) as opening):
+            session.start(request_id=nonce,expected=expected)
+            with self.assertRaisesRegex(BridgeError,'Native checkpoint'):
+                work[0](peer)
+        opening.assert_called_once_with(peer,session.snapshot()['order'][0],8,
+            {'sessionId':expected['sessionId'],'startRequestId':nonce,'startedAt':None})
+
     def test_idle_stop_waits_for_telemetry_owner_then_pauses_once(self):
         commands=[]
         class Peer:
@@ -454,16 +681,6 @@ class SessionTests(unittest.TestCase):
     def test_timed_rolling_replaces_changed_committed_cue_with_the_owned_measured_draft(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='changed-preload')
 
-    def test_timed_rolling_recovers_one_ordinary_nonbar_preload_mismatch(self):
-        self.simulate_run(30,8,128,rolling_rescue='cue-mismatch-successor')
-        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='cue-mismatch-draft')
-
-    def test_timed_rolling_does_not_pause_or_replay_the_audible_deck_after_an_unfit_cue(self):
-        for outcome in ('no-successor','operator','pinned','revoked','wrong-recording','audible',
-                        'replacement-revoked','deadline','outro-deadline','takeover-before-load','takeover-after-load'):
-            with self.subTest(outcome=outcome):
-                self.simulate_run(30,8,128,rolling_rescue='cue-mismatch-'+outcome)
-
     def test_timed_worker_uses_the_verified_exit_reserved_by_the_late_ramp(self):
         self.simulate_run(30,8,128,bpms=[121.25,121.25,122.625,122.625],control='ramp-reserved')
 
@@ -511,27 +728,17 @@ class SessionTests(unittest.TestCase):
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
         ramp_reserved=control in ('ramp-reserved','ramp-reserved-go','ramp-reserved-resume')
         ramp_command=control.removeprefix('ramp-reserved-') if control in ('ramp-reserved-go','ramp-reserved-resume') else None
-        cue_failure = ''
-        if rolling_rescue and rolling_rescue.startswith('cue-mismatch-'):
-            cue_failure = rolling_rescue.removeprefix('cue-mismatch-')
-        count = 3 if cue_failure == 'no-successor' else 4
-        s=DJSession(threading.Lock());pool=[{'id':str(i),'title':str(i),'bpm':155,'genre':'Drum & Bass','camelot':'2A'} for i in range(count)]
+        s=DJSession(threading.Lock());pool=[{'id':str(i),'title':str(i),'bpm':155,'genre':'Drum & Bass','camelot':'2A'} for i in range(4)]
         for track in pool:
             track['engine'] = {'selection_id':identity(track['id'])}
-        if cue_failure:
-            s.folder = {'id': 'fixture-catalog'}
         s.update(candidates=pool);s.plan([t['id'] for t in pool],seconds=seconds)
-        if cue_failure == 'operator':
-            s.state['setlist']['sourceById']['2'] = 'operator'
-        if cue_failure == 'pinned':
-            s.update(setPins=['2'])
         from test_cue_planner import fixture
         from hyphy_engine import ai_mix, cue_planner
-        _,report,response=fixture(count=count,seconds=seconds)
-        if cue_failure or control == 'hold-go' or (late_background and rolling_rescue in (None, 'missing-end', 'changed-preload')):
-            extended=report['tracks'][1 if late_background or cue_failure else 0]
+        _,report,response=fixture(seconds=seconds)
+        if control == 'hold-go' or (late_background and rolling_rescue in (None, 'missing-end', 'changed-preload')):
+            extended=report['tracks'][1 if late_background else 0]
             later=copy.deepcopy(extended['cueCandidates'][0])
-            late_exit = 220 if cue_failure == 'successor' else 224 if rolling_rescue == 'changed-preload' or cue_failure else 192
+            late_exit = 224 if rolling_rescue == 'changed-preload' else 192
             later.update(id='verified-later',entryBeat=128,exitBeat=late_exit,endBeat=late_exit+32,
                          entrySeconds=128*60/155,exitSeconds=late_exit*60/155,endSeconds=(late_exit+32)*60/155)
             extended['cueCandidates'].append(later)
@@ -553,7 +760,7 @@ class SessionTests(unittest.TestCase):
         plan=cue_planner.compile_plan(review,report,pool,seconds);plan['applied']=True
         s.update(analysis=report,aiReview=review,executionPlan=plan)
         full_report=copy.deepcopy(report)
-        changed_preload = rolling_rescue == 'changed-preload' or cue_failure == 'draft'
+        changed_preload = rolling_rescue == 'changed-preload'
         if background:
             length = 3 if changed_preload else 2
             report=copy.deepcopy(report);report['tracks']=report['tracks'][:length];report['fingerprint']=cue_planner.fingerprint(report['tracks'])
@@ -595,7 +802,6 @@ class SessionTests(unittest.TestCase):
         class Peer:
             def status(self):return {'automix':False,'decks':decks[:2]}
             def send(self,script):return send(self,script)
-            def native_deadline(self,cutoff):return nullcontext()
         def sleep(seconds):
             now[0]+=seconds
             for d in decks:
@@ -670,47 +876,11 @@ class SessionTests(unittest.TestCase):
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
-        native_prepare = s.prepare_deck
-        def select_replacement(c,track,*,reuse_selected=False):
-            self.assertEqual((track['id'],reuse_selected),('3',True))
-            if cue_failure=='replacement-revoked':
-                s.state['copilot']['selectionEpoch']+=1
-            elif cue_failure=='deadline':
-                sleep(13)
-            elif cue_failure=='outro-deadline':
-                sleep(11)
-            elif cue_failure=='takeover-before-load':
-                decks[0]['id']='0'
-
-        def load_replacement(c,deck,digest,folder,*,before_dispatch,dispatch,wait):
-            self.assertEqual((deck,digest,folder),(1,identity('3'),'fixture-catalog'))
-            before_dispatch()
-            dispatch('deck 1 play ? nothing : deck 1 load')
-            loads.append(('3',deck))
-            decks[deck-1].update(id='3',bpm=155,playing=False,beatPosition=0)
-            return {'verified':True}
-
-        def analyze_replacement(c,track,deck,clock=None,*,require_loaded=False):
-            from hyphy_engine.playback import Action
-            self.assertEqual((track['id'],deck,require_loaded),('3',1,True))
-            if cue_failure=='takeover-after-load':
-                decks[deck-1]['id']='0'
-            s.execute(c,Action('key_lock',deck))
-            s.wait_observed(c,2)
-            return {**track,'engineChecked':True}
-
-        if cue_failure:
-            self.enterContext(patch.object(s,'select',side_effect=select_replacement))
-            self.enterContext(patch.object(s.loader,'load_selected',side_effect=load_replacement))
-            self.enterContext(patch.object(s,'analyze_deck',side_effect=analyze_replacement))
-
         def prepare(c,track,deck,target,cue=None,checked=None):
-            if cue_failure and track['id']=='3' and checked is not None:
-                return native_prepare(c,track,deck,target,cue,checked)
             if quick_insert and track['id']=='3' and checked is None:
                 from hyphy_engine.vdj_session import TrackMetadataChanged
                 raise TrackMetadataChanged({**track,'camelot':'1A'})
-            rescue_load = rolling_rescue and not changed_preload and not cue_failure and track['id']=='2' and s.state['index']==1
+            rescue_load = rolling_rescue and not changed_preload and track['id']=='2' and s.state['index']==1
             if rescue_load:
                 self.assertEqual([row['id'] for row in s.state['order']], ['0','1'])
                 self.assertEqual(s.state['queuedUpdate']['status'], 'ready')
@@ -724,28 +894,10 @@ class SessionTests(unittest.TestCase):
                 decks[deck-1].update(beatPosition=cue['entryBeat'])
                 return
             loads.append((track['id'],deck))
-            wait_seconds = 10 if rescue_load and rolling_rescue=='exhausted' else 5
-            if cue_failure=='outro-deadline' and track['id']=='2':
-                wait_seconds = 17
-            s.wait_observed(c,wait_seconds)
+            s.wait_observed(c,10 if rescue_load and rolling_rescue=='exhausted' else 5)
             if cue:self.assertEqual(cue['trackId'],track['id'])
             else:self.assertTrue(quick_insert)
             decks[deck-1].update(id=track['id'],bpm=target,playing=False,beatPosition=cue['entryBeat'] if cue else 64)
-            if cue_failure and track['id']=='2':
-                from hyphy_engine.vdj_session import CueReplayMismatch
-                decks[deck-1].update(beatPosition=cue['entryBeat']+.75, positionMs=cue['entrySeconds']*1000)
-                with patch.object(s,'analyze_deck',return_value={**track,'engineChecked':True}):
-                    try:
-                        native_prepare(c,track,deck,target,cue)
-                    except CueReplayMismatch:
-                        if cue_failure=='revoked':
-                            s.state['copilot']['selectionEpoch']+=1
-                        if cue_failure=='wrong-recording':
-                            decks[deck-1]['id']='3'
-                        if cue_failure=='audible':
-                            decks[deck-1]['playing']=True
-                        raise
-                self.fail('The native non-bar cue mismatch should reject playback')
             if changed_preload and track['id']=='2':
                 from hyphy_engine.vdj_session import TrackMetadataChanged
                 self.assertIs(s.background_job,scan_jobs[0])
@@ -757,17 +909,7 @@ class SessionTests(unittest.TestCase):
                 raise CueGridOriginChanged(track, 8)
         def send(c,script):
             sent.append((script,now[0],copy.deepcopy(decks)))
-            if cue_failure and script=='deck 1 play ? nothing : deck 1 load':
-                self.assertTrue(decks[1]['playing'])
-                self.assertFalse(decks[0]['playing'])
-            elif cue_failure and (script.startswith('deck 1 master_tempo on') or script.startswith('deck 1 goto ')):
-                self.assertTrue(decks[1]['playing'])
-                self.assertFalse(decks[0]['playing'])
-                if decks[0]['id']=='3' and script.startswith('deck 1 goto '):
-                    decks[0].update(beatPosition=64,positionMs=64*60/155*1000)
-            elif cue_failure and script=='deck 1 pitch 100.000000%':
-                self.assertEqual((decks[0]['id'],decks[0]['playing']),('3',False))
-            elif script=='crossfader 0%':cross[0]=0
+            if script=='crossfader 0%':cross[0]=0
             elif script=='deck 1 play':decks[0]['playing']=True
             elif script.startswith('mix_now'):
                 # Reproduce the native failure: a global mix selected C/D.
@@ -798,7 +940,6 @@ class SessionTests(unittest.TestCase):
                     head,amount=command.rsplit(' ',1);_,deck,key=head.split(maxsplit=2)
                     controls[int(deck)][key]=float(amount.rstrip('%'))/100
         def query(c,script,kind=None):
-            if script=='get_decks':return len(decks)
             if script=='crossfader':return cross[0]
             if script=='mixermode':return True
             if script=='pitch_lock':return False
@@ -811,8 +952,6 @@ class SessionTests(unittest.TestCase):
                 return not (control=='stems-drop' and s.state['index']==0 and deck==2
                             and decks[0]['beatPosition']>=mix_at-9)
             if key=='get_beatpos':return decks[deck-1]['beatPosition']
-            if key=='get_time elapsed absolute':return decks[deck-1]['positionMs']
-            if cue_failure and key=='is_fluid':return False
             if key=='get_bpm':return decks[deck-1]['bpm']
             if key=='get_bpm absolute':return pool[int(decks[deck-1]['id'])]['bpm']
             if key=='get_filepath':return decks[deck-1]['id']
@@ -891,7 +1030,7 @@ class SessionTests(unittest.TestCase):
                     return read_field(handoff,client,field,deck,argument)
 
                 self.enterContext(patch.object(NativeHandoff,'read_field',delayed_transport_read))
-        wire = nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved or cue_failure else patch.object(s,'send',side_effect=send)
+        wire = nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved else patch.object(s,'send',side_effect=send)
         with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),wire,patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
             if control in ('handback','paused-handback'):
                 from hyphy_engine.dj_agent import DJAgent
@@ -924,31 +1063,6 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(sync_sources,[(2,1)])
                 self.assertTrue(decks[1]['playing'])
                 return
-            elif cue_failure and cue_failure not in ('successor','draft'):
-                from hyphy_engine.vdj_session import CueReplayMismatch, RollingContinuationHeld
-                replacement_failures = ('replacement-revoked','deadline','outro-deadline',
-                                        'takeover-before-load','takeover-after-load')
-                if cue_failure=='no-successor' or cue_failure in replacement_failures:
-                    rejected = RollingContinuationHeld
-                elif cue_failure in ('wrong-recording','audible'):
-                    rejected = ValueError
-                else:
-                    rejected = CueReplayMismatch
-                with self.assertRaises(rejected):
-                    cadence = [30,30] if cue_failure=='outro-deadline' else [30,60]
-                    s.start(rolling_queue=True, entry_cadence=cadence)
-                expected_loads = [('0',1),('1',2),('2',1)]
-                if cue_failure=='takeover-after-load':
-                    expected_loads.append(('3',1))
-                self.assertEqual(loads,expected_loads)
-                expected_orders = {**dict.fromkeys(replacement_failures,['0','1','3']),'no-successor':['0','1']}
-                self.assertEqual([t['id'] for t in s.state['order']],expected_orders.get(cue_failure,['0','1','2','3']))
-                self.assertEqual(sync_sources,[(2,1)])
-                self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],['deck 1 pause'])
-                self.assertEqual(len([cmd for cmd,_,_ in sent if cmd.startswith('deck 1 master_tempo on')]),1)
-                self.assertTrue(decks[1]['playing'])
-                self.assertEqual(s.snapshot()['recordingAvailability'],[])
-                return
             elif control=='slow-mixer-takeover':
                 from hyphy_engine.vdj_mixing import MixerControlChanged
                 with self.assertRaisesRegex(MixerControlChanged,'Armed mixer controls changed'):
@@ -971,7 +1085,7 @@ class SessionTests(unittest.TestCase):
                 return
             elif slow_mixer:
                 s.start(entry_cadence=[30,60])
-            elif changed_preload or cue_failure:
+            elif changed_preload:
                 s.start(rolling_queue=True, entry_cadence=[30,60])
             elif ramp_reserved:
                 s.start(entry_cadence=[30])
@@ -992,22 +1106,6 @@ class SessionTests(unittest.TestCase):
                              for cmd,at,deck_state in sent if cmd.endswith(' play_sync')]
             self.assertEqual(play_receipts,[(row['at'],row['observedStartBeat']) for row in transitions])
             self.assertTrue(all(row['playConfirmedAt'] >= row['at'] for row in transitions))
-            return
-        if cue_failure:
-            self.assertEqual(loads,[('0',1),('1',2),('2',1),('3',1)])
-            self.assertEqual([(t['from'],t['to']) for t in result['transitions']],[('0','1'),('1','3')])
-            self.assertTrue(all(t['verified'] for t in result['transitions']))
-            self.assertEqual([t['timing']['requestedEntryInterval'] for t in result['transitions']],[30,60])
-            entries = [at for cmd,at,_ in sent if cmd.endswith((' play','play_sync'))]
-            for (start, end), requested in zip(zip(entries, entries[1:]), (30,60)):
-                self.assertAlmostEqual(end-start,requested,delta=2)
-            self.assertEqual(result['recordingAvailability'],[])
-            self.assertEqual([deck_snapshot[0]['id'] for cmd,_,deck_snapshot in sent if cmd.startswith('deck 1 goto ')],
-                             ['2','3'] if cue_failure=='successor' else ['2'])
-            self.assertEqual([e['trackId'] for e in result['events'] if e.get('basis')=='native-cue-mismatch'],['2'])
-            if cue_failure=='draft':
-                self.assertEqual(result['lastQueueApplication']['queueRevision'],scan_jobs[0].revision)
-            roller.return_value.missed.add.assert_called_once_with('2')
             return
         if ramp_reserved:
             actual=[cmd for cmd,_,_ in sent if cmd.startswith("deck 2 repeat_start_fade 'hyphy_engine_tempo'")]

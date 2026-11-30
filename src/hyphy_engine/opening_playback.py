@@ -95,10 +95,10 @@ def confirm_started(session, client, deck, track_id, entry_beat):
     raise BridgeError('Playback was reported but the playhead did not advance. Check the audio output. No second Play was sent.')
 
 
-def start_and_prepare(session,client,requested):
+def start_and_prepare(session,client,requested,*,startup_id=None):
     from hyphy_engine.vdj_session import RecordingUnavailable,TrackMetadataChanged,number,validate_order
     s=session;snapshot=s.snapshot();order=copy.deepcopy(requested);skipped=[]
-    startup={'id':uuid.uuid4().hex,'status':'loading','requestedIds':[t['id'] for t in order],
+    startup={'id':startup_id or uuid.uuid4().hex,'status':'loading','requestedIds':[t['id'] for t in order],
              'requestedAt':time.time(),'skipped':skipped}
     try:
         omission=preview_tail(s.availability,snapshot,order,min(2,len(order)))

@@ -1980,15 +1980,19 @@ class DJSession:
                 return None
             if [t['id'] for t in order[:protected]]!=[t['id'] for t in old[:protected]]:
                 q['status']='needs-review';return None
+            track_ids=[t['id'] for t in order]
+            startup=self.state.get('startup') or {}
+            appended=len(order)>len(old) and track_ids[:len(old)]==[t['id'] for t in old]
+            provenance=({'startupId':startup['id']} if appended and startup.get('id') and startup.get('status')=='ready'
+                        and startup.get('playingAt') and startup['playingAt']==self.state.get('startedAt') else {})
             if q.get('quick'):
                 if self.state['mixStyle']!='quick':
                     q['status']='needs-review';return None
-                track_ids=[t['id'] for t in order]
                 sources={**self.state['setlist'].get('sourceById',{}),**q.get('sourceById',{})}
                 self.state['setlist']['sourceById']={tid:sources.get(tid,'operator') for tid in track_ids}
                 self.update(order=copy.deepcopy(order),queuedUpdate=None,
                             lastQueueApplication={'queueRevision':q['id'],'planId':None,
-                                                  'trackIds':track_ids,'appliedAt':time.time()})
+                                                  'trackIds':track_ids,'appliedAt':time.time(),**provenance})
                 self.event('Quick queue revision adopted. Playing cue preserved.','queue-applied')
                 return copy.deepcopy(order),None
             prepared=copy.deepcopy(q.get('partialPrepared') or q['prepared']);self.verify_analysis_receipts(prepared['analysis'])
@@ -2013,7 +2017,7 @@ class DJSession:
             self.state['setlist']['sourceById']={t['id']:sources.get(t['id'],'planner') for t in order}
             self.state.update(order=copy.deepcopy(order),**prepared,mixPlans=plan['transitions'],queuedUpdate=remaining,
                               lastQueueApplication={'queueRevision':q['id'],'planId':plan.get('id'),
-                                                    'trackIds':[t['id'] for t in order],'appliedAt':time.time(),
+                                                    'trackIds':track_ids,'appliedAt':time.time(),**provenance,
                                                     **({'cueChoices':windows} if windows else {})},
                               tempoTargets=copy.deepcopy(prepared['analysis'].get('tempoTargets')))
             self.event('Prepared queue revision adopted at the handoff. Playing cue preserved.','queue-applied')
@@ -3299,7 +3303,7 @@ class DJSession:
 
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
               held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
-              request_id=None, expected=None):
+              request_id=None, expected=None, *, startup_id=None):
         from hyphy_engine.rolling_queue import RollingQueue
 
         if ((request_id is not None or expected is not None)
@@ -3307,6 +3311,9 @@ class DJSession:
                      or not isinstance(expected, dict) or set(expected) != {'sessionId','planId','trackIds'}
                      or resume or immediate)):
             raise ValueError('Guarded Start needs one exact prepared plan and a request ID. No control was sent.')
+        if startup_id is not None and (not immediate or resume or not isinstance(startup_id, str)
+                                       or not re.fullmatch(r'[0-9a-f]{32}', startup_id)):
+            raise ValueError('An opening receipt requires one immediate start. No control was sent.')
         snapshot = self.snapshot()
         for track in snapshot['order']:
             self.require_recording_identity(track)
@@ -3325,6 +3332,8 @@ class DJSession:
             raise ValueError('Native automation cleanup is unconfirmed. Stop playback and verify cleanup before starting another set.')
         planned=snapshot.get('executionPlan')
         immediate=bool(immediate and not resume and not (planned or {}).get('applied'))
+        if startup_id is not None and not immediate:
+            raise ValueError('The opening preparation changed before Start. No control was sent.')
         if immediate and not self.native_analysis:
             raise ValueError('This backend needs a prepared set before starting playback.')
         if ((snapshot['phase'] not in (('ready', 'completed', 'stopped', 'takeover', 'error') if immediate else ('ready', 'completed', 'stopped', 'takeover'))
@@ -3447,7 +3456,7 @@ class DJSession:
             paused_current = False
             if immediate:
                 from hyphy_engine.opening_playback import start_and_prepare
-                order,planned,t,resume_window=start_and_prepare(self,client,order)
+                order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id)
                 target=planned['targetBpm'];active,index=1,0
             elif resume:
                 if not planned or not copilot_commands.resumable(snapshot):

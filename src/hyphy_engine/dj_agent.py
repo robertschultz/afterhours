@@ -298,6 +298,38 @@ def execution_error(s):
                                      if e.get('kind')=='error'),None) or s.get('message'))
 
 
+def _owns_confirmed_startup(request, session, startup):
+    started_at = session.get('startedAt')
+    return (bool(request.get('startupId')) and startup.get('id') == request['startupId']
+            and startup.get('status') in ('analyzing', 'ready', 'handoff-held')
+            and startup.get('requestedIds') == request['orderIds']
+            and bool(started_at) and startup.get('playingAt') == started_at)
+
+
+def _start_confirmed_after_queue_growth(request, session, order_ids):
+    """A native adoption can append to a confirmed opening before receipt polling."""
+    requested = request['orderIds']
+    if (request['status'] != 'starting' or not requested or len(order_ids) <= len(requested)
+            or order_ids[:len(requested)] != requested or len(set(order_ids)) != len(order_ids)
+            or session.get('active') is not True or session.get('phase') not in ('playing', 'mixing')):
+        return False
+    startup = session.get('startup') or {}
+    application = session.get('lastQueueApplication') or {}
+    if (not _owns_confirmed_startup(request, session, startup) or startup.get('status') != 'ready'
+            or startup.get('openingId') != requested[0] or application.get('startupId') != request['startupId']
+            or not application.get('queueRevision') or application.get('trackIds') != order_ids
+            or (application.get('appliedAt') or 0) < session['startedAt']):
+        return False
+    return _current_recording_playing(session, order_ids)
+
+
+def _current_recording_playing(session, order_ids):
+    index = session.get('index', -1)
+    return 0 <= index < len(order_ids) and any(
+        deck.get('playing') is True and deck.get('id') == order_ids[index]
+        for deck in (session.get('telemetry') or {}).get('decks', []))
+
+
 def recap_tracklist_request(value):
     value=value.rstrip('.!?')
     value=re.sub(r'^(?:please |(?:can|could|would) you (?:please )?|tell me )+', '', value)
@@ -2794,6 +2826,8 @@ class DJAgent:
             return
         opening=session.get('startup') or {}
         if (opening.get('status')=='handoff-held' and
+                (not request.get('startupId') or (request['revision']==self.state['revision']
+                    and _owns_confirmed_startup(request,session,opening))) and
                 any(deck.get('playing') and deck.get('id')==opening.get('openingId')
                     for deck in (session.get('telemetry') or {}).get('decks',[]))):
             request.update(status='playing',message=session['message'])
@@ -2904,8 +2938,12 @@ class DJAgent:
             return fail('The selected set changed. The pending start was cancelled.')
         if request['status']=='preparing' and self.pipeline:return False
         actual=[t['id'] for t in s.get('order',[])]
-        if request['orderIds']!=actual:
-            startup=s.get('startup') or {}
+        startup=s.get('startup') or {}
+        if (request['status']=='starting' and request.get('startupId') and startup.get('id')==request['startupId']
+                and startup.get('requestedIds')==request['orderIds'] and s.get('active') is False
+                and (error:=execution_error(s))):
+            return fail(error)
+        if request['orderIds']!=actual and not _start_confirmed_after_queue_growth(request,s,actual):
             skipped={r['trackId'] for r in startup.get('skipped',[])
                      if r.get('code') in ('limited-decoded-audio','recording-unavailable','provider-preview-only')}
             selected=[tid for tid in request['orderIds'] if tid not in skipped]
@@ -2935,6 +2973,11 @@ class DJAgent:
                 return fail('The selected set changed. The pending start was cancelled.')
         if request['status']=='starting':
             if s.get('phase') in ('playing','mixing') and any(d.get('playing') for d in (s.get('telemetry') or {}).get('decks',[])):
+                if request.get('startupId') and (
+                        not _owns_confirmed_startup(request,s,startup) or not actual or startup.get('openingId')!=actual[0]):
+                    return fail('The pending start did not match the confirmed opening.')
+                if request.get('startupId') and not _current_recording_playing(s,actual):
+                    return True
                 request.update(status='playing',message=s.get('message','Music is playing.'))
                 self.curation.reconcile(s,request,dj_settings.lead(s))
                 self.state.update(status='playing',message=request['message']);self.save()
@@ -2946,9 +2989,13 @@ class DJAgent:
         if any(d.get('playing') for d in (s.get('telemetry') or {}).get('decks',[])):
             return fail('A deck started manually. The pending automatic start was cancelled.')
         request.update(status='starting',message='Starting the opening recording.')
+        options={}
+        if not (s.get('executionPlan') or {}).get('applied'):
+            request['startupId']=options['startup_id']=uuid.uuid4().hex
         rolling=(request.get('source')=='voice' and request.get('scope')!='finite' and self.settings.state['discover']
                  and (request.get('scope')=='ongoing' or bool(request.get('fastOpeningQuery'))))
-        try:self.session.start(initialize_mixer=True,immediate=True,**({'rolling_queue':True} if rolling else {}))
+        if rolling:options['rolling_queue']=True
+        try:self.session.start(initialize_mixer=True,immediate=True,**options)
         except (ValueError,OSError,BridgeError) as exc:return fail(str(exc))
         self.state.update(status='starting',message='Starting the opening recording. Waiting for deck confirmation.')
         self.save();return True

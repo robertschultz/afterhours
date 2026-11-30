@@ -1,4 +1,5 @@
 """Append compatible recordings within the running set's native worker."""
+from itertools import combinations
 import re
 
 from hyphy_engine import dj_settings
@@ -25,6 +26,7 @@ DIRECTED_GENRES = frozenset((*HOUSE_STYLES, *CHRISTIAN_GENRES, 'gospel', 'disco'
                             'pop', 'hip hop', 'r and b', 'techno', 'trance', 'drum and bass', 'garage'))
 GENRE_REDIRECT = re.compile(r'(?:(?:switch|shift|change|move|transition|go)(?: the set)? '
                             r'(?:from .{1,60}? )?(?:to|into)|genre|new direction) (.+)')
+EXPLICIT_ROTATION_LIMIT = re.compile(r'\b(?:only|solely|exclusively|nothing but|no other artists?|stick (?:to|with)|keep it to)\b')
 
 
 def discovery_style(state, order):
@@ -131,6 +133,21 @@ def ordinary_affinity(track, style, anchors, relations):
     return not brief or not recording or not brief.isdisjoint(recording)
 
 
+def timed_tail_relation_allowed(state, pending, scope):
+    """Only look ahead from an automatic, nonexclusive continuation."""
+    committed = len(state['order'])
+    staged = pending.get('tracks') or []
+    if len(staged) <= committed or tuple(pending.get('timedScope') or ()) != scope:
+        return False
+    next_id = staged[committed]['id']
+    automatic = pending.get('rollingTrackIds') or (pending.get('rollingTrackId'),)
+    return (next_id in automatic and pending.get('sourceById', {}).get(next_id) == 'planner'
+            and not (pending.get('mixTransitions') or pending.get('cueChoices'))
+            and next_id not in state.get('setPins', ())
+            and next_id not in state['setlist'].get('lockedIds', ())
+            and not EXPLICIT_ROTATION_LIMIT.search(normalized(state.get('agentDirection'))))
+
+
 class RollingQueue:
     def __init__(self, discovery: DiscoveryHints | None = None):
         self.hyphy_curator = discovery if discovery is not None else NoDiscovery()
@@ -145,6 +162,7 @@ class RollingQueue:
         self.verified_references = {}
         self.related_attempt = None
         self.related_searched = set()
+        self.related_artist_ids = set()
         self.related_matches = {}
         self.exact_native_misses = 0
         self.unresolved_exact_results = 0
@@ -252,6 +270,7 @@ class RollingQueue:
                     self.verified_references.clear()
                     self.related_attempt = None
                     self.related_searched.clear()
+                    self.related_artist_ids.clear()
                     self.related_matches.clear()
                     self.exact_native_misses = 0
                     self.unresolved_exact_results = 0
@@ -303,12 +322,22 @@ class RollingQueue:
                                  and timed_catalog_recording(row,self.timed_scope[2],style,session.loader.namespace)]
                     previous = credit(staged[-1].get('artist'))
                     target = staged[-1]['bpm']
-                    distinct = {normalized(row.get('artist')) for row in available
-                                if credit(row.get('artist')) and not previous & credit(row.get('artist'))
-                                and finite(row.get('bpm')) and target*.90<=row['bpm']<=target*1.11}
-                    if (related_artists and len(distinct)<2 and lookahead_seconds>RELATED_PREFETCH_START_SECONDS
-                            and self.search_related(session,state,staged,style,related_artists,pending['id'])):
-                        return
+                    if related_artists and lookahead_seconds>RELATED_PREFETCH_START_SECONDS:
+                        distinct = {normalized(row.get('artist')):names for row in available
+                                    if (names := credit(row.get('artist'))) and previous.isdisjoint(names)
+                                    and finite(row.get('bpm')) and target*.90<=row['bpm']<=target*1.11}
+                        related = related_artists
+                        enough_variety = len(distinct)>=2
+                        if state['index'] == len(order)-1:
+                            # Co-credited matches are one supply path here.
+                            # Only the owned analyzing draft can look further.
+                            enough_variety = any(a.isdisjoint(b) for a,b in combinations(distinct.values(),2))
+                            related = () if not timed_tail_relation_allowed(state,pending,scope) else tuple(
+                                edge for edge in related if isinstance(edge,RelatedArtist) and edge.public_seed_id()
+                                and any(artist_matches(row,edge.anchor) for row in (order[0],order[-1])))
+                        if related and not enough_variety and self.search_related(
+                                session,state,staged,style,related,pending['id']):
+                            return
                     if len(available) < 2:
                         self.search(session, state, staged, style, timed_set, lookahead=True, relations=related_artists)
                 return
@@ -484,10 +513,12 @@ class RollingQueue:
         previous = credit(staged[-1].get('artist'))
         relation = next((row for row in relations if normalized(row.name) not in self.related_searched
                          and normalized(row.name) not in self.searched
+                         and row.artist_id not in self.related_artist_ids
                          and not previous & credit(row.name) and not artist_matches(staged[-1],row.name)),None)
         if relation is None:
             return False
         job_owner = session.background_job
+        final_tail = revision is not None and state['index'] == len(state['order'])-1
         expected_order = tuple(row['id'] for row in staged)
         staged_ids = set(expected_order)
 
@@ -497,6 +528,8 @@ class RollingQueue:
             if (not timed_refill_allowed(current) or current['phase']!='playing' or current.get('resumeBlocked')
                     or (*timed_catalog_scope(current,session.folder),current['index']) != attempt
                     or (revision is not None and (pending.get('id')!=revision or pending.get('status')!='analyzing'))
+                    or (final_tail and (not timed_tail_relation_allowed(current,pending,scope)
+                                        or tuple(row['id'] for row in pending['tracks'])!=expected_order))
                     or (revision is None and (pending or tuple(row['id'] for row in current['order'])!=expected_order))
                     or session.background_job is not job_owner):
                 raise BridgeError('The related-artist search lost its current playback window.')
@@ -514,11 +547,14 @@ class RollingQueue:
         job.target = job.quota = 2
         job.max_rows = 8
         job.deadline = job.clock()+12
+        fresh = self.fresh_native_supply(state,staged,style,scope[2],session.loader.namespace) if final_tail else None
         job.rolling_accepts = lambda row: (row['id'] not in staged_ids and artist_matches(row,relation.name)
                 and not previous & credit(row.get('artist'))
-                and timed_catalog_recording(row,scope[2],style,session.loader.namespace))
+                and (fresh(row) if fresh else timed_catalog_recording(row,scope[2],style,session.loader.namespace)))
         self.related_attempt = attempt
         self.related_searched.add(normalized(relation.name))
+        if relation.public_seed_id():
+            self.related_artist_ids.add(relation.artist_id)
         self.searched.add(normalized(relation.name))
         session.event(f'Checking the native catalog for related artist {relation.name}.', 'hyphy-curator-discovery',
                       stage='related-artist-prefetch' if revision is not None else 'related-artist-refill',

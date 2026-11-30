@@ -966,6 +966,107 @@ class QueuePlanningTests(unittest.TestCase):
                 roller.tick(session,35,lookahead_seconds=35)
                 self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],right['id'])
 
+    def test_final_tail_searches_beyond_raw_repeats_and_keeps_a_continuation(self):
+        for outcome in ('related match','scarce catalog','last safe bar','operator draft','artist only',
+                        'spare navigating','unverified relation','known artist alias','draft becomes ready'):
+            with self.subTest(outcome=outcome):
+                roller,native,pending = self.related_fixture()
+                session = self.session
+                session.update(index=1)
+                scope = 'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001'
+                neighbor = RelatedArtist('for KING & COUNTRY','00000000-0000-0000-0000-000000000002',
+                                         '' if outcome=='unverified relation' else scope,
+                                         'Forrest Frank',datetime.now(timezone.utc))
+                roller.hyphy_curator.related_artists.return_value = (neighbor,)
+                other_id = locator_digest('second same-credit candidate')
+                other = {**native['d'],'id':'virtualdj:'+other_id,'title':'Same artist alternate',
+                         'engine':{**native['d']['engine'],'selection_id':other_id}}
+                session.update(candidates=[*session.state['candidates'],other])
+                roller.live_matches.update((native['d']['id'],other['id']))
+                prior_search = session.catalog_job
+                if outcome=='operator draft':
+                    pending['sourceById'][native['c']['id']] = 'operator'
+                if outcome=='artist only':
+                    session.update(agentDirection='Forrest Frank only')
+                    pending['timedScope'] = timed_catalog_scope(session.snapshot(),session.folder)
+                    prior_search.timed_scope = pending['timedScope']
+                    prior_search.seen.update(roller.live_matches)
+                if outcome=='spare navigating':
+                    session.background_job.navigation_idle.return_value = False
+                if outcome=='known artist alias':
+                    roller.related_artist_ids.add(neighbor.artist_id)
+
+                margin = 24 if outcome=='last safe bar' else 34
+                roller.tick(session,60,lookahead_seconds=margin)
+                job = session.catalog_job
+                if outcome in ('related match','scarce catalog','draft becomes ready'):
+                    self.assertIsNot(job,prior_search)
+                    self.assertEqual(job.terms,[neighbor.name])
+                    self.assertIs(job.related_prefetch,neighbor)
+                    job.phase = 'read'
+                    row = native['e' if outcome=='related match' else 'd']
+                    observed = {'id':row['id'],'artist':row['artist'],'metadata':row}
+                    client = Mock(catalog_step_budget=lambda _:nullcontext())
+                    if outcome=='draft becomes ready':
+                        pending['status'] = 'ready'
+                    with (patch.object(session.catalog,'folder',return_value=session.folder),
+                          patch.object(session.catalog,'selected',return_value=observed) as read,
+                          patch.object(session,'send') as send):
+                        session.service_catalog(client,60,lookahead_seconds=34)
+                        if outcome=='draft becomes ready':
+                            read.assert_not_called()
+                            send.assert_not_called()
+                        else:
+                            read.assert_called_once()
+                            self.assertTrue(all(call.args[1].startswith('browser_') for call in send.call_args_list))
+                    job.finish()
+                    self.assertIn(neighbor.artist_id,roller.related_artist_ids)
+                    self.assertEqual(set(job.related_witnesses),{row['id']} if outcome=='related match' else set())
+                    roller.tick(session,60,lookahead_seconds=34)
+                    self.assertIs(session.catalog_job,job)  # One sourced query per playing recording.
+                else:
+                    self.assertIs(job,prior_search)
+                self.assertIs(session.state['queuedUpdate'],pending)
+                self.assertEqual([t['id'] for t in session.state['order']],[native[key]['id'] for key in ('a','b')])
+
+                session.update(order=pending['tracks'],queuedUpdate=None,index=2)
+                session.background_job = None
+                roller.tick(session,20)
+                chosen = session.state['queuedUpdate']
+                if outcome=='related match':
+                    self.assertEqual(chosen['rollingTrackId'],native['e']['id'])
+                else:
+                    self.assertIn(chosen['rollingTrackId'],(native['d']['id'],other['id']))
+                self.assertEqual(chosen['protectedIds'],[row['id'] for row in pending['tracks']])
+                facts = next(event['musicEvidence'] for event in reversed(session.state['events']) if 'musicEvidence' in event)
+                self.assertEqual(facts['adjacentCreditOverlap'],[] if outcome=='related match' else ['forrest frank'])
+
+    def test_final_tail_treats_shared_alternate_credits_as_one_supply_path(self):
+        for collab in (True,False):
+            with self.subTest(collaboration=collab):
+                roller,native,pending = self.related_fixture()
+                session = self.session
+                session.update(index=1)
+                source = 'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001'
+                neighbor = RelatedArtist('for KING & COUNTRY','00000000-0000-0000-0000-000000000002',
+                                         source,'Forrest Frank',datetime.now(timezone.utc))
+                roller.hyphy_curator.related_artists.return_value = (neighbor,)
+                artists = ('Jervis Campbell', 'Rend Collective & Jervis Campbell' if collab else 'Rend Collective')
+                rows = []
+                for i,artist in enumerate(artists):
+                    identity = locator_digest(f'alternate recording {i}')
+                    rows.append({**native['d'],'id':'virtualdj:'+identity,'title':f'Alternate {i}','artist':artist,
+                                 'engine':{**native['d']['engine'],'selection_id':identity}})
+                session.update(candidates=[*session.state['candidates'],*rows])
+                roller.live_matches.update(row['id'] for row in rows)
+                previous = session.catalog_job
+                roller.tick(session,30,lookahead_seconds=30)
+                if collab:
+                    self.assertIs(session.catalog_job.related_prefetch,neighbor)
+                else:
+                    self.assertIs(session.catalog_job,previous)
+                self.assertIs(session.state['queuedUpdate'],pending)
+
     def test_related_prefetch_broadens_exact_timed_supply_and_keeps_measured_fallback(self):
         for reject_new_route in (False,True):
             with self.subTest(reject_new_route=reject_new_route):

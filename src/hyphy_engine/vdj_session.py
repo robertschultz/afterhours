@@ -41,7 +41,7 @@ from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.vdj_discovery import (CatalogSearch, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
-                                        timed_refill_allowed, timed_scope_matches)
+                                        timed_catalog_scope, timed_refill_allowed, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import automatic_end_marker_miss, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message
 

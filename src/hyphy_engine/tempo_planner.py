@@ -50,6 +50,21 @@ def finite(value, low, high):
         raise ValueError('Invalid tempo plan value.')
     return float(value)
 
+def _requests(order, targets):
+    if targets is None:
+        return {}
+    if not isinstance(targets,list) or len(targets)>len(order):
+        raise ValueError('Invalid tempo targets.')
+    known = {track['id'] for track in order}
+    result = {}
+    for row in targets:
+        track_id = row.get('trackId') if isinstance(row,dict) else None
+        if not isinstance(track_id,str) or track_id not in known or track_id in result:
+            raise ValueError('Tempo targets must name distinct selected tracks.')
+        result[track_id] = finite(row.get('bpm'),40,300)
+    return result
+
+
 def schedule(order, cues, transitions, opening=None, limit=8, targets=None, frozen=None, _estimated=False, *, shared_tempo_seconds=None):
     """Use exact measured spans, never ramp during a two-track overlap.
 
@@ -58,13 +73,7 @@ def schedule(order, cues, transitions, opening=None, limit=8, targets=None, froz
     """
     finite(limit,0,8)
     if not order or len(cues)!=len(order):raise ValueError('Tempo planning needs every measured cue.')
-    requests={}
-    if targets is not None:
-        if not isinstance(targets,list) or len(targets)>len(order):raise ValueError('Invalid tempo targets.')
-        for row in targets:
-            if not isinstance(row,dict) or row.get('trackId') not in {t['id'] for t in order} or row['trackId'] in requests:
-                raise ValueError('Tempo targets must name distinct selected tracks.')
-            requests[row['trackId']]=finite(row.get('bpm'),40,300)
+    requests = _requests(order, targets)
     bpm=finite(opening if opening is not None else order[0]['bpm'],40,300)
     rows=[];frozen=frozen or []
     for i,track in enumerate(order):
@@ -136,13 +145,34 @@ def schedule(order, cues, transitions, opening=None, limit=8, targets=None, froz
             return schedule(order, cues, transitions, terminal, limit, holds)
     return rows
 
-def estimate(order,seconds=30,limit=8,targets=None,opening=None,frozen=None):
+def estimate(order,seconds=30,limit=8,targets=None,opening=None,frozen=None,*,excerpt_tempo=None):
     # Selection-time feasibility; compilation rechecks actual measured spans.
     from hyphy_engine.cue_planner import excerpt_beats
     opening=opening if opening is not None else order[0]['bpm']
-    span=excerpt_beats(seconds,opening);blend=min(32 if seconds<=30 else 64,span//2)
+    span=excerpt_beats(seconds,opening if excerpt_tempo is None else excerpt_tempo)
+    blend=min(32 if seconds<=30 else 64,span//2)
     cues=[{'entryBeat':0,'exitBeat':span} for t in order]
     return schedule(order,cues,[{'fadeBeats':blend} for _ in order[1:]],opening,limit,targets,frozen,_estimated=True)
+
+
+def check_extension(order, seconds, limit, targets, opening, frozen, heard):
+    """Check a live suffix from the final already-measured recording."""
+    offset = heard-1
+    requests = _requests(order, targets)
+    for index in range(heard):
+        row = frozen[index]
+        track_id = order[index]['id']
+        if row.get('trackId') != track_id:
+            raise ValueError('Protected tempo route changed.')
+        if track_id in requests and abs(requests[track_id]-row['toBpm'])>.001:
+            raise ValueError('The playing and cued tempo targets are protected.')
+    suffix = order[offset:]
+    future_targets = [{'trackId': track['id'], 'bpm': requests[track['id']]}
+                      for track in suffix if track['id'] in requests]
+    # Keep one frozen boundary row so the playing row retains its preceding
+    # overlap and the new suffix begins at the actual handoff tempo.
+    estimate(suffix, seconds, limit, future_targets, frozen[offset]['fromBpm'], frozen[offset:],
+             excerpt_tempo=opening if opening is not None else order[0]['bpm'])
 
 class TempoRamp(PlaybackAutomation):
     """One full-length native ramp with readbacks for drift and takeover."""

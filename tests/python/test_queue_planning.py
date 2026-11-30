@@ -1022,6 +1022,66 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in staged['tracks']],
                          [row['id'] for row in order]+[alternative['id']])
 
+    def mature_rolling_set(self, heard):
+        order = [catalog_track(f'record-{i}', f'Record {i:03d}', f'Artist {i % 3}', bpm=124)
+                 for i in range(heard+3)]
+        edition = catalog_track('earlier-work', 'Record 004 (Extended Mix)', order[4]['artist'], bpm=124)
+        distinct = catalog_track('new-work', 'A distinct recording', 'New Artist', bpm=124)
+        route = tempo_planner.estimate(order, seconds=60)
+        self.session.update(candidates=[*order,edition,distinct], order=order, index=heard, active=True,
+                            phase='playing', startedAt=1, secondsPerTrack=60, mixStyle='phrase',
+                            rollingQueue={'status':'ready'}, queuedUpdate=None,
+                            executionPlan={'id':'measured', 'applied':True, 'targetBpm':124, 'tempoSchedule':route})
+        return order, edition, distinct, route
+
+    def test_rolling_refill_after_256_heard_tracks_validates_only_the_tempo_suffix(self):
+        for heard in (256,257,720):
+            with self.subTest(heard=heard):
+                order, edition, distinct, route = self.mature_rolling_set(heard)
+                roller = RollingQueue(HyphyCuratorRefill(enabled=False))
+                with patch.object(tempo_planner,'schedule',wraps=tempo_planner.schedule) as schedule:
+                    roller.tick(self.session,35)
+                # Retain a measured boundary before the playing track, with
+                # three committed rows still pending and one new recording.
+                self.assertEqual([len(call.args[0]) for call in schedule.call_args_list], [5])
+                self.assertEqual(schedule.call_args.args[0][0]['id'], order[heard-1]['id'])
+                self.assertEqual(schedule.call_args.args[6], route[heard-1:heard+2])
+                draft = self.session.state['queuedUpdate']
+                self.assertEqual(draft['tracks'], [*order,distinct])
+                self.assertEqual(draft['protectedIds'], [row['id'] for row in order[:heard+2]])
+                self.assertEqual(self.session.state['order'],order)
+                self.assertEqual(self.session.state['executionPlan']['tempoSchedule'],route)
+                self.assertNotEqual(draft['rollingTrackId'],edition['id'])
+
+    def test_long_refill_cannot_modify_history_or_reuse_an_older_work(self):
+        heard = 257
+        order, edition, distinct, route = self.mature_rolling_set(heard)
+        ids = [row['id'] for row in order]
+        changed_history = [ids[1],ids[0],*ids[2:]]
+        changed_pair = [*ids[:heard],ids[heard+1],ids[heard],*ids[heard+2:]]
+        for selection, error, kwargs in (
+            (changed_history, 'current and cued', {}),
+            (changed_pair, 'current and cued', {}),
+            ([*ids,ids[0]], 'distinct tracks', {}),
+            ([*ids,edition['id']], 'another version', {}),
+            ([*ids,distinct['id']], 'tempo targets are protected',
+             {'tempo_targets':[{'trackId':ids[4], 'bpm':route[4]['toBpm']+1}]}),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError,error):
+                self.session.revise_queue(selection,source='planner',**kwargs)
+        self.assertIsNone(self.session.state['queuedUpdate'])
+        self.assertEqual(self.session.state['order'], order)
+
+        # Refreshing catalog metadata must not change the recorded credit of
+        # heard tracks or the analysis-bound values of the prepared pair.
+        candidates = self.session.state['candidates']
+        candidates[4] = {**candidates[4], 'title':'Retagged result', 'artist':'Different credit'}
+        candidates[heard] = {**candidates[heard], 'bpm':160}
+        with self.assertRaisesRegex(ValueError,'another version'):
+            self.session.revise_queue([*ids,edition['id']],source='planner')
+        self.session.revise_queue([*ids,distinct['id']],source='planner')
+        self.assertEqual(self.session.state['queuedUpdate']['tracks'][:heard+2],order[:heard+2])
+
     def test_distinct_works_keep_lyrics_and_require_overlapping_artist_credits(self):
         for title, artist in (('Hello (In the Mix)','Fixture Producer'),
                               ('Hello (Not the Original Mix)','Fixture Producer'),

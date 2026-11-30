@@ -6,7 +6,7 @@ from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.vdj_session import Cancelled,DJSession,RollingContinuationHeld,validate_order,TempoFitError
 from test_cue_planner import fixture
-from hyphy_engine import ai_mix, copilot_commands, cue_planner
+from hyphy_engine import ai_mix, copilot_commands, cue_planner, tempo_planner
 
 def tracks(bpms):
     return [{'id':str(i),'title':f'Track {i}','bpm':b,'engine':{'selection_id':identity(str(i))}} for i,b in enumerate(bpms)]
@@ -146,6 +146,27 @@ class Routes(unittest.TestCase):
         self.assertEqual(actual[1]['durationBeats'],44)
         generic=estimate(pool,30,frozen=actual)
         self.assertEqual(generic,actual)
+    def test_rolling_estimate_retains_original_excerpt_and_matches_the_full_route(self):
+        pool = tracks([96.25,94,94,93.5,95,96])
+        frozen = estimate(pool,30)[:5]
+        targets = [{'trackId':pool[0]['id'], 'bpm':frozen[0]['toBpm']}]
+        full = estimate(pool,30,targets=targets,frozen=frozen)
+        self.assertNotEqual(cue_planner.excerpt_beats(30,pool[0]['bpm']),
+                            cue_planner.excerpt_beats(30,frozen[2]['fromBpm']))
+        routes = []
+
+        def capture(*args, **kwargs):
+            result = schedule(*args, **kwargs)
+            routes.append(result)
+            return result
+
+        with patch.object(tempo_planner,'schedule',side_effect=capture):
+            tempo_planner.check_extension(pool,30,8,targets,None,frozen,heard=3)
+        self.assertEqual(routes,[full[2:]])
+        changed = [{**row, 'trackId':'replaced'} if i==1 else row for i,row in enumerate(frozen)]
+        with self.assertRaisesRegex(ValueError,'tempo route changed'):
+            tempo_planner.check_extension(pool,30,8,targets,None,changed,heard=3)
+
     def test_ramps_exclude_previous_blend_and_leave_settling_space(self):
         pool=tracks([125,127,129]);cues=[{'entryBeat':80,'exitBeat':208}]*3
         trans=[{'fadeBeats':64}]*2;route=schedule(pool,cues,trans)

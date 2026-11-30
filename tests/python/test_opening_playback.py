@@ -1,11 +1,13 @@
 """Real planning with simulated native I/O; never touches live decks."""
+from contextlib import nullcontext
 import copy
 import threading
 import unittest
 from unittest.mock import Mock,patch
-from hyphy_engine import ai_mix
+from hyphy_engine import ai_mix, copilot_commands, dj_agent
 from hyphy_engine import cue_planner
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.native_recording import ExactRecording
 from hyphy_engine.opening_playback import OpeningHandoffHeld,measured_plan,start_and_prepare
 from hyphy_engine.rolling_queue import RollingQueue
 from test_cue_planner import fixture
@@ -36,6 +38,310 @@ class OpeningTests(unittest.TestCase):
         s.send=send;s.q=q;s.telemetry=telemetry;s.sleep=lambda _:None;s.match_tempo=Mock()
         s.prepare_deck=Mock(side_effect=lambda *a,**k:trace.append('prepare-next'))
         return s,report,trace,playing,beat
+
+    def forrest_opening(self, *, discover=False, protected=None, retained_tail=False):
+        _, report, _=fixture(5 if retained_tail else 4)
+        title_artist=(('LEMONADE','Forrest Frank'),('Oceans','Hillsong UNITED'),
+                      ('UP!','Forrest Frank'),('Other style','Fixture DJ'),('joy.','Forrest Frank'))
+        genre=('Christian','Christian & Gospel','Contemporary Christian','Tech House','Christian')
+        live_bpm=(117.9985,123.0063,120.0,118.1,118.1)
+        folder_id=identity('fixture-catalog')
+        locators=('0','1','netsearch://bp123789','3','4')
+        for row,(title,artist),style,bpm,locator in zip(report['tracks'],title_artist,genre,live_bpm,locators):
+            row.update(id='virtualdj:'+identity(locator),title=title,artist=artist,genre=style,bpm=bpm,
+                       engine={'selection_id':identity(locator),'folder_id':folder_id})
+        opener=report['tracks'][0]
+        early=opener['cueCandidates'][0]
+        early.update(entryBeat=0,exitBeat=60,endBeat=76,entrySeconds=0,
+                     introEndSeconds=16*60/live_bpm[0],exitSeconds=60*60/live_bpm[0],
+                     endSeconds=76*60/live_bpm[0])
+        late=copy.deepcopy(early)
+        late.update(id='later-verified-exit',exitBeat=188,endBeat=204,
+                    exitSeconds=188*60/live_bpm[0],endSeconds=204*60/live_bpm[0])
+        opener['cueCandidates'].append(late)
+        chosen=copy.deepcopy(report['tracks'][:2 if discover else 5 if retained_tail else 3])
+        chosen[1]['bpm']=120  # Catalog estimate passes at ±2%, then exact native scan reports 123.0063.
+        s=DJSession(threading.Lock())
+        s.folder={'id':folder_id,'name':'Catalog fixture'}
+        s.update(candidates=chosen)
+        s.plan([row['id'] for row in chosen],max_tempo_shift=2,
+               source='operator' if protected=='operator' else 'planner')
+        if protected=='pin':
+            s.set_pins([chosen[1]['id']])
+        trace=[];playing=[False];prepared=[];ready=threading.Event()
+
+        def telemetry(_client):
+            beat=1.0 if playing[0] else 0.0
+            value={'decks':[{'deck':1,'id':opener['id'],'playing':playing[0],'bpm':live_bpm[0],
+                            'beatPosition':beat,'position':beat*60/live_bpm[0]},
+                           {'deck':2,'id':prepared[-1] if prepared else None,'playing':False,
+                            'bpm':live_bpm[0],'beatPosition':64}],
+                   'crossfader':0}
+            s.update(telemetry=value)
+            return value
+
+        def send(_client,script):
+            trace.append(script)
+            if script=='deck 1 play':playing[0]=True
+            if 'deck 1 pause' in script:playing[0]=False
+
+        def read(_client,script,kind=None):
+            return {'deck 1 loaded':True,'deck 1 get_filepath':'0','deck 1 deck_has_error':False,
+                    'deck 1 play':playing[0],'deck 2 play':False,'deck 1 get_bpm absolute':live_bpm[0],
+                    'deck 3 play':protected=='spare-playing' or (protected=='late-spare-playing' and bool(prepared)),
+                    'deck 4 play':False,
+                    'deck 1 get_time total absolute':400000}[script]
+
+        class Peer:
+            def status(self):return {'automix':False,'decks':[{'playing':playing[0]},{'playing':False}]}
+            def query(self,script,kind=None):return read(self,script,kind)
+            def send(self,script):return send(self,script)
+
+        peer=Peer()
+        s.connect=lambda **kwargs:nullcontext(peer)
+        s.q=read;s.send=send;s.telemetry=telemetry
+        s.prepare_deck=Mock(side_effect=lambda _client,row,*args,**kwargs:prepared.append(row['id']))
+
+        if discover:
+            catalog=Mock(settle_seconds=0)
+            cursor=[0]
+            else_genre,compatible=report['tracks'][3],report['tracks'][2]
+            def search(client,term,*,send):
+                self.assertIs(client,peer)
+                self.assertIs(threading.current_thread(),s.worker)
+                self.assertTrue(playing[0])
+                trace.append('search:'+term)
+            def selected(*_args):
+                row=(else_genre,compatible)[min(cursor[0],1)]
+                return {'id':row['id'],'artist':row['artist'],'metadata':copy.deepcopy(row)}
+            def reset(*_args,**_kwargs):
+                cursor[0]=0
+            def advance(*_args,**_kwargs):
+                cursor[0]+=1
+            catalog.search.side_effect=search
+            catalog.selected.side_effect=selected
+            catalog.reset.side_effect=reset
+            catalog.advance.side_effect=advance
+            catalog.folder.return_value=s.folder
+            s.catalog=catalog
+
+        def analysis(_session,_revision,tracks,_cache):
+            self.assertIs(threading.current_thread(),s.worker)
+            self.assertTrue(playing[0])
+            expected=[row['id'] for row in tracks]
+            trace.append('measure:'+tracks[1]['title'])
+            if protected=='late-pin':
+                if tracks[1]['title']=='UP!':
+                    s.set_pins([chosen[1]['id']])
+            return Mock(done=True,error=None,cache={},result=[copy.deepcopy(row) for row in report['tracks'] if row['id'] in expected],
+                        snapshot=Mock(return_value={'message':'Checked','status':'ready'}))
+
+        def arm(*_args,**_kwargs):
+            ready.set()
+            s.sleep(5)
+
+        self.addCleanup(lambda:(s.stop(),s.worker.join(2)) if s.active else None)
+        return s,report,trace,prepared,analysis,arm,ready
+
+    def test_forrest_opening_recovers_exact_measured_tempo_route_with_retained_or_catalog_successor(self):
+        for discover in (False,True):
+            with self.subTest(discover=discover):
+                s,report,trace,prepared,analysis,arm,ready=self.forrest_opening(discover=discover)
+                ids=[row['id'] for row in report['tracks']]
+                before=s.snapshot()
+                agent=dj_agent.DJAgent(s,evaluator=Mock(side_effect=AssertionError('No model request for measured recovery')))
+                agent.playback_request={'status':'starting','sessionId':before['id'],'revision':agent.state['revision'],
+                                        'orderIds':[row['id'] for row in before['order']]}
+                with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+                      patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analysis),
+                      patch('hyphy_engine.cue_planner.verify_receipts'),patch('hyphy_engine.tempo_planner.TempoRamp')):
+                    mixer.return_value.baselines={}
+                    mixer.return_value.arm.side_effect=arm
+                    s.start(initialize_mixer=True,immediate=True,rolling_queue=True,entry_cadence=[30])
+                    self.assertTrue(ready.wait(4),s.snapshot()['message'])
+                    state=s.snapshot()
+                    self.assertTrue(agent.advance_playback())
+                    self.assertEqual(agent.playback_request['status'],'playing')
+                    agent.evaluator.assert_not_called()
+                    s.stop();s.worker.join(2)
+                self.assertEqual([row['id'] for row in state['order']],[ids[0],ids[2]])
+                rejected,=state['startup']['measuredRouteRecovery']['rejected']
+                self.assertEqual((rejected['fromId'],rejected['toId']),(ids[0],ids[1]))
+                self.assertIn('no safe tempo route',rejected['reason'])
+                self.assertIsNone(s.availability.blocked(ids[1]))
+                self.assertEqual(prepared,[ids[2]])
+                self.assertEqual(trace.count('deck 1 play'),1)
+                self.assertNotIn('deck 2 play',trace)
+                self.assertFalse(any('deck 1 goto' in cmd for cmd in trace[trace.index('deck 1 play')+1:]))
+                self.assertEqual(state['executionPlan']['tempoSchedule'][0]['durationBeats'],0)
+                cue=state['executionPlan']['selections'][0]
+                elapsed=(cue['exitBeat']-state['startup']['entryBeat'])*60/117.9985
+                self.assertAlmostEqual(elapsed,30.51,delta=.02)
+                self.assertEqual(s.snapshot()['phase'],'stopped')
+                if discover:
+                    self.assertLess(trace.index('measure:Oceans'),trace.index('search:Forrest Frank'))
+                    self.assertLess(trace.index('search:Forrest Frank'),trace.index('measure:UP!'))
+
+    def test_forrest_opening_never_replaces_a_pinned_or_operator_successor(self):
+        for protected in ('pin','late-pin','operator','spare-playing','late-spare-playing'):
+            with self.subTest(protected=protected):
+                s,report,trace,prepared,analysis,_arm,_ready=self.forrest_opening(protected=protected)
+                original=[row['id'] for row in s.snapshot()['order']]
+                with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+                      patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analysis),
+                      patch('hyphy_engine.cue_planner.verify_receipts')):
+                    mixer.return_value.baselines={}
+                    s.start(initialize_mixer=True,immediate=True,rolling_queue=True,entry_cadence=[30])
+                    s.worker.join(3)
+                    state=s.snapshot()
+                    self.assertEqual(state['phase'],'takeover')
+                    self.assertEqual(state['startup']['status'],'handoff-held')
+                    self.assertIn('spare deck is playing' if protected.endswith('spare-playing') else 'pinned or operator-selected',
+                                  state['message'])
+                    self.assertEqual([row['id'] for row in state['order']],original)
+                    self.assertTrue(state['telemetry']['decks'][0]['playing'])
+                    s.stop();s.worker.join(2)
+                self.assertEqual(trace.count('deck 1 play'),1)
+                self.assertEqual(prepared,[report['tracks'][2]['id']] if protected=='late-spare-playing' else [])
+
+    def test_recovered_opening_yields_before_foreground_cue_write_when_operator_changes_mode(self):
+        s,report,trace,prepared,analysis,_arm,ready=self.forrest_opening()
+        original=[row['id'] for row in s.snapshot()['order']]
+        s.prepare_deck=DJSession.prepare_deck.__get__(s)
+        s.send=DJSession.send.__get__(s)
+
+        def analyze(_client, row, deck):
+            self.assertEqual(deck,2)
+            prepared.append(row['id'])
+            s.copilot_command('mix','operator-fixture',copilot_commands.context(s.snapshot()))
+            return row
+
+        s.analyze_deck=analyze
+        with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+              patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analysis),
+              patch('hyphy_engine.cue_planner.verify_receipts')):
+            mixer.return_value.baselines={}
+            s.start(initialize_mixer=True,immediate=True,rolling_queue=True,entry_cadence=[30])
+            s.worker.join(3)
+            state=s.snapshot()
+            self.assertEqual(state['phase'],'takeover')
+            self.assertEqual(state['startup']['status'],'handoff-held')
+            self.assertEqual([row['id'] for row in state['order']],original)
+            self.assertTrue(state['telemetry']['decks'][0]['playing'])
+            self.assertFalse(ready.is_set())
+            self.assertEqual(prepared,[report['tracks'][2]['id']])
+            self.assertEqual(trace.count('deck 1 play'),1)
+            self.assertFalse(any(command.startswith('deck 2 ') for command in trace),trace)
+            s.stop();s.worker.join(2)
+
+    def test_recovered_opening_yields_before_selected_or_restored_load_after_mix_acknowledgement(self):
+        for private_restore in (False,True):
+            with self.subTest(private_restore=private_restore):
+                s,report,trace,prepared,analysis,_arm,ready=self.forrest_opening()
+                original=[row['id'] for row in s.snapshot()['order']]
+                s.send=DJSession.send.__get__(s)
+                target={'loaded':False,'selectionId':None,'volume':1.0,'pitch':0.0,'pfl':False}
+                locator='netsearch://bp123789'
+                restoration=ExactRecording(identity(locator),locator)
+                s.locate_for_load=lambda *a,**k: (restoration,target) if private_restore else None
+                reached=threading.Event()
+                release=threading.Event()
+                self.addCleanup(release.set)
+                available=s.availability.require_track
+                target_id=report['tracks'][2]['id']
+                check_count=0
+                private_slot=[0]
+                clear="set_var '$hyphy_engine_restore_2' 0"
+                read="get_var '$hyphy_engine_restore_2'"
+
+                def availability(row):
+                    nonlocal check_count
+                    if prepared and row['id']==target_id:
+                        check_count+=1
+                        if check_count==2:
+                            reached.set()
+                            self.assertTrue(release.wait(3))
+                    return available(row)
+
+                def prepare(peer,row,deck,*a,**k):
+                    prepared.append(row['id'])
+                    query,send=peer.query,peer.send
+
+                    def read_native(script,kind=None):
+                        if script=='automix':return False
+                        if script==read:return private_slot[0]
+                        return query(script,kind)
+
+                    def send_native(script):
+                        if script==clear:private_slot[0]=0
+                        return send(script)
+
+                    peer.query,peer.send=read_native,send_native
+                    peer.send_text=lambda _script,value: private_slot.__setitem__(0,value)
+                    s.load(peer,row,deck)
+
+                s.prepare_deck=prepare
+                s.availability.require_track=availability
+                with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+                      patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analysis),
+                      patch('hyphy_engine.cue_planner.verify_receipts'),
+                      patch('hyphy_engine.vdj_catalog.require_selection',return_value={'id':identity(locator)}),
+                      patch('hyphy_engine.vdj_catalog.folder_state',return_value=s.folder),
+                      patch('hyphy_engine.vdj_catalog.paused_load_target',return_value=target),
+                      patch('hyphy_engine.vdj_catalog._confirm_loaded') as confirm):
+                    mixer.return_value.baselines={}
+                    s.start(initialize_mixer=True,immediate=True,rolling_queue=True,entry_cadence=[30])
+                    try:
+                        self.assertTrue(reached.wait(2),s.snapshot()['message'])
+                        s.copilot_command('mix','operator-load',copilot_commands.context(s.snapshot()))
+                        self.assertEqual(s.snapshot()['copilot']['mode'],'mix')
+                    finally:
+                        release.set()
+                    s.worker.join(3)
+                    state=s.snapshot()
+                    self.assertFalse(s.worker.is_alive())
+                    self.assertEqual(state['startup']['status'],'handoff-held')
+                    self.assertEqual([row['id'] for row in state['order']],original)
+                    self.assertTrue(state['telemetry']['decks'][0]['playing'])
+                    self.assertFalse(ready.is_set())
+                    self.assertEqual(prepared,[target_id])
+                    self.assertEqual(trace.count('deck 1 play'),1)
+                    self.assertFalse(any('deck 2 load' in command for command in trace),trace)
+                    self.assertEqual(trace.count(clear),int(private_restore))
+                    self.assertEqual(private_slot[0],0)
+                    confirm.assert_not_called()
+                    s.stop();s.worker.join(2)
+
+    def test_recovered_opening_receipt_keeps_verified_adopted_prefix_and_exact_deferred_tail(self):
+        s,_,_,_,analysis,arm,ready=self.forrest_opening(retained_tail=True)
+        before=s.snapshot()
+
+        def receipt():
+            agent=dj_agent.DJAgent(s,evaluator=Mock(side_effect=AssertionError('No model request for measured recovery')))
+            agent.playback_request={'status':'starting','sessionId':before['id'],'revision':agent.state['revision'],
+                                    'orderIds':[row['id'] for row in before['order']]}
+            self.assertTrue(agent.advance_playback())
+            return agent.playback_request['status']
+
+        with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+              patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analysis),
+              patch('hyphy_engine.cue_planner.verify_receipts'),patch('hyphy_engine.tempo_planner.TempoRamp')):
+            mixer.return_value.baselines={}
+            mixer.return_value.arm.side_effect=arm
+            s.start(initialize_mixer=True,immediate=True,rolling_queue=True,entry_cadence=[30])
+            self.assertTrue(ready.wait(4),s.snapshot()['message'])
+            state=s.snapshot()
+            prefix=state['queuedUpdate']['tracks']
+            tail=state['timedContinuation']
+            self.assertEqual(len(tail),1)
+            self.assertEqual(receipt(),'playing')
+            s.update(order=prefix,queuedUpdate=None)
+            self.assertEqual(receipt(),'playing')
+            s.update(queuedUpdate={**state['queuedUpdate'],'tracks':[prefix[0],prefix[2],prefix[1]]})
+            self.assertEqual(receipt(),'failed')
+            s.update(queuedUpdate=None,timedContinuation=[prefix[-1]])
+            self.assertEqual(receipt(),'failed')
+            s.stop();s.worker.join(2)
 
     def test_play_precedes_analysis_and_only_opening_pair_blocks_first_handoff(self):
         self.check_opening('leading')

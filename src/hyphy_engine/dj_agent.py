@@ -2734,6 +2734,13 @@ class DJAgent:
                      if r.get('code') in ('limited-decoded-audio','recording-unavailable','provider-preview-only')}
             selected=[tid for tid in request['orderIds'] if tid not in skipped]
             future=[t['id'] for t in (s.get('queuedUpdate') or {}).get('tracks',[])]
+            recovery=startup.get('measuredRouteRecovery')
+            if recovery and recovery['orderIds'][:1]==selected[:1]:
+                selected=recovery['orderIds']
+                materialized=future if s.get('queuedUpdate') else actual
+                future=[*materialized,*(t['id'] for t in s.get('timedContinuation',()))]
+                if materialized[:len(actual)]!=actual:
+                    future=[]
             if not (request['status']=='starting' and startup.get('requestedIds')==request['orderIds']
                     and actual==selected[:len(actual)] and (actual==selected or future==selected)):
                 return fail('The selected set changed. The pending start was cancelled.')

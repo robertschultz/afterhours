@@ -243,6 +243,7 @@ class BackgroundAnalysis:
         self.status='queued';self.message='Upcoming recordings waiting for background analysis.'
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
         self.owner_id=uuid.uuid4().hex;self.requested_load=None;self.cleanup_state={}
+        self.authorize=None
         self.load_dispatches=0
         self.started=time.monotonic();self.serviced=0;self.suspended=True;self.last_clock=time.monotonic();self.active_time=0
         self.clock_lock=threading.Lock()
@@ -259,6 +260,7 @@ class BackgroundAnalysis:
     def check(self):
         if self.cancelled.is_set():raise AnalysisCancelled()
         if time.monotonic()-self.started>900:raise BridgeError('Background preparation exceeded its time limit; the active set was kept.')
+        if self.authorize:self.authorize()
     def wait(self,seconds):
         self.check()
         if self.cancelled.wait(seconds):raise AnalysisCancelled()
@@ -282,6 +284,7 @@ class BackgroundAnalysis:
                 as_bool(client.query(f'deck {self.deck} effect_active 1','bool'))):
             raise BridgeError(f'Deck {self.deck} needs an inactive effect slot for background analysis.')
         self.baseline={'volume':float(client.query(f'deck {self.deck} volume')),'pfl':as_bool(client.query(f'deck {self.deck} pfl','bool')),'effect':previous}
+        self.check()
         self.owned=True
         client.send(f'deck {self.deck} play ? nothing : deck {self.deck} volume 0% & deck {self.deck} pfl off')
         guard_isolation(client,self.deck)
@@ -289,6 +292,7 @@ class BackgroundAnalysis:
             # A fresh VirtualDJ launch can leave spare slots empty. The host
             # does not restore an empty selection, so initialize only this
             # empty, owned slot with our inactive pass-through analyzer.
+            self.check()
             client.send(f'deck {self.deck} effect_select 1 "{PLUGIN}"')
             deadline=time.monotonic()+3
             while True:
@@ -338,6 +342,7 @@ class BackgroundAnalysis:
                             float(client.query(f'deck {self.deck} volume'))!=0):
                         raise BridgeError('The preparation deck changed while its recording loaded.')
                     if as_bool(client.query(f'deck {self.deck} pfl','bool')):
+                        self.check()
                         client.send(f'deck {self.deck} play ? nothing : deck {self.deck} pfl off')
                     guard_isolation(client,self.deck)
                     value=None
@@ -364,7 +369,10 @@ class BackgroundAnalysis:
                         self.session.loader.dispatch_selected(client,self.deck,track['engine']['selection_id'],
                                                               arg['folderId'],before_dispatch=latch)
                     value=None
-                else:value=client.query(script,arg) if kind=='query' else client.send(script)
+                elif kind=='send':
+                    self.check()
+                    value=client.send(script)
+                else:value=client.query(script,arg)
                 self.serviced+=1
             except Exception as exc:value=exc
             response.put(value)

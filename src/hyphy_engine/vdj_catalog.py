@@ -171,7 +171,7 @@ def catalog_search(client, query, expected_folder=None, execute=False):
     return dispatch_only(address, "Search sent once. Wait for results in VirtualDJ, then inspect catalog-status. Results are not yet verified.", folder=before)
 
 
-def load_selected(client, deck, expected_id=None, expected_folder=None, execute=False, wait=None, before_dispatch=None):
+def load_selected(client, deck, expected_id=None, expected_folder=None, execute=False, wait=None, before_dispatch=None, *, dispatch=None):
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError("Deck must be 1 to 4")
     # Recheck play state inside the DJ engine as well as before dispatch, so a
@@ -189,7 +189,7 @@ def load_selected(client, deck, expected_id=None, expected_folder=None, execute=
     require_selection(client, expected_id, expected_folder)
     if before_dispatch:
         before_dispatch()
-    address = client.send(script)
+    address = (dispatch or client.send)(script)
     return _confirm_loaded(client, deck, expected_id, address, selected, wait)
 
 
@@ -221,7 +221,7 @@ def _cleared_native_text(value):
     return type(value) in (int, float) and value == 0 or value in ('0', '0.0')
 
 
-def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, target, before_dispatch=None):
+def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, target, before_dispatch=None, *, dispatch=None):
     """One identity-bound load; the caller owns confirmation and deck cleanup."""
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('Choose a native deck from 1 to 4.')
@@ -260,7 +260,7 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
         # Unlike get_text interpolation, this feeds a string to Load itself.
         script = (f"deck {deck} play ? {clear} : "
                   f"( {read} & param_cast 'text' & deck {deck} load ) & {clear}")
-        address = client.send(script)
+        address = (dispatch or client.send)(script)
         cleared = _cleared_native_text(client.query(read, 'text'))
         if not cleared:
             raise BridgeError('Exact restoration dispatch remains unconfirmed. No repeat Load or Play was sent.')
@@ -278,12 +278,12 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
                     'Private restoration data cleanup remains unconfirmed. No repeat Load or Play was sent.') from None
 
 
-def load_exact_recording(client, deck, recording, expected_id, expected_folder, target, wait=None, before_dispatch=None):
+def load_exact_recording(client, deck, recording, expected_id, expected_folder, target, wait=None, before_dispatch=None, *, dispatch=None):
     # Decks 3 and 4 are loaded here only by a four-deck rotation, never while
     # track preparation holds them: the session releases the deck first.
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('The foreground loader owns decks 1 to 4 only.')
-    address = dispatch_exact_load(client, deck, recording, expected_id, expected_folder, target, before_dispatch)
+    address = dispatch_exact_load(client, deck, recording, expected_id, expected_folder, target, before_dispatch, dispatch=dispatch)
     return _confirm_loaded(client, deck, expected_id, address,
                            {'id': expected_id, 'folder': {'id': expected_folder}, 'source': 'native-exact-recording'}, wait)
 
@@ -369,6 +369,7 @@ class VirtualDJRecordingLoader:
     """Load guarded selections or private exact VirtualDJ recording handles."""
 
     namespace = "virtualdj"
+    supports_scoped_load = True
 
     def __init__(self, recordings=None):
         self.recordings = recordings if recordings is not None else RECORDINGS
@@ -379,12 +380,12 @@ class VirtualDJRecordingLoader:
     def paused_target(self, connection, deck):
         return paused_load_target(connection, deck)
 
-    def load_selected(self, connection, deck, digest, scope, *, wait, before_dispatch):
-        return load_selected(connection, deck, digest, scope, True, wait=wait, before_dispatch=before_dispatch)
+    def load_selected(self, connection, deck, digest, scope, *, wait, before_dispatch, dispatch=None):
+        return load_selected(connection, deck, digest, scope, True, wait=wait, before_dispatch=before_dispatch, dispatch=dispatch)
 
-    def load_restored(self, connection, deck, handle, digest, scope, target, *, wait, before_dispatch):
+    def load_restored(self, connection, deck, handle, digest, scope, target, *, wait, before_dispatch, dispatch=None):
         return load_exact_recording(connection, deck, handle, digest, scope, target, wait=wait,
-                                    before_dispatch=before_dispatch)
+                                    before_dispatch=before_dispatch, dispatch=dispatch)
 
     def dispatch_selected(self, connection, deck, digest, scope, *, before_dispatch):
         require_selection(connection, digest, scope)

@@ -66,6 +66,27 @@ class BackgroundTests(unittest.TestCase):
         peer=Peer();job=self.job();job.thread=Mock();response=queue.Queue();job.pending.put(('query','get_decks',None,response))
         job.step(peer,11);self.assertTrue(response.empty());self.assertEqual(peer.queries,[])
         job.step(peer,40);self.assertEqual(response.get_nowait(),4)
+
+    def test_provisional_spare_authority_is_checked_after_native_read_before_write(self):
+        peer=Peer();job=self.job();job.acquire(peer);job.thread=Mock();peer.commands.clear()
+        original=peer.query
+        revoked=False
+
+        def query(script, kind=None):
+            nonlocal revoked
+            if script=='deck 3 pfl':revoked=True
+            return original(script,kind)
+
+        def authorize():
+            if revoked:raise BridgeError('Operator changed direction.')
+
+        peer.query=query;job.authorize=authorize
+        response=queue.Queue();job.pending.put(('send','deck 3 goto 40%',None,response))
+        job.step(peer,40)
+        self.assertIsInstance(response.get_nowait(),BridgeError)
+        self.assertEqual(peer.commands,[])
+        job.close(peer)
+        self.assertEqual(peer.values['deck 3 volume'],1)
     def test_socketless_client_unblocks_on_cancel(self):
         job=self.job();result=[]
         def run():

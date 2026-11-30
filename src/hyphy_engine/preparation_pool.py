@@ -18,6 +18,7 @@ class PreparationPool:
         self.catalog_miss=None
         self.analysis_miss=None
         self.end_marker_miss=None
+        self.authorize=None
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
         for track in self.tracks:
@@ -66,6 +67,7 @@ class PreparationPool:
     def step(self,client,seconds_available):
         self.suspended=seconds_available<12
         if self.suspended or self.done or self.closed:return
+        if self.authorize:self.authorize()
         # A deck that joined the playing pair is no longer a spare.
         pair=getattr(self.session,'pair_decks',None) or ()
         for job in self.jobs:
@@ -92,6 +94,7 @@ class PreparationPool:
                         as_bool(client.query(f'deck {deck} play','bool')) or
                         as_bool(client.query(f'deck {deck} effect_active 1','bool'))):continue
                 job=BackgroundAnalysis(self.session,self.revision,[self.pending.pop(0)],self.cache,deck=deck)
+                job.authorize=self.authorize
                 self.jobs.append(job);active.append(job);loading=job;break
             if not active:
                 self.error='Both preparation decks are in use. Current playback keeps priority.';self.done=True;return

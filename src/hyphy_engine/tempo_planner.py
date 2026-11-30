@@ -11,9 +11,11 @@ from hyphy_engine.vdj_mixing import PlaybackAutomation
 VERSION = 'afterhours.tempo.v1'
 BPM_PER_BEAT = 1 / 32  # at most 2 BPM over sixteen bars
 MAX_CHANGE = 4.0
+SHARED_TEMPO_PITCH_PERCENT = 3.0
 SETTLE_BEATS = 8
 LATE_START_TOLERANCE_BEATS = 2
 MAX_LATE_START_BEATS = 8
+MAX_LATE_EXIT_SHIFT_BEATS = 8
 
 class TempoRouteError(ValueError):
     def __init__(self, track, message):
@@ -21,15 +23,26 @@ class TempoRouteError(ValueError):
         super().__init__(message)
 
 
-def delayed_ramp_start(row, start, beat, handoff_beat):
-    """Check a full late ramp against a verified handoff and return its next bar."""
+class RampWindowMissed(BridgeError):
+    def __init__(self):
+        super().__init__('The tempo ramp window was missed. No compressed ramp was sent.')
+
+
+def ramp_start_bar(start, beat):
     delay = beat - start
+    if delay > MAX_LATE_START_BEATS:
+        raise RampWindowMissed()
     if delay <= LATE_START_TOLERANCE_BEATS:
         return start
-    next_bar = start + 4 * math.ceil((delay - LATE_START_TOLERANCE_BEATS) / 4)
-    if (handoff_beat is None or delay > MAX_LATE_START_BEATS or
-            max(beat, next_bar) + row['durationBeats'] + row['settleBeats'] + LATE_START_TOLERANCE_BEATS > handoff_beat):
-        raise BridgeError('The tempo ramp window was missed. No compressed ramp was sent.')
+    return start + 4 * math.ceil((delay - LATE_START_TOLERANCE_BEATS) / 4)
+
+
+def delayed_ramp_start(row, start, beat, handoff_beat):
+    """Check a full late ramp against a verified handoff and return its next bar."""
+    next_bar = ramp_start_bar(start, beat)
+    if (next_bar != start and (handoff_beat is None or
+            max(beat, next_bar) + row['durationBeats'] + row['settleBeats'] + LATE_START_TOLERANCE_BEATS > handoff_beat)):
+        raise RampWindowMissed()
     return next_bar
 
 def finite(value, low, high):
@@ -37,7 +50,7 @@ def finite(value, low, high):
         raise ValueError('Invalid tempo plan value.')
     return float(value)
 
-def schedule(order, cues, transitions, opening=None, limit=8, targets=None, frozen=None, _estimated=False):
+def schedule(order, cues, transitions, opening=None, limit=8, targets=None, frozen=None, _estimated=False, *, shared_tempo_seconds=None):
     """Use exact measured spans, never ramp during a two-track overlap.
 
     frozen holds already heard/playing/cued rows when extending a running set.
@@ -107,6 +120,20 @@ def schedule(order, cues, transitions, opening=None, limit=8, targets=None, froz
             'maxPitchPercent':limit,'reason':('Hold tempo through the handoff.' if not ramp_beats else
             f'Gradually move {bpm:.2f} → {target:.2f} BPM over {ramp_beats//4} bars, outside the blend.')})
         bpm=target
+    if shared_tempo_seconds is not None and not frozen and not requests and any(row['durationBeats'] for row in rows):
+        # Keep the legacy route's terminal pitch so a later append retains its
+        # full runway, even when every row of this opening becomes protected.
+        terminal = rows[-1]['toBpm']
+        tolerance = min(limit, SHARED_TEMPO_PITCH_PERCENT) / 100
+        # A revision can retain just the first two rows. Preserve the legacy
+        # departure at every such boundary, including interior turns.
+        from hyphy_engine.cue_planner import excerpt_beats
+        launch = opening if opening is not None else order[0]['bpm']
+        same_span = excerpt_beats(shared_tempo_seconds, launch) == excerpt_beats(shared_tempo_seconds, terminal)
+        stable_departures = all(abs(row['toBpm'] - terminal) <= 1e-6 for row in rows[1:])
+        if same_span and stable_departures and all(abs(terminal / track['bpm'] - 1) <= tolerance + 1e-12 for track in order):
+            holds = [{'trackId': track['id'], 'bpm': terminal} for track in order]
+            return schedule(order, cues, transitions, terminal, limit, holds)
     return rows
 
 def estimate(order,seconds=30,limit=8,targets=None,opening=None,frozen=None):
@@ -122,10 +149,11 @@ class TempoRamp(PlaybackAutomation):
     NAME='hyphy_engine_tempo'
     def __init__(self,q,send,event=lambda *a,**k:None):
         self.q=q;self.send=send;self.event=event;self.running=False;self.done=False
-        self.row=None;self.samples=[]
+        self.row=None;self.samples=[];self.reserved_exit=None;self.reserved_owner=None
     def arm(self,track,deck,row,entry):
         self.track=track;self.deck=deck;self.row=dict(row);self.entry=entry
         self.running=False;self.done=not row['durationBeats'];self.samples=[]
+        self.reserved_exit=None;self.reserved_owner=None
     def tick(self,client,current,incoming,*,handoff_beat=None):
         if not self.row:return None
         row=self.row;beat=current['beatPosition'];start=self.entry+row['startOffsetBeats']

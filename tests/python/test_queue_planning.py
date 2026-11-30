@@ -1,12 +1,15 @@
 """Fresh starts, insertion and planning deadlines against disposable sessions."""
 
+from contextlib import contextmanager, nullcontext
 import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from hyphy_engine import dj_agent, dj_discovery, queue_planning
+from hyphy_engine import dj_agent, dj_discovery, queue_planning, tempo_planner
 from hyphy_engine.agent_loop import Lookups
 from hyphy_engine.catalog import locator_digest
+from hyphy_engine.dj_bridge import BridgeDeadlineReached
+from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, RelatedArtist
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.vdj_discovery import CatalogSearch
 from hyphy_engine.vdj_session import DJSession
@@ -24,6 +27,13 @@ def catalog_track(locator, title, artist, *, bpm=125, remix=None):
 
 
 class QueuePlanningTests(unittest.TestCase):
+    def test_idle_background_poll_does_not_copy_full_playback_history(self):
+        self.session.update(queuedUpdate=None)
+        client=Mock()
+        with patch.object(self.session,'snapshot',side_effect=AssertionError('Unneeded full playback history')):
+            self.session.service_background(client,30)
+        self.assertEqual(client.mock_calls,[])
+
     def setUp(self):
         self.session = DJSession(threading.Lock(), client_factory=Mock(side_effect=AssertionError('No native connection')))
         self.tracks = [track('a'), track('b', '4A'), track('c'), track('d'), track('x')]
@@ -499,6 +509,305 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertIs(self.session.state['queuedUpdate'],queued)
         self.assertEqual(self.session.snapshot()['rollingQueue']['status'],'preparing')
 
+    def test_timed_final_record_waits_for_current_curator_hints_with_safe_runway(self):
+        native = self.timed_set(['a', 'b'], index=1, seen=[])
+        self.session.state['analysis'] = {'tracks': [{**native['b'], 'duration': 539.005}]}
+        now = [10]
+        relation_cache = Mock()
+        relation_cache.get.return_value.status = 'unavailable'
+        worker = HyphyCuratorRefill(enabled=True, clock=lambda: now[0], artist_relations=relation_cache)
+        roller = RollingQueue(worker)
+        roller.timed_scope = timed_catalog_scope(self.session.snapshot(), self.session.folder)
+        roller.searched.update({'fixture artist', 'house'})
+        previous_catalog = self.session.catalog_job
+
+        with (patch('hyphy_engine.hyphy_curator_refill.Thread'),
+              patch('hyphy_engine.rolling_queue.DISCOVERY.hints', return_value=())):
+            roller.tick(self.session, 35)
+            self.assertEqual(self.session.state['rollingQueue'], {'status': 'searching', 'reason': 'curator-pending'})
+            self.assertIs(self.session.catalog_job, previous_catalog)
+            self.assertGreater(self.session.final_preparation_runway(native['b'], 1, {'position': 123.072}), 300)
+
+            future_start = self.session.snapshot()
+            self.assertFalse(worker.pending_hints({**future_start, 'startedAt': 2}, future_start['order'], 'house'))
+            self.assertFalse(worker.pending_hints(future_start, future_start['order'], 'gospel'))
+            revoked = {**future_start, 'copilot': {**future_start['copilot'], 'selectionEpoch': 1}}
+            self.assertFalse(worker.pending_hints(revoked, future_start['order'], 'house'))
+            worker.future.set_result(({'artist': 'New Artist', 'title': 'New Recording'},))
+            # The result may complete before this worker can consume it.
+            self.assertTrue(worker.pending_hints(future_start, future_start['order'], 'house'))
+            roller.tick(self.session, 35)
+
+        self.assertFalse(worker.pending_hints(future_start, future_start['order'], 'house'))
+        self.assertEqual(self.session.catalog_job.terms, ['New Artist New Recording'])
+        self.assertEqual(self.session.state['rollingQueue']['status'], 'searching')
+        self.assertIsNone(self.session.state['queuedUpdate'])
+
+    def test_timed_final_record_does_not_wait_for_an_overdue_curator_lookup(self):
+        self.timed_set(['a', 'b'], index=1, seen=[])
+        now = [10]
+        relation_cache = Mock()
+        relation_cache.get.return_value.status = 'unavailable'
+        worker = HyphyCuratorRefill(enabled=True, clock=lambda: now[0], artist_relations=relation_cache)
+        roller = RollingQueue(worker)
+        roller.timed_scope = timed_catalog_scope(self.session.snapshot(), self.session.folder)
+        roller.searched.update({'fixture artist', 'house'})
+        with (patch('hyphy_engine.hyphy_curator_refill.Thread'),
+              patch('hyphy_engine.rolling_queue.DISCOVERY.hints', return_value=())):
+            roller.tick(self.session, 35)
+            now[0] += PENDING_LOOKUP_SECONDS
+            roller.tick(self.session, 35)
+        self.assertEqual(self.session.state['rollingQueue']['status'], 'held')
+        self.assertIsNone(self.session.state['queuedUpdate'])
+
+    def test_timed_refill_uses_distinct_catalog_credit_before_shared_credit(self):
+        rows = [{**track(key, bpm=120), 'artist': artist, 'genre': 'Christian'} for key, artist in (
+            ('a', 'Forrest Frank'), ('b', 'Jordan & Joy'), ('c', 'Jordan & New Friend'),
+            ('d', 'Unrelated Artist'), ('e', 'Unrelated Artist feat. Sam'), ('f', 'Joy & Producer'))]
+        native = self.timed_set(['a', 'b'], rows=rows, seen=['c', 'd', 'e', 'f'])
+        # The ranker alone prefers a shared credit and would follow a fresh
+        # artist with a second recording by the same fresh artist.
+        order = [native[key] for key in ('c', 'd', 'e', 'f')]
+        with patch('hyphy_engine.rolling_queue.rank_candidates', return_value=(order, {row['id']: {} for row in order})):
+            RollingQueue().tick(self.session, 35)
+        staged = self.session.state['queuedUpdate']
+        self.assertEqual(staged['rollingTrackIds'], [native['d']['id'], native['c']['id']])
+        self.assertEqual(staged['protectedIds'], [native[key]['id'] for key in ('a', 'b')])
+        events = [row['musicEvidence'] for row in self.session.state['events'] if 'musicEvidence' in row]
+        self.assertEqual([row['adjacentCreditOverlap'] for row in events], [[], []])
+
+    def test_timed_refill_retries_a_distinct_recording_after_a_compatible_bridge(self):
+        rows = [{**track(key, bpm=bpm), 'artist': artist} for key, artist, bpm in (
+            ('a', 'Artist A', 125), ('b', 'Artist B', 125), ('c', 'Artist C', 136.3),
+            ('d', 'Artist D', 125), ('e', 'Artist D feat. Artist E', 125))]
+        native = self.timed_set(['a', 'b'], rows=rows, seen=['c', 'd', 'e'])
+        prefix = self.session.state['order']
+        self.session.state['executionPlan']['tempoSchedule'] = tempo_planner.estimate(prefix)
+        ranked = [native[key] for key in ('c', 'd', 'e')]
+        with (patch('hyphy_engine.rolling_queue.rank_candidates', return_value=(ranked, {row['id']: {} for row in ranked})),
+              patch.object(self.session, 'revise_queue', wraps=self.session.revise_queue) as stage):
+            RollingQueue().tick(self.session, 35)
+        self.assertEqual([call.args[0][-1] for call in stage.call_args_list], [native[key]['id'] for key in 'cdc'])
+        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackIds'], [native[key]['id'] for key in 'dc'])
+
+    def related_fixture(self, *, relations=True):
+        self.session = DJSession(threading.Lock(),client_factory=Mock(side_effect=AssertionError('No native connection')))
+        rows = [{**track(key,bpm=120),'artist':artist,'genre':genre} for key,artist,genre in (
+            ('a','Forrest Frank','Christian'),('b','Independent Artist','Christian Pop'),
+            ('c','Forrest Frank & The Figs','Contemporary Christian'),('d','Forrest Frank','Christian Pop'),
+            ('e','for KING & COUNTRY','Christian Pop'),('x','for KING & COUNTRY','Deep House'),
+            ('y','for KING & COUNTRY & Forrest Frank','Christian Pop'))]
+        native = self.timed_set(['a','b'],rows=rows,seen=['c'])
+        session = self.session
+        session.update(entryCadence=[60,30])
+        discovery = Mock(enabled=True)
+        discovery.hints.return_value = ()
+        relation = RelatedArtist('for KING & COUNTRY','verified-public-artist','https://example.test/relation')
+        discovery.related_artists.return_value = (relation,) if relations else ()
+        roller = RollingQueue(discovery)
+        roller.tick(session,20)
+        pending = session.state['queuedUpdate']
+        self.assertEqual(pending['rollingTrackId'],native['c']['id'])
+        pending['status']='analyzing'
+        session.background_job=Mock(revision=pending['id'])
+        session.background_job.navigation_idle.return_value=True
+        return roller,native,pending
+
+    def test_related_prefetch_broadens_exact_timed_supply_and_keeps_measured_fallback(self):
+        for reject_new_route in (False,True):
+            with self.subTest(reject_new_route=reject_new_route):
+                roller,native,pending = self.related_fixture()
+                session = self.session
+                roller.tick(session,30,lookahead_seconds=25)
+                job = session.catalog_job
+                self.assertEqual(job.terms,['for KING & COUNTRY'])
+                job.phase='read'
+                native_bad = {**native['e'],'id':'virtualdj:'+locator_digest('wrong locator')}
+                rows = [native['x'],native['y'],native_bad,native['e']]
+                step_limits = []
+
+                @contextmanager
+                def budget(seconds):
+                    step_limits.append(seconds)
+                    yield
+
+                client = Mock(catalog_step_budget=budget)
+                with (patch.object(session.catalog,'folder',return_value=session.folder),
+                      patch.object(session.catalog,'selected',side_effect=[
+                          {'id':row['id'],'artist':row['artist'],'metadata':row} for row in rows]),
+                      patch.object(session.crate,'upsert') as archive,
+                      patch.object(session,'send') as send):
+                    for _ in rows:
+                        session.service_catalog(client,35,lookahead_seconds=20.5)
+                    self.assertEqual(job.seen,{native['e']['id']})
+                    self.assertEqual(step_limits,[.5]*4)
+                    self.assertTrue(all(command.args[1].startswith('browser_') for command in send.call_args_list))
+                    archive.assert_not_called()
+                    self.assertEqual(session.positions[native['e']['id']]['query'],'for KING & COUNTRY')
+                self.assertIs(session.state['queuedUpdate'],pending)
+                session.update(order=pending['tracks'],queuedUpdate=None,index=1)
+                session.background_job=None
+                job.done=True
+                roller.live_matches.add(native['d']['id'])
+                actual = session.revise_queue
+                attempted = []
+
+                def stage(ids, **kwargs):
+                    attempted.append(ids[-1])
+                    if ids[-1]==native['e']['id'] and reject_new_route:
+                        raise ValueError('The measured route did not accept this tempo.')
+                    return actual(ids,**kwargs)
+
+                with patch.object(session,'revise_queue',side_effect=stage):
+                    roller.tick(session,20)
+                staged = session.state['queuedUpdate']
+                expected = native['d' if reject_new_route else 'e']
+                self.assertEqual(attempted,[native['e']['id'],native['d']['id']] if reject_new_route else [native['e']['id']])
+                self.assertEqual(staged['rollingTrackId'],expected['id'])
+                self.assertEqual(staged['protectedIds'],[row['id'] for row in pending['tracks']])
+                evidence = next(event['musicEvidence'] for event in reversed(session.state['events']) if 'musicEvidence' in event)
+                self.assertEqual(evidence['adjacentCreditOverlap'],['forrest frank'] if reject_new_route else [])
+                self.assertEqual('relatedArtistSupply' in evidence,not reject_new_route)
+
+    def test_related_prefetch_reserves_the_measured_window_and_releases_on_lost_ownership(self):
+        for scenario in ('reserve','command','redirect','folder','decoder','ready','expired','operator-search','late-read'):
+            with self.subTest(scenario=scenario):
+                roller,_,pending = self.related_fixture()
+                session = self.session
+                roller.tick(session,30,lookahead_seconds=25)
+                job = session.catalog_job
+                self.assertTrue(job.related_prefetch)
+                remaining = 20 if scenario=='reserve' else 30
+                if scenario=='command':session.state['copilot']['command']={'status':'pending'}
+                if scenario=='redirect':session.update(agentDirection='switch to House')
+                if scenario=='folder':session.folder={'id':locator_digest('other folder')}
+                if scenario=='decoder':session.background_job.navigation_idle.return_value=False
+                if scenario=='ready':pending['status']='ready'
+                if scenario=='expired':job.deadline=job.clock()
+                if scenario=='operator-search':session.discover_more('Explicit operator term')
+                client = Mock(catalog_step_budget=lambda _seconds:nullcontext())
+                with patch.object(job,'step',side_effect=BridgeDeadlineReached('Late read')) as step:
+                    session.service_catalog(client,100,lookahead_seconds=remaining)
+                    if scenario=='late-read':step.assert_called_once_with(client)
+                    else:step.assert_not_called()
+                self.assertTrue(job.done)
+                self.assertIs(session.state['queuedUpdate'],pending)
+                self.assertFalse(job.seen)
+
+    def test_related_match_never_inherits_a_stale_candidate_or_changes_run_scope(self):
+        for change in ('before-read','after-read','new-run'):
+            with self.subTest(change=change):
+                roller,native,pending = self.related_fixture()
+                session = self.session
+                roller.tick(session,30,lookahead_seconds=25)
+                job = session.catalog_job
+                job.phase='read'
+                row = {**native['e']}
+                track_id=row['id']
+                existing = next(item for item in session.state['candidates'] if item['id']==track_id)
+                if change=='before-read':
+                    existing['artist']='Unrelated stale artist'
+                    session.positions[track_id]={'query':'prior working locator','position':4}
+                client=Mock(catalog_step_budget=lambda _seconds:nullcontext())
+                read={'id':track_id,'artist':row['artist'],'metadata':row}
+                with (patch.object(session.catalog,'folder',return_value=session.folder),
+                      patch.object(session.catalog,'selected',return_value=read),
+                      patch.object(session,'send')):
+                    session.service_catalog(client,30,lookahead_seconds=25)
+                self.assertIn(track_id,job.seen)  # Exact native row was visible.
+                if change=='before-read':
+                    self.assertNotIn(track_id,job.related_witnesses)
+                    self.assertEqual(session.positions[track_id],{'query':'prior working locator','position':4})
+                if change=='after-read':
+                    self.assertIn(track_id,job.related_witnesses)
+                    existing['genre']='Gospel'
+                    existing['artist']='Unrelated stale artist'
+                roller.tick(session,20)  # Import only valid proof for the current root.
+                session.update(order=pending['tracks'],queuedUpdate=None,index=1)
+                session.background_job=None
+                job.done=True
+                if change=='new-run':
+                    session.update(id='different-root',startedAt=2)
+                    current = CatalogSearch(session,['Exact fallback'],'','',40,300)
+                    current.timed_scope = timed_catalog_scope(session.snapshot(),session.folder)
+                    current.seen = {native['d']['id']}
+                    current.done=True
+                    session.catalog_job=current
+                else:
+                    roller.live_matches.add(native['d']['id'])
+                roller.tick(session,20)
+                self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['d']['id'])
+                self.assertEqual(session.state['queuedUpdate']['protectedIds'],[r['id'] for r in pending['tracks']])
+                evidence=next(event for event in reversed(session.state['events']) if 'musicEvidence' in event)
+                self.assertNotIn('relatedArtistSupply',evidence['musicEvidence'])
+
+    def test_conflicting_related_rows_do_not_fill_prefetch_quota_or_replay(self):
+        roller,native,pending = self.related_fixture()
+        session = self.session
+        roller.tick(session,30,lookahead_seconds=25)
+        job = session.catalog_job
+        job.phase='read'
+        conflicted = [{**native[key],'artist':'for KING & COUNTRY','genre':'Christian Pop'} for key in ('x','y')]
+        another_id = locator_digest('another exact related candidate')
+        another = {**native['e'],'title':'Another Song','id':'virtualdj:'+another_id,
+                   'engine':{**native['e']['engine'],'selection_id':another_id}}
+        rows = [conflicted[0],conflicted[0],conflicted[1],native['e'],another]
+        client=Mock(catalog_step_budget=lambda _seconds:nullcontext())
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'selected',side_effect=[
+                  {'id':row['id'],'artist':row['artist'],'metadata':row} for row in rows]),
+              patch.object(session,'send') as send):
+            for _ in rows[:-1]:
+                session.service_catalog(client,30,lookahead_seconds=25)
+                self.assertFalse(job.done)
+            progress=session.state['catalogSearch']
+            self.assertEqual((progress['examined'],progress['relatedConflicts'],job.matched,job.per_term),(4,2,1,1))
+            self.assertEqual(progress['foundIds'],[native['e']['id']])
+            self.assertEqual(job.seen,{native[key]['id'] for key in ('x','y','e')})
+            session.service_catalog(client,30,lookahead_seconds=25)
+            self.assertEqual(send.call_count,4)
+        self.assertTrue(job.done)
+        self.assertIs(session.state['queuedUpdate'],pending)
+        outcome=session.state['catalogSearch']
+        self.assertEqual((outcome['matched'],outcome['relatedConflicts']),(2,2))
+        self.assertCountEqual(outcome['foundIds'],[native['e']['id'],another['id']])
+
+    def test_no_related_graph_or_start_reserve_preserves_timed_catalog_fallback(self):
+        for relations, runway in ((False,25),(True,24)):
+            with self.subTest(relations=relations,runway=runway):
+                roller,native,pending = self.related_fixture(relations=relations)
+                session = self.session
+                roller.tick(session,30,lookahead_seconds=runway)
+                job = session.catalog_job
+                self.assertFalse(job.related_prefetch)
+                self.assertEqual(job.terms,['Forrest Frank & The Figs'])
+                self.assertIs(session.state['queuedUpdate'],pending)
+                self.assertEqual(pending['rollingTrackId'],native['c']['id'])
+
+    def test_related_row_rechecks_direction_after_an_exact_native_read(self):
+        roller,native,pending = self.related_fixture()
+        session = self.session
+        roller.tick(session,30,lookahead_seconds=25)
+        job = session.catalog_job
+        job.phase='read'
+        client=Mock(catalog_step_budget=lambda _seconds:nullcontext())
+
+        def read(*_):
+            session.update(agentDirection='switch to House')
+            row = native['e']
+            return {'id':row['id'],'artist':row['artist'],'metadata':row}
+
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'selected',side_effect=read),
+              patch.object(session,'keep_catalog_candidate') as add,
+              patch.object(session,'send') as send):
+            session.service_catalog(client,35,lookahead_seconds=30)
+            add.assert_not_called()
+            send.assert_not_called()
+        self.assertTrue(job.done)
+        self.assertFalse(job.seen)
+        self.assertIs(session.state['queuedUpdate'],pending)
+
     def test_timed_christian_search_prepares_first_scoped_match_and_reserves_decoder_time(self):
         rows = [{**track('a',bpm=120),'genre':'Christian','title':'UP!','artist':'Forrest Frank'},
                 {**track('b',bpm=120),'genre':'Christian & Gospel','title':'joy.','artist':'Forrest Frank'},
@@ -835,12 +1144,12 @@ class QueuePlanningTests(unittest.TestCase):
         request={'status':'preparing','source':'voice','sessionId':state['id'],
                  'revision':agent.state['revision'],'orderIds':[t['id'] for t in state['order']],
                  'expiresAt':agent.clock()+60,'fastOpeningQuery':'daft punk'}
-        for scope in (None,'finite'):
+        for scope in ('ongoing',None,'finite'):
             with self.subTest(scope=scope):
                 agent.playback_request={**request,'scope':scope}
                 self.session.start.reset_mock()
                 self.assertTrue(agent.advance_playback())
-                self.assertEqual(self.session.start.call_args.kwargs.get('rolling_queue',False),scope is None)
+                self.assertEqual(self.session.start.call_args.kwargs.get('rolling_queue',False),scope!='finite')
 
     def test_voice_title_by_artist_starts_that_recording_with_a_distinct_followup(self):
         self.session.start=Mock()
@@ -860,7 +1169,8 @@ class QueuePlanningTests(unittest.TestCase):
             'status':'complete','query':search,'foundIds':[item['id'] for item in candidates]})
         agent.tick(force=True)
         self.assertEqual([item['id'] for item in self.session.snapshot()['order']],['requested','next'])
-        self.session.start.assert_called_once_with(initialize_mixer=True,immediate=True,rolling_queue=True)
+        self.assertEqual(agent.playback_request['scope'],'finite')
+        self.session.start.assert_called_once_with(initialize_mixer=True,immediate=True)
         evaluator.assert_not_called()
 
     def test_next_track_prefers_a_verified_cue_between_key_matches(self):

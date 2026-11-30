@@ -9,6 +9,7 @@ from hyphy_engine import copilot_commands as cc
 from hyphy_engine import cue_planner
 from hyphy_engine.dj_agent import DJAgent
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.tempo_planner import TempoRamp
 from test_cue_planner import fixture
 from hyphy_engine.vdj_session import DJSession, Cancelled
 
@@ -307,6 +308,46 @@ class CopilotControlTests(unittest.TestCase):
         s.copilot_command('go','go',expected)
         self.assertIsNone(s.service_copilot(None,current,2,Mock(),155,s.state['timing']))
         with self.assertRaisesRegex(ValueError,'different request'):s.copilot_command('skip','go',expected)
+
+    def reserve_timed_exit(self, s):
+        plan=s.state['executionPlan']
+        cue=plan['selections'][0]
+        s.update(entryCadence=[30,60],fadeBeats=8,timing=cue_planner.execution_window(cue,80,8))
+        ramp=s.tempo_ramp=TempoRamp(Mock(),Mock())
+        ramp.arm(s.state['order'][0],1,plan['tempoSchedule'][0],cue['entryBeat'])
+        ramp.reserved_owner=(s.state['id'],s.state['startedAt'])
+        ramp.reserved_exit=132
+
+    def test_unowned_or_changed_ramp_reservation_does_not_enable_shifted_go(self):
+        for changed in ('owner','deck','tempo-row','cue'):
+            with self.subTest(changed=changed):
+                s=running();self.reserve_timed_exit(s)
+                self.command(s,'hold')
+                if changed=='owner':s.update(startedAt=11)
+                if changed=='deck':s.tempo_ramp.deck=2
+                if changed=='tempo-row':s.tempo_ramp.row['fromBpm']+=.1
+                if changed=='cue':s.tempo_ramp.entry+=4
+                current=s.state['telemetry']['decks'][0]
+                current['beatPosition']=124
+                self.command(s,'go')
+                with patch.object(s,'send') as send:
+                    self.assertIsNone(s.service_copilot(None,current,2,Mock(),155,s.state['timing']))
+                    send.assert_not_called()
+                self.assertTrue(s.state['copilot']['held'])
+                self.assertEqual(s.state['copilot']['command']['status'],'failed')
+
+    def test_owned_timed_skip_rechecks_shifted_exit_after_the_silent_deck_load(self):
+        s=running();self.reserve_timed_exit(s);self.command(s,'skip')
+        current=s.state['telemetry']['decks'][0]
+        reading=copy.deepcopy(s.state['telemetry'])
+        reading['decks'][0]['beatPosition']=126;reading['decks'][1]['id']='2'
+        ready=Mock()
+        with patch.object(s,'telemetry',return_value=reading):
+            change=s.service_copilot(None,current,2,ready,155,s.state['timing'])
+        ready.assert_called_once()
+        self.assertEqual(change['plan']['orderIds'],['0','2','1','3'])
+        self.assertEqual((change['window']['mixAtBeat'],change['window']['fadeBeats']),(136,16))
+        self.assertEqual(s.state['copilot']['command']['status'],'confirmed')
 
     def test_skip_replans_verified_tracks_and_preserves_current_cue(self):
         s=running(); order, prepared=cc.skip_plan(s.snapshot())

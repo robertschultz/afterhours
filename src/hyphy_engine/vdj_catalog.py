@@ -9,7 +9,7 @@ import time
 
 from hyphy_engine.catalog import LoadCleanupUnconfirmed as ExactRestoreCleanupUnconfirmed
 from hyphy_engine.catalog import locator_digest as identity
-from hyphy_engine.dj_bridge import BridgeError, as_bool
+from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.track_metadata import vdj_track
 from hyphy_engine.native_recording import ExactRecording, RECORDINGS
 from hyphy_engine.native_sources import catalog_reference, linked_apple_recording
@@ -99,6 +99,8 @@ def selection(client, include_details=False):
             try:
                 track[field] = (client.query(script) if field == "duration_ms"
                                 else text_value(client.query(script, "text")))
+            except BridgeDeadlineReached:
+                raise
             except BridgeError:
                 # Do not spend every per-query timeout on unsupported details.
                 # Preserve basic facts only if the final identity guard succeeds.

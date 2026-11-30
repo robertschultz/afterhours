@@ -4,9 +4,9 @@ from unittest.mock import Mock,patch
 from hyphy_engine.tempo_planner import schedule,estimate,TempoRouteError,TempoRamp
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.dj_bridge import BridgeError
-from hyphy_engine.vdj_session import Cancelled,DJSession,validate_order,TempoFitError
+from hyphy_engine.vdj_session import Cancelled,DJSession,RollingContinuationHeld,validate_order,TempoFitError
 from test_cue_planner import fixture
-from hyphy_engine import ai_mix, cue_planner
+from hyphy_engine import ai_mix, copilot_commands, cue_planner
 
 def tracks(bpms):
     return [{'id':str(i),'title':f'Track {i}','bpm':b,'engine':{'selection_id':identity(str(i))}} for i,b in enumerate(bpms)]
@@ -20,6 +20,108 @@ class Routes(unittest.TestCase):
         for row in route:
             self.assertLessEqual(abs(row['toBpm']-row['fromBpm']),row['durationBeats']*1/32+1e-6)
             self.assertLessEqual(row['startOffsetBeats']+row['durationBeats'],56)
+
+    def test_timed_measured_opening_holds_shared_pitch_and_fits_replayed_exit(self):
+        samples, report, _ = fixture()
+        pool = report['tracks']
+        opener_bpm = 117.99850463867188
+        for track, bpm in zip(pool, (opener_bpm, 120, 120, 120)):
+            track['bpm'] = bpm
+        pool[0]['title'] = 'LEMONADE'
+        pool[1]['title'] = 'joy.'
+        report['targetBpm'] = opener_bpm
+        cues = []
+        for entry in (32, 16):
+            seconds = 60 / opener_bpm
+            native = {'entryBeat': entry, 'entrySeconds': entry * seconds,
+                      'introEndSeconds': (entry + 32) * seconds,
+                      'exitBeat': entry + 64, 'exitSeconds': (entry + 64) * seconds,
+                      'endBeat': entry + 96, 'endSeconds': (entry + 96) * seconds}
+            cue = cue_planner.candidate(pool[0], samples, native,
+                {'spanBeats': 64, 'blendBeats': 32, 'medianRmsDb': -14})
+            cues.append({**cue, 'replayVerified': True})
+        pool[0]['cueCandidates'] = cues
+        snapshot = {'analysis': report, 'executionPlan': {'orderIds': [], 'targetBpm': opener_bpm},
+                    'aiReview': {'decision': 'propose', 'secondsBetweenEntries': 30,
+                                 'selections': [{'trackId': '0', 'candidateId': cues[0]['id']}], 'transitions': []},
+                    'secondsPerTrack': 30, 'mixStyle': 'phrase', 'rollingQueue': True}
+
+        def compile_opening(state):
+            return cue_planner.complete_background_queue(state, pool, [], 'Opening buffer', 0)
+
+        ordinary = compile_opening(snapshot)['executionPlan']
+        self.assertEqual(ordinary['tempoSchedule'][0]['durationBeats'], 52)
+        self.assertAlmostEqual(ordinary['tempoSchedule'][0]['toBpm'], 119.623505, places=6)
+        prepared = compile_opening({**snapshot, 'entryCadence': [30, 60]})
+        plan = prepared['executionPlan']
+        self.assertEqual([row['durationBeats'] for row in plan['tempoSchedule']], [0, 0, 0, 0])
+        self.assertEqual(plan, cue_planner.compile_plan(prepared['aiReview'], prepared['analysis'], pool, 30))
+        self.assertEqual(plan['targetBpm'], 120)
+        current = {'id': '0', 'bpm': plan['targetBpm'], 'beatPosition': 36}
+        state = {**prepared, 'executionPlan': {**plan, 'applied': True}, 'index': 0}
+        window = copilot_commands.retime(state, current, plan['transitions'][0]['fadeBeats'], entry_interval=30)
+        self.assertEqual(window['mixAtBeat'], 92)
+        self.assertAlmostEqual(window['plannedEntryInterval'], 30, places=3)
+
+    def test_timed_hold_preserves_intent_pitch_limits_and_frozen_rows(self):
+        cues = [{'entryBeat': 32, 'exitBeat': 96}] * 3
+        blends = [{'fadeBeats': 8}] * 2
+        for tempos, limit, targets in [
+                ([118, 120, 120], 8, [{'trackId': '1', 'bpm': 120}]),
+                ([118, 120, 126], 8, None),
+                ([118, 120, 120], 1, None)]:
+            with self.subTest(tempos=tempos, limit=limit, targets=targets):
+                pool = tracks(tempos)
+                options = {'limit': limit, 'targets': targets}
+                existing = schedule(pool, cues, blends, **options)
+                self.assertGreater(existing[0]['durationBeats'], 0)
+                self.assertEqual(schedule(pool, cues, blends, shared_tempo_seconds=30, **options), existing)
+        pool = tracks([118, 120, 120])
+        existing = schedule(pool, cues, blends)
+        frozen = existing[:1]
+        route = schedule(pool, cues, blends, frozen=frozen, shared_tempo_seconds=30)
+        self.assertEqual(route[:1], frozen)
+        self.assertEqual(route[1]['fromBpm'], frozen[0]['toBpm'])
+        self.assertEqual(route, existing)
+
+    def test_timed_opening_retains_append_after_two_or_three_protected_records(self):
+        for count in (2, 3):
+            with self.subTest(count=count):
+                pool = tracks([117.99850463867188] + [120] * (count - 1) + [130])
+                cues = [{'entryBeat': 32, 'exitBeat': 96}] * count
+                blends = [{'fadeBeats': 16}] * (count - 1)
+                legacy = schedule(pool[:count], cues, blends)
+                opening = schedule(pool[:count], cues, blends, shared_tempo_seconds=30)
+                launch = opening[0]['fromBpm']
+                self.assertEqual(launch, legacy[-1]['toBpm'])
+                self.assertTrue(all(row['fromBpm'] == row['toBpm'] == launch for row in opening))
+                ids = [track['id'] for track in pool]
+                self.assertEqual(validate_order(ids, pool, frozen=opening, opening=launch), pool)
+
+    def test_timed_opening_retains_interior_departure_for_partial_queue_replacement(self):
+        pool = tracks([120, 118, 118, 120])
+        cues = [{'entryBeat': 32, 'exitBeat': 96}] * 4
+        blends = [{'fadeBeats': 8}] * 3
+        legacy = schedule(pool, cues, blends)
+        route = schedule(pool, cues, blends, shared_tempo_seconds=30)
+        self.assertEqual(route, legacy)
+        self.assertEqual([row['toBpm'] for row in route[:2]], [118.375, 118])
+        replacement = pool[:2] + tracks([120, 118, 110])[2:]
+        self.assertEqual(validate_order([t['id'] for t in replacement], replacement,
+                                        frozen=route[:2], opening=route[0]['fromBpm']), replacement)
+
+    def test_shared_opening_preserves_future_estimated_excerpt_length(self):
+        pool = tracks([96.25, 94, 94])
+        cues = [{'entryBeat': 32, 'exitBeat': 96}] * 3
+        blends = [{'fadeBeats': 8}] * 2
+        legacy = schedule(pool, cues, blends)
+        route = schedule(pool, cues, blends, shared_tempo_seconds=30)
+        self.assertEqual(route, legacy)
+        self.assertEqual(cue_planner.excerpt_beats(30, route[0]['fromBpm']), 64)
+        self.assertEqual(cue_planner.excerpt_beats(30, route[-1]['toBpm']), 32)
+        extended = pool + tracks([96.25, 94, 94, 86.5])[3:]
+        self.assertEqual(validate_order([t['id'] for t in extended], extended,
+                                        frozen=route[:2], opening=route[0]['fromBpm']), extended)
 
     def test_long_route_can_progress_from_120_to_150_without_overpitch(self):
         pool=tracks([120,124,128,132,136,140,144,148,150])
@@ -196,6 +298,92 @@ class NativeRamp(unittest.TestCase):
         with session.timed_preload_ramp(self.client,0):
             self.assertTrue(self.ramp.running)
             self.assertEqual(len(self.sent),1)
+
+    def native_zero_slack_session(self):
+        session,current,following=self.preload_session(53.)
+        first,second=session.state['order']
+        first.update(bpm=121.42799377441406);second.update(bpm=126.76056671142578)
+        current['bpm']=121.22158813476562
+        plan=session.state['executionPlan']
+        cue=plan['selections'][0]
+        cue.update(entryBeat=47.999939,entrySeconds=23.657,exitBeat=111.999939,exitSeconds=55.11,
+                   endBeat=143.999939,endSeconds=70.922)
+        row=plan['tempoSchedule'][0]
+        row.update(fromBpm=121.25,toBpm=122.625,durationBeats=44)
+        self.ramp.arm(first,1,row,cue['entryBeat'])
+        self.readings['deck 1 get_bpm absolute']=first['bpm']
+        return session,current,following,cue
+
+    def test_timed_native_zero_slack_ramp_keeps_all_44_beats_and_reserves_a_verified_exit(self):
+        session,current,_,cue=self.native_zero_slack_session()
+        observe=session.read.side_effect
+        fresh=[62.15]
+        session.read.side_effect=lambda client,field,deck: fresh[0] if field=='beat_position' else observe(client,field,deck)
+        with session.timed_preload_ramp(self.client,0):
+            current['beatPosition']=60.12
+            session.wait_observed(self.client,0)
+            self.assertFalse(self.sent)
+            self.assertFalse(self.ramp.running)
+            self.assertIsNone(self.ramp.reserved_exit)
+            current['beatPosition']=64.11;fresh[0]=64.25
+            session.wait_observed(self.client,0)
+        self.assertTrue(self.ramp.running)
+        self.assertEqual(self.ramp.start,64.25)
+        self.assertEqual(len(self.sent),1)
+        self.assertIn('44bt & deck 1 pitch',self.sent[0])
+        original=copilot_commands.retime(session.snapshot(),current,8,entry_interval=30)
+        foreground=copilot_commands.retime(session.snapshot(),current,8,entry_interval=30,
+                                           minimum_exit_beat=self.ramp.reserved_exit)
+        self.assertAlmostEqual(original['mixAtBeat'],111.999939)
+        self.assertAlmostEqual(foreground['mixAtBeat'],119.999939)
+        self.assertAlmostEqual(foreground['mixAtBeat'],self.ramp.reserved_exit)
+        self.assertGreaterEqual(self.ramp.reserved_exit,self.ramp.start+44+8)
+        self.assertEqual((foreground['requestedEntryInterval'],foreground['entryBeat']),(30,cue['entryBeat']))
+
+    def test_late_ramp_holds_without_compressing_outside_bounded_verified_timing(self):
+        for obstruction in ('late-sample','no-later-bar','only-distant-bar','unverified-bar'):
+            with self.subTest(obstruction=obstruction):
+                session,current,following,cue=self.native_zero_slack_session()
+                if obstruction!='late-sample':
+                    cue.update(maxBlendBeats=8,endBeat=119.999939)
+                    if obstruction in ('only-distant-bar','unverified-bar'):
+                        exit_beat=123.999939 if obstruction=='only-distant-bar' else 119.999939
+                        session.state['analysis']['tracks'][0]['cueCandidates'].append({**cue,'id':'second',
+                            'exitBeat':exit_beat,'endBeat':exit_beat+8,
+                            'replayVerified':obstruction=='only-distant-bar'})
+                current['beatPosition']=68.1 if obstruction=='late-sample' else 64.25
+                reading={'crossfader':0.,'decks':[current,following]}
+                with self.assertRaisesRegex(RollingContinuationHeld,'current track keeps playing'):
+                    session.start_timed_ramp(self.client,session.snapshot(),reading,self.ramp,current,following,0)
+                self.assertTrue(current['playing'])
+                self.assertFalse(self.sent)
+                self.assertIsNone(self.ramp.reserved_exit)
+
+    def test_later_exit_never_authorizes_a_ramp_after_operator_or_mixer_change(self):
+        for action in ('hold','stop','other-deck','crossfader'):
+            with self.subTest(action=action):
+                session,current,following,_=self.native_zero_slack_session()
+                read_pitch=self.ramp.q
+                observe=session.read.side_effect
+                moving_fader=[False]
+                def interrupt(client,script,kind=None):
+                    if script=='deck 1 get_filepath':
+                        if action=='hold':session.state['copilot']['held']=True
+                        if action=='stop':session.stop()
+                        if action=='other-deck':following['playing']=True
+                        if action=='crossfader':moving_fader[0]=True
+                    return read_pitch(client,script,kind)
+                self.ramp.q=interrupt
+                session.read.side_effect=lambda client,field,deck: .5 if field=='crossfader' and moving_fader[0] else observe(client,field,deck)
+                with session.timed_preload_ramp(self.client,0):
+                    current['beatPosition']=64.25
+                    if action=='stop':
+                        with self.assertRaises(Cancelled):session.wait_observed(self.client,0)
+                    else:
+                        session.wait_observed(self.client,0)
+                self.assertFalse(self.sent)
+                self.assertFalse(self.ramp.running)
+                self.assertIsNone(self.ramp.reserved_exit)
 
     def test_timed_preload_never_shortens_or_dispatches_when_last_read_misses_the_window(self):
         session,_,_=self.preload_session(80.2)

@@ -29,22 +29,22 @@ def measured_plan(snapshot, order, measured, current, lead_seconds=28):
     """Fit a future verified exit while leaving the already playing audio alone."""
     evidence={row['id']:copy.deepcopy(row) for row in measured}
     first=evidence[order[0]['id']]
+    first['cueCandidates'] = [cue for cue in first['cueCandidates'] if cue.get('replayVerified') is True]
     cadence = snapshot.get('entryCadence')
     entry = snapshot.get('startup') or {}
     if cadence and 'entryBeat' in entry:
         # Keep the measured windows in the plan. Their final feasibility is
         # established after the incoming deck and mixer are actually ready.
-        first['cueCandidates'] = [cue for cue in first['cueCandidates'] if cue.get('replayVerified') is True]
         target = entry['entryBeat'] + cadence[0] * current['bpm'] / 60
         opening = copilot_commands.verified_outro(first['cueCandidates'],
             current['beatPosition']+copilot_commands.HANDOFF_LEAD_BEATS, target, 8, allow_bar_shift=True)
         reason = 'Measured exit near the requested first entry interval, pending the incoming deck and mixer readback.'
     else:
         earliest=current['beatPosition']+lead_seconds*current['bpm']/60
-        first['cueCandidates']=[c for c in first['cueCandidates'] if c.get('replayVerified') and c['exitBeat']>=earliest]
-        if not first['cueCandidates']:
+        default_exits = [cue for cue in first['cueCandidates'] if cue['exitBeat'] >= earliest]
+        if not default_exits:
             raise ValueError('The opening track is playing, but no verified exit remains with enough time to prepare the next deck.')
-        usable=[c for c in first['cueCandidates'] if c['maxBlendBeats']>=8]
+        usable=[c for c in default_exits if c['maxBlendBeats']>=8]
         if not usable:
             raise ValueError('The opening track is playing, but no verified exit supports a handoff.')
         # This candidate supplies the exit only. The playing entry is fixed.

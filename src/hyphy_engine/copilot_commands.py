@@ -236,12 +236,15 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         # An ordinary rolling refill may extend the scheduled play, never
         # displace it with an earlier measured outro.
         earliest = max(earliest, actual_entry['mixAtBeat'])
+    entry = actual_entry or cue
     rows = plan.get('tempoSchedule') or []
     if index < len(rows):
         row = rows[index]
-        earliest = max(earliest, cue['entryBeat']+row['startOffsetBeats']+row['durationBeats']+row['settleBeats'])
+        # A pending physical ramp uses its compiled entry. A stable opening
+        # may already have started before the cue that supplies its outro.
+        ramp_entry = cue['entryBeat'] if row['durationBeats'] else entry['entryBeat']
+        earliest = max(earliest, ramp_entry+row['startOffsetBeats']+row['durationBeats']+row['settleBeats'])
     source = next((t for t in (snapshot.get('analysis') or {}).get('tracks', []) if t['id'] == current['id']), {})
-    entry = actual_entry or cue
     if entry_interval is None:
         target = earliest
     else:
@@ -267,6 +270,41 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
     elif continuation:
         window['basis'] = 'measured-continuation-exit'
     return window
+
+
+def go_handoff(snapshot, current, window, reserved_exit):
+    """Advance the full blend only when an earlier verified exit is available."""
+    source = next((track for track in (snapshot.get('analysis') or {}).get('tracks', [])
+                   if track['id'] == current['id']), {})
+    original = window['mixAtBeat']
+    keep_scheduled = (not snapshot['copilot']['held'] and current['beatPosition'] <= original
+                      and (reserved_exit is None or reserved_exit <= original))
+    try:
+        advanced = retime(snapshot,current,window['fadeBeats'],actual_entry=window,
+                          minimum_exit_beat=reserved_exit,latest_beat=original if keep_scheduled else None,
+                          allow_bar_shift=reserved_exit is not None or source.get('variableTempo') is False)
+    except NoVerifiedHandoff:
+        if not keep_scheduled:
+            raise
+        return window
+    return window if keep_scheduled and abs(advanced['mixAtBeat']-original) <= .001 else advanced
+
+
+def handoff_schedule(current, previous, scheduled):
+    """A clock estimate of the schedule change, before any Play is sent."""
+    before, after = previous['mixAtBeat'], scheduled['mixAtBeat']
+    outcome = 'advanced' if after < before-.001 else 'rescheduled' if after > before+.001 else 'unchanged'
+    wait = max(0, (after-current['beatPosition'])*60/current['bpm'])
+    message = {
+        'advanced':'The next mix is scheduled earlier',
+        'unchanged':'The next mix is already scheduled for the earliest verified cue',
+        'rescheduled':'The next mix is scheduled for the next available verified cue',
+    }[outcome]
+    seconds = round(wait)
+    estimate = 'in less than a second' if wait < 1 else (
+        'in about one second' if seconds == 1 else f'in about {seconds} seconds')
+    return f'{message}, {estimate}.', {'outcome':outcome,'previousMixAtBeat':before,
+                                       'mixAtBeat':after,'estimatedSeconds':round(wait,3)}
 
 
 def continuation_runway(analysis, current):

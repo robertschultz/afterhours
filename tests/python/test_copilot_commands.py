@@ -322,6 +322,126 @@ class CopilotControlTests(unittest.TestCase):
         self.assertIsNone(s.service_copilot(None,current,2,Mock(),155,s.state['timing']))
         with self.assertRaisesRegex(ValueError,'different request'):s.copilot_command('skip','go',expected)
 
+    def test_spoken_go_uses_the_preserved_outro_at_the_next_bar_with_a_full_blend(self):
+        from hyphy_engine.opening_playback import measured_plan
+
+        s = running()
+        self.addCleanup(s.crate.close)
+        bpm = 122.88107299804688
+        native_entry = {'entryBeat':-.000046,'entrySeconds':31.31727}
+        source = s.state['analysis']['tracks'][0]
+        source.update(title='One More Time',bpm=bpm,variableTempo=False)
+        s.state['order'][0].update(title=source['title'],bpm=bpm)
+        s.state['order'][1].update(title='Around the World',bpm=121.289794921875)
+        pattern = source['cueCandidates'][0]
+        def measured(offset):
+            absolute = lambda beats: native_entry['entrySeconds'] + beats*60/bpm
+            return {**pattern,'id':f'exit-after-{offset}','offsetBeats':offset,
+                    'entryBeat':native_entry['entryBeat']+offset,'entrySeconds':absolute(offset),
+                    'introEndSeconds':absolute(offset+32),'exitBeat':native_entry['entryBeat']+offset+64,
+                    'exitSeconds':absolute(offset+64),'endBeat':native_entry['entryBeat']+offset+96,
+                    'endSeconds':absolute(offset+96)}
+        source['cueCandidates'] = [measured(offset) for offset in (0,32,64,128,160,400,432,464)]
+        order = s.state['order'][:2]
+        active = s.state['telemetry']['decks'][0]
+        active.update(beatPosition=63.279,bpm=bpm)
+        s.state['telemetry']['decks'][1]['bpm'] = bpm
+        prepared = measured_plan(s.snapshot(),order,s.state['analysis']['tracks'][:2],{**active,'beatPosition':61})
+        plan = prepared['executionPlan']
+        plan['applied'] = True
+        default = plan['selections'][0]
+        self.assertAlmostEqual(default['exitBeat'],128,places=3)
+        fade = plan['transitions'][0]['fadeBeats']
+        self.assertEqual(fade,16)
+        timing = {**cue_planner.execution_window(default,active['beatPosition'],fade),**native_entry}
+        timing['segmentBeats'] = timing['endBeat']-timing['entryBeat']
+        s.update(**prepared,order=order,timing=timing,fadeBeats=fade)
+        trimmed = copy.deepcopy(s.state)
+        old_candidates = trimmed['analysis']['tracks'][0]['cueCandidates']
+        trimmed['analysis']['tracks'][0]['cueCandidates'] = [c for c in old_candidates if c['exitBeat']>=127]
+        old_go = cc.retime(trimmed,active,fade)
+        self.assertAlmostEqual(old_go['mixAtBeat'],128,places=3)
+        self.assertEqual(len(s.state['analysis']['tracks'][0]['cueCandidates']),8)
+
+        provider, ready = Mock(), Mock()
+        agent = DJAgent(s,evaluator=provider)
+        pending = agent.message('Transition next, please.',source='voice',message_id='spoken-go')
+        self.assertEqual(pending['copilotControl']['status'],'pending')
+        with patch.object(s,'send') as send:
+            revised = s.service_copilot(None,active,2,ready,bpm,timing)['window']
+        provider.assert_not_called()
+        ready.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual(revised['candidateId'],'exit-after-0')
+        self.assertAlmostEqual(revised['mixAtBeat'],72,places=3)
+        self.assertAlmostEqual(revised['endBeat'],88,places=3)
+        self.assertEqual({key:revised[key] for key in native_entry},native_entry)
+        self.assertEqual(revised['fadeBeats'],16)
+        result = agent.snapshot()
+        receipt = result['copilotControl']
+        self.assertEqual(receipt['handoffSchedule']['outcome'],'advanced')
+        self.assertAlmostEqual(receipt['handoffSchedule']['estimatedSeconds'],4.258,places=3)
+        self.assertIn('scheduled earlier, in about 4 seconds',result['messages'][-1]['text'])
+        self.assertEqual(s.state['transitions'],[])  # The receipt schedules a mix, not a Play.
+
+    def test_go_keeps_the_imminent_mix_when_no_earlier_full_exit_is_verified(self):
+        s = running()
+        self.addCleanup(s.crate.close)
+        active = s.state['telemetry']['decks'][0]
+        active['beatPosition'] = 124
+        timing = s.state['timing']
+        source = s.state['analysis']['tracks'][0]
+        cue = source['cueCandidates'][0]
+        source['variableTempo'] = False
+        source['cueCandidates'] += [
+            {**cue,'id':'unverified-earlier','exitBeat':120,'endBeat':184,'replayVerified':False},
+            {**cue,'id':'verified-later','exitBeat':160,'endBeat':192},
+        ]
+        self.command(s,'go')
+        ready = Mock()
+        with patch.object(s,'send') as send:
+            self.assertEqual(s.service_copilot(None,active,2,ready,155,timing)['window'],timing)
+        ready.assert_not_called()
+        send.assert_not_called()
+        receipt = s.state['copilot']['command']
+        self.assertEqual(receipt['handoffSchedule']['outcome'],'unchanged')
+        self.assertEqual(receipt['handoffSchedule']['mixAtBeat'],128)
+        self.assertIn('already scheduled',receipt['message'])
+
+    def test_go_needs_fixed_grid_evidence_to_shift_a_bar_and_never_shortens_the_fade(self):
+        s = running()
+        self.addCleanup(s.crate.close)
+        source = s.state['analysis']['tracks'][0]
+        cue = source['cueCandidates'][0]
+        active = {**s.state['telemetry']['decks'][0],'beatPosition':83}
+        short = {**cue,'id':'short','exitBeat':92,'endBeat':100,'maxBlendBeats':8}
+        earlier = {**cue,'id':'earlier','exitBeat':84,'endBeat':116,'maxBlendBeats':32}
+        source['cueCandidates'] += [short,earlier]
+        timing = {**s.state['timing'],'endBeat':144,'fadeBeats':16}
+        for variable, reserved, expected in ((True,None,128),(None,None,128),(False,None,92),(False,128,128)):
+            with self.subTest(variable=variable,reserved=reserved):
+                source['variableTempo'] = variable
+                selected = cc.go_handoff(s.snapshot(),active,timing,reserved)
+                self.assertEqual(selected['mixAtBeat'],expected)
+                self.assertEqual(selected['endBeat']-selected['mixAtBeat'],16)
+                self.assertNotEqual(selected['candidateId'],'short')
+
+    def test_go_rechecks_context_after_cue_validation_before_publishing_its_schedule(self):
+        s = running()
+        self.addCleanup(s.crate.close)
+        self.command(s,'go')
+        active = s.state['telemetry']['decks'][0]
+        timing = copy.deepcopy(s.state['timing'])
+        def revise(_):
+            s.state['executionPlan']['id'] = 'a new plan'
+        with patch.object(s,'verify_analysis_receipts',side_effect=revise),patch.object(s,'send') as send:
+            self.assertIsNone(s.service_copilot(None,active,2,Mock(),155,timing))
+        send.assert_not_called()
+        receipt = s.state['copilot']['command']
+        self.assertEqual(receipt['status'],'failed')
+        self.assertNotIn('handoffSchedule',receipt)
+        self.assertEqual(s.state['timing'],timing)
+
     def reserve_timed_exit(self, s):
         plan=s.state['executionPlan']
         cue=plan['selections'][0]

@@ -83,7 +83,10 @@ OPENING_STYLES = frozenset((
     'techno', 'trance', 'garage', 'uk garage', 'drum and bass', 'breakbeat', 'ambient', 'downtempo',
 ))
 GENRE_INSTRUCTION = re.compile(
-    r"\b(?:if|unless|until|when|upon|provided|condition|not|never|without|must|don t)\b|"
+    r"\b(?:if|unless|until|when|upon|provided|condition|not|never|without|must|don t|tomorrow|tonight|later)\b|"
+    r"\b(?:after|before) (?:i|you|we|they)\b|"
+    r"\b(?:after|before|on|at) (?:(?:my|your|our|the|an?|actual|next) )*"
+    r"(?:cue|signal|mark|command|approval|permission|request|go ahead)\b|"
     r"^(?:stop|pause|wait|continue|start|play|begin|end)\b|"
     r"\b(?:stop|pause|continue|start|play|end) (?:the |this )?(?:set|music|playback|queue)\b|"
     r"\bno (?:music|playback|more)\b"

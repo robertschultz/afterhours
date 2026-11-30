@@ -207,6 +207,10 @@ class PlaybackRequestTests(unittest.TestCase):
             (SHORT_OPENING.replace('soulful house', 'do not continue'), 'Do Not Continue'),
             (SHORT_OPENING.replace('disco', 'house until I ask'), 'House Until I Ask'),
             (SHORT_OPENING[:-1] + ' provided I ask.', SHORT_OPENING[5:-1] + ' provided I ask'),
+            (SHORT_OPENING.replace('soulful house', 'house after my cue'), 'House After My Cue'),
+            (SHORT_OPENING.replace('soulful house', 'house before I ask'), 'House Before I Ask'),
+            (SHORT_OPENING.replace('soulful house', 'house on my signal'), 'House On My Signal'),
+            (SHORT_OPENING.replace('soulful house', 'house tomorrow'), 'House Tomorrow'),
         ):
             with self.subTest(text=text, tag=tag):
                 session = Session()
@@ -223,6 +227,8 @@ class PlaybackRequestTests(unittest.TestCase):
 
         niche = [{'title':'After Dark','genre':'No Wave'}]
         self.assertEqual(talk_scope(SHORT_OPENING.replace('soulful house', 'No Wave'), niche), 'ongoing')
+        niche = [{'title':'Late Hours','genre':'After Hours Jazz'}]
+        self.assertEqual(talk_scope(SHORT_OPENING.replace('soulful house', 'After Hours Jazz'), niche), 'ongoing')
 
     def test_literal_catalog_names_do_not_trigger_spoken_constraint_inference(self):
         catalog=[{'title':'Just Fine','artist':'Nothing But Thieves','genre':'Rock'},

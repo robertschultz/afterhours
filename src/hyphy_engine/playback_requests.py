@@ -29,6 +29,7 @@ OPENING_COUNT = re.compile(
     r"\b(?:(?:the )?(?:opening|first|initial)|(?:open|start|begin|kick off)(?: the set)? with) "
     rf"{TRACK_COUNT}\b"
 )
+CLAUSE_END = re.compile(r"[.!?;]")
 NEXT_MUSICAL_PHASE = re.compile(
     r"\b(?:(?:then|after that)\b[ ,]+(?:"
     r"(?:(?:use|play|add) [^.!?;,]+? (?:to|before) )?"
@@ -67,9 +68,11 @@ def opening_track_phase(value, catalog):
     if ((continuation['direct_play'] or continuation['followed_by']) and not genre
             or any(normalized(row.get('title')) == target for row in catalog)):
         return False
-    # Earlier or later counts and every existing non-count limit still apply.
-    return all(bound.lastgroup == 'count' and opening.start() <= bound.start()
-               and bound.end() <= continuation.start('destination')
+    opening_end = CLAUSE_END.search(value, opening.end(), continuation.start())
+    opening_end = opening_end.start() if opening_end else continuation.start()
+    phases = ((opening.start(), opening_end), (continuation.start(), continuation.start('destination')))
+    # Counts in other clauses and every existing non-count limit still apply.
+    return all(bound.lastgroup == 'count' and any(lo <= bound.start() and bound.end() <= hi for lo, hi in phases)
                for bound in SPOKEN_BOUND.finditer(value))
 
 

@@ -96,6 +96,7 @@ class PlaybackRequestTests(unittest.TestCase):
             'Play a set. Start with twelve disco tracks, then move into soulful house. Stop after that.',
             'Play a set. Open with twelve disco tracks, then move into soulful house for five tracks.',
             'Play a set. Open with twelve tracks, then move into soulful house. Twelve tracks total.',
+            'Play a set. Open with twelve disco tracks. Play five songs. Then move into soulful house.',
             'Play a set. Open with twelve disco tracks, then play only Daft Punk.',
             'Play a set. Open with twelve disco tracks, then play Get Lucky by Daft Punk.',
             'Play a set. Use exactly twelve tracks for the opening, then move into soulful house.',

@@ -581,13 +581,15 @@ class DJSession:
             self.state['updated'] = time.time()
             return self.snapshot()
 
-    def _copilot_result(self, status, message, command_id=None):
+    def _copilot_result(self, status, message, command_id=None, *, handoff_schedule=None):
         with self.lock:
             command = self.state['copilot'].get('command')
             if command_id is not None and (not command or command['id'] != command_id):
                 return
             if command:
                 command.update(status=status, message=message, completedAt=time.time())
+                if handoff_schedule is not None:
+                    command['handoffSchedule'] = handoff_schedule
             self.state['updated'] = time.time()
             self.event(message, 'copilot-control', status=status)
 
@@ -624,6 +626,7 @@ class DJSession:
             reserved_exit=self.reserved_tempo_exit(s,active)
             timing_options={'minimum_exit_beat':reserved_exit,'allow_bar_shift':reserved_exit is not None}
             if command['action'] in ('go','resume'):
+                schedule = None
                 if s.get('mixStyle')=='quick' and window.get('basis')=='native-beat-grid':
                     block=window['phraseBeats']
                     next_bar=window['entryBeat']+math.ceil((active['beatPosition']+2-window['entryBeat'])/block)*block
@@ -633,16 +636,23 @@ class DJSession:
                     message='The next recording enters at the next available grid bar.'
                 else:
                     self.verify_analysis_receipts(s['analysis'])
-                    changed=copilot_commands.retime(s,active,window['fadeBeats'],**timing_options)
-                    message='The next recording enters at the next verified cue.'
+                    if command['action']=='go':
+                        changed = copilot_commands.go_handoff(s,active,window,reserved_exit)
+                        message, schedule = copilot_commands.handoff_schedule(active,window,changed)
+                    else:
+                        changed = copilot_commands.retime(s,active,window['fadeBeats'],actual_entry=window,**timing_options)
+                        message = 'The next recording enters at the next verified cue.'
                 with self.lock:
                     self.check()
-                    if reserved_exit is not None:
-                        copilot_commands.check_context(self.state,command['context'])
-                        if self.reserved_tempo_exit(self.state,active)!=reserved_exit:
-                            raise ValueError('The timed ramp reservation changed. No handoff was started.')
+                    control = self.state['copilot']
+                    pending = control.get('command') or {}
+                    if pending.get('id') != command['id'] or pending.get('status') != 'pending':
+                        return None
+                    copilot_commands.check_context(self.state,command['context'])
+                    if self.reserved_tempo_exit(self.state,active)!=reserved_exit:
+                        raise ValueError('The timed ramp reservation changed. No handoff was started.')
                     self.state['copilot']['held'] = False
-                    self._copilot_result('confirmed',message,command['id'])
+                    self._copilot_result('confirmed',message,command['id'],handoff_schedule=schedule)
                 return {'window': changed}
             order, prepared = copilot_commands.skip_plan(s)
             plan = prepared['executionPlan']

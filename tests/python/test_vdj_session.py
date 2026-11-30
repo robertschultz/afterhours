@@ -791,6 +791,9 @@ class SessionTests(unittest.TestCase):
     def test_held_worker_passes_original_exit_then_go_uses_verified_later_exit(self):
         self.simulate_run(30,8,128,control='hold-go')
 
+    def test_go_sends_one_native_handoff_at_an_earlier_verified_bar(self):
+        self.simulate_run(30,16,128,control='early-go')
+
     def test_skip_replaces_only_the_silent_deck_then_executes_the_revised_set(self):
         self.simulate_run(30,8,128,control='skip')
 
@@ -1077,6 +1080,14 @@ class SessionTests(unittest.TestCase):
         from test_cue_planner import fixture
         from hyphy_engine import ai_mix, cue_planner
         _,report,response=fixture(seconds=seconds)
+        if control=='early-go':
+            opener=report['tracks'][0]
+            original=opener['cueCandidates'][0]
+            opener['variableTempo']=False
+            opener['cueCandidates'].append({**original,'id':'verified-earlier','entryBeat':16,
+                'entrySeconds':16*60/155,'introEndSeconds':48*60/155,
+                'exitBeat':80,'exitSeconds':80*60/155,'endBeat':112,'endSeconds':112*60/155})
+            report['fingerprint']=cue_planner.fingerprint(report['tracks'])
         if control == 'hold-go' or (late_background and (metadata_recheck or
                 rolling_rescue in (None, 'missing-end', 'changed-preload'))):
             extended=report['tracks'][1 if late_background else 0]
@@ -1254,10 +1265,10 @@ class SessionTests(unittest.TestCase):
                     steered.append(ramp_command)
                 elif steered==['hold',ramp_command] and active_beat>=128:
                     self.assertFalse(s.state['copilot']['held'],s.state['copilot']['command']['message'])
-            if control in ('hold-go','skip') and s.state['phase']=='playing' and s.state['index']==0:
+            if control in ('hold-go','skip','early-go') and s.state['phase']=='playing' and s.state['index']==0:
                 from hyphy_engine.copilot_commands import context
                 if not steered and decks[0]['beatPosition']>=80:
-                    action='hold' if control=='hold-go' else 'skip'
+                    action={'hold-go':'hold','skip':'skip','early-go':'go'}[control]
                     s.copilot_command(action,action,context(s.snapshot()));steered.append(action)
                 elif control=='hold-go' and steered==['hold'] and decks[0]['beatPosition']>=140:
                     self.assertFalse(any('play_sync' in command or command.startswith('mix_now') for command,_,_ in sent))
@@ -2038,6 +2049,17 @@ class SessionTests(unittest.TestCase):
             self.assertFalse(any('deck 3 ' in command or 'deck 4 ' in command for command,_,_ in sent))
         windows=([128,152,136 if rolling_rescue=='grid' else 128] if rolling_rescue else [128,192,128] if late_background else
                  [192,128,128] if control=='hold-go' else [mix_at]*3)
+        if control=='early-go':
+            timing=result['transitions'][0]['timing']
+            self.assertIn(timing['mixAtBeat'],(88,92))
+            self.assertEqual(timing['candidateId'],'verified-earlier')
+            receipt=result['copilot']['command']['handoffSchedule']
+            self.assertEqual(receipt['outcome'],'advanced')
+            self.assertEqual(receipt['mixAtBeat'],timing['mixAtBeat'])
+            windows[0]=receipt['mixAtBeat']
+            start=[state for command,_,state in sent if 'deck 2 play_sync' in command][0]
+            self.assertGreaterEqual(start[0]['beatPosition'],windows[0])
+            self.assertLess(start[0]['beatPosition'],windows[0]+1)
         self.assertEqual([t['timing']['mixAtBeat'] for t in result['transitions']],windows)
         if late_background:
             self.assertEqual(result['transitions'][1]['timing']['basis'],'measured-continuation-exit')

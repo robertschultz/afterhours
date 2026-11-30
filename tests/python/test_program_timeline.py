@@ -4,7 +4,7 @@ import math
 import time
 import unittest
 from unittest.mock import patch
-from hyphy_engine import ai_mix
+from hyphy_engine import ai_mix, copilot_commands
 from hyphy_engine import cue_planner
 from test_cue_planner import fixture
 from hyphy_engine.program_timeline import set_timeline
@@ -94,6 +94,90 @@ class TimelineTests(unittest.TestCase):
         self.assertIsNone(set_timeline(s,{'id':'0','beatPosition':140}))
         s['timing']['candidateId']=cue['id']
         self.assertIsNone(set_timeline(s,{'id':'0','beatPosition':140}))
+
+    def shifted_go(self, *, reserved=False):
+        state = self.ramped_state() if reserved else self.state()
+        plan = state['executionPlan']
+        source = state['analysis']['tracks'][0]
+        original = plan['selections'][0]
+        source['variableTempo'] = reserved
+        source['cueCandidates'].append({**source['cueCandidates'][0],
+            'id':'earlier-outro', 'entryBeat':16, 'entrySeconds':16*60/155, 'introEndSeconds':48*60/155,
+            'exitBeat':80, 'exitSeconds':80*60/155, 'endBeat':112, 'endSeconds':112*60/155})
+        plan['transitions'][0]['fadeBeats'] = 16
+        if reserved:
+            state['entryCadence'] = [30,60]
+            plan['tempoSchedule'][0].update(durationBeats=16,settleBeats=8)
+        state.update(index=0,active=True,phase='playing',copilot={'held':False})
+        active = {'id':source['id'],'beatPosition':83,'bpm':155}
+        window = cue_planner.execution_window(original,active['beatPosition'],16)
+        if not reserved:
+            state['startup'] = {'status':'ready','openingId':source['id'],'entryBeat':0,'entrySeconds':0}
+            window.update(entryBeat=0,entrySeconds=0,segmentBeats=window['endBeat'])
+        state['timing'] = copilot_commands.go_handoff(state,active,window,92 if reserved else None)
+        self.assertEqual(state['timing']['mixAtBeat'],92)
+        return state, active
+
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
+    def test_shifted_go_projects_the_full_blend_before_during_and_after(self,_):
+        state, active = self.shifted_go()
+        original = copy.deepcopy(state['executionPlan'])
+        before = set_timeline(state,active)
+        self.assertIsNotNone(before)
+        self.assertAlmostEqual(before['segments'][1]['startSeconds'],92*60/155)
+        self.assertAlmostEqual(before['segments'][0]['endSeconds']-before['segments'][1]['startSeconds'],16*60/155)
+        self.assertEqual(before['segments'][1]['placement'],'planned')
+        receipt = {'from':'0','to':'1','observedStartBeat':92.125,
+                   'timing':copy.deepcopy(state['timing']),'incomingCueBeat':64}
+        state.update(activeHandoff=receipt,phase='mixing')
+        incoming = {'id':'1','beatPosition':77}
+        during = set_timeline(state,incoming)
+        self.assertAlmostEqual(during['segments'][1]['startSeconds'],92.125*60/155)
+        self.assertEqual(during['segments'][1]['placement'],'observed')
+        self.assertAlmostEqual(during['positionSeconds'],(92.125+77-64)*60/155)
+        state.update(activeHandoff=None,phase='playing',transitions=[receipt],index=1,timing={})
+        self.assertEqual(set_timeline(state,incoming),during)
+        self.assertEqual(state['executionPlan'],original)
+
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
+    def test_shifted_go_rejects_missing_identity_fractional_bars_or_unproved_overlap(self,_):
+        state, active = self.shifted_go()
+        for change in ('wrong-source','wrong-original','unverified','off-bar','wrong-duration',
+                       'beyond-span','wrong-seconds','variable-grid'):
+            with self.subTest(change=change):
+                invalid = copy.deepcopy(state)
+                timing = invalid['timing']
+                source = invalid['analysis']['tracks'][0]
+                if change=='wrong-source':
+                    timing['candidateId'] = invalid['analysis']['tracks'][1]['cueCandidates'][0]['id']
+                elif change=='wrong-original':
+                    timing['originalCandidateId'] = 'not the playing cue'
+                elif change=='unverified':
+                    source['cueCandidates'][-1]['replayVerified'] = False
+                elif change=='off-bar':
+                    timing.update(mixAtBeat=93,endBeat=109,exitSeconds=93*60/155)
+                elif change=='wrong-duration':
+                    timing['endBeat'] -= 4
+                elif change=='beyond-span':
+                    timing.update(mixAtBeat=100,endBeat=116,exitSeconds=100*60/155)
+                elif change=='wrong-seconds':
+                    timing['exitSeconds'] += .25
+                else:
+                    source['variableTempo'] = True
+                self.assertIsNone(set_timeline(invalid,active))
+
+    @patch('hyphy_engine.program_timeline.detailed_contour',return_value=())
+    def test_shifted_variable_grid_go_keeps_the_owned_ramp_receipt_after_the_handoff(self,_):
+        state, active = self.shifted_go(reserved=True)
+        self.assertEqual(state['timing']['tempoRampReservedExitBeat'],92)
+        valid = set_timeline(state,active)
+        self.assertIsNotNone(valid)
+        self.assertGreater(valid['segments'][1]['startSeconds'],0)
+        receipt = {'from':'0','to':'1','observedStartBeat':92,'timing':state['timing'],'incomingCueBeat':64}
+        state.update(activeHandoff=None,transitions=[receipt],index=1,timing={})
+        self.assertIsNotNone(set_timeline(state,{'id':'1','beatPosition':76}))
+        receipt['timing']['tempoRampReservedExitBeat'] = 96
+        self.assertIsNone(set_timeline(state,{'id':'1','beatPosition':76}))
 
     def state(self):
         _,report,response=fixture()

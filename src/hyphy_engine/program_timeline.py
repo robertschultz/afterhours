@@ -7,6 +7,7 @@ import math
 import copy
 import time
 from functools import lru_cache
+from hyphy_engine import copilot_commands
 from hyphy_engine.catalog import is_recording_id, recording_digest
 from hyphy_engine.audio_analysis import read_scan,verified_energy
 
@@ -68,7 +69,7 @@ def source_beat(cue, seconds):
         beat_span=cue['exitBeat']-cue['entryBeat']
     else:
         a,b='exit','end'
-        beat_span=cue['maxBlendBeats']
+        beat_span=cue['endBeat']-cue['exitBeat']
     return cue[a+'Beat']+(seconds-cue[a+'Seconds'])*beat_span/(cue[b+'Seconds']-cue[a+'Seconds'])
 
 
@@ -157,6 +158,32 @@ def observed_deck_timeline(state,deck):
             'segments':[row],'displaySegments':[row]}
 
 
+def steered_outro(cue, source, timing, fade, ramp=None):
+    """Replay the recorded exit choice from its verified source and full blend."""
+    if timing.get('originalCandidateId') != cue.get('id') or timing.get('fadeBeats') != fade:
+        raise ValueError('The steered timeline lost its original cue or fade.')
+    chosen=next((row for row in source.get('cueCandidates',[])
+                 if row.get('id')==timing.get('candidateId') and row.get('replayVerified') is True),None)
+    if not chosen:
+        raise ValueError('The steered timeline lost its verified exit.')
+    beat=bounded(timing.get('mixAtBeat'),-10000,100000)
+    original=bounded(chosen.get('exitBeat'),-10000,100000)
+    epsilon=1e-5
+    if abs(beat-original)>epsilon and source.get('variableTempo') is not False:
+        reserved=timing.get('tempoRampReservedExitBeat')
+        if (not ramp or ramp['trackId']!=cue['trackId'] or not finite(reserved)
+                or ramp['durationBeats']<=0 or beat<reserved-epsilon
+                or reserved<cue['entryBeat']+ramp['startOffsetBeats']+ramp['durationBeats']+ramp['settleBeats']-epsilon):
+            raise ValueError('The steered bar has no fixed-grid or reserved ramp evidence.')
+    reproduced=copilot_commands.verified_outro((chosen,),beat-epsilon,beat,fade,
+                                                 allow_bar_shift=True,latest_beat=beat+epsilon)
+    if (not math.isclose(beat+fade,bounded(timing.get('endBeat'),-10000,100000),abs_tol=epsilon,rel_tol=0)
+            or not math.isclose(reproduced['exitSeconds'],bounded(timing.get('exitSeconds'),0,86400),
+                                abs_tol=epsilon,rel_tol=0)):
+        raise ValueError('The steered timing does not match the measured exit.')
+    return {key:reproduced[key] for key in ('exitBeat','exitSeconds','endBeat','endSeconds','maxBlendBeats')}
+
+
 def project_timeline(state, deck):
     plan=state.get('executionPlan') or {}
     cues=copy.deepcopy(plan.get('selections',[]))
@@ -172,22 +199,20 @@ def project_timeline(state, deck):
     active=state.get('activeHandoff') or {}
     if active:timings[active.get('from')]=active.get('timing')
     index=state.get('index',-1);current_timing=state.get('timing') or {}
-    if (0<=index<len(cues) and current_timing.get('originalCandidateId') == cues[index].get('id')):
-        timings[cues[index]['trackId']]=current_timing
-    evidence={v['id']:v for v in (state.get('analysis') or {}).get('tracks',[])}
-    for cue in cues:
-        timing=timings.get(cue['trackId']) or {}
-        if timing.get('basis') != 'operator-steered-measured-exit':continue
-        chosen=next((c for c in evidence.get(cue['trackId'],{}).get('cueCandidates',[])
-                     if c.get('id') == timing.get('candidateId') and c.get('replayVerified') is True),None)
-        if (not chosen or timing.get('originalCandidateId') != cue.get('id')
-                or timing.get('mixAtBeat') != chosen.get('exitBeat')):return None
-        cue.update({k:chosen[k] for k in ('exitBeat','exitSeconds','endSeconds','maxBlendBeats')})
+    if 0<=index<len(cues) and current_timing.get('basis')=='operator-steered-measured-exit':
+        timings.setdefault(cues[index]['trackId'],current_timing)
     recipes=plan.get('transitions',[])
     if len(recipes)<len(order)-1:return None
     route=plan.get('tempoSchedule')
     if route is not None and (len(route)!=len(order) or
             [r.get('trackId') for r in route]!=[t['id'] for t in order]):return None
+    evidence={v['id']:v for v in (state.get('analysis') or {}).get('tracks',[])}
+    for i,cue in enumerate(cues):
+        timing=timings.get(cue['trackId']) or {}
+        if timing.get('basis')!='operator-steered-measured-exit':continue
+        fade=recipes[i]['fadeBeats'] if i<len(order)-1 else 0
+        ramp=route[i] if route and state.get('entryCadence') else None
+        cue.update(steered_outro(cue,evidence.get(cue['trackId'],{}),timing,fade,ramp))
     startup=state.get('startup') or {}
     if (startup.get('status')=='ready' and startup.get('openingId')==cues[0]['trackId']
             and finite(startup.get('entryBeat')) and finite(startup.get('entrySeconds'))):

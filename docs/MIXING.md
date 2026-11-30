@@ -17,6 +17,12 @@ A cue preview starts with the selected incoming window. A two-track preview adds
 
 Use any model feedback during preparation to choose between candidate windows, shorten the blend, or ask for another recording. Hyphy Engine still checks exact recording identity, observed deck phase, and incoming signal at execution. The deck clock controls when the handoff starts and when a loop releases.
 
+## Change the cadence during a set
+
+In a running timed phrase set, ask in Talk for the new order of entry intervals, such as “Make it a minute first, then thirty.” The worker completes the committed handoff first. It checks the following pair and its verified cue before applying the new order. The pending receipt names the first eligible queue index. The confirmed receipt gives the measured interval and handoff beat.
+
+Local clients can send the authenticated `/api/set-session` action `cadence` with `requestId`, `intervalsSeconds`, and `expected` from the current `cadenceContext`. Choose one to eight whole-second intervals from 30 to 180. Read the matching `cadenceControl` receipt from set status. An HTTP `202` response means the worker is still checking the change.
+
 ## Run the benchmark
 
 Run from the checkout with Hyphy Engine installed in a virtual environment.

@@ -21,7 +21,7 @@ from urllib.error import HTTPError, URLError
 from hyphy_engine import ai_mix
 from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.catalog import search_terms
-from hyphy_engine.vdj_session import validate_order, song_identity, TempoFitError
+from hyphy_engine.vdj_session import validate_entry_cadence, validate_order, song_identity, TempoFitError
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine import tempo_planner
 from hyphy_engine import music_facts
@@ -80,6 +80,9 @@ SCHEMA = ai_mix.obj({
     'reply':STR, 'direction':STR,
     'queueControl':{'anyOf':[{'type':'null'},ai_mix.obj({
         'requestId':STR,'action':{'type':'string','enum':['hold','resume']}})]},
+    'cadenceChange':{'anyOf':[{'type':'null'},ai_mix.obj({
+        'requestId':STR,'intervalsSeconds':{'type':'array','minItems':1,'maxItems':8,
+            'items':{'type':'integer','minimum':30,'maximum':180}}})]},
     'playbackAction':{'anyOf':[{'type':'null'},ai_mix.obj({'requestId':STR,'action':{'type':'string','enum':['start-now']}})]},
     'sessionScope':{'anyOf':[{'type':'null'},ai_mix.obj({'mode':{'type':'string','enum':['ongoing','finite','clarify']},'message':STR})]},
     'sessionPlan':prompt_plan.SCHEMA,
@@ -115,6 +118,14 @@ queue action. Hold suspends future handoffs and leaves the current recording pla
 releases an existing hold. For questions, quoted speech, hypotheticals, negations, delayed commands,
 multiple actions, or any ambiguity, return null. Never claim the command was accepted or executed.
 Use only the offered request ID and action. Return no track IDs or other actions.
+'''
+CADENCE_INSTRUCTIONS = '''
+Use cadenceChange only for an immediate, unambiguous request to change the time between entries in this running set.
+Use the offered requestId and the new ordered intervals in seconds. A correction replaces the old numbers.
+For example, "I said thirty then sixty before. Make it a minute first, then thirty" requests [60,30].
+Do not infer intervals from a request about BPM, fade length, a future set, or a question. If unclear, leave it null.
+Return no other action or track IDs with cadenceChange. The engine will report which handoff can use the change.
+Never claim the new cadence was scheduled or applied before the matching engine receipt.
 '''
 START_INSTRUCTIONS = '''
 playbackAction=start-now with operatorRequest.id only for its direct request to hear music now. A set built, made, put together, started or played means start its loaded opener while preparing the rest. Use null for prepare only, wait or not start yet, questions, discussion, preferences, unrelated/conditional/deferred/future requests, history and replies. Require search/trackIds or sessionScope=clarify. Only sessionIntent.startApproved=true retains an accepted start; false still needs this decision's start-now.
@@ -537,6 +548,14 @@ def planning_request(packet, lookups=None, transcript=None):
     schema=copy.deepcopy(SCHEMA)
     schema['properties']['queueControl']={'type':'null'}
     operator_turn=packet.get('reason')=='operator message'
+    cadence=packet.get('cadencePolicy')
+    if cadence is not None:
+        if (not operator_turn or not operator or operator.get('role')!='user'
+                or not isinstance(cadence,dict) or not isinstance(cadence.get('requestId'),str)
+                or not 1<=len(cadence['requestId'])<=100 or cadence['requestId']!=operator.get('id')):
+            raise ValueError('This cadence change does not match the approved operator turn.')
+        schema['properties']['cadenceChange']['anyOf'][1]['properties']['requestId']['enum']=[cadence['requestId']]
+    else:schema['properties']['cadenceChange']={'type':'null'}
     handoff_allowed=operator_turn and bool(packet.get('mentionedAgents'))
     performance_allowed=operator_turn and (packet.get('performanceContext') or {}).get('ready') is True
     if not handoff_allowed:schema['properties']['handoff']={'type':'null'}
@@ -565,6 +584,7 @@ def planning_request(packet, lookups=None, transcript=None):
     def instructions():
         return ((COMPACT_INSTRUCTIONS if compact_instructions else INSTRUCTIONS)+(START_INSTRUCTIONS if start_allowed else '')+
                 (prompt_plan.INSTRUCTIONS if operator_turn and packet.get('sessionPlanPolicy') else '')+
+                (CADENCE_INSTRUCTIONS if cadence else '')+
                 (HANDOFF_INSTRUCTIONS if handoff_allowed else '')+
                 (PERFORMANCE_INSTRUCTIONS if performance_allowed else
                  '\nVideo actions unavailable: performance=null. For a requested visible action, explain video must be enabled; nothing was saved or executed.' if operator_turn else '')+
@@ -803,7 +823,7 @@ def evaluate(packet, opener=urlopen, lookups=None, on_step=None, allowed=None, s
 
 def validate_decision(result, session):
     # Older saved proposals and local fixtures predate performance directions.
-    if isinstance(result,dict):result={'queueControl':None,'playbackAction':None,'sessionScope':None,'sessionPlan':None,'performance':None,'handoff':None,'deferredTracks':None,'tempoTargets':None,'selectionReview':None,'requestVerdicts':None,'crowdChoice':None,'cueChoices':None,'trackInsertion':None,**result}
+    if isinstance(result,dict):result={'queueControl':None,'cadenceChange':None,'playbackAction':None,'sessionScope':None,'sessionPlan':None,'performance':None,'handoff':None,'deferredTracks':None,'tempoTargets':None,'selectionReview':None,'requestVerdicts':None,'crowdChoice':None,'cueChoices':None,'trackInsertion':None,**result}
     if not isinstance(result,dict) or set(result)!=set(SCHEMA['properties']):
         raise ValueError('AI direction has an invalid format.')
     control=result['queueControl']
@@ -814,6 +834,15 @@ def validate_decision(result, session):
             or any(value is not None for field,value in result.items()
                    if field not in ('queueControl','reply','direction','reason','trackIds'))):
         raise ValueError('A queue control must identify the operator request and specify one action only.')
+    cadence=result['cadenceChange']
+    if cadence is not None:
+        if (not isinstance(cadence,dict) or set(cadence)!={'requestId','intervalsSeconds'}
+                or not isinstance(cadence['requestId'],str) or not 1<=len(cadence['requestId'])<=100
+                or not isinstance(cadence['intervalsSeconds'],list) or result.get('trackIds')
+                or any(value is not None for field,value in result.items()
+                       if field not in ('cadenceChange','reply','direction','reason','trackIds'))):
+            raise ValueError('A cadence change must identify one operator request and leave other actions empty.')
+        validate_entry_cadence(cadence['intervalsSeconds'])
     insertion=result['trackInsertion']
     conflicting=('trackIds','search','mixTransitions','tempoTargets','cueChoices','selectionReview',
                  'crowdChoice','sessionScope','sessionPlan','playbackAction','handoff','performance')
@@ -986,6 +1015,7 @@ class DJAgent:
         self.preparation_requests=[]
         self.playback_request=None;self.session_scope=None;self.clarification=None;self.start_candidate=None
         self.queue_control_request=None
+        self.cadence_request=None
         self.prompt_plan_request=None
         self.text_turn=False;self.queue_mode='steer';self.performance_context={}
         self.audience_requests=[]
@@ -1117,6 +1147,7 @@ class DJAgent:
         """Discard unaccepted choices; keep the already accepted audio pipeline."""
         self.generation+=1
         self.queue_control_request=None
+        self.cancel_cadence_turn()
         self.planner.cancel_evaluating(message)
         self.awaiting_catalog=False;self.search_rounds=0;self.searches=set()
         self.state['proposal']=None
@@ -1147,7 +1178,10 @@ class DJAgent:
             self.state['copilotControl']=copy.deepcopy(receipt or {
                 'id':request['id'],'action':'go' if request['action']=='resume' else 'hold',
                 'status':status,'message':message})
-        reply_id=request['id']+'-reply'
+        return self.record_control_reply(request['id'],message)
+
+    def record_control_reply(self, request_id, message):
+        reply_id=request_id+'-reply'
         self.state['messages']=(self.state['messages']+[
             {'id':reply_id,'role':'assistant','source':'engine','text':message,'at':self.clock()}])[-24:]
         previous=self.suspended_preparation;self.suspended_preparation=None
@@ -1158,6 +1192,45 @@ class DJAgent:
         self.state.update(status='preparing' if self.pipeline else 'ready',message=message)
         self.save()
         return reply_id
+
+    def cancel_cadence_turn(self):
+        request=self.cadence_request
+        self.cadence_request=None
+        if request and request.get('submitted'):
+            self.session.cancel_cadence(request['id'])
+
+    def apply_cadence_change(self, raw, packet, round_id, revision, generation, evaluation_receipt):
+        with self.lock:
+            request=self.cadence_request
+            offer=packet.get('cadencePolicy')
+            if not offer:
+                raise ValueError('This decision was not authorized to change the cadence.')
+            if (not request or request['id']!=offer['requestId'] or revision!=self.state['revision']
+                    or generation!=self.generation):
+                message='A newer direction or the end of Talk replaced this cadence request.'
+                self.planner.close(round_id,'superseded',message)
+                if not request and revision==self.state['revision'] and generation==self.generation:
+                    identifier=offer['requestId']
+                    self.state['copilotControl']={'id':identifier,'action':'cadence','status':'cancelled','message':message}
+                    self.record_control_reply(identifier,message)
+                return
+            session=self.session.snapshot()
+            try:
+                result=validate_decision(raw,session)
+                choice=result['cadenceChange']
+                if choice['requestId']!=request['id'] or self.clock()>=request['expiresAt']:
+                    raise ValueError('The approved timing request changed or expired. Ask again between blends.')
+                self.planner.finish(round_id,result,session,evaluation_receipt,[])
+                receipt=self.session.request_cadence(choice['intervalsSeconds'],request['id'],request['context'])
+                if receipt.get('id')!=request['id'] or receipt.get('action')!='cadence':
+                    raise ValueError('The engine did not acknowledge this cadence request.')
+                request['submitted']=receipt['status']=='pending'
+            except (ValueError,BridgeError) as exc:
+                receipt={'id':request['id'],'action':'cadence','status':'blocked','message':str(exc)}
+                self.planner.close(round_id,'held',receipt['message'])
+            self.state['copilotControl']=copy.deepcopy(receipt)
+            reply_id=self.record_control_reply(request['id'],receipt['message'])
+            self.planner.reply(round_id,reply_id,receipt['message'],request['id'])
 
     def apply_queue_control(self, raw, packet, round_id, revision, generation, evaluation_receipt):
         with self.lock, getattr(self.session,'lock',nullcontext()):
@@ -1351,7 +1424,9 @@ class DJAgent:
             self.stamp_status()
             control = self.state.get('copilotControl')
             if control:
-                receipt = (self.session.snapshot().get('copilot') or {}).get('command') or {}
+                live=self.session.snapshot()
+                receipt=(live.get('cadenceControl') if control.get('action')=='cadence' else
+                         (live.get('copilot') or {}).get('command')) or {}
                 if receipt.get('id') == control['id'] and receipt.get('status') != control.get('status'):
                     self.state['copilotControl'] = copy.deepcopy(receipt)
                     reply = next((m for m in self.state['messages'] if m['id'] == control['id']+'-reply'), None)
@@ -1463,6 +1538,7 @@ class DJAgent:
             self.playback_request=None;self.session_scope=None;self.clarification=None;self.start_candidate=None
             self.preparation_grant=None;self.auto_prepare_turn=False;self.suspended_preparation=None
             self.queue_control_request=None
+            self.cancel_cadence_turn()
             self.text_turn=False;self.queue_mode='steer'
             self.audience_requests=[]
             self.guest_considered={}
@@ -1488,6 +1564,8 @@ class DJAgent:
 
     def disable(self,preserve_playback=False):
         with self.lock:
+            if not preserve_playback or (self.cadence_request and self.cadence_request['source']=='voice'):
+                self.cancel_cadence_turn()
             request=self.queue_control_request
             if preserve_playback and request and request['source']=='voice':
                 self.settle_queue_control(request,'cancelled','Talk ended before this queue control was accepted.')
@@ -1879,6 +1957,7 @@ class DJAgent:
             self.performance_context=copy.deepcopy(context)
             self.mentioned_agents=mentions
             self.state['revision']+=1
+            self.cancel_cadence_turn()
             self.planner.cancel_evaluating('A newer direction replaced this evaluation.')
             # New clients disclose the combined selection + preparation ceiling.
             # Old clients retain their original allowance. A grant is memory-only,
@@ -1946,6 +2025,14 @@ class DJAgent:
                         'command':copy.deepcopy((current.get('copilot') or {}).get('command')),
                         'revision':self.state['revision'],'generation':self.generation,
                         'expiresAt':min(self.deadline,self.clock()+QUEUE_CONTROL_SECONDS)}
+            if (not self.queue_control_request and approved is True and source in ('typed','voice')
+                    and queue_mode=='steer' and surface in (None,'set') and transport is None
+                    and hasattr(self.session,'request_cadence')):
+                current=self.session.snapshot()
+                if current.get('active') and (current.get('executionPlan') or {}).get('applied'):
+                    self.cadence_request={'id':message_id,'source':source,
+                        'context':copilot_commands.cadence_context(current),'expiresAt':self.deadline,
+                        'revision':self.state['revision'],'generation':self.generation}
             self.prompt_plan_request=None
             if (source=='typed' and approved is True and approve_preparation is True and
                     surface in (None,'set') and queue_mode in ('steer','fresh-start')):
@@ -1996,8 +2083,12 @@ class DJAgent:
             if queue_control and not self.queue_control_current(queue_control,s):
                 self.settle_queue_control(queue_control,'blocked',QUEUE_CONTROL_RETRY)
                 return
+            cadence=self.cadence_request if pending else None
+            if cadence and (cadence['revision']!=self.state['revision'] or cadence['generation']!=self.generation):
+                cadence=None
+            control_request=queue_control or cadence
             operator=next((m for m in reversed(self.state['messages']) if m.get('role')=='user'
-                           and (not queue_control or m['id']==queue_control['id'])),None)
+                           and (not control_request or m['id']==control_request['id'])),None)
             if queue_control and (not operator or operator.get('source')!=queue_control['source']
                                   or operator.get('text')!=queue_control['text']):
                 self.settle_queue_control(queue_control,'blocked',
@@ -2191,6 +2282,9 @@ class DJAgent:
             if queue_control:
                 book=None
                 packet['queueControlPolicy']={'requestId':queue_control['id'],'action':queue_control['action']}
+            if cadence and pending and operator and operator['id']==cadence['id'] and not queue_control:
+                packet['cadencePolicy']={'requestId':cadence['id'],
+                                         'currentIntervalsSeconds':list(s.get('entryCadence') or [])}
             if turn_bound:
                 steps=min(1,self.turn_budget) if queue_control else turn_steps(self.turn_budget,can_search)
                 if steps<1:
@@ -2316,6 +2410,9 @@ class DJAgent:
                 return
             if isinstance(raw,dict) and raw.get('queueControl') is not None:
                 raise ValueError('This decision was not authorized to change queue control.')
+            if isinstance(raw,dict) and raw.get('cadenceChange') is not None:
+                self.apply_cadence_change(raw,packet,round_id,rev,generation,receipt)
+                return
             hold_source='planner'
             chosen=raw.get('trackIds') if isinstance(raw,dict) and isinstance(raw.get('trackIds'),list) else []
             insertion=raw.get('trackInsertion') if isinstance(raw,dict) else None

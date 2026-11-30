@@ -89,7 +89,7 @@ def merge(history, journal, now):
 
 
 def control(history, receipt, messages, now):
-    """Only the matching engine command can confirm a local Hold/Go/Skip turn."""
+    """Only the matching engine command can confirm a local playback-control turn."""
     rid = receipt.get('id')
     reply = next((m for m in messages if m.get('id') == str(rid) + '-reply'), None)
     if not rid or not reply:
@@ -97,7 +97,7 @@ def control(history, receipt, messages, now):
     status = receipt.get('status')
     words = {'hold': ('Held', 'the next blend'), 'go': ('Started', 'the prepared blend'),
              'skip': ('Skipped', 'the next selection'), 'off': ('Stopped', 'Copilot'),
-             'on': ('Enabled', 'Copilot')}
+             'on': ('Enabled', 'Copilot'), 'cadence': ('Changed', 'the handoff cadence')}
     pair = words.get(receipt.get('action'))
     if pair is None:
         return history

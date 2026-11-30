@@ -36,6 +36,14 @@ RESTRICTED_OPENINGS = (
     'Play a set. Start with twelve disco tracks. Lower the volume. Then move into soulful house.',
     'Play a set. Start with twelve disco tracks. Then move into soulful house. Record the set.',
     WEIGHTED_OPENING.replace('one boogie track,', 'one boogie track and three funk tracks,'),
+    SHORT_OPENING.replace('twelve', '0'),
+    SHORT_OPENING.replace('twelve', 'zero'),
+    SHORT_OPENING.replace('twelve', 'fifty'),
+    SHORT_OPENING.replace('twelve', 'thirty-three'),
+    WEIGHTED_OPENING.replace('six disco house', '33 disco house'),
+    WEIGHTED_OPENING.replace('two disco tracks for every one', 'zero disco tracks for every one'),
+    WEIGHTED_OPENING.replace('every one boogie', 'every 33 boogie'),
+    WEIGHTED_OPENING.replace('one boogie track', 'one disco track'),
     'Play two hours.',
     'Start playing twenty-five minutes.',
 )
@@ -95,6 +103,8 @@ class PlaybackRequestTests(unittest.TestCase):
         openings = (
             WEIGHTED_OPENING,
             SHORT_OPENING,
+            SHORT_OPENING.replace('twelve', 'thirty two'),
+            SHORT_OPENING.replace('twelve', '32'),
             'Play a two-hour set. Open with twelve picks split between disco and boogie, '
             'then use six disco house or funky house picks to bridge into soulful house.',
             'Start with 12 disco and boogie tracks, then move into soulful house.',

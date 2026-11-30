@@ -4,15 +4,21 @@ from difflib import SequenceMatcher
 
 from hyphy_engine.dj_discovery import HOUSE_STYLES, credit, normalized
 from hyphy_engine.genre_redirect import style
-from hyphy_engine.genre_trajectory import genre_label
+from hyphy_engine.genre_trajectory import MAX_ENTRIES, genre_label
 
 
 NAMED_PLAY = re.compile(r'^(?:play|start playing|start (?:a |the )?(?:new )?(?:dj )?(?:session|set|mix) (?:based on|inspired by|with|of|around|featuring))\s+(\S.*)$')
 # Detect only clear limits this automatic Talk entry point cannot enforce.
-UNITS = r"one|two|three|four|five|six|seven|eight|nine"
+SMALL_NUMBERS = (
+    'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
+    'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen',
+)
+TENS = ('twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety')
+NUMBER_VALUES = {**{name: value for value, name in enumerate(SMALL_NUMBERS)},
+                 **{name: 10 * value for value, name in enumerate(TENS, 2)}}
+UNITS = '|'.join(SMALL_NUMBERS[1:10])
 WORD_NUMBER = (
-    rf"{UNITS}|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
-    rf"(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[- ](?:{UNITS}))?"
+    rf"{'|'.join(SMALL_NUMBERS)}|(?:{'|'.join(TENS)})(?:[- ](?:{UNITS}))?"
 )
 COUNT_NUMBER = rf"(?:{WORD_NUMBER}|\d+)"
 DURATION = rf"(?:(?:half )?an?|{COUNT_NUMBER}) (?:seconds?|minutes?|hours?)(?: and a half)?"
@@ -46,18 +52,19 @@ PLAY_PREFACE = re.compile(
 PHASE_LINK = re.compile(r"[,.;]? (?:and )?(?:then|after that,?|(?P<followed_by>followed by)) ")
 GENRE_WORDS = r"[\w&'-]+(?: [\w&'-]+)*?"
 OPEN_WITH = r"(?:open|start|begin|kick off)(?: the set)? with"
-FIRST_COUNT = rf"(?:the )?(?:opening|first|initial) {COUNT_NUMBER} {TRACK_KIND}"
+DECLARED_COUNT = rf"(?P<count>{COUNT_NUMBER})"
+FIRST_COUNT = rf"(?:the )?(?:opening|first|initial) {DECLARED_COUNT} {TRACK_KIND}"
 OPENING_GENRES = (
-    re.compile(rf"{OPEN_WITH} {COUNT_NUMBER} (?P<genres>{GENRE_WORDS}) {TRACK_KIND}"),
-    re.compile(rf"{OPEN_WITH} {COUNT_NUMBER} {TRACK_KIND} split between (?P<genres>{GENRE_WORDS})"),
+    re.compile(rf"{OPEN_WITH} {DECLARED_COUNT} (?P<genres>{GENRE_WORDS}) {TRACK_KIND}"),
+    re.compile(rf"{OPEN_WITH} {DECLARED_COUNT} {TRACK_KIND} split between (?P<genres>{GENRE_WORDS})"),
     re.compile(rf"split {FIRST_COUNT} between (?P<genres>{GENRE_WORDS})(?: when available)?"),
     re.compile(rf"use {FIRST_COUNT} for (?P<genres>{GENRE_WORDS})"),
     re.compile(rf"for {FIRST_COUNT},? (?:choose|pick|play) (?P<genres>{GENRE_WORDS})"),
 )
 OPENING_RATIO = re.compile(
     rf"for {FIRST_COUNT},? (?:choose|pick|play) (?:about |roughly )?"
-    rf"{COUNT_NUMBER} (?P<left>{GENRE_WORDS}) {TRACK_KIND} for every "
-    rf"{COUNT_NUMBER} (?P<right>{GENRE_WORDS}) {TRACK_KIND}"
+    rf"(?P<left_count>{COUNT_NUMBER}) (?P<left>{GENRE_WORDS}) {TRACK_KIND} for every "
+    rf"(?P<right_count>{COUNT_NUMBER}) (?P<right>{GENRE_WORDS}) {TRACK_KIND}"
 )
 MOVE_INTO = r"(?:bridge|blend|move|shift|transition|segue|ease|head|switch|take (?:me|us))"
 DESTINATION = re.compile(
@@ -65,7 +72,7 @@ DESTINATION = re.compile(
     rf"continue with|follow (?:it|that) up with|play) (?P<target>{GENRE_WORDS})"
 )
 BRIDGE = re.compile(
-    rf"(?:bridge through|blend through|use|play|add) {COUNT_NUMBER} (?P<genres>{GENRE_WORDS}) {TRACK_KIND} "
+    rf"(?:bridge through|blend through|use|play|add) {DECLARED_COUNT} (?P<genres>{GENRE_WORDS}) {TRACK_KIND} "
     rf"(?:to {MOVE_INTO} |before (?:moving|transitioning|blending|shifting) )?"
     rf"(?:into|to|towards?) (?P<target>{GENRE_WORDS})"
 )
@@ -75,6 +82,13 @@ OPENING_STYLES = frozenset((
     'disco', 'boogie', 'funk', 'soul', 'jazz', 'gospel', 'r and b', 'hip hop', 'pop', 'rock', 'reggae',
     'techno', 'trance', 'garage', 'uk garage', 'drum and bass', 'breakbeat', 'ambient', 'downtempo',
 ))
+
+
+def supported_count(number):
+    if number.isdecimal():
+        return len(number) <= len(str(MAX_ENTRIES)) and 1 <= int(number) <= MAX_ENTRIES
+    tens, _, units = number.replace('-', ' ').partition(' ')
+    return 1 <= NUMBER_VALUES.get(tens, 0) + NUMBER_VALUES.get(units, 0) <= MAX_ENTRIES
 
 
 def genre_group(words, known):
@@ -97,15 +111,18 @@ def opening_track_phase(value, catalog):
     known = OPENING_STYLES | {label for row in catalog if (label := genre_label(row.get('genre'))) and style(label)}
     ratio = OPENING_RATIO.fullmatch(opening)
     if ratio:
-        if any(genre_label(ratio[side]) not in known for side in ('left', 'right')):
+        styles = {genre_label(ratio[side]) for side in ('left', 'right')}
+        if (len(styles) != 2 or not styles <= known
+                or not all(supported_count(ratio[key]) for key in ('count', 'left_count', 'right_count'))):
             return False
-    elif not any((match := pattern.fullmatch(opening)) and genre_group(match['genres'], known)
+    elif not any((match := pattern.fullmatch(opening)) and supported_count(match['count'])
+                 and genre_group(match['genres'], known)
                  for pattern in OPENING_GENRES):
         return False
     if link['followed_by']:
         target = genre_label(following) if re.fullmatch(GENRE_WORDS, following) else ''
     elif bridge := BRIDGE.fullmatch(following):
-        if not genre_group(bridge['genres'], known):
+        if not supported_count(bridge['count']) or not genre_group(bridge['genres'], known):
             return False
         target = genre_label(bridge['target'])
     else:

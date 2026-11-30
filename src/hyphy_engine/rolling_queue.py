@@ -16,6 +16,7 @@ from hyphy_engine.track_metadata import repeats_work, work_history
 
 
 MAX_VERIFIED_REFERENCES = 128
+NATIVE_MISSES_BEFORE_FALLBACK = 2
 CHRISTIAN_GENRES = frozenset(('christian','christian gospel','christian and gospel','christian contemporary',
                               'contemporary christian','christian pop','ccm'))
 UNSPECIFIED_GENRES = frozenset(('', 'other', 'unknown', 'music', 'dance', 'electronic', 'dance electronic',
@@ -80,6 +81,9 @@ def artist_matches(track, name):
     return bool(expected and (expected==normalized(actual) or expected in credit(actual)))
 
 
+NATIVE_FALLBACK_GENRES = frozenset(map(timed_genre, DIRECTED_GENRES))
+
+
 def ordinary_families(label):
     """Only identifiable recording styles can establish a conflict."""
     genre = timed_genre(label)
@@ -142,6 +146,11 @@ class RollingQueue:
         self.related_attempt = None
         self.related_searched = set()
         self.related_matches = {}
+        self.exact_native_misses = 0
+        self.unresolved_exact_results = 0
+        self.last_exact_search = None
+        self.staged_native_supply = set()
+        self.native_fallback_round = 0
 
     def with_verified_references(self, state, catalog):
         scope = playback_feedback_scope(state)
@@ -153,6 +162,27 @@ class RollingQueue:
             while len(self.verified_references) > MAX_VERIFIED_REFERENCES:
                 self.verified_references.pop(next(iter(self.verified_references)))
         return {**state, 'curatorRecordingLinks': tuple(self.verified_references.items())}
+
+    def fresh_native_supply(self, state, order, style, folder, namespace):
+        used = {row['id'] for row in order} | self.missed
+        used.update(row['trackId'] for row in state.get('recordingAvailability', []))
+        titles = {song_identity(row)[0] for row in order} | self.missed_titles
+        history = work_history(order)
+
+        def accepts(row):
+            return (row['id'] not in used and song_identity(row)[0] not in titles
+                    and not repeats_work(row,history)
+                    and timed_catalog_recording(row,folder,style,namespace))
+        return accepts
+
+    def observe_exact_native_search(self, catalog, state):
+        if (catalog is self.last_exact_search or not catalog.done
+                or getattr(catalog,'rolling_identity',None) is None):
+            return
+        self.last_exact_search = catalog
+        if not catalog.examined or (state.get('catalogSearch') or {}).get('status') != 'complete':
+            return
+        self.unresolved_exact_results = min(NATIVE_MISSES_BEFORE_FALLBACK, self.unresolved_exact_results+1)
 
     def tick(self, session, slack, *, lookahead_seconds=0):
         with session.lock:
@@ -223,9 +253,21 @@ class RollingQueue:
                     self.related_attempt = None
                     self.related_searched.clear()
                     self.related_matches.clear()
+                    self.exact_native_misses = 0
+                    self.unresolved_exact_results = 0
+                    self.last_exact_search = None
+                    self.staged_native_supply.clear()
+                    self.native_fallback_round = 0
+                elif self.staged_native_supply and any(row['id'] in self.staged_native_supply for row in reversed(order)):
+                    # Only adoption replenishes the verified queue. Merely
+                    # staging a draft still leaves cue preparation to do.
+                    self.exact_native_misses = 0
+                    self.unresolved_exact_results = 0
+                    self.staged_native_supply.clear()
                 if catalog and getattr(catalog,'timed_scope',None) not in (scope,None) and not catalog.done:
                     catalog.finish('The timed catalog request changed. The playing queue was kept.')
                 if catalog and getattr(catalog,'timed_scope',None) == scope:
+                    self.observe_exact_native_search(catalog,state)
                     relation = getattr(catalog,'related_prefetch',None)
                     if relation:
                         self.related_matches.update((key,(relation,witness)) for key,witness in catalog.related_witnesses.items())
@@ -389,6 +431,8 @@ class RollingQueue:
                     break
             if picked:
                 selected = [t['id'] for t in picked]
+                if timed_set:
+                    self.staged_native_supply = set(selected)
                 queued = session.state['queuedUpdate']
                 if selected[0] not in operator_deferred:
                     queued['rollingTrackId'] = selected[0]
@@ -413,13 +457,21 @@ class RollingQueue:
                 session.update(rollingQueue={'status': 'preparing', 'next': picked[0]['title']})
                 return
 
+            if timed_set:
+                self.staged_native_supply.clear()
+                if self.unresolved_exact_results:
+                    # The existing admission path has tried the available
+                    # candidates against the frozen route and staged none.
+                    self.exact_native_misses = min(NATIVE_MISSES_BEFORE_FALLBACK,
+                                                   self.exact_native_misses+self.unresolved_exact_results)
+                    self.unresolved_exact_results = 0
             if session.catalog_job and not session.catalog_job.done:
                 return
             if slack < (9 if quick else TIMED_CATALOG_RESERVE_SECONDS):
                 return
             prioritize_neighbor = timed_set and upcoming <= 2 and lookahead_seconds > RELATED_PREFETCH_START_SECONDS
             searching = self.search(session,state,order,style,timed_set,relations=related_artists,
-                                    direct_neighbor=prioritize_neighbor)
+                                    direct_neighbor=prioritize_neighbor, low_reserve=upcoming<=1)
             if not searching and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
@@ -473,7 +525,17 @@ class RollingQueue:
                       artistId=relation.artist_id, sourceUrl=relation.source_url)
         return True
 
-    def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False):
+    def native_fallbacks(self, order, style, scope, namespace, sourced, leads):
+        artists = [(row.name,'related-artist') for row in sourced]
+        artists.extend((lead['artist'],'lead-artist') for lead in leads if len(credit(lead['artist'])) == 1)
+        anchors = [(str(row.get('artist') or '').strip(),'anchor-artist') for row in reversed(order[-3:])
+                   if timed_catalog_recording(row,scope[2],style,namespace)]
+        genres = [(style,'genre')] if style in NATIVE_FALLBACK_GENRES else []
+        # Fresh public performer names must not monopolize fallback attempts.
+        return (*genres,*anchors,*artists) if self.native_fallback_round%2 else (*artists,*genres,*anchors)
+
+    def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False,
+               low_reserve=False):
         tail = order[-1]
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         if timed_set and (not style or not scope[1] or not scope[2]):
@@ -500,7 +562,11 @@ class RollingQueue:
                 terms += [str(tail.get('genre') or style).strip(), style]
         else:
             terms = [row.name for row in sourced] + terms
-        for term in (*identified, *terms):
+        fallback = ()
+        if timed_set and low_reserve and self.exact_native_misses>=NATIVE_MISSES_BEFORE_FALLBACK:
+            fallback = self.native_fallbacks(order,style,scope,session.loader.namespace,sourced,leads)
+        standard = [(term,None) for term in (*identified,*terms)]
+        for term, kind in (*fallback,*standard):
             key = normalized(term)
             if not key or key in self.searched or len(term) > 95 or ';' in term:
                 continue
@@ -512,28 +578,47 @@ class RollingQueue:
                 continue
             job = session.catalog_job
             job.rolling = True
-            if lead := identified.get(term):
+            if not kind and (lead := identified.get(term)):
                 linked = session.catalog.linked_reference(lead)
                 job.feedback_scope = playback_feedback_scope(state)
                 job.set_rolling_seed(lead['artist'], lead['title'], version=lead.get('version'),
                                      exact_credits=True, linked_provider_reference=linked,
                                      public_reference=lead.get('public_reference'))
             if timed_set:
+                expected_order = tuple(row['id'] for row in order) if kind else ()
+
                 def authorize():
                     with session.lock:
                         current = session.state
                         if timed_catalog_scope(current,session.folder) != scope or not timed_refill_allowed(current):
                             raise BridgeError('The timed catalog request changed. The playing queue was kept.')
+                        if kind and (current['phase']!='playing' or current.get('resumeBlocked')
+                                     or current['index']!=state['index']
+                                     or tuple(row['id'] for row in current['order'])!=expected_order):
+                            raise BridgeError('The native fallback lost its playback window. The playing queue was kept.')
 
                 job.authorize = authorize
                 job.timed_scope = scope
                 job.rolling_accepts = lambda row: timed_catalog_recording(row,scope[2],style,session.loader.namespace)
+                if kind:
+                    accepts = self.fresh_native_supply(state,order,style,scope[2],session.loader.namespace)
+                    job.rolling_accepts = lambda row: accepts(row) and (kind=='genre' or artist_matches(row,term))
                 job.reuse_matches = True
                 job.target = job.quota = 4
                 job.max_rows = 12
                 job.seconds = 18
+            reason = {}
+            if kind:
+                self.exact_native_misses = 0
+                self.native_fallback_round += 1
+                job.target = job.quota = 2
+                job.max_rows = 8
+                job.seconds = 12
+                reason = {'reason':f'native-{kind}-after-exact-misses'}
+                session.event(f'Exact leads yielded no ready successor. Searching the native catalog for {term}.',
+                              'hyphy-curator-discovery',stage=reason['reason'])
             if not lookahead:
-                session.update(rollingQueue={'status': 'searching', 'term': term})
+                session.update(rollingQueue={'status': 'searching', 'term': term, **reason})
             return True
         pending_hints = getattr(self.hyphy_curator, 'pending_hints', None)
         if (timed_set and not lookahead and callable(pending_hints)

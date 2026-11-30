@@ -239,6 +239,9 @@ def allowed(script, mutation, deck=3):
 
 class MailboxClient:
     def __init__(self,job):self.job=job
+    @property
+    def supports_local_first_beat(self):
+        return self.job.supports_local_first_beat
     def query(self,script,kind=None):return self.job.request('query',script,kind)
     def send(self,script):return self.job.request('send',script,None)
 
@@ -256,6 +259,7 @@ class BackgroundAnalysis:
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
         self.owner_id=uuid.uuid4().hex;self.requested_load=None;self.cleanup_state={}
         self.opening_read_failure = False
+        self.supports_local_first_beat = False
         self.authorize=None
         self.load_dispatches=0
         self.started=time.monotonic();self.serviced=0;self.suspended=True;self.last_clock=time.monotonic();self.active_time=0
@@ -332,6 +336,7 @@ class BackgroundAnalysis:
             if not self.owned:self.acquire(client)
         except (BridgeError,ValueError,OSError) as exc:
             self.error=str(exc);self.done=True;return
+        self.supports_local_first_beat = getattr(client,'supports_local_first_beat',False) is True
         self.thread=threading.Thread(target=self.run,daemon=True);self.thread.start()
     def step(self,client,seconds_available):
         self.clock();self.suspended=seconds_available<12
@@ -489,6 +494,8 @@ class BackgroundAnalysis:
                     if not timed:
                         self.message='Preparing waveform · '+track['title']
                         scan_waveform(client,checked,evidence,check=self.check,wait=self.wait,clock=self.clock,timeout=120,deck=self.deck,isolated=True)
+                if (readback := checked.get('firstBeatReadback')):
+                    evidence['firstBeatReadback'] = copy.deepcopy(readback)
                 self.message='Verifying mix cues · '+track['title']
                 timed_option = {'timed': True} if timed else {}
                 evidence['cueCandidates']=helper.measure_cues(client,checked,evidence,checked['bpm'],s['secondsPerTrack'],

@@ -63,6 +63,28 @@ class BackgroundTests(unittest.TestCase):
             else:
                 self.assertIsNone(result);guard_isolation(peer)
                 self.assertEqual(peer.commands,['deck 3 play ? nothing : deck 3 pfl off'])
+    def test_native_spare_mailbox_forwards_optional_local_anchor_read_on_its_own_deck(self):
+        from hyphy_engine.playback import Reading
+        from hyphy_engine.virtualdj_playback import VirtualDJConnection
+        raw = Peer()
+        raw.values['deck 3 get_firstbeat_local'] = 22.665
+        connection = VirtualDJConnection(raw)
+        job = self.job()
+        with patch.object(job,'run'):
+            job.start(connection)
+            job.thread.join(1)
+        mailbox = MailboxClient(job)
+        self.assertTrue(mailbox.supports_local_first_beat)
+        self.assertEqual(connection.read(Reading('local_first_beat_ms',3)),22.665)
+        reply = queue.Queue()
+        job.pending.put(('query','deck 3 get_firstbeat_local',None,reply))
+        job.step(connection,40)
+        self.assertEqual(reply.get_nowait(),22.665)
+        self.assertTrue(allowed('deck 3 get_firstbeat_local',False,3))
+        self.assertFalse(allowed('deck 4 get_firstbeat_local',False,3))
+        self.assertFalse(allowed('deck 3 get_firstbeat_local',True,3))
+        job.close(connection)
+
     def test_no_background_rpc_is_serviced_near_a_mix(self):
         peer=Peer();job=self.job();job.thread=Mock();response=queue.Queue();job.pending.put(('query','get_decks',None,response))
         job.step(peer,11);self.assertTrue(response.empty());self.assertEqual(peer.queries,[])

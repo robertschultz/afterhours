@@ -2684,8 +2684,19 @@ class DJSession:
         stable = 0
         read_timeout = None
         consecutive_missing = 0
+        direct_first_beat_misses = 0
+        direct_first_beat_timeout = None
+        use_local = False
+        # VirtualDJ reports the absolute elapsed playhead in integer ms.
+        # At the native first-beat seek, allow only a few ms of rounding.
+        anchor_tolerance_ms = 3.0
 
-        def require_same_paused_recording():
+        def require_same_paused_recording(*, require_loaded=False):
+            if require_loaded:
+                if clock()>=deadline:raise direct_first_beat_timeout
+                if not as_bool(self.read(client,'loaded',deck)):
+                    raise BridgeError('The paused recording was unloaded while checking the first beat.')
+                if clock()>=deadline:raise direct_first_beat_timeout
             playing = as_bool(self.read(client, 'playing', deck))
             if not playing and clock() >= deadline:
                 return
@@ -2701,9 +2712,32 @@ class DJSession:
                 ) from read_timeout
             raise NativeAnalysisUnsettled('Track analysis did not settle. No playback was started.')
 
+        def local_anchor_field(field, low, high):
+            if clock() >= deadline:
+                raise direct_first_beat_timeout
+            value = number(self.read(client,field,deck),low,high)
+            self.check()
+            if clock() >= deadline:
+                raise direct_first_beat_timeout
+            return value
+
+        def read_local_anchor(bpm):
+            require_same_paused_recording(require_loaded=True)
+            beat = local_anchor_field('beat_position',-10_000,100_000)
+            beat_ms = beat * 60_000 / bpm
+            if abs(beat_ms) > anchor_tolerance_ms:
+                return None
+            position = local_anchor_field('position_ms',-6000,3_600_000)
+            first = local_anchor_field('local_first_beat_ms',-6000,3_600_000)
+            if max(abs(position-first),abs(position-first-beat_ms)) > anchor_tolerance_ms:
+                return None
+            require_same_paused_recording(require_loaded=True)
+            return first,position,beat
+
         while clock() < deadline:
+            missed_direct = False
             try:
-                if read_timeout is not None and previous is None:
+                if read_timeout is not None and previous is None and not use_local:
                     require_same_paused_recording()
                     if clock() >= deadline:
                         continue
@@ -2714,20 +2748,43 @@ class DJSession:
                 if clock() >= deadline:
                     continue
                 # This native grid anchor can be slightly before sample zero.
-                first = number(self.read(client, 'first_beat_ms', deck), -6000, 3_600_000)
+                if not use_local:
+                    try:
+                        first = number(self.read(client,'first_beat_ms',deck),-6000,3_600_000)
+                        direct_first_beat_misses = 0
+                    except PlaybackReadTimeout as exc:
+                        missed_direct = True
+                        direct_first_beat_misses += 1
+                        direct_first_beat_timeout = exc
+                        use_local = (direct_first_beat_misses>=2
+                                     and getattr(client,'supports_local_first_beat',False) is True)
+                        raise
+                    reading = (round(bpm,3),camelot,round(first))
+                else:
+                    local = read_local_anchor(bpm)
+                    if local is None:
+                        # At any other phrase this is not a global anchor.
+                        # A later direct read can still settle the metadata.
+                        use_local = False
+                        direct_first_beat_misses = 0
+                        raise direct_first_beat_timeout
+                    first,position,beat = local
+                    reading = (round(bpm,3),camelot,round(first,3),position,round(beat,6))
                 if clock() >= deadline:
                     continue
                 consecutive_missing = 0
-                reading = (round(bpm, 3), camelot, round(first))
                 stable = stable + 1 if reading == previous else 0
                 previous = reading
                 if stable >= 3:
                     if read_timeout is not None:
-                        require_same_paused_recording()
+                        require_same_paused_recording(require_loaded=use_local)
                     self.check()
                     if clock() < deadline:
                         break
             except PlaybackReadTimeout as exc:
+                if not missed_direct:
+                    use_local = False
+                    direct_first_beat_misses = 0
                 read_timeout = exc
                 consecutive_missing += 1
                 previous = None
@@ -2750,6 +2807,11 @@ class DJSession:
             self.check()
             self.event(f'{track["title"]}: half-time grid normalized from {original:.2f} to {bpm:.2f} BPM.','analysis')
         updated={**track,'bpm':bpm,'key':key,'camelot':camelot,'engineChecked':True}
+        if use_local:
+            updated['firstBeatReadback'] = {'source':'native-first-phrase-at-beat-zero',
+                'milliseconds':round(first,6),'positionMilliseconds':position,'beatPosition':round(beat,6)}
+        else:
+            updated.pop('firstBeatReadback',None)
         self.remember_record(updated,source='analysis',analysis='analyzed')
         return updated
 

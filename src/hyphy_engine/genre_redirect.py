@@ -35,7 +35,7 @@ def parse(value):
     return {'requestId': value['requestId'], 'genre': style(value['genre'])}
 
 
-def context(state, *, index=None, folder=None, allow_mixing=False):
+def context(state, *, index=None, folder=None, allow_mixing=False, allow_solo=False):
     control = state.get('copilot') or {}
     command = control.get('command') or {}
     phases = ('playing', 'mixing') if allow_mixing else ('playing',)
@@ -48,7 +48,7 @@ def context(state, *, index=None, folder=None, allow_mixing=False):
     index = state.get('index', -1) if index is None else index
     pair = (state.get('order') or ())[index:index+2]
     folder = folder if folder is not None else state.get('catalogFolder')
-    if index < 0 or len(pair) != 2 or not (folder or {}).get('id'):
+    if index < 0 or len(pair) < (1 if allow_solo else 2) or not (folder or {}).get('id'):
         return None
     return {'sessionId': state.get('id'), 'startedAt': state['startedAt'], 'index': index,
             'trackIds': [row['id'] for row in pair], 'folderId': folder['id'],

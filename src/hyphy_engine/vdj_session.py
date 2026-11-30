@@ -2212,7 +2212,7 @@ class DJSession:
         if redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder):
             return False
         phase_scope = pending.get('genreTrajectoryScope')
-        if phase_scope and not genre_trajectory.draft_authorized(phase_scope,self.state):
+        if phase_scope and not genre_trajectory.draft_authorized(phase_scope,self.state,self.folder):
             return False
         stamp = pending.get('timedScope')
         return stamp is None or (timed_scope_matches(stamp,self.state,self.folder) and timed_refill_allowed(self.state))
@@ -2233,7 +2233,7 @@ class DJSession:
             redirect = pending.get('genreRedirectScope')
             stale_redirect = redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder)
             phase_scope = pending.get('genreTrajectoryScope')
-            phase_current = not phase_scope or genre_trajectory.draft_authorized(phase_scope,self.state)
+            phase_current = not phase_scope or genre_trajectory.draft_authorized(phase_scope,self.state,self.folder)
             if rolling and phase_current and not stale_redirect and timed_scope_matches(pending.get('timedScope'),self.state,self.folder):
                 recheck = pending.get('metadataRecheckId')
                 if recheck and not unprotected_automatic_choice(self.state, pending, recheck, keep_siblings=True):
@@ -2257,11 +2257,12 @@ class DJSession:
                         and redirect['trackId'] not in committed):
                     self.state['genreRedirect'] = {**receipt, 'status':'cancelled'}
                 replacement = self.remove_stale_genre_choice(pending,'genreRedirectScope',message)
+            elif not phase_current:
+                message = ('The genre choices lost their current playback authority. The playing and cued recordings were kept.'
+                           if rolling else 'Automatic queueing ended. The playing queue was kept.')
+                replacement = self.remove_stale_genre_choice(pending,'genreTrajectoryScope',message)
             elif not rolling:
                 message = 'Automatic queueing ended. The playing queue was kept.'
-            elif not phase_current:
-                message = 'The genre trajectory changed. The playing and cued recordings were kept.'
-                replacement = self.remove_stale_genre_choice(pending,'genreTrajectoryScope',message)
             else:
                 message = 'The timed queue direction or catalog changed. The playing queue was kept.'
             self.update(queuedUpdate=replacement,rollingQueue={'status':'ready'} if rolling else None,
@@ -2277,12 +2278,18 @@ class DJSession:
         pinned = target in state.get('setPins', ()) or target in state['setlist'].get('lockedIds', ())
         if pending.get('source') != 'operator' and not pinned:
             return None
-        tracks = [row for row in pending['tracks'] if row['id'] != target or target in committed or pinned]
-        sources = {tid: source for tid, source in pending.get('sourceById', {}).items() if tid != target}
-        if pinned and target not in committed:
-            sources[target] = 'operator'
-        protected = [row['id'] for row in state['order'][:state['index']+2]]
+        prefix_count = max(len(pending['protectedIds']),state['index']+2)
+        prefix = state['order'][:prefix_count]
+        protected = [row['id'] for row in prefix]
+        fixed_ids = set(protected) | set(pending['protectedIds'])
+        tracks = [*prefix, *(row for row in pending['tracks'] if row['id'] not in fixed_ids
+                  and (row['id'] != target or target in committed or pinned))]
         ids = [row['id'] for row in tracks]
+        tail_ids = set(ids[len(prefix):])
+        sources = {tid: source for tid, source in pending.get('sourceById', {}).items()
+                   if tid in tail_ids and tid != target}
+        if pinned and target in tail_ids and target not in committed:
+            sources[target] = 'operator'
         tempo_targets = [row for row in pending.get('tempoTargets') or () if row['trackId'] in ids] or None
         cue_choices = [row for row in pending.get('cueChoices') or () if row['trackId'] in ids] or None
         if ids == committed:
@@ -2297,7 +2304,7 @@ class DJSession:
             if not state['active']:
                 raise ValueError('The current run ended before the edited queue could be checked.')
             self.revise_queue(ids, pending['reason'], tempo_targets=tempo_targets, cue_choices=cue_choices,
-                              source='operator')
+                              preserve_prefix=len(prefix), source='operator')
             replacement = self.state['queuedUpdate']
             replacement.pop(field, None)
         except (BridgeError, ValueError):
@@ -2428,7 +2435,9 @@ class DJSession:
         try:
             if automatic_queue_revision(q):self.require_queue_revision(job.revision)
             catalog=self.catalog_job
-            if (catalog and isinstance(getattr(catalog,'timed_scope',None),tuple) and not catalog.done
+            if (catalog and not catalog.done
+                    and (isinstance(getattr(catalog,'timed_scope',None),tuple)
+                         or isinstance(getattr(catalog,'trajectory_scope',None),tuple))
                     and not job.navigation_idle()):
                 catalog.resume_search()
             job.step(client,seconds_available)

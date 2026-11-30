@@ -1,5 +1,7 @@
 """A bounded set direction that advances on confirmed recording starts."""
 
+from math import isfinite
+
 from hyphy_engine import ai_mix, genre_redirect
 from hyphy_engine.dj_discovery import credit, normalized
 
@@ -117,5 +119,30 @@ def refill_scope(target):
     return (target['requestId'],target['startedAt'],target['phaseIndex']) if target else None
 
 
-def draft_authorized(stamp,state):
-    return tuple(stamp['phase']) == refill_scope(refill_target(state))
+def draft_context(state, folder, *, index=None, cue_count=None):
+    """Bind the exact cue window while allowing unrelated prepared tail growth."""
+    if not folder:
+        return None
+    owner = genre_redirect.context(state,index=index,folder=folder,allow_mixing=True,allow_solo=True)
+    if not owner:
+        return None
+    index = owner['index']
+    count = min(3,len(state['order'])-index) if cue_count is None else cue_count
+    tracks = state['order'][index:index+count]
+    cues = (state['executionPlan'].get('selections') or ())[index:index+count]
+    if (len(cues)!=count or len(tracks)!=count or any(
+            cue.get('trackId')!=track['id'] or not cue.get('id') or cue.get('replayVerified') is not True
+            or not all(type(value) in (int,float) and isfinite(value)
+                       for value in (cue.get('entryBeat'),cue.get('exitBeat')))
+            for track,cue in zip(tracks,cues))):
+        return None
+    return {**owner,'direction':state.get('agentDirection'),
+            'cues':tuple((cue['trackId'],cue['id'],cue['entryBeat'],cue['exitBeat']) for cue in cues)}
+
+
+def draft_authorized(stamp, state, folder):
+    expected = stamp['context']
+    advance = state['index'] - expected['index']
+    return (0 <= advance < len(expected['trackIds'])
+            and tuple(stamp['phase']) == refill_scope(refill_target(state))
+            and draft_context(state,folder,index=expected['index'],cue_count=len(expected['cues']))==expected)

@@ -329,7 +329,10 @@ class RollingQueue:
                 self.trajectory_probe_index = None
                 self.trajectory_pages.clear()
                 self.searched.clear()
+            phase_context = genre_trajectory.draft_context(session.state,session.folder) if trajectory else None
             if trajectory:
+                if phase_context is None:
+                    return
                 state['curatorGenrePhase'] = trajectory
                 job = session.catalog_job
                 if (job and job.done and getattr(job,'trajectory_scope',None)==trajectory_scope
@@ -665,7 +668,8 @@ class RollingQueue:
                     if timed_set:
                         queued['timedScope'] = self.timed_scope
                     if trajectory:
-                        queued['genreTrajectoryScope'] = {'phase':trajectory_scope,'trackId':selected[0]}
+                        queued['genreTrajectoryScope'] = {'phase':trajectory_scope,'trackId':selected[0],
+                                                          'context':phase_context}
                         session.event(f"Preparing {picked[0]['title']} for this genre trajectory.",'genre-selection',
                                       phaseIndex=trajectory['phaseIndex'],trackId=selected[0],
                                       genres=trajectory['genres'],

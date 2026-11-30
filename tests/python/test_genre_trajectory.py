@@ -23,6 +23,12 @@ BRIEF = {'requestId':'music-request','phases':[
 ]}
 
 
+def committed_plan(order, *, id='plan'):
+    return {'id':id,'applied':True,'targetBpm':125,'selections':[
+        {'trackId':row['id'],'id':f"cue-{row['id']}",'entryBeat':0,'exitBeat':64,'replayVerified':True}
+        for row in order]}
+
+
 class GenreTrajectoryTests(unittest.TestCase):
     def test_bad_phase_shape_fails_without_clamping_or_genre_family_merging(self):
         for field,value in (('minEntries',True),('minEntries',0),('minEntries',33),
@@ -132,7 +138,7 @@ class GenreTrajectoryTests(unittest.TestCase):
         runtime=genre_trajectory.observe(genre_trajectory.begin(BRIEF),99,0,
                                          {'id':'a','genre':'Disco','artist':'A'})
         session.update(genreTrajectory=runtime, startedAt=99, phase='playing', active=True, index=0,
-                       executionPlan={'id':'plan','applied':True}, rollingQueue={'status':'ready'},
+                       executionPlan=committed_plan([{'id':'a'},{'id':'b'}]), rollingQueue={'status':'ready'},
                        order=[{'id':'a'},{'id':'b'}])
         state=session.rolling_queue_snapshot()
         state['curatorGenrePhase']=genre_trajectory.refill_target(state)
@@ -140,10 +146,12 @@ class GenreTrajectoryTests(unittest.TestCase):
         job=session.catalog_job
         job.rolling=True
         RollingQueue().authorize_reserved_catalog(session,job,state,state['order'],'disco')
-        session.update(order=[*state['order'],{'id':'c'}])
+        expanded=[*state['order'],{'id':'c'}]
+        session.update(order=expanded,executionPlan=committed_plan(expanded,id='next-plan'))
         job.authorize()
         session.update(queuedUpdate={'id':'draft','source':'planner','status':'needs-analysis','rollingTrackId':'d',
-            'genreTrajectoryScope':{'phase':genre_trajectory.refill_scope(state['curatorGenrePhase']),'trackId':'d'}})
+            'genreTrajectoryScope':{'phase':genre_trajectory.refill_scope(state['curatorGenrePhase']),'trackId':'d',
+                                    'context':genre_trajectory.draft_context(session.state,session.folder)}})
         session.retire_stale_queue_revision()
         self.assertEqual(session.state['queuedUpdate']['id'],'draft')
         session.update(genreTrajectory={**runtime,'supersededBy':'new-direction'})
@@ -173,7 +181,7 @@ class GenreTrajectoryTests(unittest.TestCase):
                 order=rows[:2]
                 runtime={**genre_trajectory.begin(BRIEF),'phaseIndex':2,'confirmedEntries':1,'lastIndex':1,'startedAt':99}
                 session.update(genreTrajectory=runtime,startedAt=99,phase='playing',active=True,index=1,
-                               candidates=rows,order=order,executionPlan={'id':'plan','applied':True,'targetBpm':125},
+                               candidates=rows,order=order,executionPlan=committed_plan(order),
                                rollingQueue={'status':'ready'})
                 RollingQueue().tick(session,8)
                 draft=session.state['queuedUpdate']

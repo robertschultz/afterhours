@@ -52,6 +52,10 @@ def search_terms(query: str) -> list[str]:
     return terms
 
 
+class CatalogTemporarilyUnavailable(PlaybackError):
+    """The adapter confirmed a retryable failure of metadata-only catalog work."""
+
+
 class CatalogBackend(Protocol):
     """Read-only catalog discovery. A connection is the adapter's worker context.
 

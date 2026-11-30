@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import re
 import time
 from hyphy_engine import dj_settings
+from hyphy_engine.catalog import CatalogTemporarilyUnavailable
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
@@ -12,6 +13,7 @@ from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
 TIMED_CATALOG_RESERVE_SECONDS = 18
 RELATED_PREFETCH_START_SECONDS = 24
 RELATED_PREFETCH_YIELD_SECONDS = 20
+CATALOG_RETRY_DELAYS = (1, 2, 4)
 
 
 class RollingCatalogRevoked(BridgeError):
@@ -74,6 +76,10 @@ class CatalogSearch:
         self.related_witnesses = {}
         self.public_reference = None
         self.resolved_references = {}
+        self.catalog_retries = 0
+        self.retry_at = None
+        self.retry_owner = None
+        self.attempt_owner = None
         # A set opening can reuse its first matching records immediately.
         # An explicit import or expansion must dig beyond known archive rows.
         with session.lock:
@@ -131,6 +137,38 @@ class CatalogSearch:
         # Re-enter this term before reading more rows; retain every found track.
         if not self.done:self.phase='begin';self.position=0;self.last_id=None;self.repeated=0
 
+    def retry_catalog(self):
+        """Back off only for an adapter-confirmed metadata outage."""
+        now = self.clock()
+        if self.catalog_retries >= len(CATALOG_RETRY_DELAYS):
+            self.catalog_unavailable()
+            return
+        retry_at = now + CATALOG_RETRY_DELAYS[self.catalog_retries]
+        if self.deadline is None or retry_at >= self.deadline:
+            self.catalog_unavailable()
+            return
+        with self.session.lock:
+            state = self.session.state
+            if self.retry_owner is None:
+                if self.attempt_owner!=self.catalog_owner(state):
+                    self.finish(str(RollingCatalogRevoked()))
+                    return
+                self.retry_owner = self.attempt_owner
+            self.catalog_retries += 1
+            self.retry_at = retry_at
+            self.resume_search()
+            self.publish('searching','The catalog is temporarily unavailable. Keeping the prepared queue while retrying.')
+
+    def catalog_owner(self,state):
+        command = (state['copilot'].get('command') or {})
+        return (*timed_catalog_scope(state,self.session.folder),command.get('id'))
+
+    def catalog_unavailable(self):
+        self.done = True
+        message = 'The catalog is still unavailable. The prepared queue was kept.'
+        self.publish('error',message)
+        self.session.event(message,'catalog')
+
     def step(self,client):
         """One bounded browser operation; the music worker chooses a safe gap."""
         s=self.session;now=self.clock();s.check()
@@ -144,13 +182,25 @@ class CatalogSearch:
                                  or state['phase'] not in ('playing','mixing')
                                  or (state['id'], state.get('startedAt')) != self.rolling_owner):
                 raise RollingCatalogRevoked()
+            if self.retry_owner is not None:
+                control = state['copilot']
+                if (self.catalog_owner(state)!=self.retry_owner or control.get('held')
+                        or (control.get('command') or {}).get('status')=='pending'):
+                    raise RollingCatalogRevoked()
             if self.authorize:self.authorize()
 
         with guard:
             authorize()
+            if self.rolling:
+                self.attempt_owner = self.catalog_owner(s.state)
             if self.deadline is None:self.deadline=now+self.seconds
             if now>=self.deadline:
-                self.finish('Search window ended. Keeping the recordings already found.');return
+                if self.retry_at is None:self.finish('Search window ended. Keeping the recordings already found.')
+                else:self.catalog_unavailable()
+                return
+            if self.retry_at is not None:
+                if now<self.retry_at:return
+                self.retry_at=None
             if (self.timed_scope is not None or self.opening_ready) and self.examined >= self.max_rows:
                 self.finish('Search row limit reached. Keeping the recordings already found.');return
         if self.phase=='settle' and now<self.ready_at:return
@@ -191,6 +241,7 @@ class CatalogSearch:
         with guard:
             if scoped:authorize()
         try:selected=s.catalog.selected(client,True)
+        except CatalogTemporarilyUnavailable:raise
         except BridgeDeadlineReached:
             if self.related_prefetch:
                 raise

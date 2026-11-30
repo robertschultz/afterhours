@@ -6,7 +6,7 @@ import threading
 import unittest
 from urllib.error import HTTPError
 from unittest.mock import Mock, patch
-from hyphy_engine import ai_mix
+from hyphy_engine import ai_mix, copilot_commands
 from hyphy_engine import cue_planner as cp
 from hyphy_engine.vdj_session import DJSession
 
@@ -33,6 +33,146 @@ def fixture(count=4,seconds=30):
 
 
 class CueTests(unittest.TestCase):
+    def cadence_fixture(self, entries=(0, 16, 32)):
+        _, report, review = fixture()
+        bpm = 119.99998474121094
+        order = report['tracks']
+        for track in order:
+            track['bpm'] = bpm
+        report['targetBpm'] = bpm
+        track = order[2]
+        track['title'] = 'OKAY!'
+        source = track['cueCandidates'][0]
+        track['cueCandidates'] = []
+        for offset in entries:
+            cue = copy.deepcopy(source)
+            cue.update(id=f'okay-{offset}', entryBeat=offset-.000014, exitBeat=offset+63.999985,
+                       endBeat=offset+95.999985, entrySeconds=65.211+offset/2,
+                       introEndSeconds=81.211+offset/2, exitSeconds=97.211+offset/2,
+                       endSeconds=113.211+offset/2)
+            # The legacy signal score prefers entry zero when raw exit distances tie.
+            cue['entry']['levelVariationDb'] = offset/8
+            track['cueCandidates'].append(cue)
+        review['selections'].pop(2)
+        review['secondsBetweenEntries'] = 30
+        for transition in review['transitions']:
+            transition['blendBeats'] = 8
+        state = {'analysis': report, 'aiReview': review,
+                 'executionPlan': {'orderIds': [t['id'] for t in order], 'targetBpm': bpm},
+                 'secondsPerTrack': 30, 'entryCadence': [30, 60], 'rollingQueue': True, 'mixStyle': 'phrase'}
+        return state, order
+
+    def fit_cadence_fixture(self, state, order, protected=2, cue_choices=None, *, use_proposals=True):
+        transitions = state['aiReview']['transitions'] if use_proposals else None
+        result = cp.complete_background_queue(state, order, [], 'Measured fixture', protected,
+                                              transitions, cue_choices=cue_choices)
+        plan = result['executionPlan']
+        entry = plan['selections'][2]
+        playing = {'id': order[2]['id'], 'bpm': plan['tempoSchedule'][2]['toBpm'],
+                   'beatPosition': entry['entryBeat']+9}
+        retimed = copilot_commands.retime({**result, 'index': 2, 'executionPlan': {**plan, 'applied': True}},
+                                          playing, plan['transitions'][2]['fadeBeats'], entry_interval=state['entryCadence'][0])
+        return plan, entry, retimed
+
+    def test_automatic_timed_cue_prefers_a_playable_shift_to_30_seconds(self):
+        state, order = self.cadence_fixture()
+        plan, entry, timing = self.fit_cadence_fixture(state, order)
+        self.assertEqual(entry['id'], 'okay-16')
+        self.assertAlmostEqual(timing['mixAtBeat'], 76, places=3)
+        self.assertAlmostEqual(timing['plannedEntryInterval'], 30, places=3)
+        self.assertEqual(timing['fadeBeats'], 8)
+        self.assertEqual([row['id'] for row in plan['selections'][:2]],
+                         [row['candidateId'] for row in state['aiReview']['selections'][:2]])
+
+    def test_automatic_cadence_keeps_safe_exit_without_verified_alternate(self):
+        state, order = self.cadence_fixture(entries=(0, 16, 48))
+        unverified = order[2]['cueCandidates'][1]
+        unverified['replayVerified'] = False
+        _, entry, timing = self.fit_cadence_fixture(state, order)
+        self.assertEqual(entry['id'], 'okay-0')
+        self.assertAlmostEqual(timing['mixAtBeat'], 64, places=3)
+        self.assertAlmostEqual(timing['plannedEntryInterval'], 32, places=3)
+
+    def test_automatic_cadence_respects_the_full_explicit_fade(self):
+        state, order = self.cadence_fixture()
+        state['aiReview']['transitions'][2]['blendBeats'] = 32
+        _, entry, timing = self.fit_cadence_fixture(state, order)
+        self.assertEqual(entry['id'], 'okay-0')
+        self.assertEqual(timing['fadeBeats'], 32)
+        self.assertAlmostEqual(timing['plannedEntryInterval'], 32, places=3)
+
+    def test_automatic_cadence_keeps_operator_and_protected_cues(self):
+        for policy in ('pinned', 'locked', 'selected', 'explicit', 'committed operator', 'pending operator'):
+            with self.subTest(policy=policy):
+                state, order = self.cadence_fixture()
+                track_id = order[2]['id']
+                protected, choices = 2, None
+                if policy == 'pinned':
+                    state['setPins'] = [track_id]
+                elif policy == 'locked':
+                    state['setlist'] = {'lockedIds': [track_id]}
+                elif policy == 'selected':
+                    state['aiReview']['selections'].insert(2, {'trackId':track_id, 'candidateId':'okay-0'})
+                    protected = 3
+                elif policy in ('committed operator', 'pending operator'):
+                    layer = 'setlist' if policy == 'committed operator' else 'queuedUpdate'
+                    state[layer] = {'sourceById':{track_id:'operator'}}
+                else:
+                    choices = [{'trackId':track_id, 'windowId':'okay-0', 'reason':'Operator chose the entrance.'}]
+                _, entry, _ = self.fit_cadence_fixture(state, order, protected, choices)
+                self.assertEqual(entry['id'], 'okay-0')
+
+    def test_automatic_cadence_uses_the_compiled_short_fade_with_unknown_keys(self):
+        state, order = self.cadence_fixture(entries=(0, 64, 96, 160, 256))
+        state['entryCadence'] = [60, 30]
+        state['analysis']['targetBpm'] = state['executionPlan']['targetBpm'] = 120
+        for track in order:
+            track.update(bpm=120, camelot=None)
+        _, entry, timing = self.fit_cadence_fixture(state, order, use_proposals=False)
+        self.assertEqual(entry['id'], 'okay-64')
+        self.assertEqual(timing['fadeBeats'], 8)
+        self.assertAlmostEqual(timing['plannedEntryInterval'], 60, places=3)
+
+    def test_staged_partial_mix_transitions_use_the_default_measured_fit(self):
+        state, order = self.cadence_fixture()
+        for track in order:
+            track['camelot'] = None
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        queued = {'status':'needs-analysis', 'tracks':order, 'reason':'Measured staged queue'}
+        state['queuedUpdate'] = queued
+        _, default = session.fit_background_tracks(state, queued, order, [], 2)
+        partial = copy.deepcopy(state['aiReview']['transitions'][:2])
+        partial[1]['blendBeats'] = 32
+        queued['mixTransitions'] = partial
+
+        _, prepared = session.fit_background_tracks(state, queued, order, [], 2)
+
+        self.assertEqual(prepared, default)
+        self.assertEqual([row['fadeBeats'] for row in prepared['executionPlan']['transitions']], [8, 8, 8])
+
+    def test_automatic_cadence_keeps_the_best_entrance_at_settled_tempo(self):
+        state, order = self.cadence_fixture(entries=(0, 32, 80, 96, 112))
+        state['entryCadence'] = [60, 30]
+        state['analysis']['targetBpm'] = state['executionPlan']['targetBpm'] = 120
+        for track, bpm in zip(order, (120, 121.5, 123, 123)):
+            track['bpm'] = bpm
+        for track in order[:2]:
+            cue = track['cueCandidates'][0]
+            for field in ('exitBeat', 'endBeat'):
+                cue[field] += 64
+            for field in ('exitSeconds', 'endSeconds'):
+                cue[field] += 32
+        state['executionPlan']['tempoSchedule'] = [
+            {'trackId':order[i]['id'], 'fromBpm':start, 'toBpm':stop, 'startOffsetBeats':offset,
+             'durationBeats':48, 'settleBeats':8, 'maxPitchPercent':8}
+            for i, (start, stop, offset) in enumerate(((120, 121.5, 4), (121.5, 123, 12)))
+        ]
+        plan, entry, timing = self.fit_cadence_fixture(state, order)
+        self.assertEqual(plan['tempoSchedule'][2]['toBpm'], 123)
+        self.assertEqual(entry['id'], 'okay-32')
+        self.assertAlmostEqual(timing['plannedEntryInterval'], 60.4878, places=3)
+
     def test_limited_audio_needs_verified_sound_extent_and_native_marker_agreement(self):
         rows,report,_=fixture();t=report['tracks'][0]
         t['points']=[{'label':'realEnd','seconds':30}]

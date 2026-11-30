@@ -28,6 +28,7 @@ ORDINARY_RELATED_MAX_ROWS = 4
 ORDINARY_TAIL_CATALOG_SECONDS = 8
 ORDINARY_TAIL_CATALOG_ROWS = 12
 GENRE_REDIRECT_SECONDS = 5
+TRAJECTORY_MEMBER_PROBE_SECONDS = 5
 GENRE_REDIRECT_QUERIES = 2
 GENRE_REDIRECT_CATALOG_ROWS = 16
 CHRISTIAN_GENRES = frozenset(('christian','christian gospel','christian and gospel','christian contemporary',
@@ -521,6 +522,7 @@ class RollingQueue:
             tail = order[-1]
             tail_credit = credit(tail.get('artist'))
             genre = normalized(tail.get('genre'))
+            preferred_member = genre_trajectory.preferred_member(session.state,trajectory)
 
             def score(candidate):
                 same_genre = bool(genre and genre == normalized(candidate.get('genre')))
@@ -535,9 +537,12 @@ class RollingQueue:
                 exact_landing = landing_style and candidate_style == landing_style
                 distinct_landing = distinct and (exact_landing or bool(landing_families & families))
                 preferred_credit = distinct_landing and camelot_compatible(tail.get('camelot'), candidate.get('camelot'))
-                outside_target = trajectory and genre_trajectory.genre_label(candidate.get('genre')) not in trajectory['genres']
+                member = genre_trajectory.genre_label(candidate.get('genre')) if trajectory else None
+                outside_target = bool(trajectory and member not in trajectory['genres'])
                 phase_rotation = bool(trajectory and not (distinct and camelot_compatible(tail.get('camelot'), candidate.get('camelot'))))
-                return phase_rotation, bool(outside_target), not exact_style, not matches_direction, not preferred_credit, musical_cost, not distinct_landing, candidate['id']
+                misses_share = bool(preferred_member and member!=preferred_member)
+                return (phase_rotation, outside_target, misses_share, not exact_style, not matches_direction,
+                        not preferred_credit, musical_cost, not distinct_landing, candidate['id'])
 
             folder = ((session.folder if timed_set else state.get('catalogFolder')) or {}).get('id')
             candidates = [track for track in state['candidates']
@@ -646,11 +651,13 @@ class RollingQueue:
                     if session.cancel.is_set():
                         return
                     operator = track['id'] in operator_deferred
-                    if (trajectory and discovery_allowed and upcoming and not operator and not operator_deferred
-                            and (genre_trajectory.genre_label(track.get('genre')) not in trajectory['genres']
-                                 or tail_credit & credit(track.get('artist')))
-                            and self.probe_trajectory(session,state,order,style,related_artists,slack,lookahead_seconds)):
-                        return
+                    if trajectory and discovery_allowed and upcoming and not operator and not operator_deferred:
+                        member = genre_trajectory.genre_label(track.get('genre'))
+                        if ((member not in trajectory['genres'] or tail_credit & credit(track.get('artist'))
+                                or preferred_member and member!=preferred_member)
+                                and self.probe_trajectory(session,state,order,style,related_artists,slack,
+                                                          lookahead_seconds,member=preferred_member)):
+                            return
                     if picked:
                         # Keep manual-only revisions distinct from autonomous failure recovery.
                         if operator != (picked[0]['id'] in operator_deferred):
@@ -705,6 +712,9 @@ class RollingQueue:
                         session.event(f"Preparing {picked[0]['title']} for this genre trajectory.",'genre-selection',
                                       phaseIndex=trajectory['phaseIndex'],trackId=selected[0],
                                       genres=trajectory['genres'],
+                                      **({'preferredGenre':preferred_member,
+                                          'selectedGenre':genre_trajectory.genre_label(picked[0].get('genre'))}
+                                         if preferred_member else {}),
                                       fallback=genre_trajectory.genre_label(picked[0].get('genre')) not in trajectory['genres'])
                 if deferred:
                     session.update(timedContinuation=[t for t in deferred if t['id'] not in selected])
@@ -749,6 +759,10 @@ class RollingQueue:
                     self.exact_native_misses = min(NATIVE_MISSES_BEFORE_FALLBACK,
                                                    self.exact_native_misses+self.unresolved_exact_results)
                     self.unresolved_exact_results = 0
+            if (preferred_member and discovery_allowed and upcoming and not operator_deferred
+                    and self.probe_trajectory(session,state,order,style,related_artists,slack,
+                                              lookahead_seconds,member=preferred_member)):
+                return
             if session.catalog_job and not session.catalog_job.done:
                 return
             if not discovery_allowed or slack < (9 if quick else TIMED_CATALOG_RESERVE_SECONDS):
@@ -841,23 +855,42 @@ class RollingQueue:
         job.authorize = authorize
         return False
 
-    def probe_trajectory(self, session, state, order, style, relations, slack, lookahead):
-        """Give exact distinct credits one bounded catalog window before fallback."""
-        if min(slack,lookahead)<=TIMED_CATALOG_RESERVE_SECONDS:
+    def probe_trajectory(self, session, state, order, style, relations, slack, lookahead, *, member=None):
+        """Give another compatible genre or credit one bounded catalog window."""
+        if not finite(slack) or not finite(lookahead):
+            return False
+        runway = min(slack,lookahead)
+        reserve = TIMED_CATALOG_RESERVE_SECONDS
+        if runway<=reserve or (member is not None and runway<reserve+1):
             return False
         job = session.catalog_job
         if job and not job.done:
-            return (getattr(job,'trajectory_scope',None)==self.trajectory_scope
-                    and getattr(job,'trajectory_target_only',False) and job.clock()<job.deadline)
+            waiting = (getattr(job,'trajectory_scope',None)==self.trajectory_scope
+                       and getattr(job,'trajectory_target_only',False)
+                       and (member is None or getattr(job,'trajectory_member',None)==member)
+                       and job.clock()<job.deadline)
+            if waiting and member is not None:
+                try:
+                    job.authorize()
+                except RollingCatalogRevoked as exc:
+                    job.finish(str(exc))
+                    return False
+            return waiting
         if self.trajectory_probe_index==state['index']:
             return False
-        if self.search(session,state,order,style,False,lookahead=True,relations=relations,trajectory_only=True):
+        if self.search(session,state,order,style,False,lookahead=True,relations=relations,
+                       trajectory_only=True,trajectory_member=member):
             job = session.catalog_job
             job.trajectory_probe = True
-            job.deadline = min(job.deadline, job.clock()+min(slack,lookahead)-TIMED_CATALOG_RESERVE_SECONDS)
+            seconds = runway-reserve
+            if member is not None:
+                seconds = min(seconds,TRAJECTORY_MEMBER_PROBE_SECONDS)
+                session.event(f'Checking {member} for the requested genre split.','genre-selection',
+                              stage='probing-member',preferredGenre=member)
+            job.deadline = min(job.deadline,job.clock()+seconds)
             self.trajectory_probe_index = state['index']
             return True
-        return self.pending_curator(state,order,style,False,True)
+        return member is None and self.pending_curator(state,order,style,False,True)
 
     @staticmethod
     def matches_redirect(row, redirect, namespace):
@@ -1222,13 +1255,16 @@ class RollingQueue:
 
     def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False,
                low_reserve=False, direction_limit=None, ordinary_reservation=False,
-               genre_request=None, genre_window=None, early_authority=None, trajectory_only=False, only_leads=None):
+               genre_request=None, genre_window=None, early_authority=None, trajectory_only=False, only_leads=None,
+               trajectory_member=None):
         tail = order[-1]
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         exact_subject = direction_limit and direction_limit.kind != 'genre'
         trajectory = state.get('curatorGenrePhase')
         if trajectory and (not trajectory['canDiscover'] or not (state.get('catalogFolder') or {}).get('id')
                            or not ordinary_curator_allowed(state)):
+            return False
+        if trajectory_member is not None and (not trajectory or trajectory_member not in trajectory['genres']):
             return False
         if timed_set and (not (style or exact_subject) or not scope[1] or not scope[2]):
             return False
@@ -1244,7 +1280,7 @@ class RollingQueue:
         sourced = tuple(row for row in relations if not exact_subject and isinstance(row, RelatedArtist) and row.public_seed_id()
                         and any(artist_matches(anchor,row.anchor) for anchor in (order[0],order[-1])))
         excluded = self.searched | genre_window['searched'] if genre_request else self.searched
-        leads = only_leads
+        leads = () if trajectory_member is not None else only_leads
         if leads is None:
             leads = () if exact_subject or (not timed_set and not ordinary_curator_allowed(state)) else self.hyphy_curator.hints(
                 state, order, style, sourced, activity=session.event, searched=excluded)
@@ -1266,6 +1302,8 @@ class RollingQueue:
                 terms = [style]
             else:
                 terms += [str(tail.get('genre') or style).strip(), style]
+        elif trajectory_member is not None:
+            terms = [trajectory_member]
         elif trajectory:
             terms = (list(trajectory['genres']) if trajectory_only else [
                 *trajectory['genres'],*trajectory['fallbackGenres'],*(row.name for row in sourced),*terms])
@@ -1308,6 +1346,9 @@ class RollingQueue:
             elif trajectory:
                 target_only = trajectory_only or term in identified or normalized(term) in trajectory['genres']
                 allowed = trajectory['genres'] if target_only else (*trajectory['genres'],*trajectory['fallbackGenres'])
+                if trajectory_member is not None:
+                    allowed = (trajectory_member,)
+                    job.trajectory_member = trajectory_member
                 folder = state['catalogFolder']['id']
                 used = {track['id'] for track in order}
                 job.trajectory_scope = genre_trajectory.refill_scope(trajectory)
@@ -1324,7 +1365,8 @@ class RollingQueue:
                 job.rolling_accepts = lambda row: (row['id'] not in used and not previous & credit(row.get('artist'))
                     and timed_catalog_identity(row,folder,session.loader.namespace)
                     and genre_trajectory.genre_label(row.get('genre')) in allowed)
-                self.authorize_reserved_catalog(session,job,state,order,style)
+                self.authorize_reserved_catalog(session,job,state,order,style,
+                                                exact_genre_slot=trajectory_member is not None)
             elif (ordinary_reservation or only_leads is not None) and term in identified:
                 self.authorize_reserved_catalog(session,job,state,order,style)
             if timed_set:
@@ -1387,8 +1429,9 @@ class RollingQueue:
             return True
         return False
 
-    def authorize_reserved_catalog(self, session, job, state, order, style):
+    def authorize_reserved_catalog(self, session, job, state, order, style, *, exact_genre_slot=False):
         phase_scope = genre_trajectory.refill_scope(state.get('curatorGenrePhase'))
+        phase_context = genre_trajectory.draft_context(session.state,session.folder) if exact_genre_slot else None
         expected = hint_key(state,order,style) if phase_scope is None else None
         selection_epoch = dj_settings.selection_epoch(state)
         command_id = (state['copilot'].get('command') or {}).get('id')
@@ -1407,9 +1450,14 @@ class RollingQueue:
                 if phase_scope is not None:
                     # A catalog read returns leads only. Revalidate full heard
                     # and protected orders when a resulting recording is staged.
-                    if (genre_trajectory.refill_scope(genre_trajectory.refill_target(current)) != phase_scope
+                    phase_target = genre_trajectory.refill_target(current)
+                    if (genre_trajectory.refill_scope(phase_target) != phase_scope
                             or dj_settings.selection_epoch(current)!=selection_epoch
                             or (session.folder or {}).get('id')!=job.required_folder):
+                        raise RollingCatalogRevoked()
+                    if exact_genre_slot and (phase_context is None or not phase_target['canDiscover']
+                            or current['phase']!='playing' or current.get('queuedUpdate')
+                            or genre_trajectory.draft_context(current,session.folder)!=phase_context):
                         raise RollingCatalogRevoked()
                     return
                 view = {**current, 'catalogFolder':session.folder,

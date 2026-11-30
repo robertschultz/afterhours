@@ -9,10 +9,13 @@ from hyphy_engine.dj_discovery import credit, normalized
 MAX_PHASES = 4
 MAX_GENRES = 4
 MAX_ENTRIES = 32
+MAX_MIX_WEIGHT = 32
 PHASE = ai_mix.obj({
     'genres': {'type':'array', 'minItems':1, 'maxItems':MAX_GENRES, 'items':{'type':'string'}},
     'minEntries': {'type':'integer', 'minimum':0, 'maximum':MAX_ENTRIES},
     'basis': {'type':'string', 'enum':['requested','inferred']},
+    'mixWeights': {'anyOf':[{'type':'null'}, {'type':'array', 'minItems':2, 'maxItems':MAX_GENRES,
+                   'items':{'type':'integer','minimum':1,'maximum':MAX_MIX_WEIGHT}}]},
 })
 SCHEMA = {'anyOf':[{'type':'null'}, ai_mix.obj({
     'requestId': {'type':'string'},
@@ -25,6 +28,10 @@ Keep distinct recording-level styles such as soulful house distinct from house.
 Group simultaneous opening styles together. minEntries is the lower bound on confirmed
 entries in a phase, zero only in the final phase. Use short flexible stages unless the
 operator gives a supported entry count. A distinct inferred bridge needs at least two.
+Use mixWeights only for an explicitly requested split, in the exact order of genres.
+For an even split use all ones. For explicit proportions use positive relative weights.
+Use null for unspecified proportions, alternatives joined by "or", and inferred phases.
+Weights guide choices within the phase when a compatible recording is available.
 Use null for a single style, a preference, a question, a hypothetical or future set.
 Use the offered request ID. The engine observes progression and evaluates unavailable
 destination supply, so do not claim a phase started or promise a duration.
@@ -45,7 +52,8 @@ def validate(value):
     result = []
     for index, item in enumerate(value['phases']):
         last = index==len(value['phases'])-1
-        if (not isinstance(item,dict) or set(item)!={'genres','minEntries','basis'}
+        if (not isinstance(item,dict) or set(item)-{'genres','minEntries','basis','mixWeights'}
+                or not {'genres','minEntries','basis'} <= item.keys()
                 or item['basis'] not in ('requested','inferred')
                 or (not index or last) and item['basis']!='requested'
                 or type(item['minEntries']) is not int
@@ -58,7 +66,15 @@ def validate(value):
                 for genre,value in zip(genres,item['genres']))
                 or len(set(genres))!=len(genres) or (result and set(genres)&set(result[-1]['genres']))):
             raise ValueError('Adjacent genre phases must use distinct exact style labels.')
-        result.append({**item,'genres':list(genres)})
+        weights = item.get('mixWeights')
+        phase = {'genres':list(genres),'minEntries':item['minEntries'],'basis':item['basis']}
+        if weights is not None:
+            if (item['basis']!='requested' or not isinstance(weights,list)
+                    or not len(weights)==len(genres)>=2
+                    or any(type(weight) is not int or not 1<=weight<=MAX_MIX_WEIGHT for weight in weights)):
+                raise ValueError('Genre mix weights need one supported positive weight per requested style.')
+            phase['mixWeights'] = list(weights)
+        result.append(phase)
     return {'requestId':value['requestId'],'phases':result}
 
 
@@ -89,8 +105,13 @@ def observe(runtime, started_at, index, recording):
     result = {**runtime,'startedAt':started_at,'lastIndex':index}
     if desired!=current and genre in target['genres']:
         result.update(phaseIndex=desired,confirmedEntries=0,phaseCredits=[])
+        result.pop('phaseGenreCounts',None)
+        current = desired
     elif genre not in previous['genres']:
         return result
+    if runtime['phases'][current].get('mixWeights'):
+        counts = result.get('phaseGenreCounts',{})
+        result['phaseGenreCounts'] = {**counts,genre:counts.get(genre,0)+1}
     if len(result['phaseStarts'])<=result['phaseIndex']:
         result['phaseStarts'] = [*result['phaseStarts'],
             {'index':index,'phaseIndex':result['phaseIndex'],'trackId':recording['id'],'genre':genre}]
@@ -115,6 +136,39 @@ def refill_target(state):
             'fallbackGenres':tuple(runtime['phases'][fallback]['genres']) if fallback!=desired else ()}
 
 
+def verified_cue(track,cue):
+    return (cue.get('trackId')==track['id'] and bool(cue.get('id'))
+            and cue.get('replayVerified') is True
+            and all(type(value) in (int,float) and isfinite(value)
+                    for value in (cue.get('entryBeat'),cue.get('exitBeat'))))
+
+
+def preferred_member(state, target):
+    """Find the largest remaining share using confirmed starts and the verified queue."""
+    if not target:
+        return None
+    runtime = state['genreTrajectory']
+    index = target['phaseIndex']
+    phase = runtime['phases'][index]
+    weights = phase.get('mixWeights')
+    if not weights or runtime['lastIndex']!=state['index']:
+        return None
+    counts = dict(runtime.get('phaseGenreCounts',{})) if index==runtime['phaseIndex'] else {}
+    start = runtime['lastIndex']+1
+    cues = (state.get('executionPlan') or {}).get('selections') or ()
+    for track, cue in zip(state['order'][start:],cues[start:]):
+        # Only the exact prepared prefix can be credited in advance.
+        if not verified_cue(track,cue):
+            break
+        label = genre_label(track.get('genre'))
+        if label in phase['genres']:
+            counts[label] = counts.get(label,0)+1
+    next_total = 1 + sum(counts.values())
+    total_weight = sum(weights)
+    return max(zip(phase['genres'],weights),key=lambda item: (
+               next_total*item[1]-total_weight*counts.get(item[0],0)))[0]
+
+
 def refill_scope(target):
     return (target['requestId'],target['startedAt'],target['phaseIndex']) if target else None
 
@@ -130,11 +184,8 @@ def draft_context(state, folder, *, index=None, cue_count=None):
     count = min(3,len(state['order'])-index) if cue_count is None else cue_count
     tracks = state['order'][index:index+count]
     cues = (state['executionPlan'].get('selections') or ())[index:index+count]
-    if (len(cues)!=count or len(tracks)!=count or any(
-            cue.get('trackId')!=track['id'] or not cue.get('id') or cue.get('replayVerified') is not True
-            or not all(type(value) in (int,float) and isfinite(value)
-                       for value in (cue.get('entryBeat'),cue.get('exitBeat')))
-            for track,cue in zip(tracks,cues))):
+    if (len(cues)!=count or len(tracks)!=count
+            or any(not verified_cue(track,cue) for track,cue in zip(tracks,cues))):
         return None
     return {**owner,'direction':state.get('agentDirection'),
             'cues':tuple((cue['trackId'],cue['id'],cue['entryBeat'],cue['exitBeat']) for cue in cues)}

@@ -85,6 +85,9 @@ class GenreTrajectoryTests(unittest.TestCase):
         request_schema=json.loads(body)['text']['format']['schema']['properties']['genreTrajectory']
         self.assertEqual(request_schema['anyOf'][1]['properties']['requestId']['enum'],[BRIEF['requestId']])
         self.assertEqual(agent.playback_request['genreTrajectory'],genre_trajectory.validate(BRIEF))
+        phase_schema = request_schema['anyOf'][1]['properties']['phases']['items']
+        self.assertIn('mixWeights',phase_schema['required'])
+        self.assertIn({'type':'null'},phase_schema['properties']['mixWeights']['anyOf'])
         self.assertEqual(session.calls,[('discover',('disco; boogie','','',100,130))])
 
     def test_unsolicited_or_wrong_trajectory_cannot_search_or_start(self):
@@ -188,3 +191,138 @@ class GenreTrajectoryTests(unittest.TestCase):
                 self.assertEqual(draft['tracks'][-1]['title'],expected_title)
                 self.assertEqual(draft['protectedIds'],[t['id'] for t in order])
                 self.assertEqual(session.state['order'],order)
+
+    def test_explicit_weight_shape_is_optional_and_relative(self):
+        brief = copy.deepcopy(BRIEF)
+        first = brief['phases'][0]
+        first['mixWeights'] = None
+        self.assertEqual(genre_trajectory.validate(brief),genre_trajectory.validate(BRIEF))
+        first['mixWeights'] = [2,1]
+        self.assertEqual(genre_trajectory.validate(brief)['phases'][0]['mixWeights'],[2,1])
+        for invalid in ([1], [1,2,3], [True,1], [1,0], [1,33], [1,1.5], 'balanced'):
+            with self.subTest(weights=invalid):
+                first['mixWeights'] = invalid
+                with self.assertRaisesRegex(ValueError,'mix weights'):
+                    genre_trajectory.validate(brief)
+        first['mixWeights'] = [1,1]
+        brief['phases'][1]['mixWeights'] = [1,1]
+        with self.assertRaisesRegex(ValueError,'requested style'):
+            genre_trajectory.validate(brief)
+
+    def weighted_phase(self, *, weights=(1,1), discover=True, boogie=True, key='8A', bpm=125):
+        session = DJSession(threading.Lock(),client_factory=Mock(
+            side_effect=AssertionError('No access to VirtualDJ is expected')))
+        self.addCleanup(session.crate.close)
+        session.folder = {'id':locator_digest('genre catalog')}
+        brief = copy.deepcopy(BRIEF)
+        brief['phases'][0].update(minEntries=12,mixWeights=list(weights))
+        rows = [
+            {**catalog_track(str(i),f'{style} take {i}',f'Artist {i}',
+                             bpm=bpm if i==5 else 125), 'genre':style,
+             'camelot': key if i==5 else '8A'}
+            for i,style in enumerate(('Disco','Boogie','Disco','Disco','Disco','Boogie'))
+        ]
+        for track in rows:
+            track['engine']['folder_id'] = session.folder['id']
+        order = rows[:4]
+        runtime = genre_trajectory.begin(brief)
+        for index, track in enumerate(order[:3]):
+            runtime = genre_trajectory.observe(runtime,99,index,track)
+        session.update(genreTrajectory=runtime,genreTrajectoryDiscover=discover,startedAt=99,
+                       phase='playing',active=True,index=2,candidates=rows if boogie else rows[:-1],
+                       order=order,executionPlan=committed_plan(order),rollingQueue={'status':'ready'})
+        return session,rows
+
+    def test_balanced_rank_counts_exact_cued_track_and_keeps_verified_order(self):
+        session, rows = self.weighted_phase()
+        exact = session.snapshot()
+        self.assertEqual(exact['genreTrajectory']['phaseGenreCounts'],{'disco':2,'boogie':1})
+        target = genre_trajectory.refill_target(exact)
+        self.assertEqual(genre_trajectory.preferred_member(exact,target),'boogie')
+        # A queued Disco would put the phase at 3/1, a queued Boogie at 2/2.
+        exact['order'][3] = rows[5]
+        self.assertEqual(genre_trajectory.preferred_member(exact,target),'boogie')
+        exact['executionPlan']['selections'][3] = committed_plan(rows[5:])['selections'][0]
+        self.assertEqual(genre_trajectory.preferred_member(exact,target),'disco')
+        RollingQueue().tick(session,8)
+        draft = session.state['queuedUpdate']
+        self.assertEqual(draft['tracks'][-1]['id'],rows[5]['id'])
+        self.assertEqual(draft['protectedIds'],[row['id'] for row in rows[:4]])
+        self.assertEqual(session.state['order'],rows[:4])
+
+    def test_weighted_preference_respects_existing_key_and_route_fallback(self):
+        for choices,wanted in (({'weights':(3,1)},4),({'key':'2B'},4),({'bpm':200},4),
+                               ({'boogie':False,'discover':False},4)):
+            with self.subTest(choices=choices):
+                session,rows = self.weighted_phase(**choices)
+                RollingQueue().tick(session,8)
+                self.assertEqual(session.state['queuedUpdate']['tracks'][-1]['id'],rows[wanted]['id'])
+                self.assertIsNone(session.catalog_job)
+
+    def test_missing_weighted_member_has_one_exact_bounded_probe_and_fallback(self):
+        from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill
+        from hyphy_engine.rolling_queue import TRAJECTORY_MEMBER_PROBE_SECONDS
+        from hyphy_engine.vdj_discovery import TIMED_CATALOG_RESERVE_SECONDS
+        session, rows = self.weighted_phase(boogie=False)
+        # The ordinary Curator result is deliberately nonempty and off preference.
+        curator = HyphyCuratorRefill(enabled=False)
+        curator.hints = Mock(return_value=({'artist':'Other Disco','title':'Disco lead'},))
+        rolling = RollingQueue(curator)
+        rolling.tick(session,40,lookahead_seconds=40)
+        job = session.catalog_job
+        self.assertIsNone(session.state['queuedUpdate'])
+        self.assertEqual(job.terms,['boogie'])
+        self.assertEqual(job.trajectory_member,'boogie')
+        self.assertTrue(job.rolling_accepts(rows[5]))
+        self.assertFalse(job.rolling_accepts(rows[4]))
+        self.assertLessEqual(job.deadline-job.clock(),TRAJECTORY_MEMBER_PROBE_SECONDS)
+        curator.hints.assert_not_called()
+        job.authorize()
+        rolling.tick(session,40,lookahead_seconds=40)
+        self.assertIs(session.catalog_job,job)
+        self.assertIsNone(session.state['queuedUpdate'])
+        job.finish('No provider rows for this member.')
+        rolling.tick(session,40,lookahead_seconds=40)
+        self.assertEqual(session.state['queuedUpdate']['tracks'][-1]['id'],rows[4]['id'])
+        self.assertIs(session.catalog_job,job)
+
+        session,rows = self.weighted_phase(boogie=False)
+        RollingQueue(curator).tick(session,40,lookahead_seconds=TIMED_CATALOG_RESERVE_SECONDS)
+        self.assertIsNone(session.catalog_job)
+        self.assertEqual(session.state['queuedUpdate']['tracks'][-1]['id'],rows[4]['id'])
+
+    def test_exact_probe_loses_authority_when_protected_cue_or_discovery_changes(self):
+        for change in ('cue','discover','sibling-draft','command','handoff'):
+            with self.subTest(change=change):
+                session, rows = self.weighted_phase(boogie=False)
+                rolling = RollingQueue()
+                rolling.tick(session,40,lookahead_seconds=40)
+                job = session.catalog_job
+                self.assertIsNotNone(job)
+                job.authorize()
+                if change == 'cue':
+                    session.state['executionPlan']['selections'][3]['entryBeat'] += 4
+                elif change == 'discover':
+                    session.update(genreTrajectoryDiscover=False)
+                elif change == 'sibling-draft':
+                    session.revise_queue([row['id'] for row in rows[:5]],source='operator')
+                elif change == 'command':
+                    session.state['copilot']['command']={'id':'other-command','status':'pending'}
+                else:
+                    session.update(index=3)
+                with self.assertRaises(RollingCatalogRevoked):
+                    job.authorize()
+
+    def test_confirmed_weight_counters_follow_played_phase_without_enforcing_a_quota(self):
+        session, rows = self.weighted_phase()
+        runtime = session.state['genreTrajectory']
+        before = runtime
+        self.assertIs(genre_trajectory.observe(runtime,99,2,rows[5]),runtime)
+        for index in range(3,12):
+            runtime = genre_trajectory.observe(runtime,99,index,{**rows[0],'id':str(index)})
+        self.assertEqual(before['phaseGenreCounts'],{'disco':2,'boogie':1})
+        self.assertEqual(runtime['phaseGenreCounts'],{'disco':11,'boogie':1})
+        self.assertEqual(genre_trajectory.target_index(runtime),1)
+        bridge = genre_trajectory.observe(runtime,99,12,{'id':'bridge','genre':'Funky House','artist':'Bridge'})
+        self.assertEqual(bridge['phaseIndex'],1)
+        self.assertNotIn('phaseGenreCounts',bridge)

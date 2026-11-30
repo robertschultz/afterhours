@@ -1022,8 +1022,31 @@ class SessionTests(unittest.TestCase):
     def test_timed_incoming_loop_fallback_prepares_ordinary_sync_before_the_beat(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer',loop_fallback=True)
 
-    def test_timed_incoming_loop_fallback_never_starts_or_retries_after_the_deadline(self):
+    def test_timed_incoming_loop_fallback_never_dispatches_after_a_second_deadline_miss(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-expired',loop_fallback=True)
+
+    def test_timed_handoff_recovers_once_on_a_nearby_verified_bar_without_new_setup_writes(self):
+        for control in ('slow-mixer-retry-once','slow-mixer-retry-preparation'):
+            with self.subTest(control=control):
+                self.doCleanups()
+                self.simulate_run(30,8,128,bpms=[120]*4,control=control)
+
+    def test_unlaunched_incoming_loop_fallback_recovers_with_a_plain_verified_fade(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-retry-once',loop_fallback=True)
+
+    def test_preflight_cannot_retime_twice_across_a_change_to_plain_fade(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='slow-mixer-retry-legacy-window',loop_fallback=True)
+
+    def test_retimed_handoff_does_not_reuse_bass_evidence_from_the_missed_exit(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='slow-mixer-retry-bass-rescope')
+
+    def test_expired_timed_handoff_holds_when_retime_authority_or_measured_runway_is_lost(self):
+        for control in ('slow-mixer-retry-too-late','slow-mixer-retry-second',
+                        'slow-mixer-retry-owner','slow-mixer-retry-cadence','slow-mixer-retry-cue',
+                        'slow-mixer-retry-after-reserve'):
+            with self.subTest(control=control):
+                self.doCleanups()
+                self.simulate_run(30,8,128,bpms=[120]*4,control=control)
 
     def test_slow_mixer_rechecks_controls_before_play_after_early_readback(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-takeover')
@@ -1130,6 +1153,7 @@ class SessionTests(unittest.TestCase):
         tail_lookup_budgets = []
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
+        timed_retry = control.removeprefix('slow-mixer-retry-') if control and control.startswith('slow-mixer-retry-') else None
         arm_expiry = bool(control and control.startswith('slow-mixer-expired-arm'))
         uncertain_play = control=='slow-mixer-uncertain-arm'
         close_prefix = 'slow-mixer-expired-arm-close-'
@@ -1175,6 +1199,15 @@ class SessionTests(unittest.TestCase):
                 span = 8 if control=='short-eq-final-runway-unverified-outgoing' else 32
                 cue.update(entrySeconds=32, introEndSeconds=48, exitBeat=exit_beat,
                            exitSeconds=exit_beat/2, endBeat=exit_beat+span, endSeconds=(exit_beat+span)/2)
+            if timed_retry=='legacy-window':
+                opener = report['tracks'][0]
+                opener['cueCandidates'].append({**opener['cueCandidates'][0],
+                    'id':'verified-after-second-miss','exitBeat':152,'exitSeconds':76,
+                    'endBeat':184,'endSeconds':92})
+            if timed_retry=='bass-rescope':
+                from test_bass_swap import bar
+                report['tracks'][0]['cueCandidates'][0]['bassBars']={'exit':[bar(-18)]*4+[bar(-60)]*4}
+                report['tracks'][1]['cueCandidates'][0]['bassBars']={'entry':[bar(-35)]+[bar(-18)]*7}
             if control=='short-eq-final-runway-unverified-incoming':
                 report['tracks'][1]['cueCandidates'][0]['maxBlendBeats'] = 8
             report['fingerprint'] = cue_planner.fingerprint(report['tracks'])
@@ -1232,7 +1265,7 @@ class SessionTests(unittest.TestCase):
                 s.update(phase='error',lastError='Deck tempos moved after alignment. No transition was sent.')
                 decks[0]['playing']=False;cross[0]=.46
         class Peer:
-            supports_source_signal = control=='short-eq-source-loss' or loop_fallback
+            supports_source_signal = control=='short-eq-source-loss' or loop_fallback or timed_retry=='bass-rescope'
             supports_continuous_loops = loop_fallback
             supports_pre_fader_signal = pre_fader
             def status(self):return {'automix':False,'decks':decks[:2]}
@@ -1631,19 +1664,35 @@ class SessionTests(unittest.TestCase):
         mixer_validations = []
         timed_options = {'entry_cadence':[30,60]}
         if loop_fallback:
-            from hyphy_engine.incoming_loop import ShortIntro
+            from hyphy_engine.incoming_loop import ShortIntro, schedule_loop
             from hyphy_engine.vdj_mixing import NativeHandoff
 
             # The backend supports loops and source metering. The measured
             # intro cannot land with a complete bar in this eight-beat fade.
             timed_options['loop_strategy'] = 'incoming'
             self.enterContext(patch.object(s, 'incoming_loop_intro', return_value=ShortIntro(64, 1000, 500, 8)))
+            if timed_retry=='legacy-window':
+                from hyphy_engine import vdj_session
+                legacy_reads = []
+                observe = s.observe_timed_mixer_exit
+
+                def delay_nonplain_read(client, active, incoming, current, expected, goal, *proof):
+                    if goal==124 and not proof and not legacy_reads:
+                        legacy_reads.append(goal)
+                        sleep(4.1)
+                    return observe(client,active,incoming,current,expected,goal,*proof)
+
+                self.enterContext(patch.object(s, 'observe_timed_mixer_exit', side_effect=delay_nonplain_read))
+                self.enterContext(patch.object(s, '_measured_loop_bass', return_value={'fixture':'loop-eligible'}))
+                self.enterContext(patch.object(vdj_session, 'schedule_loop',
+                    side_effect=lambda intro,goal,fade: schedule_loop(intro,goal,fade)
+                    if s.state['index']==0 and goal==124 else None))
             original_prepare = NativeHandoff.prepare_transport
             prepare_started = []
 
-            def prepare_with_serial_delay(handoff, client, outgoing, incoming, beats, *args):
+            def prepare_with_serial_delay(handoff, client, outgoing, incoming, beats, *args, **kwargs):
                 started = decks[outgoing-1]['beatPosition']
-                result = original_prepare(handoff, client, outgoing, incoming, beats, *args)
+                result = original_prepare(handoff, client, outgoing, incoming, beats, *args, **kwargs)
                 if not prepare_started and control=='slow-mixer':
                     sleep(.95)
                 prepare_started.append(started)
@@ -1663,6 +1712,22 @@ class SessionTests(unittest.TestCase):
                 return validate_armed(mixer,client,check_stems=check_stems)
 
             self.enterContext(patch.object(TransitionMixer,'validate_armed',delayed_validation))
+            if timed_retry=='bass-rescope':
+                bass_windows = []
+                arm_bass = s._arm_measured_bass
+                def log_bass_window(client, *, recipe, index, window, **options):
+                    gate = arm_bass(client,recipe=recipe,index=index,window=window,**options)
+                    if index==0:
+                        bass_windows.append((window['mixAtBeat'],bool(gate),'bassSwap' in recipe))
+                    return gate
+                self.enterContext(patch.object(s,'_arm_measured_bass',side_effect=log_bass_window))
+            if timed_retry=='after-reserve':
+                event = s.event
+                def change_control_after_reserve(message, kind, **fields):
+                    if fields.get('nextBeat'):
+                        s.state['copilot']['command']={'id':'new-operator-turn','action':'go','status':'confirmed'}
+                    return event(message,kind,**fields)
+                self.enterContext(patch.object(s,'event',side_effect=change_control_after_reserve))
             if close_action:
                 observe = s.observe_expired_mixer_arm
 
@@ -1686,17 +1751,33 @@ class SessionTests(unittest.TestCase):
             if slow_transport:
                 def delayed_transport_read(handoff, client, field, deck=None, argument=None):
                     if not handoff.dispatched:
-                        sleep(.105)
-                        if control=='slow-mixer-expired-arm-preparation' and field=='master_deck':
+                        if not timed_retry or not missed:
+                            sleep(.105)
+                        if control=='slow-mixer-expired-arm-preparation' and field=='master_deck' and not missed:
                             from hyphy_engine.dj_bridge import BridgeDeadlineReached
+                            missed.append(len(sent))
+                            raise BridgeDeadlineReached('Sync reference read missed the deadline.')
+                        if timed_retry=='preparation' and field=='master_deck' and not missed:
+                            from hyphy_engine.dj_bridge import BridgeDeadlineReached
+                            sleep(5)
                             missed.append(len(sent))
                             raise BridgeDeadlineReached('Sync reference read missed the deadline.')
                         if handoff.prepared_transport is not None and field=='crossfader':
                             if control=='slow-mixer-expired' or arm_expiry:
-                                sleep(5)
+                                sleep(9 if arm_expiry else 5)
                                 missed.append(len(sent))
                                 if close_action:
                                     s.background_job=spare
+                            if (timed_retry and timed_retry!='preparation' and s.state['index']==0
+                                    and len(missed)<(2 if timed_retry=='second' else 1)):
+                                sleep(9 if timed_retry=='too-late' else 5)
+                                missed.append(len(sent))
+                                if timed_retry=='owner':
+                                    s.state['copilot']['command']={'id':'new-operator-turn','action':'go','status':'confirmed'}
+                                elif timed_retry=='cadence':
+                                    s.state['entryCadenceRevision']='new-cadence'
+                                elif timed_retry=='cue':
+                                    decks[1]['beatPosition']=65
                             if control=='slow-mixer-fader':
                                 cross[0]=.2
                         if s.state['phase']=='playing' and field=='master_deck' and control=='slow-mixer-cue':
@@ -1882,12 +1963,30 @@ class SessionTests(unittest.TestCase):
                 with self.assertRaises(RollingContinuationHeld if control=='slow-mixer-expired' else MixerControlChanged):
                     s.start(**timed_options)
                 if loop_fallback:
-                    self.assertEqual(len(prepare_started), 1)
+                    self.assertEqual(len(prepare_started), 2)
                     self.assertLess(prepare_started[0], 124)
                 self.assertEqual(sync_sources,[])
                 self.assertTrue(decks[0]['playing'])
                 self.assertFalse(decks[1]['playing'])
                 self.assertFalse(any('hyphy_engine_crossfade' in cmd for cmd,_,_ in sent))
+                return
+            elif timed_retry not in (None,'once','preparation','bass-rescope'):
+                from hyphy_engine.vdj_session import TimedHandoffWindowExpired
+                from hyphy_engine.vdj_mixing import MixerControlChanged
+                expected_error = MixerControlChanged if timed_retry=='after-reserve' else TimedHandoffWindowExpired
+                with self.assertRaises(expected_error):
+                    s.start(**timed_options)
+                retried = [row for row in s.state['events'] if row.get('nextBeat')]
+                self.assertEqual(len(retried), int(timed_retry in ('second','after-reserve')))
+                self.assertEqual(sync_sources, [])
+                self.assertEqual(missed, [len(sent)]*(2 if timed_retry=='second' else 1))
+                self.assertTrue(decks[0]['playing'])
+                self.assertFalse(decks[1]['playing'])
+                self.assertEqual(s.state['transitions'], [])
+                if timed_retry=='legacy-window':
+                    self.assertEqual(legacy_reads,[124])
+                    self.assertTrue(any(row['text']=='Mixer readback arrived late. Waiting for a nearby verified bar.'
+                                        for row in s.state['events']))
                 return
             elif short_eq and control not in ('short-eq','short-eq-endpoint-timeout-once','short-eq-prefader-intro',
                                                'short-eq-final-runway-a','short-eq-final-runway-b'):
@@ -2049,6 +2148,32 @@ class SessionTests(unittest.TestCase):
             return
         if slow_mixer:
             transitions = result['transitions']
+            if timed_retry:
+                recovered = [row for row in result['events'] if row.get('nextBeat')]
+                self.assertEqual(len(recovered),1)
+                proof = recovered[0]
+                first = transitions[0]
+                self.assertEqual(proof['missedBeat'],124)
+                self.assertGreater(proof['observedBeat'],125)
+                if timed_retry=='once':
+                    self.assertEqual(proof['nextBeat'],140)
+                self.assertLessEqual(proof['nextBeat'],140)
+                self.assertEqual(first['timing']['mixAtBeat'],proof['nextBeat'])
+                self.assertEqual(first['timing']['rescheduledFromBeat'],124)
+                self.assertEqual(first['timing']['requestedEntryInterval'],30)
+                self.assertGreater(first['timing']['plannedEntryInterval'],30)
+                self.assertEqual(first['timing']['fadeBeats'],blend)
+                self.assertEqual(sent[missed[0]][0],'deck 2 play_sync')
+                self.assertEqual(len(missed),1)
+                self.assertEqual(sync_sources,[(2,1),(1,2),(2,1)])
+                self.assertTrue(all(row['verified'] and
+                    0<=row['observedStartBeat']-row['timing']['mixAtBeat']<=1 for row in transitions))
+                if loop_fallback:
+                    self.assertEqual(len(prepare_started),4)
+                    self.assertFalse(any(' loop ' in cmd for cmd,_,_ in sent))
+                if timed_retry=='bass-rescope':
+                    self.assertEqual(bass_windows, [(124,True,True),(140,False,False)])
+                return
             self.assertEqual([row['timing']['mixAtBeat'] for row in transitions],[124,184,124])
             if loop_fallback:
                 self.assertEqual(len(prepare_started), 3)

@@ -450,4 +450,11 @@ class RollingQueue:
             if not lookahead:
                 session.update(rollingQueue={'status': 'searching', 'term': term})
             return True
+        pending_hints = getattr(self.hyphy_curator, 'pending_hints', None)
+        if (timed_set and not lookahead and callable(pending_hints)
+                and pending_hints(state, order, style) is True):
+            # The same catalog request has remaining time and will be read on
+            # the next tick, even if no more local terms are available now.
+            session.update(rollingQueue={'status': 'searching', 'reason': 'curator-pending'})
+            return True
         return False

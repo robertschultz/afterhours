@@ -1,11 +1,15 @@
 """Synthetic crate and queue checks; no native DJ or provider requests."""
 import copy
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
+from hyphy_engine.background_analysis import BackgroundAnalysis
+from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.dj_bridge import BridgeError
-from hyphy_engine.vdj_discovery import CatalogSearch
-from hyphy_engine.vdj_session import DJSession,NativeStreamRejected
+from hyphy_engine.preparation_pool import PreparationPool
+from hyphy_engine.vdj_discovery import CatalogSearch, timed_catalog_scope
+from hyphy_engine.vdj_session import DJSession, NativeStreamRejected, TrackMetadataChanged
 from test_cue_planner import fixture
 from hyphy_engine import ai_mix
 from hyphy_engine import cue_planner
@@ -173,6 +177,121 @@ class QueueRevisionTests(unittest.TestCase):
             s.substitute_rejected_preload(2)
         self.assertIs(s.state['queuedUpdate'],pending)
         self.assertEqual([row['id'] for row in s.state['order']],['0','1','2','3'])
+
+    def changed_preload(self):
+        s,plan = self.prepared()
+        order = s.state['order']
+        order[2].update(bpm=128.2051239013672, key='A major', camelot='11B')
+        changed = TrackMetadataChanged({**order[2], 'bpm':126.76056671142578, 'key':'B-flat major',
+                                        'camelot':'6B', 'engineChecked':True})
+        s.state['setlist']['sourceById'] = {track['id']: 'planner' for track in order}
+        s.update(index=1, entryCadence=[30,60], rollingQueue={'status':'preparing'},
+                 candidates=[*order[:2],changed.track,order[3]],
+                 telemetry={'sampledAt':time.time(),'crossfader':1,'decks':[
+                     {'deck':1,'id':'2','playing':False}, {'deck':2,'id':'1','playing':True}]})
+        s.analysis_cache['2'] = {'stale':True}
+        return s,plan,changed
+
+    def test_metadata_change_rebases_owned_timed_scan_without_revoking_available_recording(self):
+        s,original,changed = self.changed_preload()
+        staged = {'id':'4','title':'later measured pick'}
+        s.update(queuedUpdate={'id':'draft','status':'ready','tracks':[*s.state['order'],staged],
+                 'protectedIds':['0','1','2'], 'rollingTrackId':'4','sourceById':{'4':'planner'},
+                 'timedScope':timed_catalog_scope(s.state,s.folder), 'partialTracks':s.state['order'],
+                 'partialPrepared':{'stale':True}, 'prepared':{'stale':True}})
+        job = s.background_job = Mock(revision='draft', tracks=[staged])
+        with patch('hyphy_engine.cue_planner.verify_receipts') as verify, patch.object(s,'send') as send:
+            order,plan = s.substitute_rejected_preload(2, metadata_change=changed)
+        self.assertEqual([row['id'] for row in order],['0','1','3'])
+        self.assertEqual(plan['selections'][:2],original['selections'][:2])
+        self.assertEqual(plan['tempoSchedule'][:2],original['tempoSchedule'][:2])
+        self.assertEqual(plan['transitions'][0],original['transitions'][0])
+        draft = s.state['queuedUpdate']
+        self.assertEqual((draft['id'],draft['status'],draft['protectedIds']), ('draft','analyzing',['0','1']))
+        self.assertEqual([row['id'] for row in draft['tracks']], ['0','1','3','4'])
+        self.assertEqual(draft['sourceById'], {'4':'planner'})
+        self.assertIsNone(draft['prepared'])
+        self.assertNotIn('partialPrepared',draft)
+        self.assertIs(s.background_job,job)
+        self.assertEqual(s.snapshot()['recordingAvailability'], [])
+        self.assertEqual(s.state['candidates'][2],changed.track)
+        self.assertNotIn('2',s.analysis_cache)
+        self.assertEqual(s.state['events'][-1]['basis'], 'native-metadata-changed')
+        verify.assert_called_once()
+        send.assert_not_called()
+
+    def test_metadata_change_does_not_replace_pins_holds_uncertain_pairs_or_operator_drafts(self):
+        for condition in ('pin','lock','hold','command','operator','operator-draft','stale-scope','wrong-identity','audible'):
+            with self.subTest(condition=condition):
+                s,_,changed = self.changed_preload()
+                if condition=='pin':s.update(setPins=['2'])
+                if condition=='lock':s.state['setlist']['lockedIds']=['3']
+                if condition=='hold':s.state['copilot']['held']=True
+                if condition=='command':s.state['copilot']['command']={'status':'pending'}
+                if condition=='operator':s.state['setlist']['sourceById']['2']='operator'
+                if condition=='operator-draft':s.update(queuedUpdate={'tracks':s.state['order']})
+                if condition=='stale-scope':s.update(queuedUpdate={'rollingTrackId':'4','timedScope':['stale']})
+                if condition=='wrong-identity':changed.track['id']='wrong'
+                if condition=='audible':s.state['telemetry']['decks'][0]['playing']=True
+                before=s.snapshot()
+                with patch.object(s,'send') as send,patch.object(s,'verify_analysis_receipts') as verify:
+                    with self.assertRaises(ValueError if condition=='audible' else TrackMetadataChanged):
+                        s.substitute_rejected_preload(2,metadata_change=changed)
+                self.assertEqual(s.snapshot(),before)
+                self.assertIn('2',s.analysis_cache)
+                send.assert_not_called();verify.assert_not_called()
+
+    def test_metadata_change_cannot_be_reintroduced_from_preserved_pool_and_child_caches(self):
+        s,_,changed = self.changed_preload()
+        track = {**s.state['order'][3], 'id':'4', 'title':'Independent measured pick'}
+        retained = {'other':True}
+        s.analysis_cache['4'] = retained
+        s.update(queuedUpdate={'id':'draft','status':'ready','tracks':[*s.state['order'],track],
+                 'protectedIds':['0','1','2'],'rollingTrackId':'4','sourceById':{'4':'planner'},
+                 'timedScope':timed_catalog_scope(s.state,s.folder)})
+        pool = s.background_job = PreparationPool(s,'draft',[track],s.analysis_cache)
+        child = BackgroundAnalysis(s,pool.revision,[track],pool.cache,deck=3)
+        pool.jobs.append(child)
+        self.assertEqual(pool.cache['2'],{'stale':True})
+        self.assertEqual(child.cache['2'],{'stale':True})
+        native = Mock()
+        with patch('hyphy_engine.cue_planner.verify_receipts'):
+            s.substitute_rejected_preload(2,metadata_change=changed)
+            self.assertNotIn('2',pool.cache)
+            self.assertNotIn('2',child.cache)
+            self.assertEqual(pool.cache['4'],retained)
+            self.assertEqual(child.cache['4'],retained)
+            pool.done=True;pool.error='Independent fixture preparation ended.'
+            s.service_background(native,30)
+        self.assertNotIn('2',s.analysis_cache)
+        self.assertEqual(s.analysis_cache['4'],retained)
+        self.assertEqual(s.snapshot()['recordingAvailability'],[])
+        native.send.assert_not_called()
+
+    def test_metadata_change_never_promotes_next_recording_with_exact_availability_restriction(self):
+        for during_fit in (False,True):
+            with self.subTest(during_fit=during_fit):
+                s,_,changed = self.changed_preload()
+                blocked = recording_id('virtualdj',locator_digest('blocked native fallback'))
+                def exact_id(value):
+                    if isinstance(value,dict):return {exact_id(k):exact_id(v) for k,v in value.items()}
+                    if isinstance(value,list):return [exact_id(row) for row in value]
+                    return blocked if value=='3' else value
+                s.state=exact_id(s.state)
+                observed = {'source':'operator-confirmed','reference':'verified-preview','sha256':'1'*64}
+                def record_provider_restriction(*_):
+                    s.availability.record_preview_only(blocked,'fixture provider',30,observed)
+                if not during_fit:record_provider_restriction()
+                before=copy.deepcopy(s.state)
+                with patch('hyphy_engine.cue_planner.verify_receipts',
+                           side_effect=record_provider_restriction if during_fit else None), patch.object(s,'send') as send:
+                    with self.assertRaisesRegex(ValueError,'confirmed only a 30-second preview'):
+                        s.substitute_rejected_preload(2,metadata_change=changed)
+                self.assertEqual(s.state,before)
+                self.assertNotIn('2',s.analysis_cache)
+                self.assertEqual(s.availability.blocked(blocked)['code'],'provider-preview-only')
+                self.assertIsNone(s.availability.blocked(changed.track['id']))
+                send.assert_not_called()
 
     def test_prepared_future_order_waits_for_handoff_and_keeps_armed_transition(self):
         s,original=self.prepared();ids=['0','1','3','2']

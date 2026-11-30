@@ -9,7 +9,7 @@ from hyphy_engine import dj_agent, dj_discovery, queue_planning, tempo_planner
 from hyphy_engine.agent_loop import Lookups
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
-from hyphy_engine.hyphy_curator_refill import RelatedArtist
+from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, RelatedArtist
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.vdj_discovery import CatalogSearch
 from hyphy_engine.vdj_session import DJSession
@@ -27,6 +27,13 @@ def catalog_track(locator, title, artist, *, bpm=125, remix=None):
 
 
 class QueuePlanningTests(unittest.TestCase):
+    def test_idle_background_poll_does_not_copy_full_playback_history(self):
+        self.session.update(queuedUpdate=None)
+        client=Mock()
+        with patch.object(self.session,'snapshot',side_effect=AssertionError('Unneeded full playback history')):
+            self.session.service_background(client,30)
+        self.assertEqual(client.mock_calls,[])
+
     def setUp(self):
         self.session = DJSession(threading.Lock(), client_factory=Mock(side_effect=AssertionError('No native connection')))
         self.tracks = [track('a'), track('b', '4A'), track('c'), track('d'), track('x')]
@@ -501,6 +508,57 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertTrue(self.session.catalog_job.rolling)
         self.assertIs(self.session.state['queuedUpdate'],queued)
         self.assertEqual(self.session.snapshot()['rollingQueue']['status'],'preparing')
+
+    def test_timed_final_record_waits_for_current_curator_hints_with_safe_runway(self):
+        native = self.timed_set(['a', 'b'], index=1, seen=[])
+        self.session.state['analysis'] = {'tracks': [{**native['b'], 'duration': 539.005}]}
+        now = [10]
+        relation_cache = Mock()
+        relation_cache.get.return_value.status = 'unavailable'
+        worker = HyphyCuratorRefill(enabled=True, clock=lambda: now[0], artist_relations=relation_cache)
+        roller = RollingQueue(worker)
+        roller.timed_scope = timed_catalog_scope(self.session.snapshot(), self.session.folder)
+        roller.searched.update({'fixture artist', 'house'})
+        previous_catalog = self.session.catalog_job
+
+        with (patch('hyphy_engine.hyphy_curator_refill.Thread'),
+              patch('hyphy_engine.rolling_queue.DISCOVERY.hints', return_value=())):
+            roller.tick(self.session, 35)
+            self.assertEqual(self.session.state['rollingQueue'], {'status': 'searching', 'reason': 'curator-pending'})
+            self.assertIs(self.session.catalog_job, previous_catalog)
+            self.assertGreater(self.session.final_preparation_runway(native['b'], 1, {'position': 123.072}), 300)
+
+            future_start = self.session.snapshot()
+            self.assertFalse(worker.pending_hints({**future_start, 'startedAt': 2}, future_start['order'], 'house'))
+            self.assertFalse(worker.pending_hints(future_start, future_start['order'], 'gospel'))
+            revoked = {**future_start, 'copilot': {**future_start['copilot'], 'selectionEpoch': 1}}
+            self.assertFalse(worker.pending_hints(revoked, future_start['order'], 'house'))
+            worker.future.set_result(({'artist': 'New Artist', 'title': 'New Recording'},))
+            # The result may complete before this worker can consume it.
+            self.assertTrue(worker.pending_hints(future_start, future_start['order'], 'house'))
+            roller.tick(self.session, 35)
+
+        self.assertFalse(worker.pending_hints(future_start, future_start['order'], 'house'))
+        self.assertEqual(self.session.catalog_job.terms, ['New Artist New Recording'])
+        self.assertEqual(self.session.state['rollingQueue']['status'], 'searching')
+        self.assertIsNone(self.session.state['queuedUpdate'])
+
+    def test_timed_final_record_does_not_wait_for_an_overdue_curator_lookup(self):
+        self.timed_set(['a', 'b'], index=1, seen=[])
+        now = [10]
+        relation_cache = Mock()
+        relation_cache.get.return_value.status = 'unavailable'
+        worker = HyphyCuratorRefill(enabled=True, clock=lambda: now[0], artist_relations=relation_cache)
+        roller = RollingQueue(worker)
+        roller.timed_scope = timed_catalog_scope(self.session.snapshot(), self.session.folder)
+        roller.searched.update({'fixture artist', 'house'})
+        with (patch('hyphy_engine.hyphy_curator_refill.Thread'),
+              patch('hyphy_engine.rolling_queue.DISCOVERY.hints', return_value=())):
+            roller.tick(self.session, 35)
+            now[0] += PENDING_LOOKUP_SECONDS
+            roller.tick(self.session, 35)
+        self.assertEqual(self.session.state['rollingQueue']['status'], 'held')
+        self.assertIsNone(self.session.state['queuedUpdate'])
 
     def test_timed_refill_uses_distinct_catalog_credit_before_shared_credit(self):
         rows = [{**track(key, bpm=120), 'artist': artist, 'genre': 'Christian'} for key, artist in (
@@ -1086,12 +1144,12 @@ class QueuePlanningTests(unittest.TestCase):
         request={'status':'preparing','source':'voice','sessionId':state['id'],
                  'revision':agent.state['revision'],'orderIds':[t['id'] for t in state['order']],
                  'expiresAt':agent.clock()+60,'fastOpeningQuery':'daft punk'}
-        for scope in (None,'finite'):
+        for scope in ('ongoing',None,'finite'):
             with self.subTest(scope=scope):
                 agent.playback_request={**request,'scope':scope}
                 self.session.start.reset_mock()
                 self.assertTrue(agent.advance_playback())
-                self.assertEqual(self.session.start.call_args.kwargs.get('rolling_queue',False),scope is None)
+                self.assertEqual(self.session.start.call_args.kwargs.get('rolling_queue',False),scope!='finite')
 
     def test_voice_title_by_artist_starts_that_recording_with_a_distinct_followup(self):
         self.session.start=Mock()
@@ -1111,7 +1169,8 @@ class QueuePlanningTests(unittest.TestCase):
             'status':'complete','query':search,'foundIds':[item['id'] for item in candidates]})
         agent.tick(force=True)
         self.assertEqual([item['id'] for item in self.session.snapshot()['order']],['requested','next'])
-        self.session.start.assert_called_once_with(initialize_mixer=True,immediate=True,rolling_queue=True)
+        self.assertEqual(agent.playback_request['scope'],'finite')
+        self.session.start.assert_called_once_with(initialize_mixer=True,immediate=True)
         evaluator.assert_not_called()
 
     def test_next_track_prefers_a_verified_cue_between_key_matches(self):

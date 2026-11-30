@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from hyphy_engine.dj_agent import DJAgent
-from hyphy_engine.playback_requests import intent
+from hyphy_engine.playback_requests import explicit_talk_limit, intent, talk_scope
 from test_agent_scenarios import ScenarioSession
 from test_dj_agent import decision,settled
 
@@ -24,6 +24,50 @@ class PlaybackSession(ScenarioSession):
 
 
 class PlaybackRequestTests(unittest.TestCase):
+    def test_spoken_limits_require_operator_words_or_exact_catalog_evidence(self):
+        catalog = [
+            {'title':'Get Lucky','artist':'Daft Punk','genre':'Disco'},
+            {'title':'Digital Love','artist':'Daft Punk','genre':'House'},
+            {'title':'House','artist':'Other Artist','genre':'Pop'},
+            {'title':'Happy at Last','artist':'Forrest Frank','genre':'Christian Contemporary'},
+        ]
+        for text in ('Play Get Lucky', 'Play Digital Love by Daft Punk', 'Play me Get Lucky'):
+            with self.subTest(text=text):
+                self.assertEqual(talk_scope(text,catalog),'finite')
+        for text in ('Play only Get Lucky and Digital Love',
+                     'Play three tracks', 'Play two more songs', 'Play three Daft Punk songs',
+                     'Start a 30-minute set', 'Play disco for half an hour', 'Play disco until midnight',
+                     'Play disco and keep going for an hour', "Play disco, don't exceed 20 minutes",
+                     'Only play Daft Punk', 'Play Daft Punk only', 'I only want to hear Daft Punk', 'Play the Discovery album',
+                     'Play three tracks then keep going', 'Play some house and then stop'):
+            with self.subTest(text=text):
+                self.assertTrue(explicit_talk_limit(text))
+                self.assertIsNone(talk_scope(text,catalog))
+        for text in ('Play Forrest Frank', 'Start a set based on disco', 'Play some music by Daft Punk'):
+            with self.subTest(text=text):
+                self.assertEqual(talk_scope(text,catalog),'ongoing')
+        self.assertIsNone(talk_scope('Play Forest Fran—',catalog))
+        catalog.append({'title':'More to Come','artist':'Forrest Frank','genre':'Christian Contemporary'})
+        self.assertEqual(talk_scope('Play Forest Fran—',catalog,selected=catalog),'ongoing')
+        alternate={'title':'Another Recording','artist':'Forrest Franklin'}
+        self.assertIsNone(talk_scope('Play Forest Fran—',[*catalog,alternate],selected=catalog))
+        self.assertIsNone(talk_scope('Play House',catalog))  # Exact title and genre collide.
+        self.assertIsNone(talk_scope('Play some house and then stop',catalog))
+        self.assertIsNone(talk_scope('Play Unknown Track',catalog))
+        self.assertFalse(explicit_talk_limit('Play disco for 40 seconds per track'))
+        self.assertTrue(explicit_talk_limit('Just a few',clarification=True))
+        self.assertFalse(explicit_talk_limit('Just a few'))
+
+    def test_literal_catalog_names_do_not_trigger_spoken_constraint_inference(self):
+        catalog=[{'title':'Just Fine','artist':'Nothing But Thieves','genre':'Rock'},
+                 {'title':'You Only','artist':'Fixture','genre':'Rock'}]
+        self.assertEqual(talk_scope('Play Nothing But Thieves',catalog),'ongoing')
+        self.assertEqual(talk_scope('Play Just Fine',catalog),'finite')
+        self.assertFalse(explicit_talk_limit('Play You Only',catalog))
+        for text in ('Play Nothing But Thieves','Play Just Fine'):
+            self.assertFalse(explicit_talk_limit(text,catalog))
+            self.assertFalse(explicit_talk_limit(text))
+
     def test_fresh_spoken_start_after_takeover_keeps_an_actionable_manual_mode_receipt(self):
         session, agent, evaluator = self.make()
         session.update(phase='stopped', copilot={'mode':'off'}, telemetry={'decks':[]}, setPins=['c'])

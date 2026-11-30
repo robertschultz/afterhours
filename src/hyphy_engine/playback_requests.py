@@ -1,8 +1,32 @@
 """Explicit operator playback intent; model prose never grants transport."""
 import re
+from difflib import SequenceMatcher
+
+from hyphy_engine.dj_discovery import credit, normalized
 
 
 NAMED_PLAY = re.compile(r'^(?:play|start playing|start (?:a |the )?(?:new )?(?:dj )?(?:session|set|mix) (?:based on|inspired by|with|of|around|featuring))\s+(\S.*)$')
+# Detect only clear limits this automatic Talk entry point cannot enforce.
+SPOKEN_BOUND = re.compile(
+    r"\b(?:and then stop|then stop|keep it to|stick to|only play|play only|only$|exclusively$|"
+    r"(?:play|start) (?:the |this |whole |full )?album|the (?:whole|entire) album|album$|"
+    r"from start to finish|front to back|until (?:noon|midnight|\d)|"
+    r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|\d+) "
+    r"(?:more )?(?:(?!(?:seconds?|minutes?|hours?|per)\b)[\w'-]+ ){0,3}"
+    r"(?:songs?|tracks?|recordings?)(?![\w -]*\bevery\b)|"
+    r"(?:for |don't exceed |no more than )(?:(?:half )?an?|\d+|one|two|three|ten) "
+    r"(?:minutes?|hours?)(?!\s+(?:per|each)\b)|\d+[- ](?:seconds?|minutes?|hours?) (?:set|mix))\b"
+)
+
+
+def explicit_talk_limit(text,catalog=(),*,clarification=False):
+    value=normalized_intent(text) or ''
+    if not value or talk_scope(text,catalog):
+        return False
+    if clarification and re.fullmatch(r'(?:just |only )?(?:a few|a couple|[1-9]|one|two|three|four)',value):
+        return True
+    return bool(re.match(r"^(?:(?:i (?:only )?want|i'd like) to )?(?:(?:only|just) )?(?:play|start|put|hear|keep|stick)\b",value)
+                and (SPOKEN_BOUND.search(value) or value.startswith('i only want ')))
 
 
 def named_query(text):
@@ -19,6 +43,59 @@ def named_recording(query):
     if not isinstance(query,str):return None,None
     title, separator, artist = query.rpartition(' by ')
     return (title, artist) if separator and title and artist else (None, None)
+
+
+def talk_music_query(value):
+    play=re.fullmatch(r'(?:play(?: me)?|start playing|put on) (.+)|put (.+) on',value or '')
+    return re.sub(r'(?:,? now|,? right now)$','',play[1] or play[2]) if play else ''
+
+
+def talk_track_matches(text, track):
+    query=talk_music_query(normalized_intent(text))
+    title,artist=named_recording(query)
+    return (bool(query) and normalized(title or query)==normalized(track.get('title'))
+            and (not artist or normalized(artist) in credit(track.get('artist'))))
+
+
+def talk_scope(text,catalog=(),*,selected=()):
+    """Use exact titles, artists and genres to distinguish a set from a recording."""
+    value=normalized_intent(text) or ''
+    named=NAMED_PLAY.fullmatch(value)
+    query=talk_music_query(value) or (named[1] if named else '')
+    clean=normalized(query)
+    if not clean:
+        return None
+    titles={normalized(track.get('title')) for track in catalog}
+    topics={name for track in catalog for name in
+            {normalized(track.get('artist')),normalized(track.get('genre')),*credit(track.get('artist'))}}
+    if clean in titles & topics:
+        return None
+    if clean in titles or (' by ' in query and any(talk_track_matches(text,row) for row in catalog)):
+        return 'finite'
+    broad=re.sub(r'^(?:some music by |something (?:by|from) |music (?:by|from) |some )','',clean)
+    if clean in topics or (broad and broad in topics and broad not in titles):
+        return 'ongoing'
+    if re.search(r'[-–—…]$',query):
+        artist=truncated_artist(clean,{name for track in catalog for name in credit(track.get('artist'))})
+        if artist:
+            selected_titles={normalized(track.get('title')) for track in selected if artist in credit(track.get('artist'))}
+            if len(selected_titles-{''})>=2:
+                return 'ongoing'
+    return None
+
+
+def truncated_artist(query, artist_names):
+    words=query.split()
+    if len(words)<2 or len(words[-1])<3:
+        return None
+    prefix=' '.join(words[:-1])
+    matches=[]
+    for name in artist_names:
+        parts=name.split()
+        if (len(parts)==len(words) and parts[-1].startswith(words[-1])
+                and SequenceMatcher(None,prefix,' '.join(parts[:-1])).ratio()>=.85):
+            matches.append(name)
+    return matches[0] if len(matches)==1 else None
 
 
 def ready_opening(snapshot):

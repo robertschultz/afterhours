@@ -1019,6 +1019,12 @@ class SessionTests(unittest.TestCase):
     def test_slow_serial_mixer_readback_finishes_inside_the_alternating_handoff_windows(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer')
 
+    def test_timed_incoming_loop_fallback_prepares_ordinary_sync_before_the_beat(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer',loop_fallback=True)
+
+    def test_timed_incoming_loop_fallback_never_starts_or_retries_after_the_deadline(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-expired',loop_fallback=True)
+
     def test_slow_mixer_rechecks_controls_before_play_after_early_readback(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-takeover')
 
@@ -1106,7 +1112,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn('signal was below the verification floor',session.state['message'])
         self.assertIn('Automatic mixing is paused',session.state['message'])
 
-    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None):
+    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False):
         """Deterministic peer simulation; this does not play or assess music."""
         short_eq = bool(control and control.startswith('short-eq'))
         pre_fader = short_eq and control.startswith('short-eq-prefader-')
@@ -1226,7 +1232,8 @@ class SessionTests(unittest.TestCase):
                 s.update(phase='error',lastError='Deck tempos moved after alignment. No transition was sent.')
                 decks[0]['playing']=False;cross[0]=.46
         class Peer:
-            supports_source_signal = control=='short-eq-source-loss'
+            supports_source_signal = control=='short-eq-source-loss' or loop_fallback
+            supports_continuous_loops = loop_fallback
             supports_pre_fader_signal = pre_fader
             def status(self):return {'automix':False,'decks':decks[:2]}
             def send(self,script):return send(self,script)
@@ -1622,6 +1629,27 @@ class SessionTests(unittest.TestCase):
                 return decks[ramp.deck-1]['beatPosition']
             self.enterContext(patch.object(s,'timed_ramp_solo_beat',side_effect=solo_clock))
         mixer_validations = []
+        timed_options = {'entry_cadence':[30,60]}
+        if loop_fallback:
+            from hyphy_engine.incoming_loop import ShortIntro
+            from hyphy_engine.vdj_mixing import NativeHandoff
+
+            # The backend supports loops and source metering. The measured
+            # intro cannot land with a complete bar in this eight-beat fade.
+            timed_options['loop_strategy'] = 'incoming'
+            self.enterContext(patch.object(s, 'incoming_loop_intro', return_value=ShortIntro(64, 1000, 500, 8)))
+            original_prepare = NativeHandoff.prepare_transport
+            prepare_started = []
+
+            def prepare_with_serial_delay(handoff, client, outgoing, incoming, beats, *args):
+                started = decks[outgoing-1]['beatPosition']
+                result = original_prepare(handoff, client, outgoing, incoming, beats, *args)
+                if not prepare_started and control=='slow-mixer':
+                    sleep(.95)
+                prepare_started.append(started)
+                return result
+
+            self.enterContext(patch.object(NativeHandoff, 'prepare_transport', prepare_with_serial_delay))
         if slow_mixer:
             from hyphy_engine.vdj_mixing import NativeHandoff, TransitionMixer
             validate_armed = TransitionMixer.validate_armed
@@ -1852,7 +1880,10 @@ class SessionTests(unittest.TestCase):
                 from hyphy_engine.vdj_session import RollingContinuationHeld
                 from hyphy_engine.vdj_mixing import MixerControlChanged
                 with self.assertRaises(RollingContinuationHeld if control=='slow-mixer-expired' else MixerControlChanged):
-                    s.start(entry_cadence=[30,60])
+                    s.start(**timed_options)
+                if loop_fallback:
+                    self.assertEqual(len(prepare_started), 1)
+                    self.assertLess(prepare_started[0], 124)
                 self.assertEqual(sync_sources,[])
                 self.assertTrue(decks[0]['playing'])
                 self.assertFalse(decks[1]['playing'])
@@ -1948,7 +1979,7 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(s.state['activeHandoff']['status'],'held')
                 return
             elif slow_mixer or short_eq:
-                s.start(entry_cadence=[30,60])
+                s.start(**timed_options)
             elif ready_priority:
                 s.start(rolling_queue=True, entry_cadence=[60,30])
             elif metadata_recheck:
@@ -2019,6 +2050,11 @@ class SessionTests(unittest.TestCase):
         if slow_mixer:
             transitions = result['transitions']
             self.assertEqual([row['timing']['mixAtBeat'] for row in transitions],[124,184,124])
+            if loop_fallback:
+                self.assertEqual(len(prepare_started), 3)
+                self.assertTrue(all(start < row['timing']['mixAtBeat'] for start, row in zip(prepare_started, transitions)))
+                self.assertEqual([row['incomingLoop']['status'] for row in transitions], ['skipped']*3)
+                self.assertFalse(any(' loop ' in command for command, _, _ in sent))
             self.assertTrue(all(row['verified'] and 0<=row['observedStartBeat']-row['timing']['mixAtBeat']<=1
                                 for row in transitions))
             entries = [at for cmd,at,_ in sent if cmd.endswith((' play','play_sync'))]

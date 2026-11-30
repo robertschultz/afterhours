@@ -283,7 +283,7 @@ def verified_energy(recording_id, duration, root=REPORTS, *, require_duration_ma
             # A frame straddling the saved boundary counts in full. Never infer
             # silence from a fractional frame, marker alone, or a shorter scan.
             quiet_padding = (0 < extra <= 1 and receipt['soundEndSeconds'] <= duration and
-                             all(row['rmsDb'] <= -55 for row in features
+                             all(row['rmsDb'] + row['crestDb'] <= -55 for row in features
                                  if row['seconds'] + row['duration'] > duration))
             if not quiet_padding:
                 if require_duration_match:

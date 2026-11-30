@@ -122,21 +122,25 @@ class AudioAnalysisTests(unittest.TestCase):
             data.update(duration=duration,totalFrames=frames,coveredFrames=frames,features=[])
             for i in range(276):
                 start=i/2
-                level=-20 if start<136 else (-66,-70,-73.4,-77.7)[i-272]
+                level=-20 if start<136 else (-66,-73.4,-77.720207,-93.929435)[i-272]
                 row={**prototype,'seconds':start,'duration':min(.5,duration-start),'rmsDb':level}
                 data['features'].append(row)
-            data['features'][-1]['rmsDb']=-93.9
+            data['features'][-2]['crestDb']=-66.787173-(-77.720207)
+            data['features'][-1]['crestDb']=-90.308999-(-93.929435)
             return data
 
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
             for name,saved,end in [('quiet',137.140,135.590667),('shorter',137.8,135.590667),
                                    ('overlong',136.6,135.590667),('marker',137.140,137.2),
-                                   ('straddling',137.140,135.590667),('late signal',137.140,135.590667)]:
+                                   ('straddling',137.140,135.590667),('late signal',137.140,135.590667),
+                                   ('straddling impulse',137.140,135.590667),('late impulse',137.140,135.590667)]:
                 with self.subTest(name=name):
                     data=padded_report()
                     if name=='straddling':data['features'][-2]['rmsDb']=-54.9
                     if name=='late signal':data['features'][-1]['rmsDb']=-30
+                    if name in ('straddling impulse','late impulse'):
+                        data['features'][-2 if name=='straddling impulse' else -1].update(rmsDb=-58.5,crestDb=46.5)
                     peer=Peer(root)
                     with patch(__name__+'.report',side_effect=lambda:copy.deepcopy(data)):
                         receipt=scan_track(peer,TRACK,end,root=root,clock=peer.clock,wait=peer.wait)

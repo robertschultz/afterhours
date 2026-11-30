@@ -47,7 +47,7 @@ def validate_waveform(data,sound_end,source_feature_digest):
 def source_evidence(sid,duration,digest,root):
     source=read_scan(sid,root)
     energy=verified_energy(sid,duration,root)
-    if not source or not energy or source[1]!=digest:
+    if not source or not energy or source[1]!=digest or energy['reportDigest']!=digest:
         raise BridgeError('Prepare verified audio analysis for this exact recording first.')
     return source[0],hashlib.sha256(json.dumps(source[0]['features'],sort_keys=True).encode()).hexdigest()
 
@@ -56,14 +56,14 @@ def verified_waveform(sid,duration,source_digest,root=REPORTS):
     observed=read_waveform(sid,root);path=root/(sid+'.waveform.verified.json')
     if not observed or path.is_symlink() or not path.is_file() or path.stat().st_size>16000:return None
     try:
-        _,feature_digest=source_evidence(sid,duration,source_digest,root)
+        source,feature_digest=source_evidence(sid,duration,source_digest,root)
         data,digest=observed;receipt=json.loads(path.read_text())
         if (receipt.get('version')!=1 or receipt.get('recordingId')!=sid or
                 receipt.get('sourceReportDigest')!=source_digest or receipt.get('reportDigest')!=digest or
                 receipt.get('audioSaved') is not False or receipt.get('method')!='two-stable-waveforms-and-verified-analysis' or
                 type(receipt.get('passes')) is not int or receipt['passes']<2 or
                 type(receipt.get('stableForSeconds')) not in (int,float) or
-                not 1<=receipt['stableForSeconds']<=40 or abs(data['duration']-duration)>.05):return None
+                not 1<=receipt['stableForSeconds']<=40 or data['duration']!=source['duration']):return None
         details=validate_waveform(data,receipt['soundEndSeconds'],feature_digest)
         if details['envelopeDigest']!=receipt.get('envelopeDigest'):return None
         return {'trackId':'virtualdj:'+sid,'sourceReportDigest':source_digest,'reportDigest':digest,

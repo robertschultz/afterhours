@@ -1847,13 +1847,14 @@ class DJSession:
             except BridgeError as error:
                 job.finish(str(error));return
             margin = seconds_available-RELATED_PREFETCH_YIELD_SECONDS
+            remaining = job.deadline - job.clock()
             if (not callable(limit) or not math.isfinite(margin) or margin <= 0
-                    or (self.background_job is not None and not self.background_job.navigation_idle()) or job.clock()>=job.deadline):
+                    or (self.background_job is not None and not self.background_job.navigation_idle()) or remaining <= 0):
                 job.finish('Related-artist search yielded to the next measured handoff.')
                 return
             job.related_prefetch_running=True
         try:
-            with limit(min(1,margin)):
+            with limit(min(1, margin, remaining)):
                 job.step(client)
         except (BridgeError,ValueError,OSError) as error:
             message = ('The related-artist catalog step reached its timing limit.'
@@ -4296,7 +4297,7 @@ class DJSession:
                             or (control.get('command') or {}).get('status')=='pending'):
                         raise MixerControlChanged('The handoff lost its playback authority. No Play was sent.')
 
-                can_budget_catalog = bool(entry_cadence and planned and callable(getattr(client,'catalog_step_budget',None)))
+                can_budget_catalog = bool(planned and callable(getattr(client,'catalog_step_budget',None)))
                 final_rolling = bool(final and planned and rolling)
                 timed_rolling = bool(entry_cadence and final_rolling)
                 with self.lock:
@@ -4505,7 +4506,12 @@ class DJSession:
                                     continue  # adopt an insertion received as the last window ended
                                 self.state['phase']='stopping'
                         break
-                    lookahead_slack = slack if can_budget_catalog and not final else 0
+                    lookahead_slack = 0
+                    if can_budget_catalog and not final:
+                        cued = t['decks'][incoming-1]
+                        if entry_cadence or (self.mixer and cued.get('loaded') is True and
+                                             cued.get('playing') is False and cued.get('id') == expected['id']):
+                            lookahead_slack = slack
                     if can_budget_catalog and timed_rolling and runway>=16:
                         # A scoped draft keeps this recording playing. Bound
                         # discovery by its requested time and a verified exit.

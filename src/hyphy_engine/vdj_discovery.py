@@ -76,9 +76,9 @@ class CatalogSearch:
         self.resolved_references = {}
         # A set opening can reuse its first matching records immediately.
         # An explicit import or expansion must dig beyond known archive rows.
-        state = session.snapshot()
-        self.rolling_owner = (state['id'], state.get('startedAt'))
-        opening=not state.get('order') and not recheck_missing
+        with session.lock:
+            self.rolling_owner = (session.state['id'], session.state.get('startedAt'))
+            opening = not session.state.get('order') and not recheck_missing
         self.reuse_matches=opening
         self.target=3 if opening else 6
         self.max_rows=12 if opening else 30

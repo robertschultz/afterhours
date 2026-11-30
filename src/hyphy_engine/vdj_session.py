@@ -306,6 +306,24 @@ class DJSession:
         with self.lock:
             return self.state['active']
 
+    def reconciliation_snapshot(self):
+        """Read control and opening receipts without copying cue or mix history."""
+        with self.lock:
+            state = self.state
+            keys = ('id', 'phase', 'active', 'startedAt', 'message', 'lastError', 'resumeBlocked',
+                    'index', 'startup', 'copilot', 'telemetry', 'setPins', 'setPlayedPins')
+            result = copy.deepcopy({key: state[key] for key in keys if key in state})
+            result['order'] = [{'id': track['id']} for track in state['order']]
+            result['setlist'] = {'allowReorder': (state.get('setlist') or {}).get('allowReorder', True)}
+            plan = state.get('executionPlan')
+            if plan:
+                result['executionPlan'] = {'id': plan.get('id')}
+            if state['phase'] == 'error' and not state.get('lastError'):
+                last_error = next((event for event in reversed(state['events']) if event.get('kind') == 'error'), None)
+                if last_error:
+                    result['events'] = [copy.deepcopy(last_error)]
+            return result
+
     def snapshot(self, *, compact=False):
         with self.lock:
             source = self.state
@@ -323,12 +341,36 @@ class DJSession:
         result['copilotContext'] = copilot_commands.context(result)
         result['copilot']['supportedCommands'] = ['hold', 'go', 'skip', 'off', 'on', 'mix', 'resume']
         result['copilot']['leadMode'] = {'leading':'all','mix':'mix','off':'off'}[result['copilot']['mode']]
-        result['recordingAvailability'] = self.availability.snapshot()
-        restricted={r['trackId'] for r in result['recordingAvailability'] if r['code']==PREVIEW_ONLY}
-        for row in result['candidates']+result['order']+(result.get('queuedUpdate') or {}).get('tracks',[]):
-            if row['id'] in restricted:row['playback_verified']=False
+        self._project_recording_availability(result)
         result['crateSummary'] = self.crate.summary()
         return result
+
+    def _project_recording_availability(self, view):
+        view['recordingAvailability'] = self.availability.snapshot()
+        restricted = {row['trackId'] for row in view['recordingAvailability'] if row['code'] == PREVIEW_ONLY}
+        if restricted:
+            for row in view['candidates'] + view['order'] + (view.get('queuedUpdate') or {}).get('tracks', []):
+                if row['id'] in restricted:
+                    row['playback_verified'] = False
+
+    def rolling_queue_snapshot(self):
+        """Detach the inputs to refill selection, including exact earlier recordings."""
+        fields = ('id', 'startedAt', 'index', 'active', 'phase', 'order', 'candidates', 'entryCadence',
+                  'agentDirection', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
+                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm')
+        with self.lock:
+            selected = {key: self.state[key] for key in fields if key in self.state}
+            selected['catalogFolder'] = self.folder
+            plan = self.state.get('executionPlan')
+            if plan:
+                selected['executionPlan'] = {key: plan.get(key) for key in ('id', 'applied', 'targetBpm')}
+            pending = self.state.get('queuedUpdate')
+            if pending:
+                selected['queuedUpdate'] = {key: value for key, value in pending.items()
+                                            if key not in ('prepared', 'partialPrepared')}
+            view = copy.deepcopy(selected)
+        self._project_recording_availability(view)
+        return view
 
     def record_provider_preview(self, track_id, provider, seconds, evidence, observed_at=None):
         """Record explicit operator/native evidence. No transport or queue edit."""
@@ -1974,7 +2016,9 @@ class DJSession:
         """One bounded analysis slice between clock reads, never during a mix."""
         self.retire_stale_queue_revision()
         with self.lock:
-            q=copy.deepcopy(self.state.get('queuedUpdate'))
+            queued = self.state.get('queuedUpdate')
+            q = copy.deepcopy({key: value for key, value in queued.items()
+                               if key not in ('prepared', 'partialPrepared')}) if queued else None
         job=self.background_job
         revoked = job and getattr(job,'timed_scope_revoked',False) is True
         if job and (revoked or not q or job.revision!=q['id']):
@@ -2070,10 +2114,10 @@ class DJSession:
         if not job:
             if seconds_available<12:return
             self.verify_preparation_quarantine(client)
-            s=self.snapshot();existing={t['id'] for t in (s.get('analysis') or {}).get('tracks',[])}
-            todo=[t for t in q['tracks'] if t['id'] not in existing]
             with self.lock:
                 if (self.state.get('queuedUpdate') or {}).get('id') != q['id'] or not self.queue_revision_authorized(q):return
+                existing = {track['id'] for track in (self.state.get('analysis') or {}).get('tracks', [])}
+                todo = [track for track in q['tracks'] if track['id'] not in existing]
                 self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
                 if automatic_queue_revision(q):
                     def authorize():
@@ -2084,7 +2128,8 @@ class DJSession:
                     job.authorize=authorize
                 self.state['queuedUpdate']['status']='analyzing'
             self.event(f'Preparing {len(todo)} upcoming recordings on isolated decks C/D.','analysis')
-        previous=(self.snapshot().get('backgroundAnalysis') or {}).get('message')
+        with self.lock:
+            previous = (self.state.get('backgroundAnalysis') or {}).get('message')
         try:
             if automatic_queue_revision(q):self.require_queue_revision(job.revision)
             catalog=self.catalog_job
@@ -3165,6 +3210,10 @@ class DJSession:
         self.remember_record(updated,source='analysis',analysis='analyzed')
         return updated
 
+    def tempo_shift_limit(self):
+        with self.lock:
+            return self.state.get('maxTempoShift', 8) / 100
+
     def prepare_deck(self, client, track, deck, target_bpm, cue=None, checked=None):
         self.require_recording_identity(track)
         self.availability.require_track(track)
@@ -3177,7 +3226,7 @@ class DJSession:
         # changed key, large revisions and the pitch bound still require a plan.
         if actual['camelot']!=track.get('camelot') or abs(actual['bpm']/track['bpm']-1)>.02:
             raise TrackMetadataChanged(actual)
-        if abs(target_bpm/actual['bpm']-1)>self.snapshot().get('maxTempoShift',8)/100:
+        if abs(target_bpm/actual['bpm']-1)>self.tempo_shift_limit():
             raise BridgeError('The analyzed tempo exceeds the pitch limit. Rebuild the order.')
         if abs(actual['bpm']-track['bpm'])>.15:
             self.event(f'{track["title"]}: native tempo refined to {actual["bpm"]:.2f} BPM; key and pitch limits still fit.', 'analysis')
@@ -3198,7 +3247,8 @@ class DJSession:
             # result can depend on the local region of a fluid grid.
             self.execute(client, Action('seek_fraction', deck, (cue['entrySeconds'] / cue['recordingDuration'],)))
         elif not cue:
-            offset=self.snapshot()['excerptBars']*4
+            with self.lock:
+                offset = self.state['excerptBars'] * 4
             if offset:self.execute(client, Action('seek_beats', deck, (offset,)))
         # Set pitch at the excerpt, not at the track's previous playhead: a
         # variable grid can have a different local BPM after seeking.
@@ -3223,7 +3273,7 @@ class DJSession:
         if not self.matches_recording(client, track, deck):
             raise BridgeError('Incoming deck changed. Tempo was not changed.')
         original=number(self.read(client,'original_bpm', deck),40,300)
-        if abs(target_bpm/original-1)>self.snapshot().get('maxTempoShift',8)/100:
+        if abs(target_bpm/original-1)>self.tempo_shift_limit():
             raise BridgeError('The local beat-grid tempo exceeds the pitch limit. No transition was started.')
         # VirtualDJ fluid grids need its native stabilizer to hold a set tempo.
         # Setting a pitch percentage alone follows the recording's tempo drift.
@@ -3239,7 +3289,7 @@ class DJSession:
         # speed ratio from that measured tempo, then verify the actual result.
         original=number(self.read(client,'original_bpm', deck),40,300)
         ratio=target_bpm/original
-        if abs(ratio-1)>self.snapshot().get('maxTempoShift',8)/100:
+        if abs(ratio-1)>self.tempo_shift_limit():
             raise BridgeError('The stabilized grid exceeds the pitch limit. No transition was started.')
         self.execute(client, Action('set_pitch_ratio', deck, (ratio,)))
         # A load can briefly report the previous native BPM even after the
@@ -3256,7 +3306,7 @@ class DJSession:
             bpm=number(self.read(client,'bpm', deck),40,300)
             native=number(self.read(client,'original_bpm', deck),40,300)
             if abs(native-original)>.03:
-                if refined or abs(native/original-1)>.02 or abs(target_bpm/native-1)>self.snapshot().get('maxTempoShift',8)/100:
+                if refined or abs(native/original-1)>.02 or abs(target_bpm/native-1)>self.tempo_shift_limit():
                     raise BridgeError('The native tempo did not settle within the prepared range. No transition was started.')
                 original=native;refined=True;stable=0
                 self.execute(client, Action('set_pitch_ratio', deck, (target_bpm/native,)))
@@ -4249,7 +4299,8 @@ class DJSession:
                 can_budget_catalog = bool(entry_cadence and planned and callable(getattr(client,'catalog_step_budget',None)))
                 final_rolling = bool(final and planned and rolling)
                 timed_rolling = bool(entry_cadence and final_rolling)
-                had_rolling_lease = bool(final_rolling and self.snapshot().get('rollingQueue'))
+                with self.lock:
+                    had_rolling_lease = bool(final_rolling and self.state.get('rollingQueue'))
 
                 def ready_timed_continuation():
                     with self.lock:

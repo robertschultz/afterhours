@@ -18,6 +18,39 @@ def tracks():
 
 
 class SessionTests(unittest.TestCase):
+    def test_agent_control_snapshot_preserves_exact_pair_and_terminal_error(self):
+        from hyphy_engine import copilot_commands
+        from hyphy_engine.dj_agent import execution_error
+        from hyphy_engine.set_plan import played_pins
+
+        session = DJSession(threading.Lock())
+        session.state.update(order=tracks(), index=1, phase='error', startedAt=1, lastError=None,
+                             executionPlan={'id': 'measured', 'selections': [{'trackId': 'b'}]},
+                             setPins=['a', 'c'], events=[{'kind': 'error', 'text': 'Prior error.'},
+                                                       {'kind': 'error', 'text': 'Current error.'}])
+        full = session.snapshot()
+        control = session.reconciliation_snapshot()
+        self.assertEqual(copilot_commands.context(control), copilot_commands.context(full))
+        self.assertEqual(execution_error(control), execution_error(full))
+        self.assertEqual(played_pins(control), played_pins(full))
+        self.assertNotIn('transitions', control)
+        self.assertEqual(control['executionPlan'], {'id': 'measured'})
+        mode = session.state['copilot']['mode']
+        control['order'][1]['id'] = 'unrelated'
+        control['copilot']['mode'] = 'off'
+        self.assertEqual(session.state['order'][1]['id'], 'b')
+        self.assertEqual(session.state['copilot']['mode'], mode)
+
+    def test_idle_agent_tick_skips_full_set_snapshot(self):
+        from hyphy_engine.dj_agent import DJAgent
+
+        session = DJSession(threading.Lock())
+        agent = DJAgent(session, evaluator=Mock())
+        session.state.update(active=True, phase='playing', index=1, order=tracks())
+        with patch.object(session, 'snapshot', side_effect=AssertionError('Whole session copied during idle tick')):
+            agent.tick()
+        agent.evaluator.assert_not_called()
+
     def test_spare_deck_cue_is_rechecked_at_all_measured_timestamps(self):
         session = DJSession(threading.Lock())
         cue = {'id':'cue', 'anchorBeat':0, 'entryBeat':16, 'exitBeat':80, 'endBeat':112,

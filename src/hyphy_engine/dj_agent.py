@@ -1324,9 +1324,10 @@ class DJAgent:
 
     def save(self):
         self.stamp_status()
-        self.conversation_snapshot(self.session.snapshot())
-        self.settings.state['lead']=dj_settings.lead(self.session.snapshot())
-        reorder=(self.session.snapshot().get('setlist') or {}).get('allowReorder',True)
+        session = self.session.snapshot()
+        self.conversation_snapshot(session)
+        self.settings.state['lead']=dj_settings.lead(session)
+        reorder=(session.get('setlist') or {}).get('allowReorder',True)
         if reorder!=self.settings.state['allowReorder']:
             learned_preferences.manual(self.settings.state,{'kind':'rule','value':{'id':'reorder','on':reorder}})
             self.settings.state['revision']+=1
@@ -1969,10 +1970,11 @@ class DJAgent:
                     self.cancel_playback('The external direction no longer has an active grant.')
                     external.finish('blocked',str(exc))
                     self.state.update(status='held',message=str(exc));self.save();return
-            s=self.session.snapshot()
+            reconciliation = getattr(self.session, 'reconciliation_snapshot', self.session.snapshot)
+            s = reconciliation()
             self.curation.reconcile(s,self.playback_request,dj_settings.lead(s))
             if self.remember_played_pins(s):
-                self.save();s=self.session.snapshot()
+                self.save();s=reconciliation()
             if self.settings.state['lead']!=dj_settings.lead(s) or self.settings.state['allowReorder']!=(s.get('setlist') or {}).get('allowReorder',True):
                 self.save()
             self.settle_interrupted_start(s)

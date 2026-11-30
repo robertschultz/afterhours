@@ -269,7 +269,7 @@ class RollingQueue:
                     and not self.measured_fit_misses and len(state['order']) - state['index'] > 3):
                 self.refresh_verified_references({**state, 'catalogFolder': session.folder}, session.catalog_job)
                 return
-            state = session.snapshot()
+            state = session.rolling_queue_snapshot()
             pending = state.get('queuedUpdate') or {}
             order = state['order']
             timed_set = bool(state.get('entryCadence'))

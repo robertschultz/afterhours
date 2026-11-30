@@ -3,11 +3,12 @@
 from datetime import datetime, timedelta, timezone
 from importlib.util import find_spec
 from threading import Event
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from hyphy_engine.hyphy_curator_refill import (
-    HyphyCuratorRefill, PlaybackConstraints, SearchMemory, exact_playback_constraints, propose,
+    HyphyCuratorRefill, PlaybackConstraints, RelatedArtist, SearchMemory, exact_playback_constraints, propose,
 )
 from hyphy_engine.native_sources import linked_apple_recording
 from hyphy_engine.vdj_catalog import VirtualDJCatalog
@@ -21,6 +22,32 @@ def exact_track(key, artist, provider, provider_id, folder='active'):
 
 
 class HyphyCuratorRefillTests(unittest.TestCase):
+    def test_related_artist_cache_refresh_never_blocks_playback_and_retains_provenance(self):
+        entered, allow_finish = Event(), Event()
+        cache = Mock()
+        radio = SimpleNamespace(source_url='https://example.test/public-artist', related_artists=(
+            ('seed','Original Artist'), ('peer','Related Band'), ('duplicate','Related Band')))
+        state = SimpleNamespace(status='missing',radio=None)
+        cache.get.side_effect=lambda _:state
+
+        def refresh(name):
+            entered.set()
+            allow_finish.wait(1)
+            state.status='ready'
+            state.radio=radio
+
+        cache.refresh.side_effect=refresh
+        refill = HyphyCuratorRefill(enabled=True,artist_relations=cache)
+        anchors = [{'artist':'Original Artist'}]
+        self.assertEqual(refill.related_artists(anchors),())
+        self.assertTrue(entered.wait(1))
+        self.assertEqual(refill.related_artists(anchors),())
+        self.assertEqual(cache.refresh.call_count,1)
+        allow_finish.set()
+        refill.relation_worker.join(1)
+        self.assertEqual(refill.related_artists(anchors),(
+            RelatedArtist('Related Band','peer','https://example.test/public-artist'),))
+
     def test_current_flag_takes_precedence_over_previous_setting(self):
         for flags, expected in [
             ({}, False),

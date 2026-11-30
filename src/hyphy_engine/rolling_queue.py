@@ -5,10 +5,11 @@ from hyphy_engine import dj_settings
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.dj_bridge import BridgeError
-from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, normalized, rank_candidates, set_slot, style_for
+from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, normalized, rank_candidates, set_slot, style_for
 from hyphy_engine.queue_eligibility import automatic_end_marker_miss
 from hyphy_engine.queue_planning import finite, transition_cost
-from hyphy_engine.vdj_discovery import TIMED_CATALOG_RESERVE_SECONDS, timed_catalog_scope, timed_refill_allowed
+from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
+                                        related_catalog_witness, timed_catalog_scope, timed_refill_allowed)
 from hyphy_engine.vdj_session import song_identity
 from hyphy_engine.track_metadata import repeats_work, work_history
 
@@ -66,6 +67,12 @@ def timed_catalog_recording(track, folder, family, namespace):
                 and (genre == family or family == 'house' and genre in HOUSE_STYLES))
 
 
+def artist_matches(track, name):
+    expected = normalized(name)
+    actual = track.get('artist')
+    return bool(expected and (expected==normalized(actual) or expected in credit(actual)))
+
+
 class RollingQueue:
     def __init__(self, discovery: DiscoveryHints | None = None):
         self.hyphy_curator = discovery if discovery is not None else NoDiscovery()
@@ -78,6 +85,9 @@ class RollingQueue:
         self.measured_fit_misses = set()
         self.feedback_scope = None
         self.verified_references = {}
+        self.related_attempt = None
+        self.related_searched = set()
+        self.related_matches = {}
 
     def with_verified_references(self, state, catalog):
         scope = playback_feedback_scope(state)
@@ -90,7 +100,7 @@ class RollingQueue:
                 self.verified_references.pop(next(iter(self.verified_references)))
         return {**state, 'curatorRecordingLinks': tuple(self.verified_references.items())}
 
-    def tick(self, session, slack):
+    def tick(self, session, slack, *, lookahead_seconds=0):
         with session.lock:
             session.retire_stale_timed_revision()
             state = session.snapshot()
@@ -146,6 +156,9 @@ class RollingQueue:
             if pending.get('status') == 'blocked' and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status': 'held'})
             catalog = session.catalog_job
+            related_artists = ()
+            related_matches = {}
+            live_matches = self.live_matches
             if timed_set:
                 scope = timed_catalog_scope(state,session.folder)
                 if self.timed_scope != scope:
@@ -153,10 +166,28 @@ class RollingQueue:
                     self.live_matches.clear()
                     self.searched.clear()
                     self.verified_references.clear()
+                    self.related_attempt = None
+                    self.related_searched.clear()
+                    self.related_matches.clear()
                 if catalog and getattr(catalog,'timed_scope',None) not in (scope,None) and not catalog.done:
                     catalog.finish('The timed catalog request changed. The playing queue was kept.')
                 if catalog and getattr(catalog,'timed_scope',None) == scope:
-                    self.live_matches.update(catalog.seen)
+                    relation = getattr(catalog,'related_prefetch',None)
+                    if relation:
+                        self.related_matches.update((key,(relation,witness)) for key,witness in catalog.related_witnesses.items())
+                    else:
+                        self.live_matches.update(catalog.seen)
+                for row in state['candidates']:
+                    proof = self.related_matches.get(row['id'])
+                    if proof and proof[1]==related_catalog_witness(row):
+                        related_matches[row['id']] = proof[0]
+                live_matches = self.live_matches | related_matches.keys()
+                related = getattr(self.hyphy_curator,'related_artists',None)
+                if callable(related) and order and scope[2]:
+                    family = timed_style(state,order[-1])
+                    anchors = (row for row in (order[0],order[-1])
+                               if timed_catalog_recording(row,scope[2],family,session.loader.namespace))
+                    related_artists = related(tuple(anchors))
             same_scope = not timed_set or getattr(catalog,'timed_scope',None) == scope
             state = self.with_verified_references(state, catalog if same_scope else None)
             if pending or session.background_job:
@@ -171,11 +202,18 @@ class RollingQueue:
                     titles = {song_identity(row)[0] for row in staged} | self.missed_titles
                     staged_work = work_history(staged)
                     style = timed_style(state, staged[-1])
-                    supply = sum(row['id'] in self.live_matches and row['id'] not in used
+                    available = [row for row in state['candidates'] if row['id'] in live_matches and row['id'] not in used
                                  and song_identity(row)[0] not in titles and not repeats_work(row, staged_work)
-                                 and timed_catalog_recording(row,self.timed_scope[2],style,session.loader.namespace)
-                                 for row in state['candidates'])
-                    if supply < 2:
+                                 and timed_catalog_recording(row,self.timed_scope[2],style,session.loader.namespace)]
+                    previous = credit(staged[-1].get('artist'))
+                    target = staged[-1]['bpm']
+                    distinct = {normalized(row.get('artist')) for row in available
+                                if credit(row.get('artist')) and not previous & credit(row.get('artist'))
+                                and finite(row.get('bpm')) and target*.90<=row['bpm']<=target*1.11}
+                    if (related_artists and len(distinct)<2 and lookahead_seconds>RELATED_PREFETCH_START_SECONDS
+                            and self.search_related(session,state,staged,style,related_artists,pending['id'])):
+                        return
+                    if len(available) < 2:
                         self.search(session, state, staged, style, timed_set, lookahead=True)
                 return
 
@@ -220,14 +258,20 @@ class RollingQueue:
                 self.hyphy_curator.hints(state, order, discovery_style(state, order), (),
                                      activity=session.event, searched=self.searched)
             if timed_set:
-                eligible_ids = self.live_matches | deferred_ids
+                eligible_ids = live_matches | deferred_ids
                 candidates = [track for track in candidates if track['id'] in operator_deferred or (
                     track['id'] in eligible_ids
                     and timed_catalog_recording(track,folder,style,session.loader.namespace))]
                 candidates, facts = rank_candidates(candidates, style, order[-5:], order[-5:], lambda track: (
-                    0 if track['id'] in self.live_matches else 1,
+                    0 if track['id'] in live_matches else 1,
                     transition_cost(tail, track, {}) + (0 if track.get('engineChecked') else 3)),
                     set_slot=set_slot(str(state.get('agentDirection') or '')))
+                previous = credit(tail.get('artist'))
+                if previous and any(row['id'] in related_matches and credit(row.get('artist'))
+                                    and not previous & credit(row.get('artist')) for row in candidates):
+                    # Keep every candidate. If a distinct recording fails its
+                    # measured route, the existing caller still tries the rest.
+                    candidates.sort(key=lambda row: bool(previous & credit(row.get('artist'))))
             else:
                 candidates = sorted(candidates, key=score)
             if deferred:
@@ -272,10 +316,17 @@ class RollingQueue:
                 if deferred:
                     session.update(timedContinuation=[t for t in deferred if t['id'] not in selected])
                 if timed_set:
+                    predecessor = tail
                     for track in picked:
+                        evidence = {**facts[track['id']], 'adjacentCreditOverlap': sorted(
+                            credit(predecessor.get('artist')) & credit(track.get('artist')))}
+                        if relation := related_matches.get(track['id']):
+                            evidence['relatedArtistSupply'] = {'artist':relation.name,'artistId':relation.artist_id,
+                                                               'sourceUrl':relation.source_url}
                         session.event(f"Selected {track['title']} for a measured queue slot.", 'queue',
-                                      trackId=track['id'], currentCatalogMatch=track['id'] in self.live_matches,
-                                      musicEvidence=facts[track['id']])
+                                      trackId=track['id'], currentCatalogMatch=track['id'] in live_matches,
+                                      musicEvidence=evidence)
+                        predecessor = track
                 session.update(rollingQueue={'status': 'preparing', 'next': picked[0]['title']})
                 return
 
@@ -286,6 +337,50 @@ class RollingQueue:
             if not self.search(session, state, order, style, timed_set) and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
+
+    def search_related(self, session, state, staged, style, relations, revision):
+        scope = self.timed_scope
+        attempt = (*scope,state['index'])
+        if not style or self.related_attempt==attempt or state.get('resumeBlocked'):
+            return False
+        previous = credit(staged[-1].get('artist'))
+        relation = next((row for row in relations if normalized(row.name) not in self.related_searched
+                         and not previous & credit(row.name) and not artist_matches(staged[-1],row.name)),None)
+        if relation is None:
+            return False
+        job_owner = session.background_job
+        staged_ids = {row['id'] for row in staged}
+
+        def authorize():
+            current = session.state
+            pending = current.get('queuedUpdate') or {}
+            if (not timed_refill_allowed(current) or current['phase']!='playing' or current.get('resumeBlocked')
+                    or (*timed_catalog_scope(current,session.folder),current['index']) != attempt
+                    or pending.get('id')!=revision or pending.get('status')!='analyzing'
+                    or session.background_job is not job_owner):
+                raise BridgeError('The related-artist search lost its current playback window.')
+
+        target = staged[-1]['bpm']
+        try:
+            session.discover_more(relation.name,bpm_min=max(40,target*.90),bpm_max=min(300,target*1.11),
+                                  authorize=authorize)
+        except (ValueError,BridgeError):
+            return False
+        job = session.catalog_job
+        job.rolling = job.reuse_matches = True
+        job.timed_scope = scope
+        job.related_prefetch = relation
+        job.target = job.quota = 2
+        job.max_rows = 8
+        job.deadline = job.clock()+12
+        job.rolling_accepts = lambda row: (row['id'] not in staged_ids and artist_matches(row,relation.name)
+                and not previous & credit(row.get('artist'))
+                and timed_catalog_recording(row,scope[2],style,session.loader.namespace))
+        self.related_attempt = attempt
+        self.related_searched.add(normalized(relation.name))
+        session.event(f'Checking the native catalog for related artist {relation.name}.', 'hyphy-curator-discovery',
+                      stage='related-artist-prefetch', artistId=relation.artist_id, sourceUrl=relation.source_url)
+        return True
 
     def search(self, session, state, order, style, timed_set, *, lookahead=False):
         tail = order[-1]

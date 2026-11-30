@@ -115,6 +115,7 @@ class VoiceStopReceiptTests(unittest.TestCase):
         agent = self.agent(session)
         clock = [10.0]
         agent.voice_stop_requests.clock = lambda: clock[0]
+        session._voice_stop_clock = agent.voice_stop_requests.clock
         agent.message('Stop.', source='voice', message_id='timeout')
         clock[0] += WAIT_SECONDS
         for _ in range(2):
@@ -125,6 +126,118 @@ class VoiceStopReceiptTests(unittest.TestCase):
         repeated = agent.message('Stop.', source='voice', message_id='timeout')
         self.assertEqual(repeated['voiceStopRequest'],timed_out)
         self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
+
+    def test_spoken_stop_deadline_is_independent_of_polling_frequency(self):
+        for completion_time, poll_during_wait, expected in (
+                (WAIT_SECONDS-1,False,'confirmed'), (WAIT_SECONDS-1,True,'confirmed'),
+                (WAIT_SECONDS+1,False,'unconfirmed'), (WAIT_SECONDS+1,True,'unconfirmed')):
+            with self.subTest(completion_time=completion_time,poll_during_wait=poll_during_wait):
+                session, peer, release, _ = self.active()
+                agent = self.agent(session)
+                clock = [100.0]
+                agent.voice_stop_requests.clock = lambda: clock[0]
+                session._voice_stop_clock = agent.voice_stop_requests.clock
+                agent.message('Stop.', source='voice', message_id='timed')
+                if poll_during_wait:
+                    clock[0] += min(completion_time-.1, WAIT_SECONDS)
+                    intermediate = 'pending' if completion_time < WAIT_SECONDS else 'unconfirmed'
+                    self.assertEqual(agent.snapshot()['voiceStopRequest']['status'],intermediate)
+                clock[0] = 100+completion_time
+                self.assertIn('voiceStop', self.finish(session, release))
+                clock[0] = 100+WAIT_SECONDS+2
+                self.assertEqual(agent.snapshot()['voiceStopRequest']['status'],expected)
+                self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
+
+    def test_agent_stop_loses_its_claim_on_same_run_resume_between_polls(self):
+        session, peer, release, _ = self.active()
+        agent = self.agent(session)
+        self.assertEqual(agent.message('Stop.',source='voice',message_id='resume-race')['voiceStopRequest']['status'],
+                         'pending')
+        terminal = self.finish(session, release)
+        self.assertIn('voiceStop',terminal)
+        resumed, finish_resume = threading.Event(), threading.Event()
+        def resume(client):
+            peer.playing = True
+            session.update(phase='playing', endedAt=None)
+            resumed.set()
+            self.assertTrue(finish_resume.wait(3))
+        session._launch(resume,'loading')
+        try:
+            self.assertTrue(resumed.wait(2))
+            live = session.snapshot()
+            self.assertEqual((live['id'],live['startedAt'],live['startup']),
+                             (terminal['id'],terminal['startedAt'],terminal['startup']))
+            self.assertNotIn('voiceStop',live)
+            receipt = agent.snapshot(voice_stop_request_id='resume-race')['voiceStopRequest']
+            self.assertEqual((receipt['status'], receipt['current']), ('superseded', False))
+            self.assertTrue(peer.playing)
+        finally:
+            finish_resume.set()
+            session.worker.join(3)
+
+    def test_delayed_voice_override_cannot_claim_a_restarted_worker_with_the_same_run(self):
+        session, peer, release, _ = self.active()
+        agent = self.agent(session)
+        default_stop = session.stop
+        entered, forward, resumed, finish_resume = (threading.Event() for _ in range(4))
+        replies = []
+        def delayed_stop(pause):
+            entered.set()
+            if not forward.wait(3):
+                raise RuntimeError('The test did not release the Stop override.')
+            return default_stop(pause=pause)
+        def resume(client):
+            peer.playing = True
+            session.update(phase='playing', endedAt=None)
+            resumed.set()
+            if not finish_resume.wait(3):
+                raise RuntimeError('The test did not release the resumed worker.')
+            session.check()
+        session.stop = delayed_stop
+        caller = threading.Thread(target=lambda: replies.append(
+            agent.message('Stop.',source='voice',message_id='delayed')['voiceStopRequest']))
+        caller.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            default_stop()
+            self.finish(session, release)
+            session._launch(resume,'loading')
+            self.assertTrue(resumed.wait(2))
+            forward.set()
+            caller.join(3)
+            self.assertEqual([(r['status'],r['current']) for r in replies],[('superseded',False)])
+            self.assertNotIn('voiceStop',self.finish(session,finish_resume))
+            self.assertEqual(peer.commands,['deck 1 pause & deck 2 pause']*2)
+        finally:
+            forward.set()
+            finish_resume.set()
+            caller.join(3)
+
+    def test_agent_tracks_the_new_worker_created_by_an_idle_spoken_stop(self):
+        session, peer, release, _ = self.active()
+        session.stop()
+        self.finish(session, release)
+        agent = self.agent(session)
+        with session.control_lock:
+            before = session.voice_stop_progress()['transportGeneration']
+            initial = agent.message('Stop.',source='voice',message_id='idle-request')['voiceStopRequest']
+            self.assertEqual((initial['status'],initial['current']),('pending',True))
+            self.assertEqual(session.voice_stop_progress()['transportGeneration'],before+1)
+        self.finish(session, release)
+        settled = agent.snapshot()['voiceStopRequest']
+        self.assertEqual((settled['status'],settled['current']),('unconfirmed',True))
+        self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'] * 2)
+
+    def test_operator_handback_supersedes_spoken_stop_without_claiming_pause(self):
+        session, peer, release, _ = self.active()
+        agent = self.agent(session)
+        agent.message('Stop.',source='voice',message_id='prior-stop')
+        session.stop(pause=False)
+        state = self.finish(session, release)
+        self.assertEqual(state['phase'],'takeover')
+        result = agent.snapshot()['voiceStopRequest']
+        self.assertEqual((result['status'],result['current']),('superseded',False))
+        self.assertEqual(peer.commands, [])
 
     def test_agent_duplicate_and_new_spoken_stops_keep_exact_request_scope(self):
         session, peer, release, _ = self.active()

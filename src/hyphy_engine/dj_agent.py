@@ -1509,7 +1509,9 @@ class DJAgent:
             external_receipt=self.external_receipt()
             curation=self.curation.snapshot(session)
             now=self.clock()
-            voice_stop = self.voice_stop_requests.snapshot(session, self.playback_request, message_id=voice_stop_request_id)
+            stop_progress = getattr(self.session, 'voice_stop_progress', None)
+            stop_session = stop_progress() if callable(stop_progress) and self.voice_stop_requests.current_id else session
+            voice_stop = self.voice_stop_requests.snapshot(stop_session, self.playback_request, message_id=voice_stop_request_id)
             return {**{k:copy.deepcopy(v) for k,v in self.state.items() if k!='conversationHistory'},
                     'externalReceipt':external_receipt,
                     **({'lastSet':latest} if latest else {}),
@@ -1950,14 +1952,16 @@ class DJAgent:
                 elif transport=='stop':
                     self.disable()
                     spoken = source == 'voice'
-                    before_stop = self.session.snapshot() if spoken else None
+                    stop_progress = getattr(self.session, 'voice_stop_progress', None) if spoken else None
+                    before_stop = (stop_progress() if callable(stop_progress) else self.session.snapshot()) if spoken else None
                     stop_voice = getattr(self.session, 'stop_voice', None) if spoken else None
                     if callable(stop_voice):
                         stop_voice(message_id)
                     else:
                         self.session.stop(pause=True)
                     if spoken:
-                        self.voice_stop_requests.begin(message_id, before_stop, self.playback_request)
+                        after_stop = stop_progress() if callable(stop_progress) else None
+                        self.voice_stop_requests.begin(message_id, before_stop, self.playback_request, after=after_stop)
                     message=VOICE_STOP_MESSAGES['pending']
                 else:
                     with getattr(self.session,'lock',nullcontext()):

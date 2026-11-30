@@ -31,14 +31,24 @@ class VoiceStopRequests:
     def __contains__(self, message_id):
         return message_id in self.requests
 
-    def begin(self, message_id, session, playback_request):
+    def begin(self, message_id, session, playback_request, *, after=None):
+        digest = sha256(message_id.encode('utf-8', errors='surrogatepass')).hexdigest()
+        generation = session.get('transportGeneration')
+        admission = (after or {}).get('admission')
+        if admission and admission != session.get('admission') and admission[:2] == (digest, generation):
+            _, _, generation, admitted = admission
+        else:
+            admitted = self.clock()
+            admission = None
         self.requests[message_id] = {
             'scope': run_scope(session),
+            'generation': generation,
             'phase': session.get('phase'),
             'startId': (playback_request or {}).get('id'),
             'priorReceipt': session.get('voiceStop'),
-            'digest': sha256(message_id.encode('utf-8', errors='surrogatepass')).hexdigest(),
-            'deadline': self.clock() + WAIT_SECONDS,
+            'digest': digest,
+            'admittedAt': admitted if admission else None,
+            'deadline': admitted + WAIT_SECONDS,
             'observedIdle': False,
             'status': 'pending',
         }
@@ -68,12 +78,16 @@ class VoiceStopRequests:
                           and playback_request.get('status') in START_REQUEST_ACTIVE)
         run_restarted = active and ((request['observedIdle'] and phase in PLAYBACK_STARTING)
                                     or (phase == 'loading' and request['phase'] != 'loading'))
-        if run_scope(session) != request['scope'] or start_replaced or run_restarted:
+        if (run_scope(session) != request['scope'] or session.get('transportGeneration') != request['generation']
+                or start_replaced or run_restarted):
             self.current_id = None
         elif status == 'pending':
             receipt = session.get('voiceStop')
+            confirmation = session.get('confirmation')
             session_id, started, startup_id, direct_id = request['scope']
             if (idle and phase == 'stopped' and receipt and receipt != request['priorReceipt']
+                  and confirmation and confirmation[:2] == (request['digest'], request['generation'])
+                  and request['admittedAt'] is not None and request['admittedAt'] <= confirmation[2] < request['deadline']
                   and started is not None and startup_id and direct_id is None
                   and receipt.get('source') == 'voice' and receipt.get('status') == 'paused'
                   and receipt.get('requestIdDigest') == request['digest']

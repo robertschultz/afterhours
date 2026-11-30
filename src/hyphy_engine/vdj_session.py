@@ -268,6 +268,10 @@ class DJSession:
         self.stop_audio = False
         self._voice_stop = None
         self._voice_stop_request = threading.local()
+        self._transport_generation = 0
+        self._voice_stop_admission = None
+        self._voice_stop_confirmation = None
+        self._voice_stop_clock = time.monotonic
         self.worker = None
         self.mixer = None
         self.handoff = None
@@ -1396,9 +1400,11 @@ class DJSession:
             acquired=self.control_lock.acquire(blocking=False)
             if not acquired and not (wait_for_control or self.observing):
                 raise ValueError(f"{self.backend_name} is busy. Wait for its current command to finish.")
+            self._transport_generation += 1
             self.cancel.clear()
             self.stop_audio = False
             self._voice_stop = None
+            self._voice_stop_confirmation = None
             self.state.pop('voiceStop', None)
             self.state.update(active=True, phase=phase, lastError=None)
             self.worker = threading.Thread(target=self._work if acquired else self._wait_for_control, args=(fn,), daemon=True)
@@ -1791,6 +1797,8 @@ class DJSession:
                             'beforePause': before, 'dispatchedAt': dispatched_at, 'confirmedAt': confirmed_at,
                             'endedAt': ended, 'pausedDecks': list(self.decks),
                         }
+                        self._voice_stop_confirmation = (candidate['requestIdDigest'],
+                                                         self._transport_generation, self._voice_stop_clock())
                 self._voice_stop = None
                 self._finish_cadence('cancelled', 'The set ended before the cadence took effect.')
                 self.state['copilot']['held'] = False
@@ -1819,13 +1827,23 @@ class DJSession:
         digest = sha256(message_id.encode('utf-8', errors='surrogatepass')).hexdigest()
         with self.lock:
             scope = self._voice_stop_scope()
+            generation = self._transport_generation
         request = self._voice_stop_request
         previous = getattr(request, 'intent', None)
-        request.intent = (digest, scope)
+        request.intent = (digest, scope, generation)
         try:
             return self.stop(pause=True)
         finally:
             request.intent = previous
+
+    def voice_stop_progress(self):
+        """Copy the worker outcome and its monotonic authority for the local actor."""
+        with self.lock:
+            state = self.state
+            return {**{key: copy.deepcopy(state.get(key)) for key in (
+                'id', 'startedAt', 'startup', 'startRequestId', 'active', 'phase', 'endedAt', 'voiceStop')},
+                'transportGeneration': self._transport_generation,
+                'admission': self._voice_stop_admission, 'confirmation': self._voice_stop_confirmation}
 
     def stop(self, pause=True, *, expected=_UNSCOPED_STOP):
         with self.lock:
@@ -1853,9 +1871,12 @@ class DJSession:
                 self.state.pop('scopedStop',None)
             voice = (getattr(self._voice_stop_request, 'intent', None)
                      if pause and expected is _UNSCOPED_STOP else None)
+            previous_generation = self._transport_generation
+            if voice and voice[2] != previous_generation:
+                voice = None
             if (voice and state['active'] and not self.cancel.is_set()
                     and state['phase'] in ('playing', 'mixing') and state.get('endedAt') is None):
-                digest, expected_scope = voice
+                digest, expected_scope, _ = voice
                 scope = self._voice_stop_scope()
                 index = state['index']
                 if scope == expected_scope and scope['startedAt'] and scope['startupId'] and index >= 0:
@@ -1864,7 +1885,9 @@ class DJSession:
             self._finish_cadence('cancelled', 'Playback control changed before the cadence took effect.')
             self.state['copilot']['held'] = False
             if not pause:
+                self._transport_generation += 1
                 self._voice_stop = None
+                self._voice_stop_confirmation = None
                 if self.state['copilot']['mode']!='off':
                     self.state['copilot']['selectionEpoch']=self.state['copilot'].get('selectionEpoch',0)+1
                 self.state['copilot']['mode'] = 'off'
@@ -1881,6 +1904,9 @@ class DJSession:
                 self._launch(stop_idle, 'stopping', wait_for_control=True)
             self.stop_audio = pause
             self.cancel.set()
+            if voice:
+                self._voice_stop_admission = (voice[0], previous_generation, self._transport_generation,
+                                              self._voice_stop_clock())
             self.state['message'] = 'Stopping…' if pause else 'Handing control back…'
         return self.snapshot()
 

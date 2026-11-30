@@ -35,6 +35,59 @@ class QueuePlanningTests(unittest.TestCase):
             self.session.service_background(client,30)
         self.assertEqual(client.mock_calls,[])
 
+    def test_timed_discovery_and_preparation_do_not_copy_report_payloads(self):
+        class RetainedReport:
+            def __deepcopy__(self, memo):
+                raise AssertionError('Copied a retained analysis or transition payload')
+
+        session = self.session
+        self.timed_set(['a','b'])
+        report = RetainedReport()
+        current = session.state['order']
+        session.state.update(
+            transitions=[report],
+            analysis={'tracks': [{'id': row['id'], 'energyMap': report} for row in current]},
+            queuedUpdate={'id':'revision', 'status':'analyzing', 'tracks': [*current, {'id':'new-track'}],
+                          'prepared':report, 'partialPrepared':report},
+        )
+        session.state['executionPlan']['selections'] = report
+        job = Mock(revision='revision', done=False, result=[])
+        job.snapshot.return_value = {'message':'Reading a spare deck.'}
+        with patch.object(session, 'snapshot', side_effect=AssertionError('Unneeded full playback history')):
+            refill = session.rolling_queue_snapshot()
+            self.assertEqual([row['id'] for row in refill['order']], [row['id'] for row in current])
+            self.assertEqual(refill['executionPlan'], {'id':'plan','applied':True,'targetBpm':125})
+            self.assertEqual(refill['queuedUpdate']['tracks'][-1]['id'], 'new-track')
+            refill['order'][0]['title'] = 'Test copy'
+            self.assertNotEqual(current[0]['title'], refill['order'][0]['title'])
+            RollingQueue().tick(session, 16)
+            catalog = CatalogSearch(session, ['Another artist'], '', '', 40, 300)
+            self.assertEqual(catalog.rolling_owner, (session.state['id'], 1))
+            self.assertEqual(catalog.target, 6)
+            with patch.object(session, 'verify_preparation_quarantine'), \
+                 patch('hyphy_engine.vdj_session.BackgroundAnalysis', return_value=job) as new_job:
+                session.service_background(Mock(), 16)
+                self.assertEqual(new_job.call_args.args[2], [{'id':'new-track'}])
+                job.step.assert_called_once()
+        self.assertEqual(session.state['backgroundAnalysis']['message'], 'Reading a spare deck.')
+
+    def test_native_tempo_match_uses_current_pitch_limit_without_snapshot(self):
+        session = self.session
+        row = self.tracks[0]
+        readings = {'playing':False, 'original_bpm':125, 'variable_beat_grid':False, 'bpm':125}
+        transport = Mock()
+        with patch.object(session, 'snapshot', side_effect=AssertionError('Unneeded full playback history')), \
+             patch.object(session, 'matches_recording', return_value=True), \
+             patch.object(session, 'read', side_effect=lambda _, key, deck: readings[key]), \
+             patch.object(session, 'execute', transport), patch.object(session, 'sleep'):
+            session.match_tempo(None, row, 2, 125)
+            self.assertEqual(transport.call_args.args[1].kind, 'set_pitch_ratio')
+            transport.reset_mock()
+            session.state['maxTempoShift'] = 1
+            with self.assertRaisesRegex(BridgeError, 'pitch limit'):
+                session.match_tempo(None, row, 2, 127)
+            transport.assert_not_called()
+
     def test_ordinary_runway_collects_scoped_evidence_without_copying_history(self):
         from hyphy_engine.curation_feedback import playback_feedback_scope
 

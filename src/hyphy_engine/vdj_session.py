@@ -1111,6 +1111,38 @@ class DJSession:
             except Exception:
                 self.archive.error='Playback observation could not be archived. Music control is unchanged.'
 
+    def archive_verified_transition(self, evidence, owner, telemetry, pair, tracks, rolling):
+        if not self.archive or evidence.get('verified') is not True:
+            return
+        sampled = {row.get('deck'): row for row in telemetry.get('decks', ())}
+        recording_ids = evidence.get('from'), evidence.get('to')
+        for deck, recording in zip(pair, recording_ids):
+            readback = sampled.get(deck, {})
+            if readback.get('id') != recording or readback.get('loaded') is not True:
+                return
+        if sampled[pair[1]].get('playing') is not True:
+            return
+        from hyphy_engine.curation_feedback import playback_feedback_scope
+        from hyphy_engine.native_sources import exact_native_catalog_reference
+
+        with self.lock:
+            current = self.state
+            if (owner != (current['id'], current.get('startedAt')) or not current['active']
+                    or tuple(track['id'] for track in tracks) != recording_ids):
+                return
+            links = {}
+            if rolling is not None and rolling.feedback_scope == playback_feedback_scope({
+                    **current, 'catalogFolder': self.folder}):
+                links = rolling.verified_references
+            catalog = {}
+            for track in tracks:
+                if reference := exact_native_catalog_reference(track['id'], track.get('catalog')):
+                    catalog[track['id']] = {'native': reference, 'public': links.get(track['id'])}
+        proof = {'sessionId': owner[0], 'startedAt': owner[1], 'outgoingDeck': pair[0],
+                 'incomingDeck': pair[1], 'outgoingPhaseClock': sampled[pair[0]].get('phaseClock'),
+                 'incomingPhaseClock': sampled[pair[1]].get('phaseClock'), 'catalog': catalog}
+        self.archive_call('transition', {**evidence, 'playbackEvidence': proof})
+
     def event(self, text, kind='info', **facts):
         with self.lock:
             self.state['events'].append({'at': time.time(), 'kind': kind, 'text': text, **facts})
@@ -4389,6 +4421,7 @@ class DJSession:
                     self.check()
                 self.update(phase='playing', startedAt=self.state.get('startedAt') if immediate or resume else time.time(),
                             endedAt=None, message=f"Playing {order[index]['title']}")
+                archive_owner = self.state['id'], self.state['startedAt']
                 if not resume:
                     self.observe_trajectory_entry(index,order[index])
                 self.state['copilot'].update(mode='mix' if self.state['copilot']['mode']=='mix' else 'leading', held=False)
@@ -5558,7 +5591,7 @@ class DJSession:
                             raise failure
                     self.state['transitions'].append(evidence)
                 self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])
-                self.archive_call('transition',evidence)
+                self.archive_verified_transition(evidence, archive_owner, t, (active, incoming), (track, expected), rolling)
                 if staged_eq:
                     self.handoff.cancel_ramps(client)
                 if self.mixer:

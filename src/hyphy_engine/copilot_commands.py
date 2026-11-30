@@ -172,9 +172,43 @@ class NoVerifiedHandoff(ValueError):
     """No replayed outro can fit this handoff ahead of the playing deck."""
 
 
+HANDOFF_LEAD_BEATS = 8  # Two bars for bounded native readbacks.
+
+
 def _outro_bars(candidate, blend):
     span = candidate['endBeat'] - candidate['exitBeat']
     return math.floor((min(span, candidate['maxBlendBeats']) - blend + 1e-4) / 4)
+
+
+def verified_outro(candidates, earliest, target, blend, *, allow_bar_shift, latest_beat=None):
+    """Choose a replayed exit whose measured span fits the full blend."""
+    valid = []
+    for candidate in candidates:
+        if candidate.get('replayVerified') is not True or candidate['maxBlendBeats'] < blend:
+            continue
+        exit_beat = candidate['exitBeat']
+        if not allow_bar_shift:
+            if exit_beat >= earliest and (latest_beat is None or exit_beat <= latest_beat):
+                valid.append(candidate)
+            continue
+        # Both endpoints were verified on the native grid. Leave all the
+        # beats required for the fade inside the measured audible span.
+        span = candidate['endBeat']-exit_beat
+        first_bar = max(0, math.ceil((earliest-exit_beat)/4))
+        last_bar = _outro_bars(candidate, blend)
+        if latest_beat is not None:
+            last_bar = min(last_bar, math.floor((latest_beat-exit_beat)/4))
+        if first_bar > last_bar:
+            continue
+        bars = min(last_bar, max(first_bar, round((target-exit_beat)/4)))
+        if bars:
+            seconds = (candidate['endSeconds']-candidate['exitSeconds']) * bars*4/span
+            valid.append({**candidate,'exitBeat':exit_beat+bars*4,'exitSeconds':candidate['exitSeconds']+seconds})
+        else:
+            valid.append(candidate)
+    if not valid:
+        raise NoVerifiedHandoff('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
+    return min(valid, key=lambda c: (abs(c['exitBeat']-target), c['exitBeat']))
 
 
 def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, actual_entry=None,
@@ -194,7 +228,7 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
     position = current.get('beatPosition')
     if type(position) not in (int, float) or not math.isfinite(position):
         raise ValueError('The native beat position is unavailable.')
-    earliest = position+8  # two bars for bounded readbacks; never an instant cut
+    earliest = position+HANDOFF_LEAD_BEATS
     if continuation and entry_interval is None and actual_entry and 'mixAtBeat' in actual_entry:
         # An ordinary rolling refill may extend the scheduled play, never
         # displace it with an earlier measured outro.
@@ -214,35 +248,9 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         # A continuous loop spends wall time while replaying the same local
         # beats. Keep the original cue and aim for an earlier verified exit.
         target = entry['entryBeat'] + (entry_interval - elapsed_loop_seconds) * current['bpm'] / 60
-    blend = 0 if final else fade_beats
-    valid = []
-    for candidate in source.get('cueCandidates', []):
-        if candidate.get('replayVerified') is not True or candidate['maxBlendBeats'] < blend:
-            continue
-        exit_beat = candidate['exitBeat']
-        if final or (entry_interval is None and not continuation):
-            if exit_beat >= earliest and (latest_beat is None or exit_beat <= latest_beat):
-                valid.append(candidate)
-            continue
-        # Both endpoints of this audible outro were read from the native
-        # grid. Bound the bar adjustment to the measured audio span, leaving
-        # all the beats required for the proposed fade inside it.
-        span = candidate['endBeat']-exit_beat
-        first_bar = max(0, math.ceil((earliest-exit_beat)/4))
-        last_bar = _outro_bars(candidate, blend)
-        if latest_beat is not None:
-            last_bar = min(last_bar, math.floor((latest_beat-exit_beat)/4))
-        if first_bar > last_bar:
-            continue
-        bars = min(last_bar, max(first_bar, round((target-exit_beat)/4)))
-        if bars:
-            seconds = (candidate['endSeconds']-candidate['exitSeconds']) * bars*4/span
-            valid.append({**candidate,'exitBeat':exit_beat+bars*4,'exitSeconds':candidate['exitSeconds']+seconds})
-        else:
-            valid.append(candidate)
-    if not valid:
-        raise NoVerifiedHandoff('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
-    selected = min(valid, key=lambda c: (abs(c['exitBeat']-target), c['exitBeat']))
+    selected = verified_outro(source.get('cueCandidates', []), earliest, target, 0 if final else fade_beats,
+                              allow_bar_shift=not final and (entry_interval is not None or continuation),
+                              latest_beat=latest_beat)
     window = cue_planner.execution_window(selected, position, fade_beats, final)
     window.update(entryBeat=entry['entryBeat'], entrySeconds=entry['entrySeconds'],
                   segmentBeats=window['endBeat']-entry['entryBeat'],
@@ -268,7 +276,7 @@ def continuation_runway(analysis, current):
     exits = [cue['exitBeat'] + bars * 4 for cue in source.get('cueCandidates', [])
              if cue.get('replayVerified') is True and (bars := _outro_bars(cue, 8)) >= 0]
     # Keep the same eight-beat native readback lead required by retime().
-    return max(0, (max(exits, default=position) - position - 8) * 60 / bpm)
+    return max(0, (max(exits, default=position) - position - HANDOFF_LEAD_BEATS) * 60 / bpm)
 
 
 def skip_plan(snapshot):

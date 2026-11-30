@@ -4021,11 +4021,23 @@ class DJSession:
 
                 can_prefetch_while_playing=bool(entry_cadence and planned and not final
                                                and callable(getattr(client,'catalog_step_budget',None)))
+                final_rolling = bool(final and planned and rolling)
+                timed_rolling = bool(entry_cadence and final_rolling)
+
+                def ready_timed_continuation():
+                    with self.lock:
+                        queued = self.state.get('queuedUpdate') or {}
+                        if (queued.get('status') == 'ready' and queued.get('timedScope')
+                                and self.timed_revision_authorized(queued)):
+                            return queued['id']
+                    return None
+
                 while True:
                     observed_at = time.monotonic()
+                    timed_ready = ready_timed_continuation() if timed_rolling else None
                     # A near-boundary sample still reads identity, transport,
                     # tempo, meter and phase. Defer only console UI readbacks.
-                    if not final and current['beatPosition'] >= goal-12:
+                    if timed_ready or (not final and current['beatPosition'] >= goal-12):
                         t = self.telemetry(client, clock_only=True)
                     else:
                         t = self.telemetry(client)
@@ -4091,12 +4103,14 @@ class DJSession:
                     self.update(segmentProgress=max(0, min(1, (current['beatPosition'] - start_beat) / (window['endBeat']-start_beat))))
                     slack=(goal-current['beatPosition'])*60/max(40,current['bpm'])
                     runway=self.final_preparation_runway(track,index,current) if final and planned else 0
-                    final_rolling = bool(final and planned and rolling)
+                    attempted_revision = None
                     if final_rolling:
                         with self.lock:
-                            ready_to_preload = (self.state.get('queuedUpdate') or {}).get('status') == 'ready'
+                            queued = self.state.get('queuedUpdate') or {}
+                            if queued.get('status') == 'ready':
+                                attempted_revision = queued['id']
                             exit_runway = copilot_commands.continuation_runway(self.state['analysis'], current)
-                        if ready_to_preload:
+                        if attempted_revision:
                             continuation = prepare_rolling_continuation(t, window)
                             if continuation:
                                 (order, planned), t, next_recipe, next_window = continuation
@@ -4185,6 +4199,12 @@ class DJSession:
                     measured_slack=slack if can_prefetch_while_playing else 0
                     slack=max(slack,runway)
                     self.service_background(client,slack)
+                    if timed_rolling:
+                        verified = ready_timed_continuation()
+                        if verified and verified != attempted_revision:
+                            # Give the verified successor the next fresh deck
+                            # read before spending this slice on more discovery.
+                            continue
                     with self.lock:
                         ready_to_adopt=(self.state.get('queuedUpdate') or {}).get('status')=='ready'
                     if not final_rolling and slack>=16 and ready_to_adopt:

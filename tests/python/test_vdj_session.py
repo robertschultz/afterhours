@@ -722,10 +722,37 @@ class SessionTests(unittest.TestCase):
             with self.subTest(control=control):
                 self.simulate_run(30,8,128,bpms=[120]*4,control=control)
 
+    def test_missed_timed_play_reports_residual_mixer_without_writing_to_either_deck(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-expired-arm')
+
+    def test_missed_timed_play_omits_stale_mixer_diagnostic_when_hardware_changed(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-expired-arm-changed')
+
+    def test_expired_transport_preparation_reports_the_paused_arm_without_a_second_command(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-expired-arm-preparation')
+
+    def test_missed_timed_play_omits_mixer_diagnostic_after_native_recording_changes(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-expired-arm-recording')
+
+    def test_uncertain_play_sends_no_retry_or_stale_mixer_diagnostic(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-uncertain-arm')
+
+    def test_timed_mixer_warning_expires_if_control_changes_during_spare_cleanup(self):
+        for action in ('takeover','stop','scope','age'):
+            with self.subTest(action=action):
+                self.doCleanups()
+                self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-expired-arm-close-'+action)
+
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None):
         """Deterministic peer simulation; this does not play or assess music."""
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
+        arm_expiry = bool(control and control.startswith('slow-mixer-expired-arm'))
+        uncertain_play = control=='slow-mixer-uncertain-arm'
+        close_prefix = 'slow-mixer-expired-arm-close-'
+        close_action = control.removeprefix(close_prefix) if control and control.startswith(close_prefix) else None
+        missed = []
+        probes = []
         ramp_reserved=control in ('ramp-reserved','ramp-reserved-go','ramp-reserved-resume')
         ramp_command=control.removeprefix('ramp-reserved-') if control in ('ramp-reserved-go','ramp-reserved-resume') else None
         s=DJSession(threading.Lock());pool=[{'id':str(i),'title':str(i),'bpm':155,'genre':'Drum & Bass','camelot':'2A'} for i in range(4)]
@@ -802,6 +829,8 @@ class SessionTests(unittest.TestCase):
         class Peer:
             def status(self):return {'automix':False,'decks':decks[:2]}
             def send(self,script):return send(self,script)
+            def query(self,script,kind=None):return query(self,script,kind)
+            def native_deadline(self,cutoff):return nullcontext()
         def sleep(seconds):
             now[0]+=seconds
             for d in decks:
@@ -920,7 +949,12 @@ class SessionTests(unittest.TestCase):
             elif script.endswith(' play_sync'):
                 incoming=int(script.split()[1]);sync_sources.append((incoming,master[0]))
                 decks[incoming-1].update(playing=True,bpm=decks[master[0]-1]['bpm'])
-            elif script.endswith(' pause'):decks[int(script.split()[1])-1]['playing']=False
+                if uncertain_play:
+                    from hyphy_engine.dj_bridge import BridgeDeadlineReached
+                    raise BridgeDeadlineReached('Response lost after Play.')
+            elif script.endswith(' pause'):
+                for command in script.split(' & '):
+                    decks[int(command.split()[1])-1]['playing']=False
             elif script.endswith(' unload'):
                 n=int(script.split()[1]);self.assertFalse(decks[n-1]['playing']);decks[n-1].update(id='')
             elif "repeat_start_fade 'hyphy_engine_crossfade'" in script:
@@ -950,8 +984,9 @@ class SessionTests(unittest.TestCase):
             if key.startswith('cross_assign'):
                 return deck not in changed_assignments and key==("cross_assign 'left'" if deck%2 else "cross_assign 'right'")
             if key.startswith('has_stems'):
-                return not (control=='stems-drop' and s.state['index']==0 and deck==2
-                            and decks[0]['beatPosition']>=mix_at-9)
+                return not (arm_expiry or uncertain_play or
+                            (control=='stems-drop' and s.state['index']==0 and deck==2
+                             and decks[0]['beatPosition']>=mix_at-9))
             if key=='get_beatpos':return decks[deck-1]['beatPosition']
             if key=='get_bpm':return decks[deck-1]['bpm']
             if key=='get_bpm absolute':return pool[int(decks[deck-1]['id'])]['bpm']
@@ -981,6 +1016,11 @@ class SessionTests(unittest.TestCase):
         from hyphy_engine.background_analysis import BackgroundAnalysis
         def launch(fn,phase):
             s.update(active=True)
+            if arm_expiry or uncertain_play:
+                s.control_lock.acquire()
+                with patch.object(s,'connect',return_value=nullcontext(Peer())):
+                    s._work(fn)
+                return
             fn(Peer())
         if rolling_rescue and rolling_rescue != 'missing-end':
             roller = self.enterContext(patch('hyphy_engine.rolling_queue.RollingQueue'))
@@ -1013,13 +1053,40 @@ class SessionTests(unittest.TestCase):
                 return validate_armed(mixer,client,check_stems=check_stems)
 
             self.enterContext(patch.object(TransitionMixer,'validate_armed',delayed_validation))
+            if close_action:
+                observe = s.observe_expired_mixer_arm
+
+                def observe_before_close(client, expired):
+                    result = observe(client,expired)
+                    probes.append(result)
+                    return result
+
+                def after_probe(_client):
+                    self.assertEqual(len(probes),1)
+                    self.assertIsNotNone(probes[0])
+                    if close_action in ('takeover','stop'):
+                        s.stop(pause=close_action=='stop')
+                    elif close_action=='scope':
+                        s.update(agentDirection='Switch to disco')
+                    else:
+                        sleep(2.1)
+
+                spare = Mock(cache={}, snapshot=Mock(return_value={'status':'ready'}), close=Mock(side_effect=after_probe))
+                self.enterContext(patch.object(s,'observe_expired_mixer_arm',side_effect=observe_before_close))
             if slow_transport:
                 def delayed_transport_read(handoff, client, field, deck=None, argument=None):
                     if not handoff.dispatched:
                         sleep(.105)
+                        if control=='slow-mixer-expired-arm-preparation' and field=='master_deck':
+                            from hyphy_engine.dj_bridge import BridgeDeadlineReached
+                            missed.append(len(sent))
+                            raise BridgeDeadlineReached('Sync reference read missed the deadline.')
                         if handoff.prepared_transport is not None and field=='crossfader':
-                            if control=='slow-mixer-expired':
+                            if control=='slow-mixer-expired' or arm_expiry:
                                 sleep(5)
+                                missed.append(len(sent))
+                                if close_action:
+                                    s.background_job=spare
                             if control=='slow-mixer-fader':
                                 cross[0]=.2
                         if s.state['phase']=='playing' and field=='master_deck' and control=='slow-mixer-cue':
@@ -1028,7 +1095,13 @@ class SessionTests(unittest.TestCase):
                             decks[2]['playing']=True
                         if handoff.prepared_transport is not None and field=='crossfader_side' and control=='slow-mixer-side':
                             changed_assignments.add(deck)
-                    return read_field(handoff,client,field,deck,argument)
+                    reading = read_field(handoff,client,field,deck,argument)
+                    if missed and field=='beat_position':
+                        if control=='slow-mixer-expired-arm-changed':
+                            controls[2]['eq_high_freq']=.71
+                        elif control=='slow-mixer-expired-arm-recording':
+                            decks[1]['id']='3'
+                    return reading
 
                 self.enterContext(patch.object(NativeHandoff,'read_field',delayed_transport_read))
         wire = nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved else patch.object(s,'send',side_effect=send)
@@ -1073,6 +1146,66 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(sync_sources,[])
                 self.assertTrue(decks[0]['playing'])
                 self.assertFalse(decks[1]['playing'])
+                return
+            elif arm_expiry or uncertain_play:
+                s.start(entry_cadence=[30,60])
+                state = s.snapshot()
+                warnings = [e['mixerArm'] for e in state['events'] if e.get('mixerArm')]
+                if close_action:
+                    spare.close.assert_called_once()
+                    self.assertEqual(warnings,[])
+                    self.assertNotIn('prepared mixer settings',state['message'])
+                    self.assertEqual(sync_sources,[])
+                    self.assertEqual(decks[0]['playing'],close_action!='stop')
+                    self.assertFalse(decks[1]['playing'])
+                    if close_action=='stop':
+                        self.assertEqual(sent[missed[0]][0],'deck 1 pause & deck 2 pause')
+                        self.assertIn('Both decks are paused',state['message'])
+                    else:
+                        self.assertEqual(missed,[len(sent)])
+                        self.assertEqual((controls[2]['eq_low_freq'],controls[2]['eq_mid_freq']),(0,0))
+                    return
+                self.assertTrue(decks[0]['playing'])
+                self.assertEqual(cross[0],0)
+                self.assertEqual((controls[2]['eq_low_freq'],controls[2]['eq_mid_freq']),(0,0))
+                if uncertain_play:
+                    self.assertEqual(state['lastError'],'Response lost after Play.')
+                    self.assertTrue(decks[1]['playing'])
+                    self.assertEqual(sync_sources,[(2,1)])
+                    self.assertEqual(sent[-1][0],'deck 2 play_sync')
+                    self.assertEqual(warnings,[])
+                    return
+                self.assertEqual(state['phase'],'takeover')
+                self.assertFalse(state.get('resumeBlocked'))
+                self.assertFalse(decks[1]['playing'])
+                self.assertEqual(sync_sources,[])
+                self.assertEqual(missed,[len(sent)],'The missed-handoff diagnostic must send no commands.')
+                if control in ('slow-mixer-expired-arm-changed','slow-mixer-expired-arm-recording'):
+                    self.assertEqual(warnings,[])
+                    self.assertNotIn('prepared mixer settings',state['message'])
+                    if control=='slow-mixer-expired-arm-changed':
+                        self.assertEqual(controls[2]['eq_high_freq'],.71)
+                    else:
+                        self.assertEqual(decks[1]['id'],'3')
+                    return
+                self.assertEqual(len(warnings),1)
+                self.assertEqual(warnings[0]['deck'],2)
+                self.assertEqual(warnings[0]['controls'], {
+                    'eq_low_freq':{'before':.5,'observed':0},
+                    'eq_mid_freq':{'before':.5,'observed':0},
+                    'level':{'before':1,'observed':.85},
+                })
+                self.assertIn('Deck B was paused with its prepared mixer settings (bass 0%, midrange 0%',state['message'])
+                # A fresh measured Start sees physical controls after the prior worker exits.
+                self.assertIsNone(s.mixer)
+                decks[0]['playing']=False
+                already_sent = len(sent)
+                s.start(entry_cadence=[30,60])
+                self.assertIn('Deck B readback shows bass 0%, midrange 0%',s.snapshot()['lastError'])
+                self.assertFalse(any(cmd.endswith((' play','play_sync')) for cmd,_,_ in sent[already_sent:]))
+                controls[2].update(eq_low_freq=.5,eq_mid_freq=.5)
+                from hyphy_engine.vdj_mixing import TransitionMixer
+                TransitionMixer(s.q,s.send).preflight(Peer())
                 return
             elif control in ('slow-mixer-expired','slow-mixer-fader','slow-mixer-cue','slow-mixer-spare','slow-mixer-side'):
                 from hyphy_engine.vdj_session import RollingContinuationHeld

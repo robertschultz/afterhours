@@ -306,6 +306,24 @@ class DJSession:
         with self.lock:
             return self.state['active']
 
+    def reconciliation_snapshot(self):
+        """Read control and opening receipts without copying cue or mix history."""
+        with self.lock:
+            state = self.state
+            keys = ('id', 'phase', 'active', 'startedAt', 'message', 'lastError', 'resumeBlocked',
+                    'index', 'startup', 'copilot', 'telemetry', 'setPins', 'setPlayedPins')
+            result = copy.deepcopy({key: state[key] for key in keys if key in state})
+            result['order'] = [{'id': track['id']} for track in state['order']]
+            result['setlist'] = {'allowReorder': (state.get('setlist') or {}).get('allowReorder', True)}
+            plan = state.get('executionPlan')
+            if plan:
+                result['executionPlan'] = {'id': plan.get('id')}
+            if state['phase'] == 'error' and not state.get('lastError'):
+                last_error = next((event for event in reversed(state['events']) if event.get('kind') == 'error'), None)
+                if last_error:
+                    result['events'] = [copy.deepcopy(last_error)]
+            return result
+
     def snapshot(self, *, compact=False):
         with self.lock:
             source = self.state

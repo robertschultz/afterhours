@@ -2,21 +2,75 @@
 import re
 from difflib import SequenceMatcher
 
-from hyphy_engine.dj_discovery import credit, normalized
+from hyphy_engine.dj_discovery import credit, normalized, style_for
 
 
 NAMED_PLAY = re.compile(r'^(?:play|start playing|start (?:a |the )?(?:new )?(?:dj )?(?:session|set|mix) (?:based on|inspired by|with|of|around|featuring))\s+(\S.*)$')
 # Detect only clear limits this automatic Talk entry point cannot enforce.
+TRACK_COUNT = (
+    r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|\d+) "
+    r"(?:more )?(?:(?!(?:seconds?|minutes?|hours?|per)\b)[\w'-]+ ){0,3}"
+    r"(?:songs?|tracks?|recordings?|picks?)(?![\w -]*\bevery\b)"
+)
 SPOKEN_BOUND = re.compile(
     r"\b(?:and then stop|then stop|keep it to|stick to|only play|play only|only$|exclusively$|"
     r"(?:play|start) (?:the |this |whole |full )?album|the (?:whole|entire) album|album$|"
     r"from start to finish|front to back|until (?:noon|midnight|\d)|"
-    r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|\d+) "
-    r"(?:more )?(?:(?!(?:seconds?|minutes?|hours?|per)\b)[\w'-]+ ){0,3}"
-    r"(?:songs?|tracks?|recordings?)(?![\w -]*\bevery\b)|"
+    rf"(?P<count>{TRACK_COUNT})|"
     r"(?:for |don't exceed |no more than )(?:(?:half )?an?|\d+|one|two|three|ten) "
     r"(?:minutes?|hours?)(?!\s+(?:per|each)\b)|\d+[- ](?:seconds?|minutes?|hours?) (?:set|mix))\b"
 )
+TALK_LIMIT_COMMAND = re.compile(
+    r"^(?:(?:i (?:only )?want|i'd like) to )?(?:(?:only|just) )?"
+    r"(?:play|start|put|hear|keep|stick|open|begin|kick off)\b"
+)
+OPENING_COUNT = re.compile(
+    r"\b(?:(?:the )?(?:opening|first|initial)|(?:open|start|begin|kick off)(?: the set)? with) "
+    rf"{TRACK_COUNT}\b"
+)
+NEXT_MUSICAL_PHASE = re.compile(
+    r"\b(?:(?:then|after that)\b[ ,]+(?:"
+    r"(?:(?:use|play|add) [^.!?;,]+? (?:to|before) )?"
+    r"(?:bridge|blend|mov(?:e|ing)|shift|transition(?:ing)?|segue|ease|head|switch|tak(?:e|ing) (?:me|us))"
+    r"(?: (?:gradually|slowly|through [^.!?;,]+?))? (?:into|to|towards?)|"
+    r"continue with|follow (?:it|that) up with|(?P<direct_play>play))|(?P<followed_by>followed by)) "
+    r"(?P<destination>[^.!?;,]+)"
+)
+OPENING_EXCLUSIONS = re.compile(
+    r"\b(?:only|exactly|exclusively|at most|no more than|up to|in total|total|overall|"
+    r"(?:end|finish|close) (?:the|this) set|album|playlist|tracklist|in (?:the original|order))\b|"
+    r"(?:\b(?:and|then) |[.!?;,]\s*)(?:stop|pause|end (?:the )?(?:music|playback))\b"
+)
+VAGUE_DESTINATION = re.compile(
+    r"^(?:something|anything|whatever|another|a different|more of|the (?:rest|next|plan)|"
+    r"(?:some |more )?music|silence|\d+)\b"
+)
+EXACT_DESTINATION = re.compile(r'["“”]|\b(?:by|title[ds]?|version)\b')
+
+
+def opening_track_phase(value, catalog):
+    """Recognize counts attached to an opening and its stated musical transition."""
+    if not TALK_LIMIT_COMMAND.match(value) or OPENING_EXCLUSIONS.search(value):
+        return False
+    opening = OPENING_COUNT.search(value)
+    if not opening or re.match(r' (?:from|off|of) (?!the (?:set|mix|night)\b)', value[opening.end():]):
+        return False
+    continuation = NEXT_MUSICAL_PHASE.search(value, opening.end())
+    if not continuation:
+        return False
+    destination = continuation['destination'].strip()
+    if VAGUE_DESTINATION.match(destination) or EXACT_DESTINATION.search(destination):
+        return False
+    target = normalized(destination)
+    genre = style_for(target) or any(normalized(row.get('genre')) == target for row in catalog)
+    if ((continuation['direct_play'] or continuation['followed_by']) and not genre
+            or any(normalized(row.get('title')) == target for row in catalog)):
+        return False
+    # Earlier or later counts and every existing non-count limit still apply.
+    return all(bound.lastgroup == 'count' and opening.start() <= bound.start()
+               and bound.end() <= continuation.start('destination')
+               for bound in SPOKEN_BOUND.finditer(value))
 
 
 def explicit_talk_limit(text,catalog=(),*,clarification=False):
@@ -25,7 +79,7 @@ def explicit_talk_limit(text,catalog=(),*,clarification=False):
         return False
     if clarification and re.fullmatch(r'(?:just |only )?(?:a few|a couple|[1-9]|one|two|three|four)',value):
         return True
-    return bool(re.match(r"^(?:(?:i (?:only )?want|i'd like) to )?(?:(?:only|just) )?(?:play|start|put|hear|keep|stick)\b",value)
+    return bool(TALK_LIMIT_COMMAND.match(value)
                 and (SPOKEN_BOUND.search(value) or value.startswith('i only want ')))
 
 
@@ -64,7 +118,7 @@ def talk_scope(text,catalog=(),*,selected=()):
     query=talk_music_query(value) or (named[1] if named else '')
     clean=normalized(query)
     if not clean:
-        return None
+        return 'ongoing' if opening_track_phase(value,catalog) else None
     titles={normalized(track.get('title')) for track in catalog}
     topics={name for track in catalog for name in
             {normalized(track.get('artist')),normalized(track.get('genre')),*credit(track.get('artist'))}}
@@ -81,7 +135,7 @@ def talk_scope(text,catalog=(),*,selected=()):
             selected_titles={normalized(track.get('title')) for track in selected if artist in credit(track.get('artist'))}
             if len(selected_titles-{''})>=2:
                 return 'ongoing'
-    return None
+    return 'ongoing' if opening_track_phase(value,catalog) else None
 
 
 def truncated_artist(query, artist_names):

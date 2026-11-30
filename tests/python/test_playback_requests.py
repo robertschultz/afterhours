@@ -9,7 +9,13 @@ from unittest.mock import Mock, patch
 from hyphy_engine.dj_agent import DJAgent
 from hyphy_engine.playback_requests import explicit_talk_limit, intent, talk_scope
 from test_agent_scenarios import ScenarioSession
-from test_dj_agent import decision,settled
+from test_dj_agent import Session, decision, settled
+
+
+WEIGHTED_OPENING = (
+    'Play two hours. For the opening twelve tracks, choose about two disco tracks for every one boogie track, '
+    'then bridge through six disco house or funky house picks into soulful house.'
+)
 
 
 class PlaybackSession(ScenarioSession):
@@ -61,6 +67,74 @@ class PlaybackRequestTests(unittest.TestCase):
         self.assertFalse(explicit_talk_limit('Play disco for 40 seconds per track'))
         self.assertTrue(explicit_talk_limit('Just a few',clarification=True))
         self.assertFalse(explicit_talk_limit('Just a few'))
+
+    def test_spoken_opening_counts_require_a_specific_musical_continuation(self):
+        openings = (
+            WEIGHTED_OPENING,
+            'Play a two-hour set. Open with twelve picks split between disco and boogie, '
+            'then use six disco house or funky house picks to bridge into soulful house.',
+            'Start with 12 disco and boogie tracks, then move into soulful house.',
+            'Play a set. Use the first 12 recordings for disco and boogie. After that, continue with soulful house.',
+            'Play. Kick off with twelve disco tracks, then bridge through six funky house tracks into soulful house.',
+            'Play a set. Open with twelve disco picks, followed by soulful house.',
+            'Play a set. Start with twelve disco tracks, then play six funky house tracks before moving into soulful house.',
+        )
+        for text in openings:
+            with self.subTest(text=text):
+                self.assertFalse(explicit_talk_limit(text))
+                self.assertEqual(talk_scope(text), 'ongoing')
+
+        restricted = (
+            'Play twelve disco tracks, then move into soulful house.',
+            'Play a set. For the first twelve tracks, choose disco.',
+            'Open with twelve disco tracks, then keep going.',
+            'Start with twelve disco tracks, then move into something else.',
+            'Play for two hours. Start with twelve disco tracks, then move into soulful house.',
+            'Play a set of twelve tracks. Start with three disco tracks, then move into soulful house.',
+            'Play the first twelve tracks from Discovery, then move into soulful house.',
+            'Play a set. Start with twelve disco tracks, then move into soulful house and stop.',
+            'Play a set. Start with twelve disco tracks, then move into soulful house. Stop after that.',
+            'Play a set. Open with twelve disco tracks, then move into soulful house for five tracks.',
+            'Play a set. Open with twelve tracks, then move into soulful house. Twelve tracks total.',
+            'Play a set. Open with twelve disco tracks, then play only Daft Punk.',
+            'Play a set. Open with twelve disco tracks, then play Get Lucky by Daft Punk.',
+            'Play a set. Use exactly twelve tracks for the opening, then move into soulful house.',
+        )
+        for text in restricted:
+            with self.subTest(text=text):
+                self.assertTrue(explicit_talk_limit(text))
+                self.assertIsNone(talk_scope(text))
+        known = [{'title':'Digital Love','artist':'Daft Punk','genre':'French House'}]
+        self.assertTrue(explicit_talk_limit('Play a set. Open with 12 disco tracks, then move into Digital Love.', known))
+        self.assertFalse(explicit_talk_limit('Play a set. Open with 12 disco tracks, followed by French House.', known))
+        self.assertIsNone(intent('Two hours'))
+        self.assertEqual(intent('Stop the set'), 'stop')
+
+    def test_weighted_opening_reaches_the_planner_with_the_original_talk_request(self):
+        session = Session()
+        session.update(order=[], phase='idle')
+        search = {'query':'disco; boogie','artist':'','genre':'','bpmMin':100,'bpmMax':130}
+        trajectory = {'requestId':'weighted-opening','phases':[
+            {'genres':['Disco','Boogie'],'minEntries':12,'basis':'requested'},
+            {'genres':['Disco House','Funky House'],'minEntries':6,'basis':'requested'},
+            {'genres':['Soulful House'],'minEntries':0,'basis':'requested'},
+        ]}
+        reply = {**decision(search=search), 'genreTrajectory':trajectory,
+                 'sessionScope':{'mode':'ongoing','message':'A continuing set.'},
+                 'playbackAction':{'requestId':'weighted-opening','action':'start-now'}}
+        evaluator = Mock(return_value=(reply,{}))
+        agent = DJAgent(session,evaluator=evaluator)
+        agent.enable(True)
+        agent.message(WEIGHTED_OPENING, source='voice', message_id='weighted-opening', approved=True)
+        settled(agent)
+
+        evaluator.assert_called_once()
+        packet = evaluator.call_args.args[0]
+        self.assertEqual(packet['operatorRequest']['text'], WEIGHTED_OPENING)
+        self.assertEqual(packet['genreTrajectoryPolicy'], {'requestId':'weighted-opening'})
+        self.assertEqual(agent.playback_request['scope'], 'ongoing')
+        self.assertEqual(agent.playback_request['genreTrajectory']['phases'][0]['minEntries'], 12)
+        self.assertEqual(session.calls, [('discover',('disco; boogie','','',100,130))])
 
     def test_literal_catalog_names_do_not_trigger_spoken_constraint_inference(self):
         catalog=[{'title':'Just Fine','artist':'Nothing But Thieves','genre':'Rock'},

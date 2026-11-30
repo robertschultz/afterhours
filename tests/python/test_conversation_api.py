@@ -8,6 +8,25 @@ from hyphy_engine.live_voice import LiveVoice
 from test_dj_agent import Session,decision,settled
 
 class VoiceAdmissionTests(unittest.TestCase):
+    def test_exact_spoken_stop_receipt_lookup_requires_the_local_token(self):
+        session = Session()
+        session.stop = Mock()
+        agent = DJAgent(session,evaluator=Mock())
+        agent.message('Stop.',source='voice',message_id='first')
+        agent.message('Stop.',source='voice',message_id='second')
+        def get(query, authenticated=True):
+            handler = Mock(path='/api/dj-agent'+query,valid_host=Mock(return_value=True),
+                           headers={'X-DJ-Token':server.TOKEN} if authenticated else {})
+            server.Handler.do_GET(handler)
+            return handler.reply.call_args.args
+        with patch.object(server,'DJ_AGENT',agent):
+            self.assertEqual(get('?voiceStopRequestId=first',False)[1],403)
+            older = get('?voiceStopRequestId=first')[0]['voiceStopRequest']
+            self.assertEqual((older['id'],older['status'],older['current']),('first','superseded',False))
+            self.assertEqual(get('')[0]['voiceStopRequest']['id'],'second')
+            self.assertIsNone(get('?voiceStopRequestId=missing')[0]['voiceStopRequest'])
+            self.assertEqual(get('?voiceStopRequestId=first&voiceStopRequestId=second')[1],400)
+
     def test_route_admission_and_voice_close_are_serialized(self):
         agent=DJAgent(Session(),evaluator=Mock())
         voice=LiveVoice(agent,opener=MagicMock())

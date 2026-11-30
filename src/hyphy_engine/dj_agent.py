@@ -44,6 +44,7 @@ from hyphy_engine import guest_coordinator
 from hyphy_engine import crowd_choice
 from hyphy_engine.agent_mentions import validate_handoff
 from hyphy_engine.mcp_receipts import ExternalGrant
+from hyphy_engine.voice_stop_requests import MESSAGES as VOICE_STOP_MESSAGES, VoiceStopRequests
 
 # A typed turn includes discovery plus one selection, not an unbounded agent.
 # GPT-5.6 Luna standard pricing verified 2026-10-25:
@@ -1039,6 +1040,7 @@ class DJAgent:
         self.preparation_grant=None;self.auto_prepare_turn=False;self.suspended_preparation=None
         self.preparation_requests=[]
         self.playback_request=None;self.session_scope=None;self.clarification=None;self.start_candidate=None
+        self.voice_stop_requests = VoiceStopRequests()
         self.queue_control_request=None
         self.genre_redirect_request=None
         self.cadence_request=None
@@ -1477,7 +1479,7 @@ class DJAgent:
         if signature!=self.status_signature:
             self.state['statusAt']=self.clock();self.status_signature=signature
 
-    def snapshot(self):
+    def snapshot(self, *, voice_stop_request_id=None):
         with self.lock:
             if native_settings.expire(self.state,self.clock(),self.session.snapshot().get('id')):self.save()
             self.stamp_status()
@@ -1507,6 +1509,9 @@ class DJAgent:
             external_receipt=self.external_receipt()
             curation=self.curation.snapshot(session)
             now=self.clock()
+            stop_progress = getattr(self.session, 'voice_stop_progress', None)
+            stop_session = stop_progress() if callable(stop_progress) and self.voice_stop_requests.current_id else session
+            voice_stop = self.voice_stop_requests.snapshot(stop_session, self.playback_request, message_id=voice_stop_request_id)
             return {**{k:copy.deepcopy(v) for k,v in self.state.items() if k!='conversationHistory'},
                     'externalReceipt':external_receipt,
                     **({'lastSet':latest} if latest else {}),
@@ -1517,6 +1522,7 @@ class DJAgent:
                     'reasoning':self.planner.snapshot(session),'conversation':conversation,
                     'catalogBrowser':self.catalog_browser.snapshot(self.session,self.planner),
                     'playbackRequest':copy.deepcopy(self.playback_request),
+                    'voiceStopRequest':voice_stop,
                     'curation':curation,
                     'curationSecondsRemaining':max(0,math.ceil(curation['expiresAt']-now))
                         if curation and curation['status'] in ('preparing','active') else 0,
@@ -1759,6 +1765,8 @@ class DJAgent:
             not re.fullmatch(r'[a-zA-Z0-9-]{1,64}',str(context['ownerId'] or '')) or not re.fullmatch(r'[a-zA-Z0-9-]{1,64}',str(context['character'] or ''))):
             raise ValueError('Invalid active video session.')
         with self.lock:
+            if source == 'voice' and message_id in self.voice_stop_requests:
+                return self.snapshot(voice_stop_request_id=message_id)
             if any(m['id']==message_id for m in self.state['messages']):return self.snapshot()
             voice_start=(source=='voice' and not self.text_turn and not self.background_allowance
                          and self.remaining>0 and self.clock()<self.deadline)
@@ -1943,12 +1951,18 @@ class DJAgent:
                     message=continuation_message or execution_error(current) or current.get('message') or self.state['message']
                 elif transport=='stop':
                     self.disable()
-                    stop_voice = getattr(self.session, 'stop_voice', None) if source == 'voice' else None
+                    spoken = source == 'voice'
+                    stop_progress = getattr(self.session, 'voice_stop_progress', None) if spoken else None
+                    before_stop = (stop_progress() if callable(stop_progress) else self.session.snapshot()) if spoken else None
+                    stop_voice = getattr(self.session, 'stop_voice', None) if spoken else None
                     if callable(stop_voice):
                         stop_voice(message_id)
                     else:
                         self.session.stop(pause=True)
-                    message='Stopping the music. Waiting for deck confirmation.'
+                    if spoken:
+                        after_stop = stop_progress() if callable(stop_progress) else None
+                        self.voice_stop_requests.begin(message_id, before_stop, self.playback_request, after=after_stop)
+                    message=VOICE_STOP_MESSAGES['pending']
                 else:
                     with getattr(self.session,'lock',nullcontext()):
                         if go_opening and not playback_requests.ready_opening(self.session.snapshot()):

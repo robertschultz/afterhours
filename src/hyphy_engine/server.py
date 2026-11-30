@@ -267,7 +267,13 @@ class Handler(RuntimeStaticHandler):
         if path.path in ('/api/dj-agent','/api/voice'):
             if self.headers.get('X-DJ-Token') != TOKEN:
                 return self.reply({'error':'Missing local session token'},403)
-            return self.reply({**DJ_AGENT.snapshot(),'roomRequests':ROOM_REQUESTS.snapshot()} if path.path=='/api/dj-agent' else LIVE_VOICE.status())
+            if path.path == '/api/voice':
+                return self.reply(LIVE_VOICE.status())
+            requested = parse_qs(path.query, keep_blank_values=True).get('voiceStopRequestId')
+            if requested is not None and (len(requested) != 1 or not 1 <= len(requested[0]) <= 100):
+                return self.reply({'error':'Choose one spoken Stop message ID.'},400)
+            actor = DJ_AGENT.snapshot(voice_stop_request_id=requested[0]) if requested else DJ_AGENT.snapshot()
+            return self.reply({**actor,'roomRequests':ROOM_REQUESTS.snapshot()})
         if path.path == '/api/program':
             program = DJ_SESSION.program()
             if program is not None:

@@ -17,6 +17,7 @@ class Peer:
         self.other_playing = False
         self.locator = 'foreign' if case == 'foreign' else 'fixture'
         self.commands = []
+        self.identity_reads = 0
         self.before_pause = threading.Event()
         self.resume_read = threading.Event()
         if case == 'unbounded-adapter':
@@ -33,6 +34,7 @@ class Peer:
         if name == 'deck 2 play':
             return self.other_playing
         if name == 'deck 1 get_filepath':
+            self.identity_reads += 1
             if self.case == 'timeout':
                 raise BridgeDeadlineReached('Synthetic evidence timeout')
             if self.case == 'unsupported-recording':
@@ -41,6 +43,8 @@ class Peer:
                 self.playing = False
             if self.case == 'other-deck-start' and self.commands:
                 self.other_playing = True
+            if self.case == 'matched-deck-restarts' and self.identity_reads == 4:
+                self.playing = True
             if self.case == 'blocked-read' and not self.commands:
                 self.before_pause.set()
                 self.resume_read.wait(2)
@@ -129,14 +133,15 @@ class VoiceStopReceiptTests(unittest.TestCase):
     def test_uncertain_evidence_never_earns_receipt_or_prevents_pause(self):
         for case in ('already-paused', 'timeout', 'foreign', 'changed-track',
                      'unconfirmed-pause', 'unbounded-adapter', 'unsupported-deadline',
-                     'unsupported-recording', 'changed-during-read', 'other-deck-start'):
+                     'unsupported-recording', 'changed-during-read', 'other-deck-start',
+                     'matched-deck-restarts'):
             with self.subTest(case=case):
                 session, peer, release, _ = self.active(case)
                 session.stop_voice(case)
                 state = self.finish(session, release)
                 self.assertNotIn('voiceStop', state)
                 self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
-                if case == 'other-deck-start':
+                if case in ('other-deck-start', 'matched-deck-restarts'):
                     self.assertIn('paused state is unconfirmed', state['message'])
 
     def test_takeover_revokes_pending_voice_attribution(self):

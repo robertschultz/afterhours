@@ -1580,9 +1580,11 @@ class DJSession:
                         continue
                     if read_playback(client, loaded) != recording:
                         continue
-                    if before and any(as_bool(read_playback(client, Reading('playing', other)))
-                                      for other in self.decks if other != deck):
-                        return _VOICE_STOP_PLAYBACK_CHANGED
+                    if before:
+                        if any(as_bool(read_playback(client, Reading('playing', other))) for other in self.decks):
+                            return _VOICE_STOP_PLAYBACK_CHANGED
+                    elif not as_bool(read_playback(client, playing)):
+                        continue
                     if time.monotonic() < cutoff:
                         return {'deck': deck, 'recordingId': recording, 'sampledAt': time.time()}
         except Exception:

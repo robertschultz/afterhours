@@ -663,6 +663,63 @@ class SessionTests(unittest.TestCase):
     def test_measured_set_keeps_playing_until_the_staged_handoff_is_verified(self):
         self.simulate_run(30,8,128,background=True,late_background=True)
 
+    def test_rolling_tail_keeps_playing_after_an_untagged_verified_audio_block(self):
+        for tail in ('missing','blocked','stop','takeover','finite','finite-before-exit','finite-after-exit','finite-ready'):
+            with self.subTest(tail=tail):
+                self.doCleanups()
+                self.simulate_run(30,8,128,background=True,late_background=True,tail=tail)
+
+    def test_finite_request_retires_automatic_draft_without_regranting_rolling(self):
+        from test_copilot_commands import running
+        from hyphy_engine.dj_agent import DJAgent
+        from hyphy_engine.rolling_queue import RollingQueue
+        from hyphy_engine.vdj_discovery import timed_catalog_scope
+        from hyphy_engine.vdj_session import TimedRefillRevoked
+
+        for index in (0,1):
+            for origin in ('timed','ordinary','operator'):
+                with self.subTest(index=index,origin=origin):
+                    session = running()
+                    full = session.snapshot()
+                    session.update(order=full['order'][:2],index=index,entryCadence=[30,60],
+                                   rollingQueue={'status':'preparing'})
+                    session.folder = {'id':'current-catalog'}
+                    draft = {'id':'old-draft','status':'ready','tracks':full['order'],
+                             'protectedIds':['0','1'],'prepared':{field:full[field]
+                                 for field in ('analysis','aiReview','executionPlan')}}
+                    if origin != 'operator':
+                        draft['rollingTrackId'] = '2'
+                    if origin == 'timed':
+                        draft['timedScope'] = timed_catalog_scope(session.state,session.folder)
+                    session.update(queuedUpdate=draft)
+                    self.assertTrue(session.queue_revision_authorized(draft))
+                    agent = DJAgent(session,evaluator=Mock())
+                    agent.playback_request={'status':'playing','sessionId':full['id'],'scope':'ongoing'}
+                    message = 'Play those two and end the set'
+                    agent.accept_session_scope({'sessionScope':{'mode':'finite','message':message},
+                                                'trackIds':['0','1'],'search':None},
+                                               agent.state['revision'],session.snapshot(),
+                                               {'reason':'operator message','operatorRequest':{'text':message,'source':'voice'}})
+                    self.assertIsNone(session.state['rollingQueue'])
+                    if origin == 'operator':
+                        with patch.object(session,'verify_analysis_receipts'):
+                            self.assertIsNotNone(session.adopt_queue(index))
+                        continue
+                    with self.assertRaises(TimedRefillRevoked):
+                        session.require_queue_revision(draft['id'])
+                    self.assertIsNone(session.adopt_queue(index))
+                    session.update(agentDirection='Finish these two tracks')
+                    RollingQueue().tick(session,0)
+                    self.assertIsNone(session.state['queuedUpdate'])
+                    self.assertIsNone(session.state['rollingQueue'])
+                    self.assertEqual([row['id'] for row in session.state['order']],['0','1'])
+                    job = Mock(revision=draft['id'],cache={},done=False)
+                    session.background_job = job
+                    session.service_background(Mock(),30)
+                    job.step.assert_not_called()
+                    job.close.assert_called_once()
+                    self.assertIsNone(session.background_job)
+
     def test_rolling_set_preloads_before_committing_and_uses_a_later_bar_in_the_same_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='shifted')
 
@@ -801,7 +858,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn('signal was below the verification floor',session.state['message'])
         self.assertIn('Automatic mixing is paused',session.state['message'])
 
-    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None):
+    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None):
         """Deterministic peer simulation; this does not play or assess music."""
         short_eq = bool(control and control.startswith('short-eq'))
         pre_fader = short_eq and control.startswith('short-eq-prefader-')
@@ -809,6 +866,7 @@ class SessionTests(unittest.TestCase):
         late_index = 1 if control=='short-eq-final-runway-b' else 0
         final_runway_delay = []
         ready_priority = rolling_rescue == 'ready-priority'
+        finite_before_exit = tail in ('finite-before-exit','finite-ready')
         before_preload = []
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
@@ -830,10 +888,13 @@ class SessionTests(unittest.TestCase):
         if control == 'hold-go' or (late_background and rolling_rescue in (None, 'missing-end', 'changed-preload')):
             extended=report['tracks'][1 if late_background else 0]
             later=copy.deepcopy(extended['cueCandidates'][0])
-            late_exit = 224 if rolling_rescue == 'changed-preload' else 192
+            late_exit = 384 if tail else 224 if rolling_rescue == 'changed-preload' else 192
             later.update(id='verified-later',entryBeat=128,exitBeat=late_exit,endBeat=late_exit+32,
                          entrySeconds=128*60/155,exitSeconds=late_exit*60/155,endSeconds=(late_exit+32)*60/155)
             extended['cueCandidates'].append(later)
+            if tail:
+                extended['cueCandidates'].append({**later,'id':'verified-nearer','exitBeat':256,'endBeat':288,
+                    'exitSeconds':256*60/155,'endSeconds':288*60/155})
             report['fingerprint']=cue_planner.fingerprint(report['tracks'])
         if bpms:
             for t,e,bpm in zip(pool,report['tracks'],bpms):
@@ -866,6 +927,9 @@ class SessionTests(unittest.TestCase):
         if quick_insert:s.plan(['0','1'],seconds=seconds,excerpt_bars=0,mix_style='quick')
         now=[0.0];cross=[0.0];fade=[None];sent=[];reads=[];ramps={};revised=[False];steered=[];loads=[]
         insertions=[]
+        tail_observations=[]
+        tail_terminal=[]
+        finite_scopes=[]
         failed_scan_beat=[]
         revoked_draft=[]
         scan_jobs=[]
@@ -906,6 +970,8 @@ class SessionTests(unittest.TestCase):
             def query(self,script,kind=None):return query(self,script,kind)
             def native_deadline(self,cutoff):return nullcontext()
         def sleep(seconds):
+            if tail:
+                s.check()
             if (final_runway and not final_runway_delay and seconds==.045
                     and s.state['phase']=='mixing' and s.state['index']==late_index
                     and 'out_high' in s.mixer.done):
@@ -956,6 +1022,31 @@ class SessionTests(unittest.TestCase):
                     sleep(.7)  # Optional console, cue and EQ reads.
             t={'decks':copy.deepcopy(decks[:4 if four else 2]),'crossfader':cross[0],'sampledAt':now[0]}
             s.update(telemetry=t);reads.append(now[0])
+            if tail and s.state['index']==1 and s.state['phase']=='playing' and s.state['fadeBeats']==0:
+                current = decks[1]
+                goal = s.state['targetBeat']
+                if current['playing'] and current['beatPosition']>=goal+12 and not tail_observations:
+                    tail_observations.append(current['beatPosition'])
+                    self.assertEqual(s.final_preparation_runway(pool[1],1,current),0)
+                    if tail=='stop':
+                        s.stop(expected={'sessionId':s.state['id'],'startedAt':s.state['startedAt']})
+                    elif tail=='takeover':
+                        s.stop(pause=False)
+                if ((finite_before_exit or tail=='finite-after-exit') and not finite_scopes
+                        and current['playing'] and current['beatPosition']>=goal+(-4 if finite_before_exit else 12)):
+                    from hyphy_engine.dj_agent import DJAgent
+                    agent = DJAgent(s,evaluator=Mock())
+                    agent.playback_request={'status':'playing','sessionId':s.state['id'],'scope':'ongoing'}
+                    message = 'Play those two and end the set'
+                    agent.accept_session_scope({'sessionScope':{'mode':'finite','message':message},
+                                                'trackIds':['0','1'],'search':None},
+                                               agent.state['revision'],s.snapshot(),
+                                               {'reason':'operator message','operatorRequest':{'text':message,'source':'voice'}})
+                    self.assertIsNone(s.state['rollingQueue'])
+                    self.assertEqual(agent.playback_request['scope'],'finite')
+                    finite_scopes.append(goal)
+                    if tail=='finite-ready':
+                        s.state['queuedUpdate'].update(status='ready')
             if ramp_command and s.state['phase']=='playing' and s.state['index']==1:
                 from hyphy_engine.copilot_commands import context
                 active_beat=decks[1]['beatPosition']
@@ -991,6 +1082,13 @@ class SessionTests(unittest.TestCase):
                 insertions.append('3')
             if background and not revised[0] and s.state['phase']=='playing':
                 revised[0]=True;ids=['0','1','2','3']
+                if tail:
+                    if tail!='missing':
+                        s.revise_queue(ids[:3],source='planner')
+                        s.state['queuedUpdate'].update(status='blocked',rollingTrackId='2',
+                                                       error='Verified audio changed. Scan the recording again.')
+                    s.update(rollingQueue={'status':'held'})
+                    return t
                 if changed_preload:
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.revise_queue(ids, source='planner')
@@ -1171,13 +1269,17 @@ class SessionTests(unittest.TestCase):
         from hyphy_engine.background_analysis import BackgroundAnalysis
         def launch(fn,phase):
             s.update(active=True)
-            if arm_expiry or uncertain_play:
+            if arm_expiry or uncertain_play or tail or rolling_rescue not in (None,'exhausted','revoked-scope'):
                 s.control_lock.acquire()
                 with patch.object(s,'connect',return_value=nullcontext(Peer())):
                     s._work(fn)
+                if tail:
+                    # The synchronous fixture runs inside Start's admission.
+                    # Capture the worker receipt before that admission clears prior Stop data.
+                    tail_terminal.append(s.snapshot())
                 return
             fn(Peer())
-        if rolling_rescue and rolling_rescue != 'missing-end':
+        if tail or rolling_rescue and rolling_rescue != 'missing-end':
             roller = self.enterContext(patch('hyphy_engine.rolling_queue.RollingQueue'))
         if ready_priority:
             def catalog_slice(client, slack, *, lookahead_seconds):
@@ -1296,6 +1398,43 @@ class SessionTests(unittest.TestCase):
                 agent.message('take back over' if control=='paused-handback' else 'go ahead and beat match into the next track',message_id='handback')
                 self.assertEqual(s.state['copilot']['command']['status'],'confirmed')
                 provider.assert_not_called()
+            elif tail:
+                s.start(rolling_queue=tail!='finite')
+                result, = tail_terminal
+                finite = tail.startswith('finite')
+                self.assertEqual(len(tail_observations),0 if tail=='finite' or finite_before_exit else 1)
+                self.assertEqual([row['id'] for row in result['order']],['0','1'])
+                self.assertEqual(sync_sources,[(2,1)])
+                self.assertEqual(loads,[('0',1),('1',2)])
+                self.assertEqual(any(e['kind']=='completed' for e in result['events']),finite)
+                if finite:
+                    self.assertEqual(result['phase'],'completed')
+                    self.assertFalse(any(d['playing'] for d in decks))
+                    if finite_scopes:
+                        self.assertIsNone(result['rollingQueue'])
+                        target = finite_scopes[0] if finite_before_exit else 256
+                        self.assertTrue(target<=decks[1]['beatPosition']<=target+1)
+                elif tail=='stop':
+                    self.assertEqual(result['phase'],'stopped')
+                    self.assertEqual(result['scopedStop']['status'],'paused')
+                    self.assertFalse(any(d['playing'] for d in decks))
+                elif tail=='takeover':
+                    self.assertEqual(result['phase'],'takeover')
+                    self.assertEqual(result['copilot']['mode'],'off')
+                    self.assertTrue(decks[1]['playing'])
+                    self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],['deck 1 pause'])
+                else:
+                    self.assertEqual(result['phase'],'takeover')
+                    self.assertEqual(result['rollingQueue'],{'status':'held','reason':'verified-exit'})
+                    self.assertIsNone(result['endedAt'])
+                    self.assertGreaterEqual(decks[1]['beatPosition'],376)
+                    self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],['deck 1 pause'])
+                    self.assertTrue(decks[1]['playing'])
+                    if tail=='blocked':
+                        self.assertEqual(result['queuedUpdate']['status'],'blocked')
+                        self.assertIsNone(result['queuedUpdate'].get('analysisMissId'))
+                        self.assertEqual(result['queuedUpdate']['error'],'Verified audio changed. Scan the recording again.')
+                return
             elif rolling_rescue=='exhausted':
                 from hyphy_engine.vdj_session import RollingContinuationHeld
                 with self.assertRaisesRegex(RollingContinuationHeld, 'No verified handoff'):
@@ -1499,7 +1638,7 @@ class SessionTests(unittest.TestCase):
             elif ramp_reserved:
                 s.start(entry_cadence=[30])
             else:s.start(resume=control=='resume', rolling_queue=bool(rolling_rescue))
-        result=s.snapshot();self.assertEqual(result['phase'],'completed')
+        result=s.snapshot();self.assertEqual(result['phase'],'takeover' if rolling_rescue else 'completed')
         if short_eq:
             transitions=result['transitions']
             fades=[cmd.rsplit(' & ',1)[0] for cmd,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in cmd]
@@ -1642,7 +1781,7 @@ class SessionTests(unittest.TestCase):
                 self.assertAlmostEqual(b['at']-a['at'],64*60/155,delta=.3)
         self.assertTrue(all(t['timing']['basis'] in ('measured-audio-candidate','operator-steered-measured-exit',
                                                   'measured-continuation-exit') for t in result['transitions']))
-        self.assertFalse(any(d['playing'] for d in decks))
+        self.assertEqual(sum(d['playing'] for d in decks),1 if rolling_rescue else 0)
         if four:
             # Each record is loaded once, on the next deck round; each blend
             # fades to the incoming deck's side and stays inside its pair.

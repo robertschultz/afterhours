@@ -6,6 +6,7 @@ no load, start, or transition is automatically replayed after uncertainty.
 """
 from contextlib import contextmanager, nullcontext
 import copy
+from hashlib import sha256
 import os
 from hyphy_engine.paths import setting
 import math
@@ -54,6 +55,8 @@ from hyphy_engine.queue_eligibility import (
 
 
 _UNSCOPED_STOP = object()
+_VOICE_STOP_PLAYBACK_CHANGED = object()
+VOICE_STOP_EVIDENCE_SECONDS = .15
 MIXER_ARM_DIAGNOSTIC_MAX_AGE = 2
 CUE_DURATION_MATCH_SECONDS = .05
 MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
@@ -261,6 +264,7 @@ class DJSession:
         self.cancel = threading.Event()
         self._preparation_authority = threading.local()
         self.stop_audio = False
+        self._voice_stop = None
         self.worker = None
         self.mixer = None
         self.handoff = None
@@ -1391,6 +1395,8 @@ class DJSession:
                 raise ValueError(f"{self.backend_name} is busy. Wait for its current command to finish.")
             self.cancel.clear()
             self.stop_audio = False
+            self._voice_stop = None
+            self.state.pop('voiceStop', None)
             self.state.update(active=True, phase=phase, lastError=None)
             self.worker = threading.Thread(target=self._work if acquired else self._wait_for_control, args=(fn,), daemon=True)
             self.worker.start()
@@ -1538,6 +1544,53 @@ class DJSession:
             if self.owns_timed_play_window(expired.scope,pair):
                 return sampled_mono,pair,{'deck':incoming,'controls':controls,'sampledAt':sampled_at}
 
+    def _voice_stop_scope(self):
+        state = self.state
+        started = state.get('startedAt')
+        opening = state.get('startup') or {}
+        startup_id = opening.get('id')
+        valid_opening = (isinstance(startup_id, str) and re.fullmatch(r'[0-9a-f]{32}', startup_id)
+                         and opening.get('playingAt') == started and not state.get('startRequestId'))
+        return {'sessionId': state['id'], 'startedAt': started,
+                'startupId': startup_id if valid_opening else None}
+
+    def _voice_stop_recording(self, client, recordings, before=None):
+        """Read optional evidence without extending or blocking the normal Stop budget."""
+        try:
+            deadline = getattr(client, 'native_deadline', None)
+            if not callable(deadline):
+                return None
+            cutoff = time.monotonic() + VOICE_STOP_EVIDENCE_SECONDS
+            with deadline(cutoff):
+                expected_playing = before is None
+                for deck in (before['deck'],) if before else self.decks:
+                    playing = Reading('playing', deck)
+                    loaded = Reading('recording_id', deck)
+                    if as_bool(read_playback(client, playing)) != expected_playing:
+                        if before:
+                            return _VOICE_STOP_PLAYBACK_CHANGED
+                        continue
+                    recording = read_playback(client, loaded)
+                    if (not isinstance(recording, str) or recording not in recordings
+                            or (before and recording != before['recordingId'])):
+                        continue
+                    if as_bool(read_playback(client, playing)) != expected_playing:
+                        if before:
+                            return _VOICE_STOP_PLAYBACK_CHANGED
+                        continue
+                    if read_playback(client, loaded) != recording:
+                        continue
+                    if before and any(as_bool(read_playback(client, Reading('playing', other)))
+                                      for other in self.decks if other != deck):
+                        return _VOICE_STOP_PLAYBACK_CHANGED
+                    if time.monotonic() < cutoff:
+                        return {'deck': deck, 'recordingId': recording, 'sampledAt': time.time()}
+        except Exception:
+            # Adapter extensions may not implement these optional reads. Their
+            # failure must never prevent the existing Pause or Stop confirmation.
+            return None
+        return None
+
     def _work(self, fn):
         client = None
         cleanup_failed = False
@@ -1647,6 +1700,7 @@ class DJSession:
                         lastError=f'Session stopped after an internal error. Inspect {self.backend_name} before restarting.')
             self.event('Internal session error; commands were not replayed.', 'error')
         finally:
+            voice_pause = None
             # A lost connection never justifies replaying Start/Load/Mix. An
             # explicit Stop sends the idempotent pause command once, separately.
             if self.stop_audio:
@@ -1654,8 +1708,15 @@ class DJSession:
                     stopped_crossfader=None
                     cleanup_error = None
                     with self.connect(timeout=.5, budget_seconds=3) as stop:
+                        with self.lock:
+                            candidate = self._voice_stop if self.state['phase'] == 'stopped' else None
+                        before = self._voice_stop_recording(stop, candidate['recordings']) if candidate else None
                         # Every deck the set plays through, wherever the rotation stood.
-                        execute_playback(stop, *(Action('pause', deck) for deck in self.decks))
+                        with self.lock:
+                            if not self.stop_audio:
+                                raise Cancelled()
+                            execute_playback(stop, *(Action('pause', deck) for deck in self.decks))
+                            dispatched_at = time.time() if before else None
                         paused = not any(as_bool(read_playback(stop, Reading('playing', deck))) for deck in self.decks)
                         if paused:
                             try:
@@ -1676,6 +1737,12 @@ class DJSession:
                         if paused:
                             paused = not any(as_bool(read_playback(stop, Reading('playing', deck)))
                                              for deck in self.decks)
+                        if paused and before:
+                            after = self._voice_stop_recording(stop, candidate['recordings'], before)
+                            if after is _VOICE_STOP_PLAYBACK_CHANGED:
+                                paused = False
+                            elif after:
+                                voice_pause = (candidate, before, dispatched_at, after['sampledAt'])
                     if cleanup_error:
                         self.event(cleanup_error, 'analysis')
                     self.update(message=(f'Both decks are paused. Native cleanup remains unconfirmed; inspect {self.backend_name}.'
@@ -1695,6 +1762,8 @@ class DJSession:
                             scoped = self.state.get('scopedStop')
                             if scoped is not None and scoped.get('status')=='pending':
                                 scoped.update(status='paused',confirmedAt=time.time(),decks=list(self.decks))
+                except Cancelled:
+                    self.update(phase='takeover', message='You have control. No pause was sent.')
                 except (BridgeError, OSError):
                     self.update(message=f'Stop could not be confirmed. Pause the decks in {self.backend_name}.')
             terminal=self.snapshot()
@@ -1704,6 +1773,20 @@ class DJSession:
                 if not (self.stop_audio and terminal.get('endedAt') is not None):
                     self.update(endedAt=time.time())
             with self.lock:
+                if voice_pause:
+                    candidate, before, dispatched_at, confirmed_at = voice_pause
+                    ended = self.state.get('endedAt')
+                    if (candidate is self._voice_stop and self.stop_audio and self.state['phase'] == 'stopped'
+                            and candidate['scope'] == self._voice_stop_scope() and ended is not None
+                            and candidate['requestedAt'] <= before['sampledAt'] <= dispatched_at <= confirmed_at <= ended
+                            and dispatched_at - before['sampledAt'] <= VOICE_STOP_EVIDENCE_SECONDS):
+                        self.state['voiceStop'] = {
+                            **candidate['scope'], 'source': 'voice', 'status': 'paused',
+                            'requestIdDigest': candidate['requestIdDigest'], 'requestedAt': candidate['requestedAt'],
+                            'beforePause': before, 'dispatchedAt': dispatched_at, 'confirmedAt': confirmed_at,
+                            'endedAt': ended, 'pausedDecks': list(self.decks),
+                        }
+                self._voice_stop = None
                 self._finish_cadence('cancelled', 'The set ended before the cadence took effect.')
                 self.state['copilot']['held'] = False
                 command=self.state['copilot'].get('command') or {}
@@ -1712,7 +1795,7 @@ class DJSession:
                         self._copilot_result('confirmed', 'Copilot is off. The decks are yours.')
                     else:
                         self._copilot_result('unconfirmed', 'Scheduling ended before the control was confirmed. Inspect the mixer; no retry was sent.')
-            self.update(active=False,copilotTargets=None)
+                self.update(active=False,copilotTargets=None)
             if self.catalog_job and not self.catalog_job.done:
                 if getattr(self.catalog_job, 'provisional_opening', False):
                     self.catalog_job.done = True
@@ -1724,10 +1807,22 @@ class DJSession:
             self.tempo_ramp = None
             self.control_lock.release()
 
+    def stop_voice(self, message_id):
+        """Request normal Stop and keep proof only for an owned live opening."""
+        if not isinstance(message_id, str) or not 1 <= len(message_id) <= 100:
+            raise ValueError('A message ID is required.')
+        digest = sha256(message_id.encode('utf-8', errors='surrogatepass')).hexdigest()
+        return self._stop(True, _UNSCOPED_STOP, digest)
+
     def stop(self, pause=True, *, expected=_UNSCOPED_STOP):
+        return self._stop(pause, expected)
+
+    def _stop(self, pause, expected, voice_request_digest=None):
         with self.lock:
             if expected is not _UNSCOPED_STOP:
                 state = self.state
+                if self._voice_stop is not None and self.cancel.is_set():
+                    raise ValueError('A spoken Stop is already pending for this run.')
                 if (not pause or not isinstance(expected, dict) or set(expected) not in (
                         {'sessionId','startedAt'}, {'sessionId','startedAt','startRequestId'})):
                     raise ValueError('Stop needs the exact active rehearsal owner. No control was sent.')
@@ -1744,11 +1839,12 @@ class DJSession:
                         or not (exact_started or pending_start)):
                     raise ValueError('The rehearsal owner changed before Stop. No control was sent.')
                 state['scopedStop'] = {**expected,'status':'pending'}
-            else:
+            elif voice_request_digest is None or not self.state['active'] or not self.cancel.is_set():
                 self.state.pop('scopedStop',None)
             self._finish_cadence('cancelled', 'Playback control changed before the cadence took effect.')
             self.state['copilot']['held'] = False
             if not pause:
+                self._voice_stop = None
                 if self.state['copilot']['mode']!='off':
                     self.state['copilot']['selectionEpoch']=self.state['copilot'].get('selectionEpoch',0)+1
                 self.state['copilot']['mode'] = 'off'
@@ -1763,6 +1859,15 @@ class DJSession:
                     self.stop_audio = True
                     raise Cancelled()
                 self._launch(stop_idle, 'stopping', wait_for_control=True)
+            elif (pause and voice_request_digest and not self.cancel.is_set()
+                  and self.state['phase'] in ('playing', 'mixing') and self.state.get('endedAt') is None
+                  and self.state.get('startedAt')):
+                index = self.state['index']
+                scope = self._voice_stop_scope()
+                if index >= 0 and scope['startupId']:
+                    self._voice_stop = {'scope': scope, 'requestedAt': time.time(),
+                                        'requestIdDigest': voice_request_digest,
+                                        'recordings': {track['id'] for track in self.state['order'][index:index + 2]}}
             self.stop_audio = pause
             self.cancel.set()
             self.state['message'] = 'Stopping…' if pause else 'Handing control back…'

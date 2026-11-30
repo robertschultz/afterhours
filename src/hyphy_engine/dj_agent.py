@@ -1942,7 +1942,12 @@ class DJAgent:
                     current=self.session.snapshot()
                     message=continuation_message or execution_error(current) or current.get('message') or self.state['message']
                 elif transport=='stop':
-                    self.disable();self.session.stop(pause=True)
+                    self.disable()
+                    stop_voice = getattr(self.session, 'stop_voice', None) if source == 'voice' else None
+                    if callable(stop_voice):
+                        stop_voice(message_id)
+                    else:
+                        self.session.stop(pause=True)
                     message='Stopping the music. Waiting for deck confirmation.'
                 else:
                     with getattr(self.session,'lock',nullcontext()):

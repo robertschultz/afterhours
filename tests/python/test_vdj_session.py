@@ -774,7 +774,7 @@ class SessionTests(unittest.TestCase):
         for control in ('short-eq-endpoint-timeout-persistent','short-eq-endpoint-changed-after-retry',
                         'short-eq-endpoint-pause-unconfirmed','short-eq-endpoint-pause-ignored',
                         'short-eq-endpoint-outgoing-changed','short-eq-endpoint-identity-expired',
-                        'short-eq-endpoint-loaded-after-pause'):
+                        'short-eq-endpoint-loaded-after-pause','short-eq-endpoint-pause-receipt-expired'):
             with self.subTest(control=control):
                 self.simulate_run(30,8,128,bpms=[120]*4,control=control)
 
@@ -1126,6 +1126,8 @@ class SessionTests(unittest.TestCase):
                     decks[0]['id']='3'
                 elif control=='short-eq-endpoint-identity-expired' and len(endpoint_attempts)==2:
                     sleep(.75)
+                elif control=='short-eq-endpoint-pause-receipt-expired' and len(endpoint_attempts)==3:
+                    sleep(.35)
             if key=='get_bpm':return decks[deck-1]['bpm']
             if key=='get_bpm absolute':return pool[int(decks[deck-1]['id'])]['bpm']
             if key=='get_filepath':return decks[deck-1]['id']
@@ -1401,6 +1403,7 @@ class SessionTests(unittest.TestCase):
                           'short-eq-endpoint-outgoing-changed':'The outgoing recording changed',
                           'short-eq-endpoint-identity-expired':'The short crossfade endpoint proof expired',
                           'short-eq-endpoint-loaded-after-pause':'The outgoing recording changed before Pause readback',
+                          'short-eq-endpoint-pause-receipt-expired':'Outgoing Pause readback timed out',
                           'short-eq-final-runway-unverified-outgoing':'no longer fits the verified overlap',
                           'short-eq-final-runway-unverified-incoming':'no longer fits the verified overlap',
                           'short-eq-prefader-silent':'signal was below',
@@ -1414,7 +1417,8 @@ class SessionTests(unittest.TestCase):
                 if not final_sent:
                     self.assertLessEqual(cross[0],.4)
                 self.assertEqual(s.state['transitions'],[])
-                paused = pause_ambiguous or control=='short-eq-endpoint-loaded-after-pause'
+                paused = pause_ambiguous or control in ('short-eq-endpoint-loaded-after-pause',
+                                                        'short-eq-endpoint-pause-receipt-expired')
                 self.assertEqual(decks[0]['playing'],not paused)
                 self.assertTrue(decks[1]['playing'])
                 if control=='short-eq-gap':
@@ -1462,7 +1466,8 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(len(endpoint_attempts),2)  # Endpoint proof plus pre-Pause identity.
                     self.assertEqual(s.state['activeHandoff']['status'],'held')
                     self.assertEqual(s.state['activeHandoff']['shortFade']['endpointReadRetries'],0)
-                elif control in ('short-eq-endpoint-pause-ignored','short-eq-endpoint-loaded-after-pause'):
+                elif control in ('short-eq-endpoint-pause-ignored','short-eq-endpoint-loaded-after-pause',
+                                 'short-eq-endpoint-pause-receipt-expired'):
                     self.assertEqual(len(endpoint_attempts),3)
                     self.assertEqual(s.state['activeHandoff']['status'],'held')
                 return

@@ -4673,10 +4673,13 @@ class DJSession:
                 self.sleep(.15)
                 try:
                     if staged_eq:
-                        with short_budget(time.monotonic()+.25):
+                        pause_read_cutoff = time.monotonic()+.25
+                        with short_budget(pause_read_cutoff):
                             outgoing_still_playing = as_bool(self.read(client, 'playing', active))
                             if not self.matches_recording(client,track,active):
                                 raise MixerControlChanged('The outgoing recording changed before Pause readback.')
+                            if time.monotonic()>=pause_read_cutoff:
+                                raise BridgeDeadlineReached('The outgoing Pause readback expired.')
                     else:
                         outgoing_still_playing = as_bool(self.read(client, 'playing', active))
                 except (PlaybackReadTimeout,BridgeDeadlineReached) as exc:
@@ -4694,10 +4697,13 @@ class DJSession:
                     if staged_eq:
                         record_short_hold(failure,evidence['mixerSamples'])
                     raise failure
+                if staged_eq:
+                    evidence['shortFade']['outgoingPauseConfirmedAt'] = time.time()
                 evidence['verified'] = True
                 evidence['syncObserved'] = any(s['syncA'] or s['syncB'] for s in evidence['samples'])
-                self.handoff.cancel_ramps(client)
-                loop_release = self.handoff.release_loop(client)
+                if not staged_eq:
+                    self.handoff.cancel_ramps(client)
+                    loop_release = self.handoff.release_loop(client)
                 elapsed_loop_seconds = 0
                 if loop_strategy == 'incoming' and loop_state['status'] == 'landed':
                     loop_bpm = number(t['decks'][incoming-1]['bpm'],40,300)
@@ -4709,16 +4715,25 @@ class DJSession:
                 with self.lock:
                     if staged_eq:
                         require_short_mix()
+                        if time.monotonic()>=pause_read_cutoff:
+                            failure = BridgeError('Outgoing Pause readback expired before handoff confirmation.')
+                            record_short_hold(failure,evidence['mixerSamples'])
+                            raise failure
                     self.state['transitions'].append(evidence)
                 self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])
                 self.archive_call('transition',evidence)
+                if staged_eq:
+                    self.handoff.cancel_ramps(client)
                 if self.mixer:
                     self.mixer.cancel_ramps(client)
                     if staged_eq:
-                        with self.lock, short_budget(time.monotonic()+.25):
+                        reset_cutoff = time.monotonic()+.25
+                        with self.lock, short_budget(reset_cutoff):
                             require_short_mix()
                             if not self.matches_recording(client,track,active):
                                 raise MixerControlChanged('The outgoing recording changed. No paused mixer reset was sent.')
+                            if time.monotonic()>=reset_cutoff:
+                                raise BridgeDeadlineReached('Paused mixer reset proof expired. No reset was sent.')
                             self.mixer.reset_paused(client,active)
                     else:
                         self.mixer.reset_paused(client,active)

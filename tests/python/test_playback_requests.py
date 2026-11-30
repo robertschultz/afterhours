@@ -148,7 +148,7 @@ class PlaybackRequestTests(unittest.TestCase):
         niche = [{'title':'After Dark','artist':'Fixture','genre':'Broken Beat'}]
         niche_opening = 'Play a set. Open with 12 disco tracks, followed by Broken Beat.'
         self.assertFalse(explicit_talk_limit(niche_opening, niche))
-        self.assertTrue(explicit_talk_limit(niche_opening))
+        self.assertFalse(explicit_talk_limit(niche_opening))
         self.assertTrue(explicit_talk_limit(niche_opening, niche + [{'title':'Broken Beat','genre':'House'}]))
         literal_duration = [{'title':'Two Hours','artist':'Fixture','genre':'Disco'}]
         self.assertFalse(explicit_talk_limit('Play Two Hours', literal_duration))
@@ -201,7 +201,7 @@ class PlaybackRequestTests(unittest.TestCase):
                 self.assertEqual(session.calls, [])
                 self.assertEqual(agent.playback_request['status'], 'failed')
 
-    def test_catalog_genre_metadata_cannot_admit_conditional_or_negated_openings(self):
+    def test_catalog_labels_cannot_set_the_counted_genre_vocabulary(self):
         for text, tag in (
             (SHORT_OPENING[:-1] + ' if I ask.', 'Soulful House If I Ask'),
             (SHORT_OPENING.replace('soulful house', 'do not continue'), 'Do Not Continue'),
@@ -211,6 +211,12 @@ class PlaybackRequestTests(unittest.TestCase):
             (SHORT_OPENING.replace('soulful house', 'house before I ask'), 'House Before I Ask'),
             (SHORT_OPENING.replace('soulful house', 'house on my signal'), 'House On My Signal'),
             (SHORT_OPENING.replace('soulful house', 'house tomorrow'), 'House Tomorrow'),
+            (SHORT_OPENING.replace('soulful house', 'house at seven'), 'House At Seven'),
+            (SHORT_OPENING.replace('soulful house', 'next week'), 'Next Week'),
+            (SHORT_OPENING.replace('soulful house', 'house in ten minutes'), 'House In Ten Minutes'),
+            (SHORT_OPENING.replace('soulful house', 'house once you nod'), 'House Once You Nod'),
+            (SHORT_OPENING.replace('disco', 'house at seven'), 'House At Seven'),
+            (WEIGHTED_OPENING.replace('disco house or funky house', 'next week'), 'Next Week'),
         ):
             with self.subTest(text=text, tag=tag):
                 session = Session()
@@ -225,10 +231,10 @@ class PlaybackRequestTests(unittest.TestCase):
                 self.assertEqual(session.calls, [])
                 self.assertEqual(agent.playback_request['status'], 'failed')
 
-        niche = [{'title':'After Dark','genre':'No Wave'}]
-        self.assertEqual(talk_scope(SHORT_OPENING.replace('soulful house', 'No Wave'), niche), 'ongoing')
-        niche = [{'title':'Late Hours','genre':'After Hours Jazz'}]
-        self.assertEqual(talk_scope(SHORT_OPENING.replace('soulful house', 'After Hours Jazz'), niche), 'ongoing')
+        self.assertEqual(talk_scope(SHORT_OPENING.replace('soulful house', 'No Wave')), 'ongoing')
+        catalog = [{'title':'Late Hours','genre':'After Hours Jazz'}]
+        self.assertEqual(talk_scope('Play After Hours Jazz', catalog), 'ongoing')
+        self.assertTrue(explicit_talk_limit(SHORT_OPENING.replace('soulful house', 'After Hours Jazz'), catalog))
 
     def test_literal_catalog_names_do_not_trigger_spoken_constraint_inference(self):
         catalog=[{'title':'Just Fine','artist':'Nothing But Thieves','genre':'Rock'},

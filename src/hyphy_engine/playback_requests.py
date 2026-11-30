@@ -3,7 +3,6 @@ import re
 from difflib import SequenceMatcher
 
 from hyphy_engine.dj_discovery import HOUSE_STYLES, credit, normalized
-from hyphy_engine.genre_redirect import style
 from hyphy_engine.genre_trajectory import MAX_ENTRIES, genre_label
 
 
@@ -76,21 +75,14 @@ BRIDGE = re.compile(
     rf"(?:to {MOVE_INTO} |before (?:moving|transitioning|blending|shifting) )?"
     rf"(?:into|to|towards?) (?P<target>{GENRE_WORDS})"
 )
-# Catalog genres cover niche styles. These exact common styles also work with an empty crate.
+# Only known genre names may qualify a counted opening for the scope exception.
+# Imported labels remain searchable but cannot extend this vocabulary.
 OPENING_STYLES = frozenset((
-    *HOUSE_STYLES, 'soulful house', 'disco house', 'funky house', 'afro house', 'progressive house', 'acid house',
-    'disco', 'boogie', 'funk', 'soul', 'jazz', 'gospel', 'r and b', 'hip hop', 'pop', 'rock', 'reggae',
-    'techno', 'trance', 'garage', 'uk garage', 'drum and bass', 'breakbeat', 'ambient', 'downtempo',
+    *HOUSE_STYLES, 'soulful house', 'disco house', 'funky house', 'french house', 'afro house', 'progressive house',
+    'acid house', 'disco', 'boogie', 'brazilian boogie', 'funk', 'soul', 'jazz', 'gospel', 'r and b', 'hip hop',
+    'pop', 'rock', 'reggae', 'techno', 'trance', 'garage', 'uk garage', 'drum and bass', 'breakbeat', 'broken beat',
+    'no wave', 'ambient', 'downtempo',
 ))
-GENRE_INSTRUCTION = re.compile(
-    r"\b(?:if|unless|until|when|upon|provided|condition|not|never|without|must|don t|tomorrow|tonight|later)\b|"
-    r"\b(?:after|before) (?:i|you|we|they)\b|"
-    r"\b(?:after|before|on|at) (?:(?:my|your|our|the|an?|actual|next) )*"
-    r"(?:cue|signal|mark|command|approval|permission|request|go ahead)\b|"
-    r"^(?:stop|pause|wait|continue|start|play|begin|end)\b|"
-    r"\b(?:stop|pause|continue|start|play|end) (?:the |this )?(?:set|music|playback|queue)\b|"
-    r"\bno (?:music|playback|more)\b"
-)
 
 
 def supported_count(number):
@@ -100,17 +92,12 @@ def supported_count(number):
     return 1 <= NUMBER_VALUES.get(tens, 0) + NUMBER_VALUES.get(units, 0) <= MAX_ENTRIES
 
 
-def genre_group(words, known):
-    if genre_label(words) in known:
+def genre_group(words):
+    if genre_label(words) in OPENING_STYLES:
         return True
-    return any(genre_label(words[:link.start()]) in known and genre_label(words[link.end():]) in known
+    return any(genre_label(words[:link.start()]) in OPENING_STYLES
+               and genre_label(words[link.end():]) in OPENING_STYLES
                for link in re.finditer(r' (?:and|or) ', words))
-
-
-def catalog_genre_label(value):
-    """Catalog metadata can identify a style but cannot supply an instruction."""
-    label = genre_label(value)
-    return '' if GENRE_INSTRUCTION.search(label) else label
 
 
 def opening_track_phase(value, catalog):
@@ -123,27 +110,26 @@ def opening_track_phase(value, catalog):
     if not link:
         return False
     opening, following = body[:link.start()], body[link.end():]
-    known = OPENING_STYLES | {label for row in catalog if (label := catalog_genre_label(row.get('genre'))) and style(label)}
     ratio = OPENING_RATIO.fullmatch(opening)
     if ratio:
         styles = {genre_label(ratio[side]) for side in ('left', 'right')}
-        if (len(styles) != 2 or not styles <= known
+        if (len(styles) != 2 or not styles <= OPENING_STYLES
                 or not all(supported_count(ratio[key]) for key in ('count', 'left_count', 'right_count'))):
             return False
     elif not any((match := pattern.fullmatch(opening)) and supported_count(match['count'])
-                 and genre_group(match['genres'], known)
+                 and genre_group(match['genres'])
                  for pattern in OPENING_GENRES):
         return False
     if link['followed_by']:
         target = genre_label(following) if re.fullmatch(GENRE_WORDS, following) else ''
     elif bridge := BRIDGE.fullmatch(following):
-        if not supported_count(bridge['count']) or not genre_group(bridge['genres'], known):
+        if not supported_count(bridge['count']) or not genre_group(bridge['genres']):
             return False
         target = genre_label(bridge['target'])
     else:
         direct = DESTINATION.fullmatch(following)
         target = genre_label(direct['target']) if direct else ''
-    return target in known and not any(genre_label(row.get('title')) == target for row in catalog)
+    return target in OPENING_STYLES and not any(genre_label(row.get('title')) == target for row in catalog)
 
 
 def explicit_talk_limit(text,catalog=(),*,clarification=False):
@@ -194,8 +180,8 @@ def talk_scope(text,catalog=(),*,selected=()):
     if not clean:
         return 'ongoing' if opening_track_phase(value,catalog) else None
     titles={normalized(track.get('title')) for track in catalog}
-    topics={name for track in catalog for name in {normalized(track.get('artist')),*credit(track.get('artist'))}}
-    topics.update(normalized(track['genre']) for track in catalog if catalog_genre_label(track.get('genre')))
+    topics={name for track in catalog for name in
+            {normalized(track.get('artist')),normalized(track.get('genre')),*credit(track.get('artist'))}}
     if clean in titles & topics:
         return None
     if clean in titles or (' by ' in query and any(talk_track_matches(text,row) for row in catalog)):

@@ -609,6 +609,32 @@ class QueuePlanningTests(unittest.TestCase):
             self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],repeat['id'])
             self.assertEqual(session.state['order'],pair)
 
+    def test_terminal_curator_reservation_uses_one_compatible_repeat_without_a_new_lookup(self):
+        for result in ('failure','empty','same-artist'):
+            with self.subTest(result=result):
+                session,tail,source,roller,_ = self.ordinary_curator_tail(index=0)
+                pair = session.state['order']
+                repeat = catalog_track('compatible-repeat','Another recording',tail['artist'])
+                repeat['engine']['folder_id']=session.folder['id']
+                source.related_artists=Mock(return_value=())
+                with patch('hyphy_engine.hyphy_curator_refill.Thread') as launch:
+                    roller.tick(session,25,lookahead_seconds=25)
+                    self.assertEqual(session.state['rollingQueue']['reason'],'curator-pending')
+                    if result=='failure':
+                        source.future.set_exception(RuntimeError('Fixture catalog unavailable'))
+                    elif result=='empty':
+                        source.future.set_result(())
+                    else:
+                        source.future.set_result(({'artist':tail['artist'],'title':'Same artist exact lead'},))
+                    session.update(candidates=[*pair,repeat])
+                    roller.tick(session,23,lookahead_seconds=23)
+                    draft=session.state['queuedUpdate']
+                    self.assertEqual(draft['rollingTrackId'],repeat['id'])
+                    self.assertEqual(draft['protectedIds'],[row['id'] for row in pair])
+                    self.assertEqual(session.state['order'],pair)
+                    self.assertIsNone(session.catalog_job)
+                    self.assertEqual(launch.call_count,1)
+
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')
         self.assertEqual(result['ids'], ['a', 'b', 'c', 'x', 'd'])

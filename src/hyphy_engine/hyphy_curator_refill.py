@@ -268,7 +268,7 @@ class HyphyCuratorRefill:
         try:
             rows = self.future.result()
         except Exception:
-            return (), None
+            rows = ()
         excluded = frozenset(searched)
         fresh = tuple(row for row in rows if normalized(f"{row['artist']} {row['title']}") not in excluded)
         return fresh, self.requested_at+PENDING_LOOKUP_SECONDS

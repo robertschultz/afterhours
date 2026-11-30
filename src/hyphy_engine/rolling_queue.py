@@ -901,7 +901,8 @@ class RollingQueue:
                 break
         else:
             pending = getattr(self.hyphy_curator,'pending_hints',None)
-            if not finite(now) or not callable(pending) or pending(state,order,style) is not True:
+            if (reserved_until is not None or not finite(now) or not callable(pending)
+                    or pending(state,order,style) is not True):
                 return False
             if not window or window[0]!=attempt:
                 self.ordinary_peer_window = (attempt,authority,roles,now+budget)

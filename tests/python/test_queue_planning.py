@@ -62,6 +62,138 @@ class QueuePlanningTests(unittest.TestCase):
         session.catalog_job = job
         return pool
 
+    def test_ordinary_refill_defers_decoy_until_a_compatible_neighbor_arrives(self):
+        seed = {**track('a'), 'artist':'Daft Punk', 'genre':'House'}
+        tail = {**seed, **track('b')}
+        decoy = {**track('c'), 'artist':'Daft Punk Tribute', 'genre':'Noise'}
+        neighbor = {**track('d'), 'artist':'Neighbor', 'genre':'Deep House'}
+        self.session.update(candidates=[seed,tail,decoy])
+        self.session.plan(['a','b'])
+        self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
+                            executionPlan={'id':'plan','applied':True,'targetBpm':125})
+        roller = RollingQueue()
+        roller.tick(self.session, 8)
+        self.assertFalse(self.session.state['queuedUpdate'])
+        self.assertEqual(roller.searched,set())
+        self.session.update(candidates=[seed,tail,decoy,neighbor])
+        roller.tick(self.session, 30)
+        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],'d')
+
+    def test_tribute_suffix_cannot_borrow_a_partial_credit_from_the_seed(self):
+        from hyphy_engine.rolling_queue import ordinary_affinity
+        seed = {'artist':'Earth, Wind & Fire', 'genre':'Funk'}
+        tribute = {'artist':'Earth, Wind & Fire Tribute', 'genre':'Noise'}
+        self.assertFalse(ordinary_affinity(tribute, 'funk', (seed,), ()))
+        self.assertTrue(ordinary_affinity(tribute, 'noise', (tribute,), ()))
+
+    def test_explicit_refill_destination_precedes_tail_credit_if_feasible(self):
+        for offered, expected in [('both','d'),('unfit destination','c'),('same only','c'),('manual','c')]:
+            with self.subTest(offered=offered):
+                seed = {**track('a'),'artist':'Seed','genre':'Christian Pop'}
+                tail = {**seed, **track('b')}
+                familiar = {**seed, **track('c')}
+                destination = {**track('d', bpm=240 if offered=='unfit destination' else 125),
+                               'artist':'House Artist','genre':'Deep House'}
+                available = [seed,tail,familiar]
+                if offered!='same only':
+                    available.append(destination)
+                self.session.update(candidates=available,active=False,queuedUpdate=None)
+                self.session.plan(['a','b'])
+                self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
+                                    agentDirection='switch to house',
+                                    executionPlan={'id':'plan','applied':True,'targetBpm':125})
+                if offered=='manual':
+                    self.session.update(timedContinuation=[{**familiar,'queueSource':'operator'}])
+                RollingQueue().tick(self.session,8)
+                self.assertEqual(self.session.state['queuedUpdate']['tracks'][-1]['id'],expected)
+
+    def test_ordinary_refill_honors_polite_genre_directives_and_punctuated_credits(self):
+        for steer, target in [('switch to disco please','Disco'),('move into R&B now please','R&B')]:
+            with self.subTest(steer=steer):
+                seed = {**track('a'),'artist':'Earth, Wind & Fire','genre':'Funk'}
+                tail = {**seed, **track('b')}
+                familiar = {**seed, **track('c')}
+                other = {**track('d'),'artist':'Earth, Wind & Fire feat. Guest','genre':target}
+                self.session.update(candidates=[seed,tail,familiar,other],active=False,queuedUpdate=None)
+                self.session.plan(['a','b'])
+                self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
+                                    agentDirection=steer,executionPlan={'id':'plan','applied':True,'targetBpm':125})
+                RollingQueue().tick(self.session,8)
+                self.assertEqual(self.session.state['queuedUpdate']['tracks'][-1]['id'],'d')
+
+    def test_ordinary_refill_rejects_composite_and_prefixed_tribute_credits(self):
+        for decoy in ('Earth, Wind & Fire Tribute feat. Guest','A Tribute to Earth, Wind & Fire',
+                      'Earth, Wind & Fire Tribute & Guest','A Tribute to Earth, Wind & Fire - The Band'):
+            with self.subTest(decoy=decoy):
+                seed = {**track('a'),'artist':'Earth, Wind & Fire','genre':'Funk'}
+                tail = {**seed, **track('b')}
+                impostor = {**track('c'),'artist':decoy,'genre':'Noise'}
+                self.session.update(candidates=[seed,tail,impostor],active=False,queuedUpdate=None)
+                self.session.plan(['a','b'])
+                self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
+                                    executionPlan={'id':'plan','applied':True,'targetBpm':125})
+                RollingQueue().tick(self.session,8)
+                self.assertFalse(self.session.state['queuedUpdate'])
+
+    def test_bad_planner_tail_does_not_redefine_the_ordinary_set_family(self):
+        seed = {**track('a'), 'artist':'Forrest Frank', 'genre':'Christian Pop'}
+        tail = {**track('b'), 'artist':'Forrest Frank Tribute', 'genre':'Noise'}
+        good = {**track('d'), 'artist':'Neighbor', 'genre':'Christian & Gospel'}
+        self.session.update(candidates=[seed,tail,good])
+        self.session.plan(['a','b'])
+        self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
+                            executionPlan={'id':'plan','applied':True,'targetBpm':125})
+        RollingQueue().tick(self.session, 30)
+        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],'d')
+
+    def test_ordinary_refill_respects_affinity_direction_and_measured_fit(self):
+        cases = [
+            ('unknown metadata', 'Unknown', '', 'Other', None, True),
+            ('unfamiliar specific tag', 'unclassified local style', '', 'Other', None, True),
+            ('known disjoint genre', 'House', '', 'Other', None, False),
+            ('manual cross-genre pin', 'House', '', 'Other', 'manual', True),
+            ('explicit steer', 'House', 'switch to house', 'Other', None, True),
+            ('verified neighbor', 'House', '', 'Neighbor', 'verified', True),
+            ('unverified neighbor', 'House', '', 'Neighbor', 'unverified', False),
+        ]
+        for name, genre, direction, artist, evidence, should_stage in cases:
+            with self.subTest(name=name):
+                session = DJSession(threading.Lock(), client_factory=Mock(side_effect=AssertionError('no native')))
+                seed = {**track('a'), 'artist':'Seed', 'genre':'Christian Pop'}
+                tail = {**seed, **track('b')}
+                candidate = {**track('c'), 'artist':artist, 'genre':genre}
+                session.update(candidates=[seed,tail,candidate])
+                session.plan(['a','b'])
+                session.update(index=1,active=True,phase='playing',agentDirection=direction,rollingQueue={'status':'ready'},
+                               executionPlan={'id':'plan','applied':True,'targetBpm':125})
+                curator = Mock(enabled=True)
+                edge = RelatedArtist('Neighbor','00000000-0000-0000-0000-000000000002',
+                    'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001'
+                    if evidence == 'verified' else 'https://example.invalid', 'Seed', datetime.now(timezone.utc))
+                curator.related_artists.return_value = (edge,)
+                curator.hints.return_value = ()
+                if evidence=='manual':
+                    session.update(timedContinuation=[{**candidate,'queueSource':'operator'}])
+                RollingQueue(curator).tick(session, 8)
+                pending = session.state['queuedUpdate'] or {}
+                self.assertEqual(bool(pending),should_stage)
+                if should_stage:
+                    self.assertEqual(pending['tracks'][-1]['id'],'c')
+
+    def test_ordinary_refill_prefers_distinct_artist_at_equal_musical_fit(self):
+        for alt_key, expected in [('8A','d'),('2B','c')]:
+            with self.subTest(alt_key=alt_key):
+                seed = {**track('a'), 'artist':'Seed', 'genre':'House'}
+                tail = {**seed, **track('b')}
+                same = {**seed, **track('c')}
+                other = {**track('d',alt_key), 'artist':'Other', 'genre':'House'}
+                self.session.update(candidates=[seed,tail,same,other],active=False,queuedUpdate=None)
+                self.session.plan(['a','b'])
+                self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
+                                    executionPlan={'id':'plan','applied':True,'targetBpm':125})
+                RollingQueue().tick(self.session, 30)
+                self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],expected)
+
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')
         self.assertEqual(result['ids'], ['a', 'b', 'c', 'x', 'd'])

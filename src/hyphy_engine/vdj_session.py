@@ -22,7 +22,9 @@ from hyphy_engine.playback import (
 )
 from hyphy_engine.track_metadata import musical_key, remember_work, repeats_work, work_history
 from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest, search_terms as split_search_terms
-from hyphy_engine.vdj_mixing import NativeHandoff, TransitionMixer, MixerControlChanged, transition_recipe
+from hyphy_engine.vdj_mixing import (
+    NativeHandoff, TransitionMixer, MixerControlChanged, mixer_control_readback, transition_recipe,
+)
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.audio_analysis import exceeds_scan_duration, scan_track
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
@@ -47,6 +49,7 @@ from hyphy_engine.queue_eligibility import automatic_end_marker_miss, preview_ta
 
 
 _UNSCOPED_STOP = object()
+MIXER_ARM_DIAGNOSTIC_MAX_AGE = 2
 
 
 class TimedRefillRevoked(BridgeError):
@@ -75,6 +78,15 @@ class NativeStreamRejected(BridgeError):
 
 class RollingContinuationHeld(BridgeError):
     """The playing record has no verified continuation after a late refill."""
+
+
+class TimedHandoffWindowExpired(RollingContinuationHeld):
+    """The measured handoff deadline passed before Play was dispatched."""
+    def __init__(self, scope, handoff, recipe, tracks, decks):
+        self.scope, self.handoff, self.recipe = scope, handoff, recipe
+        self.tracks, self.decks = tracks, decks
+        self.mixer_arm = None
+        super().__init__('The verified Play window ended. The current track keeps playing.')
 
 
 class TrackMetadataChanged(BridgeError):
@@ -1187,13 +1199,63 @@ class DJSession:
         self.update(resumeBlocked=blocked,cleanupPending=result if blocked else None)
         if errors:raise BridgeError('Native automation cleanup remains unconfirmed: '+'; '.join(errors))
 
+    def timed_play_scope(self):
+        state = self.state
+        index = state['index']
+        return (timed_catalog_scope(state,self.folder),index,(state.get('executionPlan') or {}).get('id'),
+                tuple(row['id'] for row in state['order'][index:index+2]))
+
+    def owns_timed_play_window(self, scope, pair):
+        control = self.state['copilot']
+        return (not self.cancel.is_set() and self.state['active'] and self.state['phase']=='playing'
+                and self.timed_play_scope()==scope and self.pair_decks==pair
+                and control['mode']!='off' and not control['held']
+                and (control.get('command') or {}).get('status')!='pending')
+
+    def observe_expired_mixer_arm(self, client, expired):
+        """Read the exact missed handoff's silent channel without changing it."""
+        mixer = self.mixer
+        deadline = getattr(client,'native_deadline',None)
+        if mixer is None or expired.handoff.dispatched or not callable(deadline):
+            return None
+        outgoing,incoming = mixer.outgoing,mixer.incoming
+        if not deck_rotation.pair(outgoing,incoming,self.decks):
+            return None
+
+        pair = (outgoing,incoming)
+        with self.lock:
+            if not self.owns_timed_play_window(expired.scope,pair):
+                return None
+        try:
+            with deadline(time.monotonic()+2):
+                controls = mixer.unstarted_arm_readback(client,expired.recipe)
+                sampled_at = time.time()
+                sampled_mono = time.monotonic()
+                if (not controls or not self.matches_recording(client,expired.tracks[0],outgoing)
+                        or not self.matches_recording(client,expired.tracks[1],incoming)
+                        or not all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck)))
+                                   for deck in (outgoing,incoming))
+                        or not as_bool(self.read(client,'playing',outgoing))
+                        or any(as_bool(self.read(client,'playing',deck)) for deck in expired.decks if deck!=outgoing)
+                        or abs(number(self.read(client,'crossfader'),0,1)-deck_rotation.crossfader_end(outgoing))>.02):
+                    return None
+        except (Cancelled,BridgeError,OSError,ValueError):
+            return None  # No diagnosis without a fresh, exact native readback.
+        with self.lock:
+            if self.owns_timed_play_window(expired.scope,pair):
+                return sampled_mono,pair,{'deck':incoming,'controls':controls,'sampledAt':sampled_at}
+
     def _work(self, fn):
         client = None
         cleanup_failed = False
         try:
             with self.connect(timeout=.45) as client:
+                expired_window = None
                 try:
                     fn(client)
+                except TimedHandoffWindowExpired as exc:
+                    expired_window = exc
+                    raise
                 finally:
                     if self.tempo_ramp:
                         try:self.tempo_ramp.cancel(client)
@@ -1219,6 +1281,8 @@ class DJSession:
                             cleanup_failed=True
                             self.remember_cleanup_failure('mixer',self.mixer)
                             self.event('Native EQ ramp cancellation unconfirmed; inspect the mixer.', 'error')
+                    if expired_window is not None and not cleanup_failed:
+                        expired_window.mixer_arm = self.observe_expired_mixer_arm(client,expired_window)
                     # Stop audible automation before potentially slow decoder
                     # effect restoration on the isolated preparation decks.
                     if self.background_job:
@@ -1260,12 +1324,21 @@ class DJSession:
             message = (str(exc) if not cleanup_failed else
                        'The rolling handoff is held and native cleanup is unconfirmed. Inspect the mixer.')
             with self.lock:
+                arm = None
+                if isinstance(exc,TimedHandoffWindowExpired) and exc.mixer_arm and not cleanup_failed:
+                    sampled_mono,pair,readback = exc.mixer_arm
+                    if (time.monotonic()-sampled_mono <= MIXER_ARM_DIAGNOSTIC_MAX_AGE
+                            and self.owns_timed_play_window(exc.scope,pair)):
+                        arm = readback
+                        readings = {name:values['observed'] for name,values in arm['controls'].items()}
+                        message += (f" Deck {deck_rotation.letter(arm['deck'])} was paused with its prepared mixer settings "
+                                    f"({mixer_control_readback(readings)}).")
                 control = self.state['copilot']
                 control.update(mode='off', held=False, selectionEpoch=control.get('selectionEpoch', 0)+1)
                 self.state.update(phase='error' if cleanup_failed else 'takeover',
                                   rollingQueue={'status': 'held', 'reason': 'verified-exit'},
                                   message=message, lastError=message if cleanup_failed else None)
-            self.event(message, 'queue', reason='verified-exit')
+                self.event(message, 'queue', reason='verified-exit', **({'mixerArm':arm} if arm else {}))
         except (BridgeError, OSError, ValueError) as exc:
             self.update(phase='error', message=str(exc), lastError=str(exc))
             with self.lock:
@@ -3933,19 +4006,15 @@ class DJSession:
                 play_deadline = None
                 physical_decks = self.decks
 
-                def launch_scope():
-                    state = self.state
-                    active_index = state['index']
-                    return (timed_catalog_scope(state,self.folder),active_index,
-                            (state.get('executionPlan') or {}).get('id'),
-                            tuple(row['id'] for row in state['order'][active_index:active_index+2]))
+                def expired_window():
+                    return TimedHandoffWindowExpired(play_scope,prepared_handoff,recipe,(track,expected),physical_decks)
 
                 def require_launch_scope(scope, phase):
                     self.check()
                     if play_deadline is not None and time.monotonic()>=play_deadline:
-                        raise RollingContinuationHeld('The verified Play window ended. The current track keeps playing.')
+                        raise expired_window()
                     control = self.state['copilot']
-                    if (not self.state['active'] or self.state['phase'] != phase or launch_scope() != scope
+                    if (not self.state['active'] or self.state['phase'] != phase or self.timed_play_scope() != scope
                             or control['mode']=='off' or control['held']
                             or (control.get('command') or {}).get('status')=='pending'):
                         raise MixerControlChanged('The handoff lost its playback authority. No Play was sent.')
@@ -4049,7 +4118,7 @@ class DJSession:
                              and current['beatPosition']>=goal-mixer_lead)):
                         if guard_plain_play:
                             with self.lock:
-                                play_scope = launch_scope()
+                                play_scope = self.timed_play_scope()
                             play_deadline = observed_at+(goal+1-current['beatPosition'])*60/max(40,current['bpm'])
                             if self.native_analysis:
                                 count = number(self.read(client,'deck_count'),2,4)
@@ -4059,8 +4128,11 @@ class DJSession:
                             prepared_handoff = NativeHandoff(self.q,self.send,self.sleep)
                             native_deadline = getattr(client,'native_deadline',None)
                             budget = native_deadline(play_deadline) if callable(native_deadline) else nullcontext()
-                            with budget, self.preparation_authority(lambda:require_launch_scope(play_scope,'playing')):
-                                prepared_handoff.prepare_transport(client,active,incoming,window['fadeBeats'],self.decks)
+                            try:
+                                with budget, self.preparation_authority(lambda:require_launch_scope(play_scope,'playing')):
+                                    prepared_handoff.prepare_transport(client,active,incoming,window['fadeBeats'],self.decks)
+                            except BridgeDeadlineReached as exc:
+                                raise expired_window() from exc
                             break
                         checked = self.observe_timed_mixer_exit(client,active,incoming,current,expected['id'],goal)
                         if checked is None or checked[0] < goal:
@@ -4184,7 +4256,7 @@ class DJSession:
                     def play_guard():
                         native_deadline = getattr(client,'native_deadline',None)
                         if play_deadline is None or time.monotonic()>=play_deadline:
-                            raise RollingContinuationHeld('The verified Play window ended. The current track keeps playing.')
+                            raise expired_window()
                         budget = native_deadline(play_deadline) if callable(native_deadline) else nullcontext()
                         with budget:
                             checked = self.observe_timed_mixer_exit(client,active,incoming,current,expected['id'],goal,
@@ -4198,13 +4270,13 @@ class DJSession:
                                 raise MixerControlChanged('Deck tempos moved after alignment. No transition was sent.')
                             deadline = min(play_deadline,sampled_at+(goal+1-last)*60/max(40,outgoing['bpm']))
                             if not goal<=last<=goal+1 or time.monotonic()>=deadline:
-                                raise RollingContinuationHeld('The verified Play window ended. The current track keeps playing.')
+                                raise expired_window()
                             final_budget = native_deadline(deadline) if callable(native_deadline) else nullcontext()
                             with self.lock, self.availability.lock, final_budget:
                                 require_launch_scope(play_scope,'playing')
                                 self.availability.require_track(expected)
                                 if time.monotonic()>=deadline:
-                                    raise RollingContinuationHeld('The verified Play window ended. The current track keeps playing.')
+                                    raise expired_window()
                                 self.state['phase']='mixing'
                                 yield {'at':time.time(), 'beat':last}
 
@@ -4231,7 +4303,12 @@ class DJSession:
                                                    loop_swap=loop_swap)
                     if gate is not None:
                         handoff_options['before_crossfade'] = gate
-                loop_state = self.handoff.dispatch(client,active,incoming,fade_beats,**handoff_options)
+                try:
+                    loop_state = self.handoff.dispatch(client,active,incoming,fade_beats,**handoff_options)
+                except BridgeDeadlineReached as exc:
+                    if prepared_handoff is not None and not prepared_handoff.dispatched:
+                        raise expired_window() from exc
+                    raise
                 if self.handoff.play_receipt is not None:
                     dispatch_at = self.handoff.play_receipt['at']
                     observed_start_beat = self.handoff.play_receipt['beat']

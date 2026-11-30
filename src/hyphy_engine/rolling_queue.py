@@ -48,12 +48,18 @@ def timed_genre(genre):
     return style_for(label) or label
 
 
-def timed_style(state, tail):
-    """Honor a recognized explicit genre, otherwise use a verified tail label."""
+def requested_genre(state):
+    """Extract the normalized genre and whether the operator explicitly asked to steer."""
     direction = normalized(str(state.get('agentDirection') or '').replace('&', ' and '))
     redirect = GENRE_REDIRECT.fullmatch(direction)
     genre = redirect[1] if redirect else direction
     genre = re.sub(r'(?: (?:next|now|please|music))+$', '', genre)
+    return genre, bool(redirect)
+
+
+def timed_style(state, tail):
+    """Honor a recognized explicit genre, otherwise use a verified tail label."""
+    genre, redirect = requested_genre(state)
     if genre in DIRECTED_GENRES:
         return timed_genre(genre)
     return '' if redirect else timed_genre(tail.get('genre'))
@@ -76,6 +82,53 @@ def artist_matches(track, name):
 
 
 NATIVE_FALLBACK_GENRES = frozenset(map(timed_genre, DIRECTED_GENRES))
+
+
+def ordinary_families(label):
+    """Only identifiable recording styles can establish a conflict."""
+    genre = timed_genre(label)
+    if not genre:
+        return set()
+    families = set(genre.split()) & {
+        'house','christian','gospel','pop','rock','disco','funk','boogie','soul','jazz','techno',
+        'trance','garage','country','folk','classical','metal','punk','reggae','noise',
+    }
+    for phrase in ('hip hop','r and b','drum and bass'):
+        if phrase in genre:
+            families.add(phrase)
+    if families & {'christian','gospel'}:
+        families.update(('christian','gospel'))
+    if families & {'funk','disco','boogie'}:
+        families.add('disco')
+    return families
+
+
+def ordinary_affinity(track, style, anchors, relations):
+    """Keep fuzzy catalog hits from substituting for a grounded artist connection."""
+    artist = track.get('artist')
+    anchor_names = {name for row in anchors for name in credit(row.get('artist'))}
+    display_names = {normalized(row.get('artist')) for row in anchors if row.get('artist')}
+    display = normalized(artist)
+    if display in display_names:
+        return True
+    # Keep punctuation in the main band's credit until the tribute check:
+    # comma and ampersand can be parts of a single credited artist's name.
+    acts = {normalized(part) for part in re.split(r'\s+(?:feat(?:uring)?\.?|ft\.?)\s+',
+                                                 str(artist or ''), flags=re.I)}
+    if acts & display_names or any(normalized(edge.name) in acts for edge in relations):
+        return True
+    if 'tribute' in display.split():
+        # Match the credited name beside the explicit tribute phrase even
+        # when another act or a descriptive suffix follows it.
+        padded = f' {display} '
+        if any(f' {name} tribute ' in padded or f' tribute to {name} ' in padded
+               for name in display_names | anchor_names):
+            return False
+    if credit(artist) & anchor_names or any(artist_matches(track, edge.name) for edge in relations):
+        return True
+    brief = ordinary_families(style)
+    recording = ordinary_families(track.get('genre'))
+    return not brief or not recording or not brief.isdisjoint(recording)
 
 
 class RollingQueue:
@@ -278,16 +331,17 @@ class RollingQueue:
                                  if row.get('queueSource') == 'operator' or row['id'] in pins}
             unavailable = {row['trackId'] for row in state.get('recordingAvailability', [])}
             tail = order[-1]
-            artists = [normalized(track.get('artist')) for track in order[-2:]]
+            tail_credit = credit(tail.get('artist'))
             genre = normalized(tail.get('genre'))
 
             def score(candidate):
-                candidate_artist = normalized(candidate.get('artist'))
                 same_genre = bool(genre and genre == normalized(candidate.get('genre')))
-                relationship = 0 if candidate_artist in artists else 1.5
-                repetition = 2 if len(set(artists)) == 1 and candidate_artist in artists else 0
-                return (transition_cost(tail, candidate, {}) + relationship + repetition
-                        + (0 if same_genre else 2.5), candidate['id'])
+                musical_cost = transition_cost(tail, candidate, {}) + (0 if same_genre else 2.5)
+                names = credit(candidate.get('artist'))
+                distinct = bool(names and tail_credit and not names & tail_credit)
+                exact_style = bool(destination and timed_genre(candidate.get('genre')) == requested_family)
+                matches_direction = bool(destination and destination & ordinary_families(candidate.get('genre')))
+                return not exact_style, not matches_direction, musical_cost, not distinct, candidate['id']
 
             folder = ((session.folder if timed_set else state.get('catalogFolder')) or {}).get('id')
             candidates = [track for track in state['candidates']
@@ -297,9 +351,24 @@ class RollingQueue:
                           and (track['id'] in operator_deferred or not repeats_work(track, used_work))
                           and finite(track.get('bpm')) and track['bpm'] > 0]
             style = timed_style(state,tail) if timed_set else discovery_style(state,order)
+            if not timed_set:
+                direction, redirect = requested_genre(state)
+                requested_style = direction if redirect or direction in DIRECTED_GENRES else ''
+                requested_family = timed_genre(requested_style)
+                destination = ordinary_families(requested_style)
+                if requested_style:
+                    style = requested_style
+                elif state['setlist'].get('sourceById', {}).get(tail['id']) == 'operator':
+                    style = timed_genre(tail.get('genre')) or style
             if not timed_set and self.hyphy_curator.enabled and len(order) - state['index'] - 1 <= 2:
-                self.hyphy_curator.hints(state, order, discovery_style(state, order), (),
-                                     activity=session.event, searched=self.searched)
+                lookup = getattr(self.hyphy_curator, 'related_artists', None)
+                anchors = (order[0], tail)
+                if callable(lookup):
+                    related_artists = tuple(edge for edge in lookup(anchors)
+                        if isinstance(edge, RelatedArtist) and edge.public_seed_id()
+                        and any(artist_matches(anchor, edge.anchor) for anchor in anchors))
+                self.hyphy_curator.hints(state, order, style, related_artists,
+                                         activity=session.event, searched=self.searched)
             if timed_set:
                 eligible_ids = live_matches | deferred_ids
                 candidates = [track for track in candidates if track['id'] in operator_deferred or (
@@ -310,7 +379,8 @@ class RollingQueue:
                     transition_cost(tail, track, {}) + (0 if track.get('engineChecked') else 3)),
                     set_slot=set_slot(str(state.get('agentDirection') or '')))
             else:
-                candidates = sorted(candidates, key=score)
+                candidates = sorted((row for row in candidates if row['id'] in operator_deferred
+                    or ordinary_affinity(row, style, (order[0], tail), related_artists)), key=score)
             if deferred:
                 ranked = {t['id']: t for t in candidates}
                 requested = [ranked[t['id']] for t in deferred if t['id'] in ranked]
@@ -473,7 +543,7 @@ class RollingQueue:
         terms = [str(track.get('artist') or '').strip() for track in reversed(order[-3:])]
         sourced = tuple(row for row in relations if isinstance(row, RelatedArtist) and row.public_seed_id()
                         and any(artist_matches(anchor,row.anchor) for anchor in (order[0],order[-1])))
-        leads = self.hyphy_curator.hints(state, order, style if timed_set else discovery_style(state, order), sourced,
+        leads = self.hyphy_curator.hints(state, order, style, sourced,
                                      activity=session.event, searched=self.searched)
         if direct_neighbor and sourced and self.search_related(session,state,order,style,sourced,None):
             return True
@@ -490,6 +560,8 @@ class RollingQueue:
                 terms = [style]
             else:
                 terms += [str(tail.get('genre') or style).strip(), style]
+        else:
+            terms = [row.name for row in sourced] + terms
         fallback = ()
         if timed_set and low_reserve and self.exact_native_misses>=NATIVE_MISSES_BEFORE_FALLBACK:
             fallback = self.native_fallbacks(order,style,scope,session.loader.namespace,sourced,leads)
@@ -543,7 +615,7 @@ class RollingQueue:
                 job.max_rows = 8
                 job.seconds = 12
                 reason = {'reason':f'native-{kind}-after-exact-misses'}
-                session.event(f'Exact leads found no native match. Searching the native catalog for {term}.',
+                session.event(f'Exact leads yielded no ready successor. Searching the native catalog for {term}.',
                               'hyphy-curator-discovery',stage=reason['reason'])
             if not lookahead:
                 session.update(rollingQueue={'status': 'searching', 'term': term, **reason})

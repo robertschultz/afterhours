@@ -2601,8 +2601,11 @@ class DJAgent:
                         raise ValueError('The approved genre request changed. The current and cued tracks were kept.')
                     self.genre_redirect_request=None
                     target=redirect['genre']
-                    redirect={**redirect,'context':request['context'],'status':'pending'}
-                    result.update(direction=f'Move to {target}', reply=f'Checking for {target} after the prepared handoff.')
+                    can_discover=self.settings.state['discover']
+                    redirect={**redirect,'context':request['context'],'status':'pending','canDiscover':can_discover}
+                    search_area='' if can_discover else ' in the saved crate'
+                    result.update(direction=f'Move to {target}',
+                                  reply=f'Checking for {target}{search_area} after the prepared handoff.')
                 plan_edit=self.prepare_session_plan(result,rev,generation,observed,packet)
                 self.accept_playback_action(result,rev,generation,observed,packet)
                 if plan_edit:
@@ -2622,6 +2625,8 @@ class DJAgent:
                     if redirect:
                         changes['genreRedirect']=redirect
                     self.session.update(**changes)
+                    if redirect:
+                        self.session.retire_stale_queue_revision()
                 if result['deferredTracks'] is not None:
                     by_id={t['id']:t for t in s.get('candidates',[])}
                     previous={t['trackId']:t for t in self.state['deferredTracks']}

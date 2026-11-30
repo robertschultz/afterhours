@@ -518,7 +518,8 @@ class RollingQueue:
                 self.release_curator_reservation(session)
                 return
             redirect = genre_redirect.active(state)
-            if (not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
+            crate_only_redirect = redirect and not redirect.get('canDiscover')
+            if (not crate_only_redirect and not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
                     and len(order) - state['index'] - 1 <= 2):
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
                 anchors = (order[0], tail)
@@ -544,14 +545,9 @@ class RollingQueue:
             else:
                 candidates = sorted((row for row in candidates if row['id'] in operator_deferred
                     or ordinary_affinity(row, style, (order[0], tail), related_artists)), key=score)
+            exact_ids = set()
             if redirect:
                 exact = [row for row in candidates if self.matches_redirect(row, redirect, session.loader.namespace)]
-                if not exact and not operator_deferred and self.reserve_genre_redirect(
-                        session, state, order, redirect, related_artists, lookahead_seconds):
-                    return
-                if not exact and not operator_deferred:
-                    self.finish_genre_redirect(session, redirect)
-                    redirect = None
                 exact_ids = {row['id'] for row in exact}
                 candidates = exact + [row for row in candidates if row['id'] not in exact_ids]
             if deferred:
@@ -591,7 +587,15 @@ class RollingQueue:
                             break
                         if not operator and repeats_work(track, work_history(picked)):
                             continue
-                    if (not timed_set and not quick and not operator and not redirect and tail_credit & credit(track.get('artist'))
+                    if redirect and not operator_deferred and track['id'] not in exact_ids:
+                        # Try frozen-route validation for every exact crate match
+                        # before deciding whether the destination needs a search.
+                        if self.reserve_genre_redirect(session, state, order, redirect, related_artists, lookahead_seconds):
+                            return
+                        self.finish_genre_redirect(session, redirect)
+                        redirect = None
+                    if (not crate_only_redirect and not timed_set and not quick and not operator and not redirect
+                            and tail_credit & credit(track.get('artist'))
                             and self.prefetch_distinct(session, state, order, style, related_artists, lookahead_seconds)):
                         return
                     try:
@@ -633,6 +637,10 @@ class RollingQueue:
                 session.update(rollingQueue={'status': 'preparing', 'next': picked[0]['title']})
                 if redirect and selected[0] not in operator_deferred:
                     if self.matches_redirect(picked[0], redirect, session.loader.namespace):
+                        queued['genreRedirectScope'] = {
+                            'requestId': redirect['requestId'], 'genre': redirect['genre'], 'trackId': selected[0],
+                            'context': genre_redirect.context(state),
+                        }
                         session.update(genreRedirect={**redirect, 'status': 'preparing', 'trackId': selected[0]})
                         session.event(f"Preparing {redirect['genre']} for a measured handoff.",
                                       'queue', trackId=selected[0], stage='genre-redirect-preparing')
@@ -640,6 +648,10 @@ class RollingQueue:
                         self.finish_genre_redirect(session, redirect)
                 return
 
+            if redirect and not operator_deferred:
+                if self.reserve_genre_redirect(session, state, order, redirect, related_artists, lookahead_seconds):
+                    return
+                self.finish_genre_redirect(session, redirect)
             if timed_set:
                 self.staged_native_supply.clear()
                 if self.unresolved_exact_results:
@@ -650,7 +662,7 @@ class RollingQueue:
                     self.unresolved_exact_results = 0
             if session.catalog_job and not session.catalog_job.done:
                 return
-            if slack < (9 if quick else TIMED_CATALOG_RESERVE_SECONDS):
+            if crate_only_redirect or slack < (9 if quick else TIMED_CATALOG_RESERVE_SECONDS):
                 return
             prioritize_neighbor = timed_set and upcoming <= 2 and lookahead_seconds > RELATED_PREFETCH_START_SECONDS
             searching = self.search(session,state,order,style,timed_set,relations=related_artists,
@@ -684,11 +696,11 @@ class RollingQueue:
                           trackId=target, stage='genre-redirect-queued')
             return
         queued = state.get('queuedUpdate') or {}
-        if queued.get('status') == 'blocked' and any(row['id'] == target for row in queued['tracks']):
+        if queued.get('status') == 'blocked' or not any(row['id'] == target for row in queued.get('tracks', ())):
             self.finish_genre_redirect(session, request)
 
     def reserve_genre_redirect(self, session, state, order, redirect, relations, lookahead):
-        if (not finite(lookahead) or lookahead <= genre_redirect.CATALOG_RESERVE_SECONDS
+        if (not redirect.get('canDiscover') or not finite(lookahead) or lookahead <= genre_redirect.CATALOG_RESERVE_SECONDS
                 or state['index']+1 >= len(order)):
             return False
         request = redirect['requestId']

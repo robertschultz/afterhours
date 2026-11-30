@@ -35,10 +35,11 @@ def parse(value):
     return {'requestId': value['requestId'], 'genre': style(value['genre'])}
 
 
-def context(state, *, index=None, folder=None):
+def context(state, *, index=None, folder=None, allow_mixing=False):
     control = state.get('copilot') or {}
     command = control.get('command') or {}
-    if (not state.get('active') or state.get('phase') != 'playing' or state.get('entryCadence')
+    phases = ('playing', 'mixing') if allow_mixing else ('playing',)
+    if (not state.get('active') or state.get('phase') not in phases or state.get('entryCadence')
             or state.get('mixStyle') != 'phrase' or not state.get('startedAt') or not state.get('rollingQueue')
             or not (state.get('executionPlan') or {}).get('applied') or state.get('resumeBlocked')
             or dj_settings.lead(state) != 'all' or control.get('held') or command.get('status') == 'pending'
@@ -64,3 +65,17 @@ def active(state):
             or state.get('agentDirection') != f"Move to {receipt['genre']}"):
         return None
     return receipt
+
+
+def draft_authorized(stamp, state, folder):
+    """Keep a staged recording bound to its approved direction and measured pair."""
+    receipt = state.get('genreRedirect') or {}
+    expected = stamp['context']
+    approved = receipt.get('context')
+    return bool(approved
+        and receipt.get('status') == 'preparing'
+        and all(receipt.get(key) == stamp[key] for key in ('requestId', 'genre', 'trackId'))
+        and state.get('agentDirection') == f"Move to {stamp['genre']}"
+        and 0 <= state['index'] - expected['index'] <= 1
+        and context(state, index=expected['index'], folder=folder, allow_mixing=True) == expected
+        and context(state, index=approved['index'], folder=folder, allow_mixing=True) == approved)

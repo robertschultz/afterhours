@@ -1,12 +1,19 @@
 """Only an approved genre change may use the protected native refill window."""
 
 import unittest
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from hyphy_engine import genre_redirect
+from hyphy_engine.catalog import locator_digest
+from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.record_crate import RecordCrate
 from hyphy_engine.rolling_queue import RollingQueue
 from hyphy_engine.vdj_discovery import RollingCatalogRevoked
+from hyphy_engine.vdj_session import DJSession, TimedRefillRevoked
+from test_dj_agent import decision, settled
+from test_queue_planning import catalog_track
 
 
 def playing():
@@ -80,6 +87,129 @@ class GenreRedirectTests(unittest.TestCase):
         job.clock = lambda: 12
         with self.assertRaises(RollingCatalogRevoked):
             job.authorize()
+
+
+
+class GenreRedirectRefillTests(unittest.TestCase):
+    def setUp(self):
+        self.session = DJSession(Lock(), client_factory=Mock(side_effect=AssertionError('No live connection')),
+                                 crate=RecordCrate())
+        self.addCleanup(self.session.crate.close)
+        self.session.folder = {'id': locator_digest('isolated source')}
+        self.rows = [self.track(index, *row) for index, row in enumerate((
+            ('Opener', 'Disco', 125), ('Cued', 'Disco', 125), ('Future soul', 'Soulful House', 125),
+            ('Future techno', 'Techno', 125), ('Manual selection', 'Disco', 125),
+        ))]
+        self.session.update(candidates=self.rows, order=self.rows[:2], index=0, startedAt=10, phase='playing',
+                            active=True, rollingQueue={'status':'ready'},
+                            executionPlan={'id':'applied', 'applied':True, 'targetBpm':125})
+        self.roller = RollingQueue()
+        self.agent = DJAgent(self.session, evaluator=self.evaluate, clock=lambda:11)
+        self.agent.enable(True)
+
+    def track(self, index, title, genre, bpm):
+        row = catalog_track(str(index), title, f'Artist {index}', bpm=bpm)
+        row['genre'] = genre
+        row['engine']['folder_id'] = self.session.folder['id']
+        return row
+
+    @staticmethod
+    def evaluate(packet):
+        request = packet['genreRedirectPolicy']['requestId']
+        target = {'soul':'Soulful House', 'techno':'Techno'}[request]
+        return {**decision(), 'genreRedirect':{'requestId':request, 'genre':target}}, {}
+
+    def request(self, name, genre):
+        self.agent.message(f'Move into {genre} after the prepared handoff.', source='voice',
+                           message_id=name, approved=True)
+        settled(self.agent)
+        self.assertEqual(self.session.state['genreRedirect']['requestId'], name)
+
+    def stage_soul(self):
+        self.request('soul', 'soulful house')
+        self.roller.tick(self.session, 30, lookahead_seconds=28)
+        staged = self.session.state['queuedUpdate']
+        self.assertEqual(staged['rollingTrackId'], self.rows[2]['id'])
+        self.session.require_queue_revision(staged['id'])
+        return staged
+
+    def assert_stale(self, draft):
+        self.assertFalse(self.session.queue_revision_authorized(draft))
+        with self.assertRaises(TimedRefillRevoked):
+            self.session.require_queue_revision(draft['id'])
+        self.assertEqual(self.session.state['order'], self.rows[:2])
+
+    def test_second_approved_direction_retires_prior_draft_before_adoption(self):
+        first = self.stage_soul()
+        self.request('techno', 'techno')
+        self.assert_stale(first)
+        self.assertIsNone(self.session.state['queuedUpdate'])
+        self.roller.tick(self.session, 30, lookahead_seconds=28)
+        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'], self.rows[3]['id'])
+
+    def test_revision_keeps_manual_pick_without_inheriting_old_direction(self):
+        first = self.stage_soul()
+        requested = [row['id'] for row in self.rows[:3] + self.rows[4:]]
+        self.session.revise_queue(requested, reason='Retain this operator pick.', source='operator')
+        mixed = self.session.state['queuedUpdate']
+        self.assertEqual(mixed['sourceById'], {self.rows[2]['id']:'planner', self.rows[4]['id']:'operator'})
+        self.request('techno', 'techno')
+        self.assert_stale(first)
+        self.assert_stale(mixed)
+        kept = self.session.state['queuedUpdate']
+        self.assertEqual([row['id'] for row in kept['tracks']], [row['id'] for row in self.rows[:2] + self.rows[4:]])
+        self.assertEqual(kept['sourceById'], {self.rows[4]['id']:'operator'})
+        self.session.require_queue_revision(kept['id'])
+
+    def test_pending_target_survives_one_handoff_but_not_second_or_changed_owner(self):
+        draft = self.stage_soul()
+        state = self.session.state
+        state['phase'] = 'mixing'
+        self.session.require_queue_revision(draft['id'])
+        state.update(index=1, phase='playing')
+        self.session.require_queue_revision(draft['id'])
+        for options in (
+            {'index':2}, {'agentDirection':'Move to techno'}, {'resumeBlocked':True}, {'entryCadence':[30,60]},
+            {'copilot':{**state['copilot'], 'held':True}}, {'active':False},
+        ):
+            with self.subTest(options=options), patch.dict(state, options):
+                self.assert_stale(draft)
+        with patch.object(self.session, 'folder', {'id':'different'}):
+            self.assert_stale(draft)
+        self.session.require_queue_revision(draft['id'])
+
+    def test_incompatible_cached_destination_cannot_block_exact_native_lookup(self):
+        self.rows[2] = self.track(2, 'Future soul', 'Soulful House', 207)
+        self.session.remember_record(self.rows[2], source='analysis', analysis='analyzed')
+        self.request('soul', 'soulful house')
+        curator = Mock(enabled=True, clock=lambda:11)
+        curator.related_artists.return_value = ()
+        curator.hints.return_value = ({'artist':'Native Artist', 'title':'Compatible native destination'},)
+        self.roller = RollingQueue(curator)
+        with patch.object(self.session, 'discover_more', wraps=self.session.discover_more) as discover:
+            self.roller.tick(self.session, 30, lookahead_seconds=28)
+            discover.assert_called_once()
+            self.assertEqual(discover.call_args.args[0], 'Native Artist Compatible native destination')
+            self.assertEqual(self.session.state['genreRedirect']['status'], 'pending')
+            self.assertIsNone(self.session.state['queuedUpdate'])
+        candidate = self.track(5, 'Compatible native destination', 'Soulful House', 125)
+        self.assertTrue(self.session.catalog_job.rolling_accepts(candidate))
+        self.session.catalog_job.finish()
+        self.session.update(candidates=self.rows+[candidate])
+        self.roller.tick(self.session, 30, lookahead_seconds=28)
+        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'], candidate['id'])
+        self.assertEqual(self.session.state['order'], self.rows[:2])
+
+    def test_discover_off_does_not_start_redirect_catalog_lookup(self):
+        self.rows[2] = self.track(2, 'Future soul', 'Soulful House', 207)
+        self.session.remember_record(self.rows[2], source='analysis', analysis='analyzed')
+        self.agent.settings.state['discover'] = False
+        self.request('soul', 'soulful house')
+        self.assertFalse(self.session.state['genreRedirect']['canDiscover'])
+        with patch.object(self.session, 'discover_more') as discover:
+            self.roller.tick(self.session, 30, lookahead_seconds=28)
+            discover.assert_not_called()
+        self.assertEqual(self.session.state['genreRedirect']['status'], 'fallback')
 
 
 if __name__ == '__main__':

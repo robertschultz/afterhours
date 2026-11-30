@@ -494,8 +494,14 @@ def planning_request(packet, lookups=None, transcript=None):
     packet=copy.deepcopy(packet)
     operator=packet.get('operatorRequest')
     control=packet.get('queueControlPolicy')
-    if (packet.get('reason')=='operator message' and control and
-            control.get('requestId')==(operator or {}).get('id') and control.get('action') in ('hold','resume')):
+    if control is not None:
+        if (packet.get('reason')!='operator message' or not isinstance(control,dict)
+                or set(control)!={'requestId','action'} or not isinstance(operator,dict)
+                or operator.get('role')!='user' or not isinstance(control['requestId'],str)
+                or not 1<=len(control['requestId'])<=100 or control['requestId']!=operator.get('id')
+                or control['action'] not in ('hold','resume')
+                or copilot_commands.conversational_queue_action(operator.get('text'))!=control['action']):
+            raise ValueError('This queue control does not match the approved operator turn.')
         schema=copy.deepcopy(SCHEMA)
         action=schema['properties']['queueControl']['anyOf'][1]['properties']
         action['requestId']['enum']=[control['requestId']]
@@ -1933,7 +1939,7 @@ class DJAgent:
                     and surface in (None,'set') and transport is None):
                 current=self.session.snapshot()
                 if current.get('active'):
-                    self.queue_control_request={'id':message_id,'action':action,'source':source,
+                    self.queue_control_request={'id':message_id,'action':action,'source':source,'text':text.strip(),
                         'context':copilot_commands.context(current),
                         'epoch':dj_settings.selection_epoch(current),
                         'command':copy.deepcopy((current.get('copilot') or {}).get('command')),
@@ -1987,6 +1993,13 @@ class DJAgent:
                 queue_control=None;self.queue_control_request=None
             if queue_control and not self.queue_control_current(queue_control,s):
                 self.settle_queue_control(queue_control,'blocked',QUEUE_CONTROL_RETRY)
+                return
+            operator=next((m for m in reversed(self.state['messages']) if m.get('role')=='user'
+                           and (not queue_control or m['id']==queue_control['id'])),None)
+            if queue_control and (not operator or operator.get('source')!=queue_control['source']
+                                  or operator.get('text')!=queue_control['text']):
+                self.settle_queue_control(queue_control,'blocked',
+                                          'The original queue request is unavailable. Please ask again.')
                 return
             if self.awaiting_catalog and self.catalog_curation and not self.curation.accepts(self.catalog_curation):
                 self.awaiting_catalog=False;self.catalog_curation=None
@@ -2122,7 +2135,6 @@ class DJAgent:
             if not use_curation:self.remaining-=1
             self.last_request=self.clock();self.seen_context=key
             rev=self.state['revision'];generation=self.generation
-            operator=next((m for m in reversed(self.state['messages']) if m.get('role')=='user'),None)
             latest_text=operator['text'] if operator else self.state['direction']
             recall=self.queue_mode=='steer' or re.search(r'\b(again|before|earlier|previous|last set|remember|same as)\b',latest_text,re.I)
             planning,history=session_curation.planning_view(s)

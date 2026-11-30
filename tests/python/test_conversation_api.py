@@ -1,11 +1,63 @@
 """Actual local HTTP routes with an isolated agent and voice service; no cloud calls."""
-import http.client,json,threading,unittest
+import http.client,io,json,threading,time,unittest
 from http.server import ThreadingHTTPServer
-from unittest.mock import Mock,patch
+from unittest.mock import MagicMock,Mock,patch
 from hyphy_engine import server
 from hyphy_engine.dj_agent import DJAgent
 from hyphy_engine.live_voice import LiveVoice
 from test_dj_agent import Session,decision,settled
+
+class VoiceAdmissionTests(unittest.TestCase):
+    def test_route_admission_and_voice_close_are_serialized(self):
+        agent=DJAgent(Session(),evaluator=Mock())
+        voice=LiveVoice(agent,opener=MagicMock())
+        voice.state.update(status='active',sessionId='fixture-voice',expiresAt=time.time()+60)
+        payload=json.dumps({'action':'message','source':'voice','sessionId':'fixture-voice',
+            'text':'Please pause the queue for now.','messageId':'voice-admission','approveRequest':True}).encode()
+        require=voice.require
+        session_checked=threading.Event()
+        resume_admission=threading.Event()
+        close_results=[]
+
+        def delayed_check(session_id):
+            require(session_id)
+            session_checked.set()
+            if not resume_admission.wait(2):
+                raise RuntimeError('The race harness did not release voice admission.')
+
+        def try_close_after_validation():
+            if not session_checked.wait(2):
+                return
+            acquired=voice.lock.acquire(blocking=False)
+            try:
+                close_results.append(acquired)
+                if acquired:
+                    voice.end('fixture-voice',transport_closed=True)
+            finally:
+                if acquired:
+                    voice.lock.release()
+                resume_admission.set()
+
+        def post():
+            handler=Mock(path='/api/dj-agent',server=Mock(server_port=0),valid_host=Mock(return_value=True),
+                headers={'X-DJ-Token':server.TOKEN,'Content-Length':str(len(payload))},rfile=io.BytesIO(payload))
+            server.Handler.do_POST(handler)
+            return handler.reply.call_args.args
+
+        closer=threading.Thread(target=try_close_after_validation,daemon=True)
+        with patch.object(server,'DJ_AGENT',agent),patch.object(server,'LIVE_VOICE',voice), \
+             patch('hyphy_engine.live_voice.ai_mix.api_key',return_value='fixture-key'), \
+             patch.object(voice,'require',side_effect=delayed_check), \
+             patch.object(agent,'message',return_value={'accepted':True}) as message:
+            closer.start()
+            self.assertEqual(post(),({'accepted':True},))
+            closer.join(2)
+            self.assertEqual(close_results,[False])
+            message.assert_called_once()
+            voice.end('fixture-voice',transport_closed=True)
+            self.assertEqual(post(),({'error':'This voice conversation is no longer active.'},409))
+            message.assert_called_once()
+
 
 class ConversationHTTPTests(unittest.TestCase):
     def setUp(self):

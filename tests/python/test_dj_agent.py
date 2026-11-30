@@ -156,6 +156,30 @@ class QueueControlTests(unittest.TestCase):
         e.assert_not_called()
         self.assertEqual(s.calls,[])
 
+    def test_pending_control_uses_its_original_turn_after_fast_status_question(self):
+        e=Mock(side_effect=self.evaluate_control)
+        s,a=self.booth(e)
+        with patch.object(a,'worker',Mock(is_alive=Mock(return_value=True))):
+            a.message('Please pause the queue for now.',source='voice',message_id='hold',approved=True)
+            a.message('What is playing?',source='voice',message_id='status',approved=True)
+        a.tick(force=True)
+        settled(a)
+        packet=e.call_args.args[0]
+        self.assertEqual(packet['operatorRequest']['id'],'hold')
+        self.assertEqual(packet['queueControlPolicy']['requestId'],'hold')
+        self.assertEqual(s.calls[0][:2],('hold','hold'))
+
+    def test_pending_control_without_its_original_turn_cannot_dispatch(self):
+        e=Mock(side_effect=self.evaluate_control)
+        s,a=self.booth(e)
+        with patch.object(a,'worker',Mock(is_alive=Mock(return_value=True))):
+            a.message('Please pause the queue for now.',source='voice',message_id='hold',approved=True)
+        a.state['messages']=[]
+        a.tick(force=True)
+        self.assertEqual(settled(a)['copilotControl']['status'],'blocked')
+        self.assertEqual(s.calls,[])
+        e.assert_not_called()
+
     def test_queue_control_provider_schema_grants_one_action_and_no_search_or_tracks(self):
         from hyphy_engine.dj_agent import planning_request
         e=Mock(side_effect=self.evaluate_control)
@@ -170,6 +194,10 @@ class QueueControlTests(unittest.TestCase):
         self.assertEqual(schema['trackIds']['maxItems'],0)
         self.assertEqual(schema['search'],{'type':'null'})
         self.assertEqual(set(packet),{'operatorRequest','queueControlPolicy'})
+        mismatch={**e.call_args.args[0],
+                  'operatorRequest':{'id':'status','role':'user','text':'What is playing?'}}
+        with self.assertRaisesRegex(ValueError,'approved operator turn'):
+            planning_request(mismatch)
 
 
 class AgentTests(unittest.TestCase):

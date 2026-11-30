@@ -4313,6 +4313,8 @@ class DJSession:
                     first_cutoff = None
                     final_clocks = None
                     final_dispatch_clock = None
+                    verified_fade_end = cue_planner.verified_overlap_end(
+                        self.state['analysis'], track['id'], window, extra_beats=1)
                     early_meter = ('source_signal_level' if source_signal else 'pre_fader_signal_level'
                                    if getattr(client,'supports_pre_fader_signal',False) is True else 'signal_level')
                     def mix_scope():
@@ -4378,11 +4380,14 @@ class DJSession:
                         nonlocal first_cutoff, final_clocks, final_dispatch_clock
                         # The last native beat read bounds the full requested leg.
                         # The first leg must end with enough room for the EQ gates.
-                        last_start = goal+(4 if leg=='first' else fade_beats)-duration
+                        end_beat = goal+4 if leg=='first' else verified_fade_end
+                        last_start = end_beat-duration
                         group_cutoff = time.monotonic()+.25
                         beat_seconds = 60/current['bpm']
                         if leg=='final':
                             group_cutoff = min(read_started+.25,read_started+(last_start-outgoing_reading['beatPosition'])*beat_seconds)
+                            if time.monotonic()>=group_cutoff:
+                                raise BridgeError('The final short fade no longer fits the verified overlap. No final fade was sent.')
                         with short_budget(group_cutoff):
                             if leg=='final':
                                 self.mixer.verify_short_fade_controls(client)
@@ -4405,6 +4410,8 @@ class DJSession:
                                     first_cutoff = cutoff
                                 else:
                                     self.handoff.short_fade['incomingSignalProof'] = signal_proof
+                                    self.handoff.short_fade['plannedEndBeat'] = window['endBeat']
+                                    self.handoff.short_fade['verifiedEndBeat'] = verified_fade_end
                                     final_clocks = clocks
                                     final_dispatch_clock = time.monotonic()
 
@@ -4508,13 +4515,17 @@ class DJSession:
                     evidence['loop'] = {'deck': active, 'beats': self.handoff.loop['beats'],
                                         'startMs': self.handoff.loop['startMs'], 'wraps': 0}
                 last_outgoing_beat = None
+                short_eq_progress = 0
                 if tempo_row:evidence.update(tempoPlan=copy.deepcopy(tempo_row),tempoSamples=copy.deepcopy(self.tempo_ramp.samples))
                 self.update(activeHandoff={k:evidence[k] for k in ('from','to','observedStartBeat','incomingCueBeat','timing')})
                 while time.monotonic() < deadline:
                     if staged_eq and self.handoff.short_fade['phase']=='finishing':
                         break  # The tail has all EQ actions. Only bounded endpoint observations remain.
                     incoming_loop = self.handoff.incoming_plan
-                    self.sleep(.035 if incoming_loop else .16)
+                    interval = .035 if incoming_loop else .16
+                    if staged_eq and short_eq_progress>=4.5:
+                        interval = .045
+                    self.sleep(interval)
                     read_started = time.monotonic()
                     try:
                         t = self.telemetry(client, clock_only=True) if incoming_loop or staged_eq else self.telemetry(client)
@@ -4525,6 +4536,7 @@ class DJSession:
                             progress = outgoing_reading['beatPosition'] - goal
                             incoming_reading = {**incoming_reading, 'loopLanded': loop_readback['status'] == 'landed'}
                         if staged_eq:
+                            short_eq_progress = outgoing_reading['beatPosition']-goal
                             short_fade = self.handoff.short_fade
                             if ((outgoing_reading.get('id'),incoming_reading.get('id')) != (track['id'],expected['id'])
                                     or not all(deck.get('playing') for deck in (outgoing_reading,incoming_reading))
@@ -4593,7 +4605,7 @@ class DJSession:
                             self.update(transitionControl=controls)
                             evidence['mixerSamples'].append(controls)
                             if staged_eq and short_fade['phase']=='overlap':
-                                release_by = goal+fade_beats-SHORT_EQ_FINAL_BEATS
+                                release_by = verified_fade_end-SHORT_EQ_FINAL_BEATS
                                 if (self.mixer.short_fade_ready(controls)
                                         and self.mixer.signal_proof(incoming_reading,outgoing_reading) is not None):
                                     self.handoff.finish_short_fade(client,short_fade_guard)
@@ -4641,6 +4653,8 @@ class DJSession:
                                 require_short_mix()
                                 if time.monotonic()>=cutoff:
                                     raise BridgeError('The short crossfade endpoint proof expired. No outgoing Pause was sent.')
+                                if not self.matches_recording(client,track,active):
+                                    raise MixerControlChanged('The outgoing recording changed. No Pause was sent.')
                                 self.execute(client, Action('pause', active))
                         except (PlaybackReadTimeout,BridgeDeadlineReached,OSError) as exc:
                             raise BridgeError('Outgoing Pause could not be confirmed during playback. No repeat Pause was sent.') from exc
@@ -4656,14 +4670,18 @@ class DJSession:
                     raise
                 self.sleep(.15)
                 try:
-                    if as_bool(self.read(client, 'playing', active)):
-                        raise BridgeError('Outgoing deck did not pause. Scheduling stopped.')
+                    outgoing_still_playing = as_bool(self.read(client, 'playing', active))
                 except (PlaybackReadTimeout,BridgeDeadlineReached) as exc:
                     if not staged_eq:
                         raise
                     failure = BridgeError('Outgoing Pause readback timed out during playback. No repeat Pause was sent.')
                     record_short_hold(failure,evidence['mixerSamples'])
                     raise failure from exc
+                if outgoing_still_playing:
+                    failure = BridgeError('Outgoing deck did not pause. Scheduling stopped.')
+                    if staged_eq:
+                        record_short_hold(failure,evidence['mixerSamples'])
+                    raise failure
                 evidence['verified'] = True
                 evidence['syncObserved'] = any(s['syncA'] or s['syncB'] for s in evidence['samples'])
                 self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])

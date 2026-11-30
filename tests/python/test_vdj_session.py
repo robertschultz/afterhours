@@ -749,6 +749,14 @@ class SessionTests(unittest.TestCase):
     def test_short_eq_handoff_preserves_outgoing_side_after_recorded_read_gap(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-gap')
 
+    def test_short_eq_finishes_a_delayed_final_sample_inside_verified_overlap(self):
+        for side in ('a','b'):
+            with self.subTest(side=side):
+                self.simulate_run(30,8,128,bpms=[120]*4,control=f'short-eq-final-runway-{side}')
+
+    def test_short_eq_does_not_finish_past_the_last_verified_beat(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-final-runway-unverified')
+
     def test_short_eq_handoff_fences_late_control_pair_and_stop_changes(self):
         for control in ('short-eq-controls','short-eq-side','short-eq-stop','short-eq-silent','short-eq-dependency-gap',
                         'short-eq-early-end','short-eq-seek','short-eq-tempo','short-eq-phase','short-eq-signal-loss',
@@ -762,7 +770,8 @@ class SessionTests(unittest.TestCase):
 
     def test_short_eq_endpoint_rejects_persistent_timeout_and_never_repeats_pause(self):
         for control in ('short-eq-endpoint-timeout-persistent','short-eq-endpoint-changed-after-retry',
-                        'short-eq-endpoint-pause-unconfirmed'):
+                        'short-eq-endpoint-pause-unconfirmed','short-eq-endpoint-pause-ignored',
+                        'short-eq-endpoint-outgoing-changed'):
             with self.subTest(control=control):
                 self.simulate_run(30,8,128,bpms=[120]*4,control=control)
 
@@ -790,6 +799,9 @@ class SessionTests(unittest.TestCase):
         """Deterministic peer simulation; this does not play or assess music."""
         short_eq = bool(control and control.startswith('short-eq'))
         pre_fader = short_eq and control.startswith('short-eq-prefader-')
+        final_runway = short_eq and control.startswith('short-eq-final-runway-')
+        late_index = 1 if control=='short-eq-final-runway-b' else 0
+        final_runway_delay = []
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
         arm_expiry = bool(control and control.startswith('slow-mixer-expired-arm'))
@@ -822,8 +834,9 @@ class SessionTests(unittest.TestCase):
         if slow_mixer or short_eq:
             for track, exit_beat in zip(report['tracks'], (124,184,124,128)):
                 cue = track['cueCandidates'][0]
+                span = 8 if control=='short-eq-final-runway-unverified' else 32
                 cue.update(entrySeconds=32, introEndSeconds=48, exitBeat=exit_beat,
-                           exitSeconds=exit_beat/2, endBeat=exit_beat+32, endSeconds=(exit_beat+32)/2)
+                           exitSeconds=exit_beat/2, endBeat=exit_beat+span, endSeconds=(exit_beat+span)/2)
             report['fingerprint'] = cue_planner.fingerprint(report['tracks'])
         for row in response['transitions']:
             row['blendBeats']=blend
@@ -883,6 +896,14 @@ class SessionTests(unittest.TestCase):
             def query(self,script,kind=None):return query(self,script,kind)
             def native_deadline(self,cutoff):return nullcontext()
         def sleep(seconds):
+            if (final_runway and not final_runway_delay and seconds==.045
+                    and s.state['phase']=='mixing' and s.state['index']==late_index
+                    and 'out_high' in s.mixer.done):
+                target = s.state['timing']['mixAtBeat']
+                outgoing = decks[late_index]
+                position = outgoing['beatPosition']
+                seconds = max(seconds, (target+6.02081298828125-position)*60/outgoing['bpm'])
+                final_runway_delay.append(position + seconds*outgoing['bpm']/60-target)
             now[0]+=seconds
             for d in decks:
                 if d['playing']:d['beatPosition']+=seconds*d['bpm']/60
@@ -1019,6 +1040,8 @@ class SessionTests(unittest.TestCase):
                     from hyphy_engine.dj_bridge import BridgeDeadlineReached
                     raise BridgeDeadlineReached('Response lost after Play.')
             elif script.endswith(' pause'):
+                if control=='short-eq-endpoint-pause-ignored' and s.state['phase']=='mixing':
+                    return
                 for command in script.split(' & '):
                     decks[int(command.split()[1])-1]['playing']=False
                 if pause_ambiguous and s.state['phase']=='mixing':
@@ -1092,6 +1115,8 @@ class SessionTests(unittest.TestCase):
                     decks[1]['beatPosition']+=1
                 elif control=='short-eq-endpoint-silent':
                     decks[1]['level']=0
+                elif control=='short-eq-endpoint-outgoing-changed' and len(endpoint_attempts)==2:
+                    decks[0]['id']='3'
             if key=='get_bpm':return decks[deck-1]['bpm']
             if key=='get_bpm absolute':return pool[int(decks[deck-1]['id'])]['bpm']
             if key=='get_filepath':return decks[deck-1]['id']
@@ -1346,7 +1371,8 @@ class SessionTests(unittest.TestCase):
                 self.assertFalse(decks[1]['playing'])
                 self.assertFalse(any('hyphy_engine_crossfade' in cmd for cmd,_,_ in sent))
                 return
-            elif short_eq and control not in ('short-eq','short-eq-endpoint-timeout-once','short-eq-prefader-intro'):
+            elif short_eq and control not in ('short-eq','short-eq-endpoint-timeout-once','short-eq-prefader-intro',
+                                               'short-eq-final-runway-a','short-eq-final-runway-b'):
                 from hyphy_engine.playback import PlaybackError
                 from hyphy_engine.vdj_session import Cancelled
                 errors = {'short-eq-gap':'EQ timing window was missed','short-eq-controls':'EQ or level changed',
@@ -1362,6 +1388,9 @@ class SessionTests(unittest.TestCase):
                           'short-eq-endpoint-timeout-persistent':'endpoint readback timed out during playback',
                           'short-eq-endpoint-changed-after-retry':'playhead or tempo moved at the short crossfade endpoint',
                           'short-eq-endpoint-pause-unconfirmed':'No repeat Pause was sent',
+                          'short-eq-endpoint-pause-ignored':'Outgoing deck did not pause',
+                          'short-eq-endpoint-outgoing-changed':'The outgoing recording changed',
+                          'short-eq-final-runway-unverified':'no longer fits the verified overlap',
                           'short-eq-prefader-silent':'signal was below',
                           'short-eq-prefader-offphase':'synchronized phase could not be confirmed',
                           'short-eq-prefader-meter-drift':'synchronized phase could not be confirmed',
@@ -1382,6 +1411,10 @@ class SessionTests(unittest.TestCase):
                     receipt=s.state['activeHandoff']
                     self.assertEqual((receipt['status'],receipt['shortFade']['phase'],receipt['steps']),('held','overlap',[]))
                     self.assertAlmostEqual(receipt['lastEQBeat'],.566)
+                if final_runway:
+                    self.assertEqual(len(final_runway_delay),1)
+                    self.assertGreater(final_runway_delay[0],6)
+                    self.assertEqual(s.state['activeHandoff']['shortFade']['phase'],'overlap')
                 if pre_fader or control=='short-eq-silent':
                     self.assertEqual(s.state['activeHandoff']['steps'],[])
                     proof = s.state['activeHandoff']['shortFade']['inputProof']
@@ -1399,13 +1432,19 @@ class SessionTests(unittest.TestCase):
                         self.assertEqual(proof['clockBasis'],'native-after-meter')
                 self.assertEqual(len([cmd for cmd,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in cmd]),
                                  2 if final_sent else 1)
-                self.assertEqual(sum(cmd=='deck 1 pause' for cmd,_,_ in sent),int(pause_ambiguous))
+                pause_sent = pause_ambiguous or control=='short-eq-endpoint-pause-ignored'
+                self.assertEqual(sum(cmd=='deck 1 pause' for cmd,_,_ in sent),int(pause_sent))
                 if control in ('short-eq-endpoint-delayed','short-eq-endpoint-timeout-persistent',
                                'short-eq-endpoint-changed-after-retry'):
                     self.assertEqual(len(endpoint_attempts),2)
                     self.assertEqual(s.state['activeHandoff']['shortFade']['endpointReadRetries'],1)
-                elif control in ('short-eq-endpoint-seek','short-eq-endpoint-silent','short-eq-endpoint-pause-unconfirmed'):
+                elif control in ('short-eq-endpoint-seek','short-eq-endpoint-silent'):
                     self.assertEqual(len(endpoint_attempts),1)
+                    self.assertEqual(s.state['activeHandoff']['shortFade']['endpointReadRetries'],0)
+                elif control in ('short-eq-endpoint-pause-unconfirmed','short-eq-endpoint-pause-ignored',
+                                 'short-eq-endpoint-outgoing-changed'):
+                    self.assertEqual(len(endpoint_attempts),2)  # Endpoint proof plus pre-Pause identity.
+                    self.assertEqual(s.state['activeHandoff']['status'],'held')
                     self.assertEqual(s.state['activeHandoff']['shortFade']['endpointReadRetries'],0)
                 return
             elif slow_mixer or short_eq:
@@ -1426,8 +1465,13 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(all(row['shortFade']['finalDispatchedAt']>row['shortFade']['firstDispatchedAt'] for row in transitions))
             self.assertTrue(all(row['shortFade']['incomingSignalProof']['meter']=='signal_level' for row in transitions))
             self.assertTrue(all(row['shortFade']['endpointSignalProof']['level']>.01 for row in transitions))
+            if final_runway:
+                self.assertEqual(len(final_runway_delay),1)
+                receipt = transitions[late_index]['shortFade']
+                self.assertGreater(receipt['finalStartBeat']+2,receipt['plannedEndBeat'])
+                self.assertLessEqual(receipt['finalStartBeat']+2,receipt['verifiedEndBeat'])
             if control=='short-eq-endpoint-timeout-once':
-                self.assertEqual(len(endpoint_attempts),2)
+                self.assertEqual(len(endpoint_attempts),3)  # Two proofs plus pre-Pause identity.
                 self.assertEqual([row['shortFade']['endpointReadRetries'] for row in transitions],[1,0,0])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],
                                  ['deck 1 pause','deck 2 pause','deck 1 pause','deck 2 pause'])

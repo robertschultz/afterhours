@@ -259,6 +259,59 @@ class GenreRedirectRefillTests(unittest.TestCase):
                 self.assertEqual(draft['protectedIds'],[opener['id'],cued['id']])
                 self.assertEqual(self.session.state['order'],[opener,cued])
 
+    def test_trajectory_genre_pages_advance_and_keep_only_distinct_credits(self):
+        trajectory = genre_trajectory.begin({'requestId':'start-trajectory', 'phases':[
+            {'genres':['disco'],'minEntries':1,'basis':'requested'},
+            {'genres':['soulful house'],'minEntries':0,'basis':'requested'},
+        ]})
+        opener,cued = self.rows[:2]
+        self.session.update(genreTrajectory=genre_trajectory.observe(trajectory,10,0,opener),
+                            candidates=[opener,cued])
+        styles = ('Same peer','Same peer','Same peer','Other peer','Third peer','Fourth peer','Fifth peer','Sixth peer')
+        rows = [dict(self.track(i+20,f'Destination {i}','Soulful House',125),artist=artist)
+                for i,artist in enumerate(styles)]
+        cursor = [0]
+        scrolls = []
+
+        def select(*_):
+            row = rows[cursor[0]] if cursor[0]<len(rows) else None
+            return {'metadata':row,'id':row['id'],'artist':row['artist']} if row else None
+
+        def advance_cursor(_, amount, **kwargs):
+            cursor[0] += amount
+            scrolls.append(amount)
+
+        class CatalogFixture:
+            settle_seconds = 0
+            validate_query = staticmethod(lambda query:query)
+            folder = Mock(return_value=self.session.folder)
+            search = Mock()
+            reset = Mock(side_effect=lambda *args,**kwargs:cursor.__setitem__(0,0))
+            selected = staticmethod(select)
+            advance = staticmethod(advance_cursor)
+
+        with patch.object(self.session,'catalog',CatalogFixture()):
+            self.roller.tick(self.session,20,lookahead_seconds=20)
+            first=self.session.catalog_job
+            for _ in range(15):
+                if first.done:break
+                first.step(object())
+            self.assertTrue(first.done)
+            self.assertEqual(first.seen,{rows[i]['id'] for i in (0,3,4)})
+            self.assertEqual(first.genre_page_next,5)
+            self.roller.missed.update(first.seen)
+            self.roller.tick(self.session,20,lookahead_seconds=20)
+            second=self.session.catalog_job
+            self.assertIsNot(second,first)
+            self.assertEqual(second.position,5)
+            for _ in range(15):
+                if second.done:break
+                second.step(object())
+            self.assertTrue(second.done)
+            self.assertIn(5,scrolls)
+            self.assertEqual(second.seen,{rows[i]['id'] for i in (5,6,7)})
+            self.assertEqual(self.session.state['order'],[opener,cued])
+
     def test_pending_target_survives_one_handoff_but_not_second_or_changed_owner(self):
         draft = self.stage_soul()
         state = self.session.state

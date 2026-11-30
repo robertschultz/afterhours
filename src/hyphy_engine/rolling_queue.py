@@ -226,6 +226,9 @@ def timed_tail_relation_allowed(state, pending, scope):
             and not EXPLICIT_ROTATION_LIMIT.search(normalized(state.get('agentDirection'))))
 
 
+TRAJECTORY_CATALOG_MAX_OFFSET = 2048
+
+
 class RollingQueue:
     def __init__(self, discovery: DiscoveryHints | None = None):
         self.hyphy_curator = discovery if discovery is not None else NoDiscovery()
@@ -252,6 +255,7 @@ class RollingQueue:
         self.early_native_slot = None
         self.trajectory_scope = None
         self.trajectory_probe_index = None
+        self.trajectory_pages = {}
 
     def refresh_verified_references(self, state, catalog):
         scope = playback_feedback_scope(state)
@@ -323,9 +327,14 @@ class RollingQueue:
                     job.finish(str(RollingCatalogRevoked()))
                 self.trajectory_scope = trajectory_scope
                 self.trajectory_probe_index = None
+                self.trajectory_pages.clear()
                 self.searched.clear()
             if trajectory:
                 state['curatorGenrePhase'] = trajectory
+                job = session.catalog_job
+                if (job and job.done and getattr(job,'trajectory_scope',None)==trajectory_scope
+                        and getattr(job,'genre_page',None)):
+                    self.trajectory_pages[job.genre_page] = None if job.genre_page_exhausted else job.genre_page_next
             if timed_set and not timed_refill_allowed(state):
                 return
             fit_miss = pending.get('measuredFitMissId')
@@ -1044,7 +1053,11 @@ class RollingQueue:
         searched = genre_window['searched'] if genre_request else self.searched
         for term, kind in (*fallback,*standard):
             key = normalized(term)
-            if not key or key in searched or len(term) > 95 or ';' in term:
+            page = ((state['catalogFolder']['id'],key) if trajectory and key in trajectory['genres']
+                    and term not in identified else None)
+            offset = self.trajectory_pages.get(page,0) if page else 0
+            if (not key or (key in searched and not page) or len(term)>95 or ';' in term
+                    or offset is None or offset>=TRAJECTORY_CATALOG_MAX_OFFSET):
                 continue
             searched.add(key)
             target = state.get('quickTargetBpm') or tail['bpm']
@@ -1072,6 +1085,12 @@ class RollingQueue:
                 job.trajectory_target_only = target_only
                 if term in identified:
                     job.target = job.quota = 1
+                    job.reuse_matches = True
+                elif page:
+                    job.genre_page = page
+                    job.genre_page_next = job.position = offset
+                    job.target = job.quota = 3
+                    job.max_rows = 30
                     job.reuse_matches = True
                 job.rolling_accepts = lambda row: (row['id'] not in used and not previous & credit(row.get('artist'))
                     and timed_catalog_identity(row,folder,session.loader.namespace)

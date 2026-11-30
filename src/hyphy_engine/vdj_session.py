@@ -2000,7 +2000,7 @@ class DJSession:
             return
         early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
         genre_search = isinstance(getattr(job,'genre_redirect',None),str)
-        trajectory_search = getattr(job,'trajectory_probe',False) is True
+        trajectory_search = getattr(job,'trajectory_probe',False) is True or getattr(job,'genre_page',None)
         if early_native or genre_search or trajectory_search or isinstance(getattr(job,'related_prefetch',None),RelatedArtist):
             if early_native and (self.state.get('queuedUpdate') or {}).get('status') == 'needs-analysis':
                 job.finish('Preparation takes priority over the early catalog search.')
@@ -2045,7 +2045,7 @@ class DJSession:
             except BridgeError as error:
                 job.finish(str(error));return
             genre_search = isinstance(getattr(job,'genre_redirect',None),str)
-            trajectory_search = getattr(job,'trajectory_probe',False) is True
+            trajectory_search = getattr(job,'trajectory_probe',False) is True or getattr(job,'genre_page',None)
             reserve = (TIMED_CATALOG_RESERVE_SECONDS if trajectory_search else
                        genre_redirect.CATALOG_RESERVE_SECONDS if genre_search else RELATED_PREFETCH_YIELD_SECONDS)
             margin = seconds_available - reserve

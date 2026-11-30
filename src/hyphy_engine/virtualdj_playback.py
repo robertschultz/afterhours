@@ -128,6 +128,11 @@ def native_action(action):
                 f"{prefix}param_equal `{LOOP_BACK_SETTING}` 'smart' ? {loop} : nothing")
     if kind == 'unload_if_paused':
         return prefix + 'play ? nothing : ' + prefix + 'unload'
+    if kind == 'seek_fraction_if_paused':
+        fraction, = args
+        if action.deck is None or type(fraction) not in (int,float) or not 0 <= fraction <= 1:
+            raise ValueError('Invalid paused seek fraction or deck.')
+        return f'{prefix}play ? nothing : {prefix}goto {fraction*100:.9f}%'
     if kind == 'set_control':
         control, amount = args
         if control not in CONTROLS:

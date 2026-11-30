@@ -27,7 +27,7 @@ from hyphy_engine.vdj_mixing import (
     SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, mixer_control_readback, transition_recipe,
 )
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
-from hyphy_engine.audio_analysis import exceeds_scan_duration, scan_track
+from hyphy_engine.audio_analysis import MAX_SCAN_SECONDS, exceeds_scan_duration, scan_track, verified_energy
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
 from hyphy_engine.opening_playback import OpeningHandoffHeld, confirm_started, timed_opening_window
 from hyphy_engine.bass_swap import loop_swap_for_cues, swap_for_cues
@@ -51,6 +51,8 @@ from hyphy_engine.queue_eligibility import automatic_scan_miss, preview_tail, pr
 
 _UNSCOPED_STOP = object()
 MIXER_ARM_DIAGNOSTIC_MAX_AGE = 2
+CUE_DURATION_MATCH_SECONDS = .05
+MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
 
 
 def automatic_queue_revision(pending):
@@ -2501,11 +2503,60 @@ class DJSession:
         self._launch(work,'reviewing')
         return self.snapshot()
 
+    def check_cue_authority(self):
+        self.check()
+        authorize = getattr(self._preparation_authority,'authorize',None)
+        if authorize is not None:
+            with self.lock:
+                authorize()
+
+    def guard_paused_cue(self, client, track, deck):
+        self.check_cue_authority()
+        if as_bool(self.read(client,'playing',deck)) or not self.matches_recording(client,track,deck):
+            raise BridgeError('The paused recording changed during cue verification.')
+
+    def cue_padding_receipt(self, track, saved, digest):
+        identity = recording_digest(track.get('id'),namespace='virtualdj')
+        if self.analysis_backend is not None or not digest or not identity:
+            return None
+        verified = verified_energy(identity,saved)
+        if verified and verified['reportDigest'] == digest:
+            return cue_planner.padded_cue_duration(saved,verified)
+        return None
+
+    def observed_cue_duration(self, client, deck, guard):
+        guard()
+        try:
+            first = number(self.read(client,'duration_ms',deck),1,MAX_CUE_DURATION_SECONDS*1000)
+            second = number(self.read(client,'duration_ms',deck),1,MAX_CUE_DURATION_SECONDS*1000)
+        except TimedRefillRevoked:
+            raise
+        except (BridgeError,OSError):
+            first = second = None
+        guard()
+        return second/1000 if second is not None and abs(second-first)<=1 else None
+
+    def cue_seek_duration(self, client, track, deck, cue, guard):
+        saved = cue['recordingDuration']
+        calibration = cue.get('seekCalibration')
+        if calibration is None:
+            return saved
+        if not isinstance(calibration,dict):
+            raise BridgeError('The cue duration proof is invalid. Prepare the recording again.')
+        expected = number(calibration.get('duration'),.001,MAX_CUE_DURATION_SECONDS)
+        decoded = self.cue_padding_receipt(track,saved,calibration.get('reportDigest'))
+        if decoded is None or min(abs(expected-saved),abs(expected-decoded))>CUE_DURATION_MATCH_SECONDS:
+            raise BridgeError('The cue duration proof changed. Prepare the recording again.')
+        observed = self.observed_cue_duration(client,deck,guard)
+        if observed is None or min(abs(observed-saved),abs(observed-decoded))>CUE_DURATION_MATCH_SECONDS:
+            raise BridgeError('The paused deck cue duration could not be confirmed. Prepare the recording again.')
+        return observed
+
     def measure_cues(self,client,track,evidence,target_bpm,seconds,deck=1,isolated=None, *, timed=False):
         isolated=deck in (3,4) if isolated is None else isolated is True
         if deck not in ((1,2,3,4) if isolated else (1,)):raise ValueError('Cue analysis uses paused deck A or an isolated spare deck.')
         def guard():
-            self.check()
+            self.check_cue_authority()
             if isolated:
                 from hyphy_engine.background_analysis import guard_isolation
                 guard_isolation(client,deck)
@@ -2519,6 +2570,20 @@ class DJSession:
             rows = cue_planner.measured_rows(evidence)
         unavailable=cue_planner.limited_audio(evidence,rows)
         if unavailable:raise cue_planner.LimitedAudio(unavailable)
+        saved = evidence['duration']
+        energy = evidence.get('energyMap') or {}
+        calibration = None
+        if cue_planner.padded_cue_duration(saved,energy):
+            digest = energy.get('reportDigest')
+            decoded = self.cue_padding_receipt(track,saved,digest)
+            if decoded is not None:
+                observed = self.observed_cue_duration(client,deck,guard)
+                if (observed is not None
+                        and min(abs(observed-saved),abs(observed-decoded))<=CUE_DURATION_MATCH_SECONDS):
+                    calibration = {'duration':observed,'reportDigest':digest}
+        seek_kind = 'seek_fraction_if_paused' if calibration else 'seek_fraction'
+        seek_duration = calibration['duration'] if calibration else saved
+
         def at(offset, *, grid_anchor=False):
             guard()
             self.execute(client, Action('seek_first_beat', deck))
@@ -2565,14 +2630,18 @@ class DJSession:
                 # Prove that execution can reproduce the absolute cue before the
                 # candidate is offered to the planner. Both decks remain paused.
                 guard()
-                self.execute(client, Action('seek_fraction', deck, (cue['entrySeconds'] / cue['recordingDuration'],)))
+                self.execute(client, Action(seek_kind,deck,(cue['entrySeconds']/seek_duration,)))
                 self.sleep(.12)
+                if calibration:
+                    guard()
                 replay_beat=number(self.read(client,'beat_position', deck),-10000,100000)
                 replay_time=number(self.read(client,'position_ms', deck),0,1200000)/1000
                 if abs(replay_beat-entry)>.2 or abs(replay_time-entry_time)>.2:
                     self.event('Absolute cue could not be reproduced; skipped.','analysis',trackId=track['id'])
                     continue
                 cue['replayVerified']=True
+                if calibration:
+                    cue['seekCalibration'] = calibration.copy()
                 result.append(cue)
             if result:
                 if span!=preferred_span:
@@ -3061,18 +3130,29 @@ class DJSession:
             self.event(f'{track["title"]}: native tempo refined to {actual["bpm"]:.2f} BPM; key and pitch limits still fit.', 'analysis')
             with self.lock:
                 self.state['order']=[actual if t['id']==track['id'] else t for t in self.state['order']]
-        self.execute(client, Action('key_lock', deck), Action('seek_first_beat', deck))
-        if cue:
+        calibrated = cue is not None and cue.get('seekCalibration') is not None
+        def guard():self.guard_paused_cue(client,track,deck)
+
+        if calibrated:
+            duration = self.cue_seek_duration(client,track,deck,cue,guard)
+            self.execute(client, Action('key_lock',deck))
+            guard()
+            self.execute(client, Action('seek_fraction_if_paused',deck,(cue['entrySeconds']/duration,)))
+        else:
+            self.execute(client, Action('key_lock',deck), Action('seek_first_beat',deck))
+        if cue and not calibrated:
             # Replay the measured absolute position, not a relative seek whose
             # result can depend on the local region of a fluid grid.
             self.execute(client, Action('seek_fraction', deck, (cue['entrySeconds'] / cue['recordingDuration'],)))
-        else:
+        elif not cue:
             offset=self.snapshot()['excerptBars']*4
             if offset:self.execute(client, Action('seek_beats', deck, (offset,)))
         # Set pitch at the excerpt, not at the track's previous playhead: a
         # variable grid can have a different local BPM after seeking.
         self.sleep(.15)
         if cue:
+            if calibrated:
+                guard()
             beat=number(self.read(client,'beat_position', deck),-10000,100000)
             position=number(self.read(client,'position_ms', deck),0,1200000)/1000
             delta = beat - cue['entryBeat']
@@ -3302,9 +3382,18 @@ class DJSession:
         readings = {}
         verified = []
         self.require_recording_identity(track)
+        previous_basis = None
+        def guard():self.guard_paused_cue(client,track,deck)
+
         for cue in source['cueCandidates']:
             if cue.get('replayVerified') is not True:
                 continue
+            basis = cue['recordingDuration'], cue.get('seekCalibration')
+            if basis != previous_basis:
+                duration = self.cue_seek_duration(client,track,deck,cue,guard)
+                previous_basis = basis
+            seek_kind = 'seek_fraction_if_paused' if basis[1] is not None else 'seek_fraction'
+            replay = seek_kind, duration
             points = (
                 (cue['entrySeconds'], cue['entryBeat']),
                 (cue['introEndSeconds'], cue['entryBeat'] + cue['maxBlendBeats']),
@@ -3312,18 +3401,19 @@ class DJSession:
                 (cue['endSeconds'], cue['endBeat']),
             )
             for seconds, _ in points:
-                if seconds in readings:
+                if (seconds,replay) in readings:
                     continue
-                if (as_bool(self.read(client,'playing', deck)) or
-                        not self.matches_recording(client, track, deck)):
-                    raise BridgeError('The paused recording changed during cue verification.')
-                self.execute(client, Action('seek_fraction', deck, (seconds / cue['recordingDuration'],)))
+                guard()
+                self.execute(client, Action(seek_kind,deck,(seconds/duration,)))
                 self.wait_observed(client, .12)
-                readings[seconds] = (
+                if basis[1] is not None:
+                    guard()
+                readings[seconds,replay] = (
                     number(self.read(client,'position_ms', deck),0,1200000)/1000,
                     number(self.read(client,'beat_position', deck),-10000,100000),
                 )
-            if all(abs(readings[s][0]-s)<=.2 and abs(readings[s][1]-beat-offset)<=.2 for s,beat in points):
+            if all(abs(readings[s,replay][0]-s)<=.2 and abs(readings[s,replay][1]-beat-offset)<=.2
+                   for s,beat in points):
                 verified.append({**cue, **{key:cue[key]+offset
                     for key in ('anchorBeat','entryBeat','exitBeat','endBeat')},
                     'gridSource':f'{self.backend_name} playback deck replay at measured timestamps'})

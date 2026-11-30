@@ -71,9 +71,11 @@ class Action:
     start, start_synced, pause, unload, unload_if_paused, set_master_deck,
     key_lock, seek_first_beat, reset_pitch, stabilize_tempo and exit_loop take
     no args. unload_if_paused must check playback at dispatch in the backend.
-    seek_beats takes an integer relative offset, seek_fraction a fraction of
-    recording duration, set_bpm the native-grid BPM, and set_pitch_ratio the
-    playback/native tempo ratio. set_crossfader takes a normalized position.
+    seek_beats takes an integer relative offset. seek_fraction and
+    seek_fraction_if_paused take a fraction of recording duration. The latter
+    must check playback at dispatch. set_bpm takes the native-grid BPM and
+    set_pitch_ratio the playback/native tempo ratio. set_crossfader takes a
+    normalized position.
     set_control takes the mixer control name and normalized position.
     enter_loop takes a beat count. enter_continuous_loop_if_paused requires an
     idle paused deck in forward continuous-loop mode at dispatch. cancel_ramp

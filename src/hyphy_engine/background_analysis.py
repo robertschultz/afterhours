@@ -230,6 +230,9 @@ def allowed(script, mutation, deck=3):
     # unscoped audio command. Catalog navigation is shared but carries no audio action.
     if deck not in (1,2,3,4) or re.search(rf'deck\s+(?!{deck}\b)\S+',script):return False
     if script.startswith(f'deck {deck} '):
+        paused_seek = rf'deck {deck} play \? nothing : deck {deck} goto (?:100[.]000000000|[0-9]{{1,2}}[.][0-9]{{9}})%'
+        if mutation and re.fullmatch(paused_seek,script):
+            return True
         verbs=('get_', 'loaded','play','deck_has_error','effect_active','volume','pfl','pitch') if not mutation else (
             'master_tempo on','goto_first_beat','goto ','set_bpm ','effect_select 1 ',
             'effect_active 1 ','effect_button 1 ')
@@ -476,10 +479,9 @@ class BackgroundAnalysis:
                 self.check();self.status='analyzing';self.message='Analyzing upcoming track · '+track['title']
                 cached=self.cache.get(track['id'])
                 timed = bool(s.get('entryCadence'))
-                if (cached and cached.get('cueCandidates') and cached.get('preparationSeconds')==s['secondsPerTrack']
-                        and bool(cached.get('timedPreparation')) == timed):
+                from hyphy_engine import cue_planner
+                if cue_planner.cached_cue_preparation(cached,s['secondsPerTrack'],timed):
                     try:
-                        from hyphy_engine import cue_planner
                         cue_planner.measured_rows(cached);self.result.append(cached);continue
                     except (ValueError,OSError):pass
                 checked=helper.analyze_deck(client,track,self.deck,clock=self.clock)
@@ -502,7 +504,11 @@ class BackgroundAnalysis:
                 evidence['cueCandidates']=helper.measure_cues(client,checked,evidence,checked['bpm'],s['secondsPerTrack'],
                                                               deck=self.deck,isolated=True,**timed_option)
                 evidence['preparationSeconds']=s['secondsPerTrack']
-                if timed:evidence['timedPreparation']=True
+                if timed:
+                    evidence['timedPreparation'] = True
+                    if (not cue_planner.padded_cue_duration(evidence['duration'],evidence.get('energyMap'))
+                            or all(cue.get('seekCalibration') for cue in evidence['cueCandidates'])):
+                        evidence['cueSeekVersion'] = cue_planner.CUE_SEEK_VERSION
                 self.result.append(evidence);self.cache[track['id']]=copy.deepcopy(evidence)
                 self.session.availability.verified(track['id'])
             self.status='complete';self.message='Upcoming recordings analyzed; validating their handoffs.'

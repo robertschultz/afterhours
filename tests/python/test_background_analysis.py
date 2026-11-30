@@ -90,6 +90,37 @@ class BackgroundTests(unittest.TestCase):
         job.step(peer,11);self.assertTrue(response.empty());self.assertEqual(peer.queries,[])
         job.step(peer,40);self.assertEqual(response.get_nowait(),4)
 
+    def test_paused_fraction_seek_targets_only_the_owned_spare(self):
+        from hyphy_engine.playback import Action
+        from hyphy_engine.virtualdj_playback import native_action
+
+        seek = native_action(Action('seek_fraction_if_paused',3,(.25,)))
+        self.assertEqual(seek,'deck 3 play ? nothing : deck 3 goto 25.000000000%')
+        self.assertTrue(allowed(seek,True,3))
+        self.assertFalse(allowed(seek,True,4))
+        self.assertFalse(allowed(seek+' & deck 3 play',True,3))
+        self.assertFalse(allowed(seek.replace('25.','100.').replace('000%','001%'),True,3))
+
+        peer = Peer()
+        job = self.job()
+        job.acquire(peer)
+        job.thread = Mock()
+        job.loaded = identity('test')
+        peer.values['deck 3 loaded'] = True
+        peer.commands.clear()
+        first = queue.Queue()
+        job.pending.put(('send',seek,None,first))
+        job.step(peer,40)
+        self.assertIsNone(first.get_nowait())
+        self.assertEqual(peer.commands,[seek])
+
+        peer.values['deck 3 get_filepath'] = 'operator recording'
+        second = queue.Queue()
+        job.pending.put(('send',seek,None,second))
+        job.step(peer,40)
+        self.assertIsInstance(second.get_nowait(),BridgeError)
+        self.assertEqual(peer.commands,[seek])
+
     def test_provisional_spare_authority_is_checked_after_native_read_before_write(self):
         peer=Peer();job=self.job();job.acquire(peer);job.thread=Mock();peer.commands.clear()
         original=peer.query

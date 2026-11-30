@@ -50,6 +50,27 @@ def bind_handoff(manifest, transitions):
             'at': start, 'completedAt': end, **({'startRequestId': request} if request else {})}
 
 
+def validate_riff(wav):
+    if (len(wav) < 12 or wav[:4] != b'RIFF' or wav[8:12] != b'WAVE'
+            or int.from_bytes(wav[4:8], 'little') + 8 != len(wav)):
+        raise ValueError('The WAV container size or signature does not match.')
+    offset, data_chunks = 12, 0
+    while offset < len(wav):
+        if offset + 8 > len(wav):
+            raise ValueError('The WAV chunk header is truncated.')
+        kind = wav[offset:offset + 4]
+        size = int.from_bytes(wav[offset + 4:offset + 8], 'little')
+        offset += 8 + size + size % 2
+        if offset > len(wav):
+            raise ValueError('The WAV chunk payload is truncated.')
+        if kind == b'data':
+            if size % 4:
+                raise ValueError('The PCM payload has a partial stereo frame.')
+            data_chunks += 1
+    if data_chunks != 1:
+        raise ValueError('The WAV needs one PCM data chunk.')
+
+
 def read_capture(path, manifest):
     with path.open('rb') as source:
         wav = source.read(MAX_WAV_BYTES + 1)
@@ -58,6 +79,7 @@ def read_capture(path, manifest):
     digest = sha256(wav).hexdigest()
     if digest != manifest['wavSha256']:
         raise ValueError('The WAV digest does not match the capture receipt.')
+    validate_riff(wav)
     with wave.open(io.BytesIO(wav), 'rb') as source:
         rate, frame_count = source.getframerate(), source.getnframes()
         if source.getnchannels() != 2 or source.getsampwidth() != 2 or not 8000 <= rate <= 192000 or rate % 10:

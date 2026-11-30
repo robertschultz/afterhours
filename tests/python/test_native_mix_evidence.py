@@ -98,7 +98,7 @@ class NativeMixEvidenceTests(unittest.TestCase):
                 measure_native_handoff({**self.manifest, **change}, self.path, [self.receipt])
         self.path.write_bytes(self.path.read_bytes()[:-4])
         self.manifest['wavSha256'] = sha256(self.path.read_bytes()).hexdigest()
-        with self.assertRaisesRegex(ValueError, 'truncated'):
+        with self.assertRaisesRegex(ValueError, 'truncated|container size'):
             self.grade()
 
     def test_partial_trailing_stereo_frame_and_unverified_lag(self):
@@ -115,3 +115,17 @@ class NativeMixEvidenceTests(unittest.TestCase):
         self.manifest['wavSha256'] = sha256(malformed).hexdigest()
         with self.assertRaisesRegex(ValueError, 'partial stereo frame'):
             self.grade()
+
+    def test_declared_stereo_chunk_cannot_exceed_the_file(self):
+        self.write()
+        original = self.path.read_bytes()
+        for offsets in ((40,), (4, 40)):
+            with self.subTest(offsets=offsets):
+                malformed = bytearray(original)
+                for offset in offsets:
+                    declared = int.from_bytes(malformed[offset:offset + 4], 'little')
+                    malformed[offset:offset + 4] = (declared + 2).to_bytes(4, 'little')
+                self.path.write_bytes(malformed)
+                self.manifest['wavSha256'] = sha256(malformed).hexdigest()
+                with self.assertRaisesRegex(ValueError, 'chunk payload|container size'):
+                    self.grade()

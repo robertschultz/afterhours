@@ -39,6 +39,14 @@ class AudioEndMarkerMissing(BridgeError):
     """The native analysis did not report the recording's sound end."""
 
 
+class DecodedDurationMismatch(BridgeError):
+    """An exact, fully verified recording does not fit its saved native duration."""
+
+    def __init__(self, recording_id):
+        super().__init__('The verified decoded audio does not match the saved recording duration.')
+        self.recording_id = recording_id
+
+
 def bounded(value, low, high):
     return type(value) in (int, float) and math.isfinite(value) and low <= value <= high
 
@@ -248,7 +256,7 @@ def scan_track(client, track, sound_end, check=lambda: None, wait=time.sleep,
         if selected:restore_effect(client,deck,previous,wait=wait,clock=clock)
 
 
-def verified_energy(recording_id, duration, root=REPORTS):
+def verified_energy(recording_id, duration, root=REPORTS, *, require_duration_match=False):
     """Only a matching verification receipt can publish an energy map."""
     observed = read_scan(recording_id, root)
     receipt_path = root/(recording_id+'.verified.json')
@@ -257,12 +265,12 @@ def verified_energy(recording_id, duration, root=REPORTS):
     try:
         data, digest = observed
         receipt = json.loads(receipt_path.read_text())
-        if (receipt.get('version') != 1 or receipt.get('recordingId') != recording_id or
+        if (not isinstance(receipt, dict) or receipt.get('version') != 1 or receipt.get('recordingId') != recording_id or
                 receipt.get('reportDigest') != digest or receipt.get('audioSaved') is not False or
                 receipt.get('method') != 'two-stable-scans-and-native-sound-end' or
                 type(receipt.get('passes')) is not int or receipt['passes'] < 2 or
                 not bounded(receipt.get('stableForSeconds'), 1, 40) or
-                not bounded(duration, .001, MAX_SCAN_SECONDS) or abs(duration-data['duration']) > .05):
+                not bounded(duration, .001, MAX_SCAN_SECONDS)):
             return None
         details = validate_scan(data, receipt['soundEndSeconds'])
         if details['featureDigest'] != receipt['featureDigest']:
@@ -270,6 +278,17 @@ def verified_energy(recording_id, duration, root=REPORTS):
         # Compact whole-track contour for the bounded model request. Retain the
         # original half-second measurements locally for future cue-level work.
         features = data['features']
+        extra = data['duration'] - duration
+        if abs(extra) > .05:
+            # A frame straddling the saved boundary counts in full. Never infer
+            # silence from a fractional frame, marker alone, or a shorter scan.
+            quiet_padding = (0 < extra <= 1 and receipt['soundEndSeconds'] <= duration and
+                             all(row['rmsDb'] + row['crestDb'] <= -55 for row in features
+                                 if row['seconds'] + row['duration'] > duration))
+            if not quiet_padding:
+                if require_duration_match:
+                    raise DecodedDurationMismatch(recording_id)
+                return None
         stride = max(1, math.ceil(len(features)/96))
         contour = []
         for start in range(0, len(features), stride):

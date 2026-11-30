@@ -15,7 +15,7 @@ import uuid
 from hyphy_engine.dj_bridge import BridgeError, as_bool
 from hyphy_engine.catalog import locator_digest as identity
 from hyphy_engine.catalog import LoadCleanupUnconfirmed
-from hyphy_engine.audio_analysis import AudioAnalysisTimeout, AudioEndMarkerMissing, scan_track, restore_effect, PLUGIN, PLUGIN_BUNDLE
+from hyphy_engine.audio_analysis import AudioAnalysisTimeout, AudioEndMarkerMissing, DecodedDurationMismatch, scan_track, restore_effect, PLUGIN, PLUGIN_BUNDLE
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.playback import PlaybackReadTimeout
@@ -255,6 +255,7 @@ class BackgroundAnalysis:
         self.catalog_miss=None
         self.analysis_miss=None
         self.end_marker_miss=None
+        self.duration_miss=None
         self.status='queued';self.message='Upcoming recordings waiting for background analysis.'
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
         self.owner_id=uuid.uuid4().hex;self.requested_load=None;self.cleanup_state={}
@@ -490,7 +491,7 @@ class BackgroundAnalysis:
                     # cues, but can skip the separate display waveform pass.
                     end=next((p['seconds'] for p in evidence['points'] if p['label']=='realEnd'),None)
                     scan_track(client,checked,end,check=self.check,wait=self.wait,clock=self.clock,timeout=120,deck=self.deck,isolated=True)
-                    evidence=track_analysis([checked])['tracks'][0]
+                    evidence=track_analysis([checked],require_duration_match=True)['tracks'][0]
                     if not timed:
                         self.message='Preparing waveform · '+track['title']
                         scan_waveform(client,checked,evidence,check=self.check,wait=self.wait,clock=self.clock,timeout=120,deck=self.deck,isolated=True)
@@ -522,6 +523,9 @@ class BackgroundAnalysis:
                                      and self.owned and self.loaded==track['engine']['selection_id'])
             if isinstance(exc,SpareStreamRejected) or exact_analysis_failed:
                 self.analysis_miss=track['id']
+            if (isinstance(exc, DecodedDurationMismatch) and self.owned
+                    and exc.recording_id == self.loaded == track['engine']['selection_id']):
+                self.duration_miss=track['id']
             if isinstance(exc, AudioEndMarkerMissing) and self.owned and self.loaded==track['engine']['selection_id']:
                 self.end_marker_miss=track['id']
             self.status='blocked';self.error=str(exc);self.message=str(exc)

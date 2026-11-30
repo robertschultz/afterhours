@@ -1,12 +1,13 @@
 """Simulated bridge boundaries, separate from the real paused scan evidence."""
 import copy
 import json
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import unittest
 
 from hyphy_engine.audio_analysis import (
-    AudioAnalysisTimeout, PLUGIN, read_scan, restore_effect, scan_track, validate_scan, verified_energy,
+    AudioAnalysisTimeout, DecodedDurationMismatch, PLUGIN, read_scan, restore_effect, scan_track, validate_scan, verified_energy,
 )
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.vdj_catalog import identity
@@ -111,6 +112,52 @@ class AudioAnalysisTests(unittest.TestCase):
             self.assertFalse(energy['vocalsDetected'])
             self.assertFalse(energy['semanticSections'])
             self.assertNotIn(LOCATOR, json.dumps(energy))
+
+    def test_verified_energy_accepts_only_bounded_quiet_decoder_padding(self):
+        def padded_report():
+            data=report()
+            prototype=data['features'][0]
+            duration=137.682
+            frames=round(duration*data['sampleRate'])
+            data.update(duration=duration,totalFrames=frames,coveredFrames=frames,features=[])
+            for i in range(276):
+                start=i/2
+                level=-20 if start<136 else (-66,-73.4,-77.720207,-93.929435)[i-272]
+                row={**prototype,'seconds':start,'duration':min(.5,duration-start),'rmsDb':level}
+                data['features'].append(row)
+            data['features'][-2]['crestDb']=-66.787173-(-77.720207)
+            data['features'][-1]['crestDb']=-90.308999-(-93.929435)
+            return data
+
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            for name,saved,end in [('quiet',137.140,135.590667),('shorter',137.8,135.590667),
+                                   ('overlong',136.6,135.590667),('marker',137.140,137.2),
+                                   ('straddling',137.140,135.590667),('late signal',137.140,135.590667),
+                                   ('straddling impulse',137.140,135.590667),('late impulse',137.140,135.590667)]:
+                with self.subTest(name=name):
+                    data=padded_report()
+                    if name=='straddling':data['features'][-2]['rmsDb']=-54.9
+                    if name=='late signal':data['features'][-1]['rmsDb']=-30
+                    if name in ('straddling impulse','late impulse'):
+                        data['features'][-2 if name=='straddling impulse' else -1].update(rmsDb=-58.5,crestDb=46.5)
+                    peer=Peer(root)
+                    with patch(__name__+'.report',side_effect=lambda:copy.deepcopy(data)):
+                        receipt=scan_track(peer,TRACK,end,root=root,clock=peer.clock,wait=peer.wait)
+                    self.assertEqual(receipt['passes'],2)
+                    if name=='quiet':
+                        self.assertEqual(verified_energy(SID,saved,root)['reportDigest'],receipt['reportDigest'])
+                    else:
+                        self.assertIsNone(verified_energy(SID,saved,root))
+                        with self.assertRaises(DecodedDurationMismatch) as error:
+                            verified_energy(SID,saved,root,require_duration_match=True)
+                        self.assertEqual(error.exception.recording_id,SID)
+            # A stale or malformed receipt is never attributed to this recording as a duration miss.
+            path=root/(SID+'.verified.json')
+            for damaged in (dict(receipt,featureDigest='wrong'),dict(receipt,reportDigest='wrong'),
+                            dict(receipt,stableForSeconds=.99),dict(receipt,passes=1),[]):
+                path.write_text(json.dumps(damaged))
+                self.assertIsNone(verified_energy(SID,137.14,root,require_duration_match=True))
 
     def test_receipt_cannot_validate_changed_partial_or_different_duration_data(self):
         with tempfile.TemporaryDirectory() as d:

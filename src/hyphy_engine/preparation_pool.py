@@ -18,6 +18,7 @@ class PreparationPool:
         self.catalog_miss=None
         self.analysis_miss=None
         self.end_marker_miss=None
+        self.duration_miss=None
         self.authorize=None
         self.timed_scope_revoked=False
         self.opening_spare_fallback = None
@@ -70,6 +71,7 @@ class PreparationPool:
         self.catalog_miss=getattr(job,'catalog_miss',None)
         self.analysis_miss=getattr(job,'analysis_miss',None)
         self.end_marker_miss=getattr(job,'end_marker_miss',None)
+        self.duration_miss=getattr(job,'duration_miss',None)
         self.done=True
 
     def step(self,client,seconds_available):

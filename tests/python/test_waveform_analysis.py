@@ -46,6 +46,24 @@ class WaveformTests(unittest.TestCase):
             self.assertFalse(value['audioIncluded']);self.assertEqual(peer.effect,'Flanger');self.assertFalse(peer.active)
             self.assertTrue(all('effect_' in q for q in peer.commands))
 
+    def test_waveform_uses_the_same_verified_quiet_padding_as_its_source(self):
+        data=report()
+        for row in data['features'][-2:]:
+            row.update(rmsDb=-80,lowDb=-85,highDb=-90,crestDb=10)
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            peer=WavePeer(root)
+            with patch('test_audio_analysis.report',side_effect=lambda:copy.deepcopy(data)):
+                receipt=scan_track(peer,TRACK,9,root=root,wait=peer.wait,clock=peer.clock)
+            evidence={'duration':9.45,'points':[{'label':'realEnd','seconds':9}],
+                      'energyMap':{'reportDigest':receipt['reportDigest']}}
+            with patch(__name__+'.report',side_effect=lambda:copy.deepcopy(data)):
+                scan_waveform(peer,TRACK,evidence,root=root,wait=peer.wait,clock=peer.clock)
+            value=verified_waveform(SID,9.45,receipt['reportDigest'],root)
+            self.assertEqual(value['duration'],10)
+            self.assertIsNone(verified_waveform(SID,9.45,'1'*64,root))
+            self.assertIsNone(verified_waveform(SID,8.9,receipt['reportDigest'],root))
+
     def test_malformed_or_missing_detail_and_mismatched_source_are_rejected(self):
         data=wave_report();feature=hashlib.sha256(json.dumps(data['features'],sort_keys=True).encode()).hexdigest()
         validate_waveform(data,9.8,feature)

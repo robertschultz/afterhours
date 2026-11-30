@@ -260,6 +260,19 @@ class HyphyCuratorRefill:
         key = hint_key(state, order, style)
         return self.pending_key == key or phase_hint_current(self.pending_key,key)
 
+    def ready_reserved_hints(self, state, order, style, *, searched=()):
+        """Read only the completed result already owned by this exact reservation."""
+        if (self.future is None or not self.future.done() or self.key is None
+                or self.key[0]!=self.pending_key or not self.pending_hints(state,order,style)):
+            return (), None
+        try:
+            rows = self.future.result()
+        except Exception:
+            return (), None
+        excluded = frozenset(searched)
+        fresh = tuple(row for row in rows if normalized(f"{row['artist']} {row['title']}") not in excluded)
+        return fresh, self.requested_at+PENDING_LOOKUP_SECONDS
+
     def retire_pending_hints(self):
         """Discard this result without overlapping workers that share search memory."""
         if self.pending_key is not None:

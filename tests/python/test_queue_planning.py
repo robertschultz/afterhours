@@ -469,7 +469,8 @@ class QueuePlanningTests(unittest.TestCase):
     def test_ordinary_exact_curator_peer_uses_the_measured_runway_or_yields(self):
         from functools import partial
 
-        for condition in ('compatible','different-style','different-key','held','new-folder','short-runway','manual-search'):
+        for condition in ('compatible','different-style','different-key','held','new-folder','short-runway','manual-search',
+                          'stale-reading','invalid-admission','outgoing-stopped','physical-cue','physical-fader','dispatch-race'):
             with self.subTest(condition=condition):
                 session,tail,_,_,_=self.ordinary_curator_tail(index=0)
                 first,cued = session.state['order']
@@ -480,6 +481,8 @@ class QueuePlanningTests(unittest.TestCase):
                 if condition=='different-style':peer['genre']='Country'
                 if condition=='different-key':peer['camelot']='2B'
                 session.update(candidates=[first,cued,repeat])
+                reading = session.state['telemetry']
+                if condition=='invalid-admission':reading['crossfader'] = .35
                 now = [100.]
                 if condition=='manual-search':
                     prior = CatalogSearch(session,['Explicit operator search'],'','',40,300,clock=lambda:now[0])
@@ -491,12 +494,17 @@ class QueuePlanningTests(unittest.TestCase):
                 lookahead = 18 if condition=='short-runway' else 19.75
                 client = Mock(catalog_step_budget=lambda seconds:nullcontext())
                 read = {'metadata':peer,'id':peer['engine']['selection_id'],'artist':peer['artist']}
+
+                def folder(*args):
+                    if condition=='dispatch-race':reading['decks'][1]['id'] = 'operator-borrowed-deck'
+                    return session.folder
+
                 with (patch('hyphy_engine.vdj_session.CatalogSearch',partial(CatalogSearch,clock=lambda:now[0])),
-                      patch.object(session.catalog,'folder',return_value=session.folder),
+                      patch.object(session.catalog,'folder',side_effect=folder),
                       patch.object(session.catalog,'selected',return_value=read) as selected,
                       patch.object(session,'send') as send, patch.object(session,'execute') as execute):
                     roller.tick(session,lookahead,lookahead_seconds=lookahead)
-                    if condition in ('short-runway','manual-search'):
+                    if condition in ('short-runway','manual-search','invalid-admission'):
                         self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],repeat['id'])
                         if condition=='manual-search':self.assertIs(session.catalog_job,prior)
                         else:self.assertIsNone(session.catalog_job)
@@ -511,8 +519,13 @@ class QueuePlanningTests(unittest.TestCase):
                         session.state['copilot']['held'] = True
                     if condition=='new-folder':
                         session.folder = {'id':locator_digest('another source')}
+                    if condition=='physical-cue':reading['decks'][1]['id'] = 'operator-borrowed-deck'
+                    if condition=='physical-fader':reading['crossfader'] = .35
+                    if condition=='outgoing-stopped':reading['decks'][0]['playing'] = False
+                    if condition=='stale-reading':reading['sampledAt'] -= 4
                     session.service_catalog(client,19.75,lookahead_seconds=19.75)
-                    if condition in ('held','new-folder'):
+                    if condition in ('held','new-folder','stale-reading','outgoing-stopped','physical-cue',
+                                     'physical-fader','dispatch-race'):
                         self.assertTrue(job.done)
                         selected.assert_not_called()
                         send.assert_not_called()
@@ -562,6 +575,39 @@ class QueuePlanningTests(unittest.TestCase):
                         self.assertIsNone(session.catalog_job)
                         self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],repeat['id'])
                     self.assertEqual(session.state['order'],pair)
+
+    def test_ready_generic_reservation_keeps_its_existing_deadline_when_a_repeat_appears(self):
+        from functools import partial
+
+        session,tail,source,roller,clock = self.ordinary_curator_tail(index=0)
+        pair = session.state['order']
+        repeat = catalog_track('late-repeat','Another recording',tail['artist'])
+        repeat['engine']['folder_id'] = session.folder['id']
+        source.related_artists = Mock(return_value=())
+        with (patch('hyphy_engine.hyphy_curator_refill.Thread') as launch,
+              patch('hyphy_engine.vdj_session.CatalogSearch',partial(CatalogSearch,clock=lambda:clock[0]))):
+            roller.tick(session,25,lookahead_seconds=25)
+            self.assertEqual(session.state['rollingQueue']['reason'],'curator-pending')
+            future = source.future
+            clock[0] += PENDING_LOOKUP_SECONDS-.25
+            future.set_result(({'artist':'Different artist','title':'Exact peer'},))
+            session.update(candidates=[*pair,repeat])
+            roller.tick(session,19.75,lookahead_seconds=19.75)
+            job = session.catalog_job
+            self.assertEqual(job.terms,['Different artist Exact peer'])
+            self.assertEqual(job.deadline,10+PENDING_LOOKUP_SECONDS)
+            self.assertEqual(session.state['rollingQueue']['status'],'searching')
+            self.assertIsNone(session.state['queuedUpdate'])
+            self.assertEqual(launch.call_count,1)
+            self.assertIs(source.future,future)
+            clock[0] += .3
+            with patch.object(session,'send') as send:
+                session.service_catalog(Mock(),19.75,lookahead_seconds=19.75)
+                send.assert_not_called()
+            self.assertTrue(job.done)
+            roller.tick(session,17,lookahead_seconds=17)
+            self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],repeat['id'])
+            self.assertEqual(session.state['order'],pair)
 
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')
@@ -1249,6 +1295,10 @@ class QueuePlanningTests(unittest.TestCase):
                        rollingQueue={'status':'ready'},executionPlan={'id':'plan','applied':True,'targetBpm':125},
                        analysis={'tracks':[{**tail, 'duration':240,
                            'cueCandidates':[{'exitBeat':256, 'endBeat':272, 'maxBlendBeats':16, 'replayVerified':True}]}]})
+        if index==0:
+            session.update(telemetry={'sampledAt':time.time(),'crossfader':0,'decks':[
+                {'deck':number,'id':row['id'],'loaded':True,'playing':number==1}
+                for number,row in enumerate(order,1)]})
         clock = [10]
         relation_cache = Mock()
         relation_cache.get.return_value.status = 'unavailable'

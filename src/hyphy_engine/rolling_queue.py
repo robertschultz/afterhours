@@ -559,6 +559,7 @@ class RollingQueue:
             crate_only_redirect = genre_redirect.crate_only(state)
             discovery_allowed = not crate_only_redirect and (not trajectory or trajectory['canDiscover'])
             curator_leads = ()
+            reserved_until = None
             if (discovery_allowed and not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
                     and len(order) - state['index'] - 1 <= 2):
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
@@ -567,9 +568,11 @@ class RollingQueue:
                     related_artists = tuple(edge for edge in lookup(anchors)
                         if isinstance(edge, RelatedArtist) and edge.public_seed_id()
                         and any(artist_matches(anchor, edge.anchor) for anchor in anchors))
-                # Search will consume a reserved result only when it can
-                # resolve it inside an authorized native catalog window.
-                if not ordinary_reservation:
+                if ordinary_reservation:
+                    ready = getattr(self.hyphy_curator,'ready_reserved_hints',None)
+                    if callable(ready) and not trajectory:
+                        curator_leads,reserved_until = ready(state,order,style,searched=self.searched)
+                else:
                     curator_leads = self.hyphy_curator.hints(state,order,style,related_artists,
                                                             activity=session.event,searched=self.searched)
             if timed_set:
@@ -648,7 +651,8 @@ class RollingQueue:
                             and tail_credit & credit(track.get('artist'))
                             and (self.prefetch_distinct(session,state,order,style,related_artists,lookahead_seconds)
                                  or not operator_deferred and self.prefetch_curator_peer(
-                                     session,state,order,style,curator_leads,lookahead_seconds))):
+                                     session,state,order,style,curator_leads,lookahead_seconds,
+                                     reserved_until=reserved_until))):
                         return
                     try:
                         session.revise_queue(ids + [t['id'] for t in picked] + [track['id']],
@@ -838,13 +842,23 @@ class RollingQueue:
         job.rolling_accepts = lambda row: (available(row)
                 and self.matches_redirect(row,redirect,session.loader.namespace))
 
-    def prefetch_curator_peer(self, session, state, order, style, leads, seconds):
+    @staticmethod
+    def ordinary_peer_roles(state):
+        try:
+            current,cued = copilot_commands.playing_pair(state)
+        except ValueError:
+            return None
+        if current.get('loaded') is True and cued.get('loaded') is True:
+            return current['deck'],cued['deck']
+        return None
+
+    def prefetch_curator_peer(self, session, state, order, style, leads, seconds, *, reserved_until=None):
         """Give a ready exact Curator lead one measured window before a repeat."""
         job = session.catalog_job
         if job and not job.done and getattr(job,'ordinary_curator_peer',False) is True:
             try:
                 job.authorize()
-                if seconds>TIMED_CATALOG_RESERVE_SECONDS and job.clock()<job.deadline:
+                if finite(seconds) and seconds>TIMED_CATALOG_RESERVE_SECONDS and job.clock()<job.deadline:
                     return True
                 job.finish('The exact peer search yielded to the next measured handoff.')
             except BridgeError as error:
@@ -855,7 +869,8 @@ class RollingQueue:
                 or EXPLICIT_ROTATION_LIMIT.search(normalized(state.get('agentDirection')))):
             return False
         authority = genre_redirect.context(state)
-        if not authority:
+        roles = self.ordinary_peer_roles(session.state)
+        if not authority or not roles:
             return False
         attempt = (state['id'],state['startedAt'],state['index'])
         if self.ordinary_peer_attempt==attempt:
@@ -870,9 +885,14 @@ class RollingQueue:
         now = clock()
         window = self.ordinary_peer_window
         if window and window[0]==attempt:
-            if window[1]!=authority or not finite(now) or now>=window[2]:
+            _, expected, expected_roles, deadline = window
+            if authority!=expected or roles!=expected_roles or not finite(now) or now>=deadline:
                 return False
-            budget = min(budget,window[2]-now)
+            budget = min(budget,deadline-now)
+        if reserved_until is not None:
+            if not finite(now) or now>=reserved_until:
+                return False
+            budget = min(budget,reserved_until-now)
         for lead in leads:
             names = credit(lead['artist'])
             term = f"{lead['artist']} {lead['title']}"
@@ -884,7 +904,7 @@ class RollingQueue:
             if not finite(now) or not callable(pending) or pending(state,order,style) is not True:
                 return False
             if not window or window[0]!=attempt:
-                self.ordinary_peer_window = (attempt,authority,now+budget)
+                self.ordinary_peer_window = (attempt,authority,roles,now+budget)
             return True
         if displaced:
             displaced.finish('The automatic same-artist lookup yielded to an exact Curator lead.')
@@ -908,16 +928,23 @@ class RollingQueue:
                                               and fresh(row))
         self.authorize_reserved_catalog(session,job,state,order,style)
         reserved = job.authorize
+        lease_end = now+budget if finite(now) else None
+        if lease_end is not None:
+            job.deadline = min(job.deadline,job.clock()+max(0,lease_end-clock()))
 
         def authorize():
             with session.lock:
                 reserved()
-                if genre_redirect.context(session.state,folder=session.folder)!=authority or session.state.get('queuedUpdate'):
+                current = session.state
+                if (genre_redirect.context(current,folder=session.folder)!=authority or current.get('queuedUpdate')
+                        or self.ordinary_peer_roles(current)!=roles or (lease_end is not None and clock()>=lease_end)):
                     raise RollingCatalogRevoked()
 
         job.authorize = authorize
         self.searched.add(key)
         self.ordinary_peer_attempt = attempt
+        if reserved_until is not None:
+            session.update(rollingQueue={'status':'searching','term':term})
         session.event('Checking an exact recording by a different artist before the next handoff.',
                       'hyphy-curator-discovery',stage='ordinary-curator-peer')
         return True

@@ -156,7 +156,7 @@ Incompatible requests preserve playable music: defer exact IDs with reasons/alte
 namesInCatalog=true resolves omitted titles by exact catalog ID; artistRef indexes music.catalogArtists. queueFacts orderRef="currentOrder" is exactly music.currentOrder. music.queueFacts.current outranks old conversation; staged is pending, held is not next. Actual tempo is deckFacts.decks.currentBpm even paused; distinguish originalBpm and planned targets. Missing readings stay unknown.
 
 Search and preparation:
-searchPolicy.canSearch=false means search=null; never repeat previousQueries. lastResult/catalog.searchMatch prove discovery, not playable audio. Prefer fitting crate picks/reordering or keeping the queue before new search. Query literal artists/titles, not prose; genre/BPM (40-300) are separate filters, not needless artist restrictions. Use 1-2 semicolon-separated queries initially, at most 4 for refill. search requires trackIds=[], mixTransitions=null; native keeps the queue. After search select fitting records or explain the missing requirement.
+searchPolicy.canSearch=false means search=null. Never repeat previousQueries unless sameQueryRefinement allows adding an artist, genre, or narrower BPM filter to the opening search. lastResult/catalog.searchMatch prove discovery, not playable audio. Prefer fitting crate picks/reordering or keeping the queue before new search. Query literal artists/titles, not prose; genre/BPM (40-300) are separate filters, not needless artist restrictions. Use 1-2 semicolon-separated queries initially, at most 4 for refill. search requires trackIds=[], mixTransitions=null; native keeps the queue. After search select fitting records or explain the missing requirement.
 Unfamiliar tracks need isolated muted-deck analysis and safe handoff validation before joining. Explain actual backgroundAnalysis blocks; numerical cue fitting is not an AI audition or vocal detection. Unprepared is not ready to mix.
 preparationPolicy.automatic=true prepares after selection: say preparing, never ask Prepare set. playback="requested" starts the opener after confirmed loading, measuring handoffs in background. music.playing=true needs no Start/Play confirmation. Report music.executionError, never invent permission requirements. Explicit spoken mix requests are commands; only unrequested paused selections need operator start. Replies authorize no transport, shell, purchases, camera or new permissions; native execution handles explicit requests.
 
@@ -2009,18 +2009,17 @@ class DJAgent:
                 if query and self.settings.state['discover'] and dj_settings.lead(self.session.snapshot())=='all':
                     _,artist=playback_requests.named_recording(query)
                     search=f'{query}; {artist}' if artist and len(query)+len(artist)+2<=160 else query
-                    nonce=uuid.uuid4().hex if self.opening_artist.resolver else None
+                    nonce=uuid.uuid4().hex
                     try:
-                        self.session.discover_more(search,**({'opening_nonce':nonce} if nonce else {}))
+                        self.session.discover_more(search,opening_nonce=nonce)
                     except (ValueError,OSError,BridgeError) as exc:
                         self.fail_planning('Catalog search could not start: '+str(exc))
                         return self.snapshot()
-                    self.searches.add(query);self.search_rounds=1
-                    self.playback_request['fastOpeningQuery']=query
+                    self.searches.update((query,' '.join(search.casefold().split())));self.search_rounds=1
+                    self.playback_request.update(fastOpeningQuery=query,fastOpeningNonce=nonce,
+                                                 fastOpeningEpoch=dj_settings.selection_epoch(self.session.snapshot()))
                     if search!=query:self.playback_request['fastOpeningSearch']=search
-                    if nonce and self.opening_artist.start(nonce,artist or query):
-                        self.playback_request['fastOpeningNonce']=nonce
-                        self.playback_request['fastOpeningEpoch']=dj_settings.selection_epoch(self.session.snapshot())
+                    self.opening_artist.start(nonce,artist or query)
                     self.awaiting_catalog=True;self.search_from_turn=True
                     summary='Searching the crate for '+query+'.'
                     self.playback_request['message']=summary
@@ -2149,11 +2148,13 @@ class DJAgent:
             if self.awaiting_catalog and catalog.get('status') in ('queued','searching'):return
             catalog_ready=self.awaiting_catalog and (catalog.get('status') in ('complete','error') or s.get('phase')=='catalog-ready')
             request=self.playback_request or {}
+            opening_miss=None
             if (catalog_ready and catalog.get('status')=='complete' and request.get('status')=='choosing'
                     and request.get('openingArtistCorrection') and catalog.get('openingNonce')!=request.get('fastOpeningNonce')):
                 self.fail_planning('The corrected catalog search was replaced before its exact credits could be confirmed.')
                 return
             if (catalog_ready and catalog.get('status')=='complete' and request.get('fastOpeningQuery')
+                    and catalog.get('openingNonce')==request.get('fastOpeningNonce')
                     and dj_discovery.normalized(catalog.get('query'))==dj_discovery.normalized(request.get('fastOpeningSearch') or request['fastOpeningQuery'])
                     and request.get('status')=='choosing' and request.get('sessionId')==s.get('id')
                     and request.get('revision')==self.state['revision'] and self.clock()<request['expiresAt']
@@ -2205,6 +2206,8 @@ class DJAgent:
                     return
                 if self.check_opening_artist(s,catalog,request,found):
                     return
+                if self.owns_opening_search(s,request.get('fastOpeningNonce')):
+                    opening_miss=request['fastOpeningNonce']
             if catalog_ready and catalog.get('status')=='error':
                 self.awaiting_catalog=False;self.catalog_curation=None
                 message='Catalog search stopped. '+catalog.get('message','Try another artist or check the music connection.')
@@ -2239,7 +2242,8 @@ class DJAgent:
             if refill and not pending and not catalog_ready:
                 self.last_refill=refill_key;self.search_rounds=0
             found_enough=(catalog.get('matched',catalog.get('added',len(s.get('candidates',[]))))>=2)
-            can_search=self.settings.state['discover'] and not mixing_only and self.search_rounds<2 and not (catalog_ready and found_enough)
+            can_search=(self.settings.state['discover'] and not mixing_only and self.search_rounds<2
+                        and (not catalog_ready or not found_enough or bool(opening_miss)))
             if queue_control or ((self.text_turn and not use_curation) and catalog_ready):can_search=False
             if catalog_ready:self.awaiting_catalog=False
             if guest_rows and hasattr(self.session,'hydrate_records'):
@@ -2316,6 +2320,8 @@ class DJAgent:
             if catalog.get('query'):
                 packet['searchPolicy']['lastResult']={k:copy.deepcopy(catalog[k]) for k in
                     ('query','filters','status','examined','matched','added') if k in catalog}
+            if opening_miss and can_search:
+                packet['searchPolicy']['sameQueryRefinement']=True
             request=self.playback_request or {}
             candidate=self.start_candidate or {}
             plan_request=self.prompt_plan_request or {}
@@ -2368,10 +2374,13 @@ class DJAgent:
             round_id=self.planner.begin(s,rev,packet['reason'])
             if self.guest_requests and packet['requestCandidates']:
                 self.guest_requests.submit('begin',s['id'],round_id,packet['requestCandidates'])
-            self.worker=threading.Thread(target=self._evaluate,args=(packet,s,key,rev,generation,round_id,curation_token,external,book,steps,turn_bound),daemon=True)
+            self.worker=threading.Thread(target=self._evaluate,
+                args=(packet,s,key,rev,generation,round_id,curation_token,external,book,steps,turn_bound),
+                kwargs={'opening_refinement_nonce':opening_miss if can_search else None},daemon=True)
             self.worker.start()
 
-    def _evaluate(self,packet,s,key,rev,generation,round_id,curation_token=None,external=None,book=None,steps=None,turn_bound=False):
+    def _evaluate(self,packet,s,key,rev,generation,round_id,curation_token=None,external=None,book=None,steps=None,
+                  turn_bound=False,*,opening_refinement_nonce=None):
         request_verdicts=[];guest_confirmed=False
         self.evaluation_from_turn=turn_bound
         try:
@@ -2542,6 +2551,8 @@ class DJAgent:
                     self.planner.close(round_id,'superseded','Copilot mode changed before this decision completed.')
                     self.invalidate_selection('Copilot mode changed. The unaccepted track decision was discarded.')
                     self.save();return
+                if opening_refinement_nonce and not self.owns_opening_search(observed,opening_refinement_nonce):
+                    raise ValueError('The opening search no longer owns this request. No new search was started.')
                 if key!=context_key(observed):
                     self.overtaken(packet,s,key,round_id,curation_token);return
                 if packet['reason']=='operator message' and not any(result.get(k) for k in ('search','trackIds','performance','handoff','tempoTargets','sessionPlan')):
@@ -2611,7 +2622,10 @@ class DJAgent:
                     try:
                         if manual_takeover:
                             raise ValueError('Manual playback keeps control. Stop or return to the scheduled set before applying a new queue.')
-                        self.apply(rev)
+                        if result['search'] and opening_refinement_nonce:
+                            self.apply(rev,opening_refinement_nonce=opening_refinement_nonce)
+                        else:
+                            self.apply(rev)
                         if result['search']:self.catalog_curation=curation_token
                     except (ValueError,OSError,BridgeError) as exc:
                         if external:
@@ -2665,6 +2679,24 @@ class DJAgent:
                 by_request={r['requestId']:r for r in request_verdicts} if confirmed else {}
                 rows=[{**r,'verdict':by_request.get(r['requestId'],{}).get('verdict','wait')} for r in packet['requestCandidates']]
                 self.guest_requests.submit('finish',s['id'],round_id,rows)
+
+    def owns_opening_search(self, session, nonce):
+        """Authorize the remaining search only for the current fresh Talk opening."""
+        request=self.playback_request or {}
+        catalog=session.get('catalogSearch') or {}
+        folder=(session.get('catalogFolder') or {}).get('id')
+        control=session['copilot']
+        return (bool(nonce and folder) and catalog.get('openingNonce')==nonce==request.get('fastOpeningNonce')
+                and catalog.get('folder')==folder and catalog.get('status')=='complete'
+                and request.get('source')=='voice' and request.get('freshQueue') and request.get('status')=='choosing'
+                and request.get('revision')==self.state['revision'] and request.get('sessionId')==session['id']
+                and dj_settings.selection_epoch(session)==request.get('fastOpeningEpoch')
+                and self.search_rounds==1 and self.clock()<min(self.deadline,request.get('expiresAt',0))
+                and session['phase']=='catalog-ready' and not session['active'] and not session['order']
+                and self.settings.state['discover'] and dj_settings.lead(session)=='all' and not control.get('held')
+                and (control.get('command') or {}).get('status')!='pending' and not session.get('resumeBlocked')
+                and not self.session.cancel.is_set()
+                and not any(deck.get('playing') for deck in (session.get('telemetry') or {}).get('decks',())))
 
     def opening_correction_current(self, request, session, folder, *, completed=False):
         correction=request['openingArtistCorrection']
@@ -2807,7 +2839,7 @@ class DJAgent:
             self.playback_request.update(status='failed',message=message)
         self.state.update(status='error',message=message);self.save()
 
-    def apply(self,revision):
+    def apply(self,revision,*,opening_refinement_nonce=None):
         """No transport. New selections enter the existing preparation pipeline."""
         with self.lock, getattr(self.session,'lock',nullcontext()):
             p=self.state['proposal'];s=self.session.snapshot()
@@ -2826,7 +2858,11 @@ class DJAgent:
             self.suspended_preparation=None
             if p['search']:
                 q=p['search'];query=' '.join(q['query'].casefold().split())
-                if query in self.searches or self.search_rounds>=2:
+                if opening_refinement_nonce and not self.owns_opening_search(s,opening_refinement_nonce):
+                    raise ValueError('The opening search no longer owns this request. No new search was started.')
+                narrower=(opening_refinement_nonce and (any(char.isalnum() for char in q['artist'])
+                          or re.search('[a-z0-9]',q['genre'].casefold()) or q['bpmMin']>40 or q['bpmMax']<300))
+                if self.search_rounds>=2 or (query in self.searches and not narrower):
                     raise ValueError('This search has already been tried. The queue was kept; give a more specific direction to search again.')
                 if external:external.consume('discovery')
                 self.session.discover_more(q['query'],q['artist'],q['genre'],q['bpmMin'],q['bpmMax'],

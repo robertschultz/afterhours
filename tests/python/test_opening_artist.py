@@ -121,6 +121,72 @@ class OpeningArtistTests(unittest.TestCase):
         self.assertNotIn('openingArtistCorrection',agent.playback_request)
         self.session.start.assert_not_called()
 
+    def test_unrelated_fast_results_leave_one_search_for_the_original_talk_request(self):
+        agent=DJAgent(self.session,clock=lambda:self.now,evaluator=Mock())
+        agent.enable(True,seconds=60,requests=5)
+        self.speak(agent,'Play FISHER, then keep the club groove moving with some other artists.')
+        self.complete([self.row('noise-a','Broad A','Unrelated A'),self.row('noise-b','Broad B','Unrelated B')])
+        search={'query':'FISHER','artist':'FISHER','genre':'','bpmMin':40,'bpmMax':300}
+        agent.evaluator.return_value=(decision(search=search),{})
+        agent.tick(force=True)
+        settled(agent)
+        self.assertTrue(agent.evaluator.call_args.args[0]['searchPolicy']['canSearch'])
+        self.assertEqual(self.session.discover_more.call_args.args,('FISHER','FISHER','',40,300))
+        self.assertEqual(self.session.discover_more.call_count,2)
+        self.session.start.assert_not_called()
+
+        self.complete([])
+        agent.evaluator.return_value=(decision(),{})
+        agent.tick(force=True)
+        settled(agent)
+        self.assertFalse(agent.evaluator.call_args.args[0]['searchPolicy']['canSearch'])
+        self.assertEqual(self.session.discover_more.call_count,2)
+        self.session.start.assert_not_called()
+
+    def test_fast_opening_refinement_discards_a_replaced_catalog_or_expired_allowance(self):
+        for change in ('new-search','expired'):
+            with self.subTest(change=change):
+                self.doCleanups()
+                self.setUp()
+                agent=self.agent(Mock(return_value=None))
+                self.speak(agent,'Play FISHER, then keep the club groove moving with some other artists.')
+                agent.opening_artist.future.result(1)
+                matches=[self.row('noise-a','Broad A','Unrelated A'),self.row('noise-b','Broad B','Unrelated B')]
+                self.complete(matches)
+                admitted=[]
+
+                def answer(packet):
+                    admitted.append(packet['searchPolicy']['canSearch'])
+                    if change=='new-search':
+                        self.complete(matches,nonce='a-new-catalog-search')
+                    else:
+                        self.now=agent.deadline+1
+                    return decision(search={'query':'FISHER','artist':'FISHER','genre':'','bpmMin':40,'bpmMax':300}),{}
+
+                agent.evaluator.side_effect=answer
+                agent.tick(force=True)
+                settled(agent)
+                self.assertEqual(admitted,[True])
+                self.assertEqual(self.session.discover_more.call_count,1)
+                self.session.start.assert_not_called()
+
+    def test_same_query_requires_a_real_filter_to_use_the_remaining_search(self):
+        for artist,genre,expected in (('FISHER','',2),('','Tech House',2),(' ; . ','---',1),('','',1)):
+            with self.subTest(artist=artist,genre=genre):
+                self.doCleanups()
+                self.setUp()
+                agent=self.agent(Mock(return_value=None))
+                self.speak(agent,'Play FISHER')
+                agent.opening_artist.future.result(1)
+                self.complete([self.row('noise-a','Broad A','Unrelated A'),self.row('noise-b','Broad B','Unrelated B')])
+                query={'query':'FISHER','artist':artist,'genre':genre,'bpmMin':40,'bpmMax':300}
+                agent.evaluator.return_value=(decision(search=query),{})
+                agent.tick(force=True)
+                settled(agent)
+                self.assertTrue(agent.evaluator.call_args.args[0]['searchPolicy']['sameQueryRefinement'])
+                self.assertEqual(self.session.discover_more.call_count,expected)
+                self.session.start.assert_not_called()
+
     def test_missing_exact_credit_cannot_apply_correction(self):
         agent=self.agent()
         self.speak(agent)

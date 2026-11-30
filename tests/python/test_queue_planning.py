@@ -2431,11 +2431,12 @@ class QueuePlanningTests(unittest.TestCase):
         provider=Mock(return_value=({**decision(['c','d']), 'reply':'Opening pair selected.'}, {}))
         agent=dj_agent.DJAgent(self.session, evaluator=provider)
         agent.enable(True,seconds=120,requests=6)
-        self.session.discover_more=Mock(side_effect=lambda _: self.session.update(
+        self.session.discover_more=Mock(side_effect=lambda _, **kwargs: self.session.update(
             phase='discovering',catalogSearch={'status':'searching'}))
         deadline=agent.deadline
         result=agent.message('Play Daft Punk',source='voice',message_id='voice-fresh',approved=True)
-        self.session.discover_more.assert_called_once_with('daft punk')
+        self.session.discover_more.assert_called_once_with(
+            'daft punk',opening_nonce=agent.playback_request['fastOpeningNonce'])
         self.assertEqual(result['status'],'searching')
         provider.assert_not_called()
         self.session.update(phase='catalog-ready',catalogSearch={'status':'complete','matched':2})
@@ -2481,20 +2482,21 @@ class QueuePlanningTests(unittest.TestCase):
 
     def test_voice_title_by_artist_starts_that_recording_with_a_distinct_followup(self):
         self.session.start=Mock()
-        self.session.discover_more=Mock(side_effect=lambda _:self.session.update(
+        self.session.discover_more=Mock(side_effect=lambda _, **kwargs:self.session.update(
             phase='discovering',catalogSearch={'status':'searching'}))
         evaluator=Mock(side_effect=AssertionError('Exact live matches should start without a planning call'))
         agent=dj_agent.DJAgent(self.session,evaluator=evaluator)
         agent.enable(True,seconds=120,requests=5)
         agent.message('Play Around the World by Daft Punk',source='voice',message_id='title-by-artist',approved=True)
         search='around the world by daft punk; daft punk'
-        self.session.discover_more.assert_called_once_with(search)
+        nonce=agent.playback_request['fastOpeningNonce']
+        self.session.discover_more.assert_called_once_with(search,opening_nonce=nonce)
         candidates=[{**track('cover'),'title':'Around the World','artist':'Cover Artist'},
                     {**track('requested'),'title':'Around the World','artist':'Daft Punk'},
                     {**track('remix',bpm=125.2),'title':'Around the World','artist':'Daft Punk'},
                     {**track('next',bpm=126),'title':'Digital Love','artist':'Daft Punk'}]
         self.session.update(candidates=candidates,phase='catalog-ready',catalogSearch={
-            'status':'complete','query':search,'foundIds':[item['id'] for item in candidates]})
+            'status':'complete','query':search,'openingNonce':nonce,'foundIds':[item['id'] for item in candidates]})
         agent.tick(force=True)
         self.assertEqual([item['id'] for item in self.session.snapshot()['order']],['requested','next'])
         self.assertEqual(agent.playback_request['scope'],'finite')

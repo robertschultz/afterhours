@@ -97,6 +97,10 @@ def exact_playback_constraints(state, order):
     return PlaybackConstraints(unavailable, tuple(sorted(aliases.items())))
 
 
+def hint_key(state, order, style):
+    return (hint_scope(state, style), tuple(row['id'] for row in order), exact_playback_constraints(state, order))
+
+
 @dataclass
 class SearchMemory:
     catalog: dict = field(default_factory=dict)
@@ -240,16 +244,19 @@ class HyphyCuratorRefill:
         """Whether this set has requested hints it hasn't consumed yet."""
         if not self.enabled or self.pending_key is None or not 0 <= self.clock() - self.requested_at < PENDING_LOOKUP_SECONDS:
             return False
-        scope = hint_scope(state, style)
-        key = scope + (tuple(row['id'] for row in order), exact_playback_constraints(state, order))
-        return self.pending_key == key
+        return self.pending_key == hint_key(state, order, style)
+
+    def retire_pending_hints(self):
+        """Discard this result without overlapping workers that share search memory."""
+        if self.pending_key is not None:
+            self.pending_key = None
+            self.key = None
 
     def hints(self, state, order, style, neighbors, *, activity=None, searched=()):
         if not self.enabled or not order or not style:
             return ()
-        scope = hint_scope(state, style)
-        constraints = exact_playback_constraints(state, order)
-        key = scope + (tuple(row['id'] for row in order), constraints)
+        key = hint_key(state, order, style)
+        scope, _, constraints = key
         neighbors = tuple(neighbors)
         excluded = frozenset(searched)
         now = self.clock()

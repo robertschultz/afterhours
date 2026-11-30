@@ -6,14 +6,14 @@ import re
 from hyphy_engine import dj_settings
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
-from hyphy_engine.hyphy_curator_refill import RelatedArtist
+from hyphy_engine.hyphy_curator_refill import RelatedArtist, hint_key
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, normalized, rank_candidates, set_slot, style_for
 from hyphy_engine.playback_requests import normalized_intent
 from hyphy_engine.queue_eligibility import automatic_scan_miss
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
-                                        related_catalog_witness, timed_catalog_scope, timed_refill_allowed)
+                                        RollingCatalogRevoked, related_catalog_witness, timed_catalog_scope, timed_refill_allowed)
 from hyphy_engine.vdj_mixing import camelot_compatible
 from hyphy_engine.vdj_session import song_identity
 from hyphy_engine.track_metadata import repeats_work, work_history
@@ -67,6 +67,26 @@ def requested_genre(state):
     genre = redirect[1] if redirect else direction
     genre = re.sub(r'(?: (?:next|now|please|music))+$', '', genre)
     return genre, bool(redirect)
+
+
+def ordinary_requested_style(state):
+    direction, redirect = requested_genre(state)
+    return direction if redirect or direction in DIRECTED_GENRES else ''
+
+
+def ordinary_style(state, order, requested_style):
+    if requested_style:
+        return requested_style
+    tail = order[-1]
+    if state['setlist'].get('sourceById', {}).get(tail['id']) == 'operator':
+        return timed_genre(tail.get('genre')) or discovery_style(state,order)
+    return discovery_style(state,order)
+
+
+def ordinary_curator_allowed(state):
+    control = state['copilot']
+    return (not state.get('resumeBlocked') and not control.get('held')
+            and (control.get('command') or {}).get('status') != 'pending')
 
 
 def timed_style(state, tail, direction_limit=None):
@@ -260,6 +280,14 @@ class RollingQueue:
         with session.lock:
             session.retire_stale_queue_revision()
             state = session.state
+            rolling = state.get('rollingQueue') or {}
+            ordinary_reservation = not state.get('entryCadence') and rolling.get('reason')=='curator-pending'
+            if ordinary_reservation and (session.cancel.is_set() or not state['active']
+                    or dj_settings.lead(state) != 'all' or not state['setlist']['allowReorder']
+                    or not ordinary_curator_allowed(state)):
+                # Await a fresh runway calculation before using another source.
+                self.release_curator_reservation(session)
+                return
             if (not state.get('rollingQueue') or not state['active'] or state['phase'] != 'playing' or dj_settings.lead(state) != 'all'
                     or not state['setlist']['allowReorder'] or state['copilot'].get('held')):
                 return
@@ -468,35 +496,32 @@ class RollingQueue:
                           and song_identity(track)[0] not in titles
                           and (track['id'] in operator_deferred or not repeats_work(track, used_work))
                           and finite(track.get('bpm')) and track['bpm'] > 0]
-            style = timed_style(state,tail,direction_limit) if timed_set else discovery_style(state,order)
-            if not timed_set:
-                direction, redirect = requested_genre(state)
-                requested_style = direction if redirect or direction in DIRECTED_GENRES else ''
+            if timed_set:
+                style = timed_style(state,tail,direction_limit)
+            else:
+                requested_style = ordinary_requested_style(state)
                 requested_family = timed_genre(requested_style)
                 destination = ordinary_families(requested_style)
-                if requested_style:
-                    style = requested_style
-                elif state['setlist'].get('sourceById', {}).get(tail['id']) == 'operator':
-                    style = timed_genre(tail.get('genre')) or style
+                style = ordinary_style(state,order,requested_style)
                 landing_style = timed_genre(style)
                 landing_families = destination or ordinary_families(style)
-            ordinary_reservation = not timed_set and state['rollingQueue'].get('reason')=='curator-pending'
             if (ordinary_reservation
                     and not self.pending_curator(state,order,style,False,len(order)-state['index']<=2)):
                 # This slice's runway may have been calculated under the old
                 # reservation. Revoke it before reading or acting on the lead.
-                session.update(rollingQueue={'status':'held'})
+                self.release_curator_reservation(session)
                 return
-            if not timed_set and self.hyphy_curator.enabled and len(order) - state['index'] - 1 <= 2:
+            if (not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
+                    and len(order) - state['index'] - 1 <= 2):
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
                 anchors = (order[0], tail)
                 if callable(lookup):
                     related_artists = tuple(edge for edge in lookup(anchors)
                         if isinstance(edge, RelatedArtist) and edge.public_seed_id()
                         and any(artist_matches(anchor, edge.anchor) for anchor in anchors))
-                # Do not consume a reserved result in a slice too short
-                # to resolve it in the native catalog.
-                if not ordinary_reservation or slack >= TIMED_CATALOG_RESERVE_SECONDS:
+                # Search will consume a reserved result only when it can
+                # resolve it inside an authorized native catalog window.
+                if not ordinary_reservation:
                     self.hyphy_curator.hints(state, order, style, related_artists,
                                              activity=session.event, searched=self.searched)
             if timed_set:
@@ -606,7 +631,7 @@ class RollingQueue:
             prioritize_neighbor = timed_set and upcoming <= 2 and lookahead_seconds > RELATED_PREFETCH_START_SECONDS
             searching = self.search(session,state,order,style,timed_set,relations=related_artists,
                                     direct_neighbor=prioritize_neighbor, low_reserve=upcoming<=1,
-                                    direction_limit=direction_limit)
+                                    direction_limit=direction_limit, ordinary_reservation=ordinary_reservation)
             if not searching and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
@@ -743,13 +768,20 @@ class RollingQueue:
     def pending_curator(self, state, order, style, timed_set, low_reserve):
         if not timed_set and (not low_reserve or state['mixStyle']!='phrase'
                 or state.get('startedAt') is None or not (state.get('catalogFolder') or {}).get('id')
-                or state.get('resumeBlocked') or (state['copilot'].get('command') or {}).get('status')=='pending'):
+                or not ordinary_curator_allowed(state)
+                or not callable(getattr(self.hyphy_curator,'retire_pending_hints',None))):
             return False
         pending = getattr(self.hyphy_curator, 'pending_hints', None)
         return callable(pending) and pending(state,order,style) is True
 
+    def release_curator_reservation(self, session):
+        retire = getattr(self.hyphy_curator,'retire_pending_hints',None)
+        if callable(retire):
+            retire()
+        session.update(rollingQueue={'status':'held'})
+
     def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False,
-               low_reserve=False, direction_limit=None):
+               low_reserve=False, direction_limit=None, ordinary_reservation=False):
         tail = order[-1]
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         exact_subject = direction_limit and direction_limit.kind != 'genre'
@@ -766,7 +798,7 @@ class RollingQueue:
             terms = [str(track.get('artist') or '').strip() for track in reversed(order[-3:])]
         sourced = tuple(row for row in relations if not exact_subject and isinstance(row, RelatedArtist) and row.public_seed_id()
                         and any(artist_matches(anchor,row.anchor) for anchor in (order[0],order[-1])))
-        leads = () if exact_subject else self.hyphy_curator.hints(
+        leads = () if exact_subject or (not timed_set and not ordinary_curator_allowed(state)) else self.hyphy_curator.hints(
             state, order, style, sourced, activity=session.event, searched=self.searched)
         if direct_neighbor and sourced and self.search_related(session,state,order,style,sourced,None):
             return True
@@ -807,6 +839,8 @@ class RollingQueue:
                 job.set_rolling_seed(lead['artist'], lead['title'], version=lead.get('version'),
                                      exact_credits=True, linked_provider_reference=linked,
                                      public_reference=lead.get('public_reference'))
+                if ordinary_reservation:
+                    self.authorize_reserved_catalog(session,job,state,order,style)
             if timed_set:
                 expected_order = tuple(row['id'] for row in order) if kind else ()
 
@@ -860,3 +894,28 @@ class RollingQueue:
             session.update(rollingQueue={'status': 'searching', 'reason': 'curator-pending'})
             return True
         return False
+
+    def authorize_reserved_catalog(self, session, job, state, order, style):
+        expected = hint_key(state,order,style)
+        command_id = (state['copilot'].get('command') or {}).get('id')
+        job.required_folder = state['catalogFolder']['id']
+        job.deadline = job.clock() + job.seconds
+
+        def authorize():
+            with session.lock:
+                current = session.state
+                if (session.cancel.is_set() or current.get('entryCadence') or current['mixStyle'] != 'phrase'
+                        or dj_settings.lead(current) != 'all' or not current['setlist']['allowReorder']
+                        or not ordinary_curator_allowed(current) or session.catalog_job is not job
+                        or (current['copilot'].get('command') or {}).get('id') != command_id):
+                    raise RollingCatalogRevoked()
+                view = {**current, 'catalogFolder':session.folder,
+                        'curatorRecordingLinks':tuple(self.verified_references.items()),
+                        'recordingAvailability':session.availability.snapshot()}
+                current_order = current['order']
+                requested_style = ordinary_requested_style(current)
+                if (not current_order or hint_key(view,current_order,ordinary_style(current,current_order,requested_style)) != expected
+                        or job.clock() >= job.deadline):
+                    raise RollingCatalogRevoked()
+
+        job.authorize = authorize

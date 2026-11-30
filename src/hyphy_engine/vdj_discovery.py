@@ -156,6 +156,8 @@ class CatalogSearch:
         if self.phase=='settle' and now<self.ready_at:return
         current_folder=s.catalog.folder(client)
         if self.required_folder is not None and current_folder['id']!=self.required_folder:
+            if self.rolling:
+                raise RollingCatalogRevoked()
             raise BridgeError('The opening catalog source changed before the artist correction could be verified.')
         if self.folder is None:
             self.folder=current_folder

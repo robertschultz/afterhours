@@ -335,11 +335,12 @@ def revise_prepared_queue(snapshot, order, transitions, reason, protected, tempo
     return result
 
 
-def complete_background_queue(snapshot, order, measured, reason, protected, transitions=None, tempo_targets=None, standing_style=None, cue_choices=None):
+def complete_background_queue(snapshot, order, measured, reason, protected, transitions=None, tempo_targets=None,
+                              standing_style=None, cue_choices=None, *, fit_provisional_tail=False):
     """Fit the queue with the planner's window choices; without them if they cannot be fitted."""
     arguments=(snapshot,order,measured,reason,protected,transitions,tempo_targets,standing_style)
-    if not cue_choices:return _background_fit(*arguments)
-    try:return _background_fit(*arguments,cue_choices=cue_choices)
+    if not cue_choices:return _background_fit(*arguments,fit_provisional_tail=fit_provisional_tail)
+    try:return _background_fit(*arguments,cue_choices=cue_choices,fit_provisional_tail=fit_provisional_tail)
     except (ValueError,KeyError,TypeError,ArithmeticError):
         # The engine's own windows are always the fallback; a failure that is
         # not about the choices is raised again here, exactly as before.
@@ -349,25 +350,30 @@ def complete_background_queue(snapshot, order, measured, reason, protected, tran
         return result
 
 
-def _verified_cadence_error(plan, index, exits, interval):
+def _verified_cadence_error(plan, index, exits, interval, *, fade_beats=None):
     from hyphy_engine.copilot_commands import HANDOFF_LEAD_BEATS, NoVerifiedHandoff, verified_outro
 
     row = plan['tempoSchedule'][index]
-    entry = plan['selections'][index]['entryBeat']
+    cue = plan['selections'][index]
+    entry = cue['entryBeat']
     bpm = row['toBpm']
     incoming = plan['transitions'][index-1]['fadeBeats'] if index else 0
     earliest = entry + max(incoming + HANDOFF_LEAD_BEATS,
                            row['startOffsetBeats'] + row['durationBeats'] + row['settleBeats'])
     target = entry + interval * bpm / 60
+    if fade_beats is None:
+        fade_beats = plan['transitions'][index]['fadeBeats']
+    if cue['maxBlendBeats'] < fade_beats:
+        return math.inf
     try:
-        exit_cue = verified_outro(exits, earliest, target, plan['transitions'][index]['fadeBeats'], allow_bar_shift=True)
+        exit_cue = verified_outro(exits, earliest, target, fade_beats, allow_bar_shift=True)
     except NoVerifiedHandoff:
         return math.inf
     return abs(exit_cue['exitBeat'] - target) * 60 / bpm
 
 
 def _background_fit(snapshot, order, measured, reason, protected, transitions=None, tempo_targets=None,
-                    standing_style=None, cue_choices=None):
+                    standing_style=None, cue_choices=None, *, fit_provisional_tail=False):
     """Keep the agent's selection; fit verified cues locally without a paid call.
 
     This transparent fallback is signal-based, not another model decision or
@@ -395,9 +401,16 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
     picked,told=window_choices(cue_choices,ids,evidence,protected,offered)
     policy = snapshot.get('setlist') or {}
     retained = set(policy.get('lockedIds', ())) | set(snapshot.get('setPins', ()))
-    for sources in (policy.get('sourceById', {}), (snapshot.get('queuedUpdate') or {}).get('sourceById', {})):
+    committed_sources = policy.get('sourceById', {})
+    staged_sources = (snapshot.get('queuedUpdate') or {}).get('sourceById', {})
+    for sources in (committed_sources, staged_sources):
         retained.update(track_id for track_id, source in sources.items() if source == 'operator')
+    sources = {**committed_sources, **staged_sources}
     cadence = snapshot.get('entryCadence')
+    protected_cues = max(protected, snapshot.get('index',-1)+2) if snapshot.get('active') else protected
+    committed_cues = {row['trackId']:row['id'] for row in old.get('selections',())} if fit_provisional_tail else {}
+    last_index = len(order)-1
+    provisional_fades = (8,16) if preferred_beats >= 16 else (8,)
     alternatives = {}
     chosen=[];cues=[]
     for i,track in enumerate(order):
@@ -407,7 +420,15 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
         candidates=[c for c in source.get('cueCandidates',[]) if c.get('replayVerified')]
         if not candidates:raise ValueError('No replay-verified cue for a queued recording.')
         cue=next((c for c in candidates if previous and c['id']==previous['candidateId']),None)
-        if cue is None:
+        can_fit_tail = (fit_provisional_tail and cadence and snapshot.get('rollingQueue')
+                        and i >= protected_cues and sources.get(track['id']) == 'planner'
+                        and track['id'] not in retained and track['id'] not in picked)
+        reconsider = (can_fit_tail and i < last_index and cue is not None
+                      and previous.get('provisionalCadence') is True
+                      and old['orderIds'][-1:] == [track['id']]
+                      and committed_cues.get(track['id']) == cue['id'])
+        new_tail = can_fit_tail and i == last_index and previous is None
+        if cue is None or reconsider:
             def cost(c):
                 before=cues[-1]['exit'] if cues else c['entry']
                 return (abs(c['entry']['rmsDb']-before['rmsDb']) + .4*abs(c['entry']['bassDb']-before['bassDb'])
@@ -426,7 +447,7 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                         reserve = [c for c in candidates if last_exit - c['entryBeat'] >= target + 16]
                     if reserve:
                         candidates = reserve
-                if len(candidates) > 1 and protected <= i < len(order)-1 and track['id'] not in retained:
+                if len(candidates) > 1 and protected <= i and track['id'] not in retained and (i < last_index or new_tail):
                     alternatives[i] = sorted(candidates, key=cost)
                 def cadence_error(c):
                     return min((abs(exit_beat-c['entryBeat']-target) for exit_beat in exits
@@ -447,9 +468,16 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                     # An entrance near the end can exhaust every verified
                     # exit while the next record is still being prepared.
                     candidates=reserve or [min(usable,key=lambda c:c['exitSeconds'])]
-            cue=min(candidates,key=cost)
-            previous={'trackId':track['id'],'candidateId':cue['id'],
-                'reason':'Local measured cue fit: stable entrance, similar level and controlled bass overlap; vocals remain unknown.'}
+            if cue is None:
+                cue=min(candidates,key=cost)
+                previous={'trackId':track['id'],'candidateId':cue['id'],
+                    'reason':'Local measured cue fit: stable entrance, similar level and controlled bass overlap; vocals remain unknown.'}
+                if new_tail:
+                    # The successor is still unknown. This local choice may
+                    # be reconsidered only before a later preload protects it.
+                    previous['provisionalCadence'] = True
+        if fit_provisional_tail and previous.get('provisionalCadence') is True and (i < last_index or not can_fit_tail):
+            previous = {name:value for name,value in previous.items() if name != 'provisionalCadence'}
         chosen.append(copy.deepcopy(previous));cues.append(cue)
     report['tracks']=[evidence[i] for i in ids];report['fingerprint']=fingerprint(report['tracks'])
     report.update(tempoVersion=tempo_planner.VERSION,tempoTargets=tempo_targets,
@@ -491,13 +519,19 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
 
         def error(candidate_plan, index):
             try:
-                return _verified_cadence_error(candidate_plan, index, evidence[ids[index]]['cueCandidates'],
-                                               cadence[index % len(cadence)])
+                exits = evidence[ids[index]]['cueCandidates']
+                interval = cadence[index % len(cadence)]
+                if index == last_index:
+                    return max(_verified_cadence_error(candidate_plan,index,exits,interval,fade_beats=fade)
+                               for fade in provisional_fades)
+                return _verified_cadence_error(candidate_plan,index,exits,interval)
             except (KeyError, TypeError, ArithmeticError):
                 return math.inf
 
         errors = {index:error(plan,index) for index in affected}
         for index, entries in alternatives.items():
+            if index == last_index:
+                errors[index] = error(plan,index)
             for cue in entries:
                 if cue['id'] == cues[index]['id'] or errors[index] <= .05:
                     continue

@@ -7,7 +7,8 @@ from unittest.mock import Mock, patch
 from hyphy_engine import dj_agent, dj_discovery, queue_planning
 from hyphy_engine.agent_loop import Lookups
 from hyphy_engine.catalog import locator_digest
-from hyphy_engine.rolling_queue import RollingQueue
+from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
+from hyphy_engine.vdj_discovery import CatalogSearch
 from hyphy_engine.vdj_session import DJSession
 from test_dj_agent import decision, settled
 
@@ -35,6 +36,27 @@ class QueuePlanningTests(unittest.TestCase):
         self.tracks = [track('a'), track('b', '4A'), track('c'), track('d'), track('x')]
         self.session.update(candidates=self.tracks)
         self.session.plan(['a', 'b', 'c', 'd'])
+
+    def timed_set(self, labels, *, rows=None, seen=None, index=0):
+        session = self.session
+        folder = locator_digest('timed catalog fixture')
+        session.folder = {'id':folder}
+        pool = {}
+        for row in self.tracks if rows is None else rows:
+            native = row.get('engine') or {}
+            exact = native.get('selection_id') or locator_digest(row['id'])
+            pool[row['id']] = {'genre':'House','artist':'Fixture Artist',**row,'id':'virtualdj:'+exact,
+                               'engine':{'selection_id':exact,'folder_id':folder}}
+        session.update(candidates=list(pool.values()))
+        session.plan([pool[label]['id'] for label in labels])
+        session.update(index=index,active=True,phase='playing',rollingQueue={'status':'ready'},startedAt=1,
+                       entryCadence=[60,30],executionPlan={'id':'plan','applied':True,'targetBpm':125})
+        job = CatalogSearch(session,['Fixture search'],'','',40,300)
+        job.done = True
+        job.timed_scope = timed_catalog_scope(session.snapshot(),session.folder)
+        job.seen = {pool[label]['id'] for label in (pool if seen is None else seen)}
+        session.catalog_job = job
+        return pool
 
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')
@@ -123,8 +145,9 @@ class QueuePlanningTests(unittest.TestCase):
                 with self.subTest(direction=direction):
                     roller = RollingQueue()
                     roller.searched.add('opening artist')
-                    session = Mock()
-                    self.assertTrue(roller.search(session, {'agentDirection':direction}, order, 'house', True))
+                    session = Mock(folder={'id':locator_digest('house fixture')})
+                    state={'id':'fixture','startedAt':1,'agentDirection':direction}
+                    self.assertTrue(roller.search(session, state, order, 'house', True))
                     self.assertEqual(session.discover_more.call_args.args, (expected,))
 
     def test_rolling_measured_set_uses_existing_background_verification(self):
@@ -286,38 +309,29 @@ class QueuePlanningTests(unittest.TestCase):
 
     def test_timed_refill_starts_when_seven_upcoming_slots_remain(self):
         tracks = [track(chr(97+i)) for i in range(11)]
-        self.session.update(candidates=tracks)
-        self.session.plan([row['id'] for row in tracks[:9]])
-        self.session.update(index=0, active=True, phase='playing', rollingQueue={'status':'ready'},
-                            entryCadence=[60,30], executionPlan={'applied':True,'targetBpm':125})
+        native = self.timed_set([row['id'] for row in tracks[:9]], rows=tracks)
         roller = RollingQueue()
-        roller.live_matches.update(row['id'] for row in tracks)
         roller.tick(self.session, 35)
         self.assertIsNone(self.session.snapshot()['queuedUpdate'])
         self.session.update(index=1)
         roller.tick(self.session, 35)
         update = self.session.snapshot()['queuedUpdate']
-        self.assertEqual(update['rollingTrackIds'], ['j', 'k'])
-        self.assertEqual(update['protectedIds'], ['a', 'b', 'c'])
+        self.assertEqual(update['rollingTrackIds'], [native[key]['id'] for key in ('j','k')])
+        self.assertEqual(update['protectedIds'], [native[key]['id'] for key in ('a','b','c')])
 
     def test_timed_refill_keeps_two_spares_busy_across_short_handoff_gaps(self):
-        self.session.plan(['a', 'b', 'c'])
-        self.session.update(index=0, active=True, phase='playing', rollingQueue={'status':'ready'},
-                            entryCadence=[60,30], executionPlan={'applied':True,'targetBpm':125})
+        native = self.timed_set(['a','b','c'])
         roller = RollingQueue()
-        roller.live_matches.update(row['id'] for row in self.tracks)
 
         roller.tick(self.session, 18)
 
         update = self.session.snapshot()['queuedUpdate']
-        self.assertCountEqual(update['rollingTrackIds'], ['d', 'x'])
-        self.assertEqual(update['protectedIds'], ['a', 'b'])
+        self.assertCountEqual(update['rollingTrackIds'], [native[key]['id'] for key in ('d','x')])
+        self.assertEqual(update['protectedIds'], [native[key]['id'] for key in ('a','b')])
         self.assertEqual(update['status'], 'needs-analysis')
 
     def test_timed_queue_recovers_a_rejected_measured_fit_but_preserves_uncertain_load(self):
-        self.session.plan(['a','b'])
-        self.session.update(index=0, active=True, phase='playing', rollingQueue={'status':'ready'},
-                            entryCadence=[60,30], executionPlan={'id':'plan','applied':True,'targetBpm':125})
+        native = self.timed_set(['a','b'])
         roller = RollingQueue()
         roller.tick(self.session, 20)
         pending = self.session.state['queuedUpdate']
@@ -328,7 +342,7 @@ class QueuePlanningTests(unittest.TestCase):
         pending['measuredFitMissId'] = miss
         roller.tick(self.session, 20)
         self.assertNotEqual(self.session.state['queuedUpdate']['rollingTrackId'], miss)
-        self.assertEqual(self.session.state['queuedUpdate']['protectedIds'], ['a','b'])
+        self.assertEqual(self.session.state['queuedUpdate']['protectedIds'], [native[key]['id'] for key in ('a','b')])
 
     def test_ordinary_phrase_refill_replaces_only_a_measured_route_failure(self):
         self.session.plan(['a', 'b'])
@@ -427,12 +441,8 @@ class QueuePlanningTests(unittest.TestCase):
                                 'Fixture Producer',remix='Windy City Classics Remix')
         alternative = catalog_track('netsearch://bp101','New Work','Third Fixture',bpm=128)
         order = [opening,next_track]
-        self.session.update(candidates=[*order,original,variant,alternative])
-        self.session.plan([row['id'] for row in order])
-        self.session.update(index=0,active=True,phase='playing',rollingQueue={'status':'ready'},
-                            entryCadence=[30,60], executionPlan={'id':'measured','applied':True,'targetBpm':125})
+        self.timed_set([row['id'] for row in order],rows=[*order,original,variant,alternative])
         roller = RollingQueue()
-        roller.live_matches.update(row['id'] for row in (original,variant,alternative))
         roller.tick(self.session,35)
         staged = self.session.snapshot()['queuedUpdate']
         self.assertEqual(len(staged['rollingTrackIds']),2)
@@ -440,13 +450,12 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertIn(alternative['id'],staged['rollingTrackIds'])
 
     def test_timed_refill_prefetches_catalog_while_a_spare_decodes(self):
-        self.session.plan(['a','b'])
-        self.session.update(index=0,active=True,phase='playing',rollingQueue={'status':'ready'},
-                            entryCadence=[60,30],executionPlan={'applied':True,'targetBpm':125})
+        self.timed_set(['a','b'],seen=['c'])
         roller = RollingQueue()
         roller.tick(self.session,20)
         queued = self.session.state['queuedUpdate']
         queued['status'] = 'analyzing'
+        self.session.catalog_job = None
         self.session.background_job = Mock(revision=queued['id'])
         self.session.background_job.navigation_idle.return_value = False
 
@@ -458,12 +467,204 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertIs(self.session.state['queuedUpdate'],queued)
         self.assertEqual(self.session.snapshot()['rollingQueue']['status'],'preparing')
 
+    def test_timed_christian_search_prepares_first_scoped_match_and_reserves_decoder_time(self):
+        rows = [{**track('a',bpm=120),'genre':'Christian','title':'UP!','artist':'Forrest Frank'},
+                {**track('b',bpm=120),'genre':'Christian & Gospel','title':'joy.','artist':'Forrest Frank'},
+                {**track('c',bpm=120.43598),'genre':'Christian Pop','title':'Praise Adonai','artist':'Paul Baloche'},
+                {**track('d',bpm=120),'genre':'Deep House','title':'Decoy','artist':'Forrest Frank'}]
+        native = self.timed_set(['a','b'],rows=rows,seen=[])
+        session = self.session
+        session.update(entryCadence=[30],executionPlan={'id':'measured','applied':True,'targetBpm':120})
+        roller = RollingQueue()
+        with patch('hyphy_engine.rolling_queue.DISCOVERY.hints') as public:
+            roller.tick(session,32)
+            public.assert_not_called()
+        job = session.catalog_job
+        self.assertEqual(job.terms,['Forrest Frank'])
+        self.assertFalse(job.done)
+        job.clock = lambda: 3
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'selected',side_effect=[
+                  {'id':native[key]['id'],'artist':native[key]['artist'],'metadata':native[key]} for key in ('d','c')]),
+              patch.object(session,'send') as send):
+            job.phase='read'
+            session.service_catalog(None,29)
+            self.assertFalse(job.seen)
+            roller.tick(session,29)
+            self.assertIsNone(session.snapshot()['queuedUpdate'])
+            session.service_catalog(None,28)
+            self.assertEqual(job.seen,{native['c']['id']})
+            roller.tick(session,28)
+            pending = session.state['queuedUpdate']
+            self.assertEqual(pending['rollingTrackId'],native['c']['id'])
+            self.assertEqual(pending['protectedIds'],[native[key]['id'] for key in ('a','b')])
+            self.assertEqual(session.snapshot()['rollingQueue']['next'],'Praise Adonai')
+            sends = send.call_count
+            session.service_catalog(None,28)
+            self.assertEqual(send.call_count,sends)
+            self.assertFalse(job.done)
+            pending['status']='analyzing'
+            session.background_job=Mock()
+            session.background_job.navigation_idle.return_value=False
+            with patch.object(job,'step') as step:
+                session.service_catalog(None,25)
+                step.assert_not_called()
+                session.background_job.navigation_idle.return_value=True
+                session.service_catalog(None,17.5)
+                step.assert_not_called()
+                session.service_catalog(None,24)
+                step.assert_called_once()
+
+    def test_timed_refill_retires_old_scope_and_does_not_browse_unknown_as_house(self):
+        rows = [{**row,'genre':'Unknown'} for row in self.tracks]
+        self.timed_set(['a','b'],rows=rows,seen=['c'])
+        session = self.session
+        roller = RollingQueue()
+        old_scope = session.catalog_job.timed_scope
+        session.update(agentDirection='Different unresolved direction')
+        with (patch('hyphy_engine.rolling_queue.DISCOVERY.hints') as public,
+              patch.object(session,'discover_more') as discover):
+            roller.tick(session,30)
+            discover.assert_not_called()
+            public.assert_not_called()
+        self.assertNotEqual(roller.timed_scope,old_scope)
+        self.assertFalse(roller.live_matches)
+        self.assertIsNone(session.snapshot()['queuedUpdate'])
+        self.assertEqual(session.snapshot()['rollingQueue']['reason'],'no-verified-style-or-catalog')
+
+    def test_timed_catalog_releases_stale_request_even_below_playback_reserve(self):
+        self.timed_set(['a','b'],seen=[])
+        session = self.session
+        roller = RollingQueue()
+        roller.tick(session,30)
+        job = session.catalog_job
+        self.assertIsNotNone(job.authorize)
+        self.assertFalse(job.done)
+        session.folder = {'id':locator_digest('new catalog source')}
+        with patch.object(job,'step') as step:
+            session.service_catalog(None,5)
+            step.assert_not_called()
+        self.assertTrue(job.done)
+        self.assertIn('request changed',session.snapshot()['catalogSearch']['message'])
+        session.discover_more('Operator lookup')
+        self.assertEqual(session.catalog_job.terms,['Operator lookup'])
+        self.assertIsNone(session.catalog_job.timed_scope)
+
+    def test_timed_refill_uses_explicit_new_genre_instead_of_the_old_tail(self):
+        rows = [{**row,'genre':'Tech House' if row['id']=='d' else 'House'} for row in self.tracks]
+        native = self.timed_set(['a','b'],rows=rows,seen=['c'])
+        session = self.session
+        session.update(agentDirection='Switch to Tech House next')
+        session.catalog_job.timed_scope = timed_catalog_scope(session.snapshot(),session.folder)
+        roller = RollingQueue()
+        with patch('hyphy_engine.rolling_queue.DISCOVERY.hints',return_value=[]):
+            roller.tick(session,30)
+            self.assertIsNone(session.snapshot()['queuedUpdate'])
+            self.assertEqual(session.catalog_job.terms,['tech house'])
+            job = session.catalog_job
+            job.seen.update(native[key]['id'] for key in ('c','d'))
+            roller.tick(session,30)
+        self.assertEqual(session.snapshot()['queuedUpdate']['rollingTrackId'],native['d']['id'])
+        self.assertEqual([row['id'] for row in session.snapshot()['order']], [native[key]['id'] for key in ('a','b')])
+
+    def test_timed_refill_retires_stale_automatic_draft_before_any_spare_work(self):
+        native = self.timed_set(['a','b'],seen=['c'])
+        session = self.session
+        roller = RollingQueue()
+        roller.tick(session,24)
+        original = session.snapshot()
+        session.update(agentDirection='Switch to Tech House next',setPins=[native['c']['id']])
+        with patch('hyphy_engine.vdj_session.BackgroundAnalysis') as create:
+            session.service_background(None,23)
+            create.assert_not_called()
+        self.assertIsNone(session.snapshot()['queuedUpdate'])
+        self.assertEqual(session.snapshot()['order'],original['order'])
+        self.assertEqual(session.snapshot()['setPins'],[native['c']['id']])
+        self.assertEqual(session.snapshot()['backgroundAnalysis']['status'],'cancelled')
+
+    def test_timed_refill_rechecks_authority_during_preparation_and_drains_exact_spare(self):
+        native = self.timed_set(['a','b'],seen=['c'])
+        session = self.session
+        roller = RollingQueue()
+        roller.tick(session,24)
+        pending = session.snapshot()['queuedUpdate']
+        job = Mock(revision=pending['id'],done=False,result=[],cache={})
+        native_send = Mock()
+
+        def step(*_):
+            session.folder = {'id':locator_digest('new source during spare preflight')}
+            job.authorize()
+            native_send()
+
+        job.step.side_effect=step
+        with patch('hyphy_engine.vdj_session.BackgroundAnalysis',return_value=job):
+            session.service_background(None,23)
+        native_send.assert_not_called()
+        self.assertIs(session.background_job,job)
+        self.assertIsNone(session.snapshot()['queuedUpdate'])
+        session.service_background(None,5)
+        job.close.assert_not_called()
+        session.service_background(None,23)
+        job.close.assert_called_once_with(None)
+        self.assertIsNone(session.background_job)
+        self.assertEqual([row['id'] for row in session.snapshot()['order']], [native[key]['id'] for key in ('a','b')])
+
+    def test_stale_timed_ready_revision_cannot_commit_and_operator_revision_can(self):
+        native = self.timed_set(['a','b'],seen=['c'])
+        session = self.session
+        roller = RollingQueue()
+        roller.tick(session,24)
+        prepared = {'analysis': {}, 'executionPlan': {'id':'verified-plan','transitions':[]}}
+        session.state['queuedUpdate'].update(status='ready',prepared=prepared)
+        session.update(agentDirection='tech house')
+        self.assertIsNone(session.adopt_queue(0))
+        self.assertEqual([row['id'] for row in session.snapshot()['order']], [native[key]['id'] for key in ('a','b')])
+        session.revise_queue([native[key]['id'] for key in ('a','b','c')],source='operator')
+        self.assertNotIn('timedScope',session.state['queuedUpdate'])
+        session.state['queuedUpdate'].update(status='ready',prepared=prepared)
+        with patch.object(session,'verify_analysis_receipts'):
+            order,_ = session.adopt_queue(0)
+        self.assertEqual([row['id'] for row in order], [native[key]['id'] for key in ('a','b','c')])
+
+    def test_timed_refill_retries_search_terms_in_a_new_catalog_scope(self):
+        self.timed_set(['a','b'],seen=[])
+        session = self.session
+        roller = RollingQueue()
+        with patch('hyphy_engine.rolling_queue.DISCOVERY.hints',return_value=[]):
+            roller.tick(session,30)
+            original = session.catalog_job
+            original.done = True
+            roller.tick(session,30)
+            self.assertNotEqual(original.terms,session.catalog_job.terms)
+            session.folder = {'id':locator_digest('new timed catalog source')}
+            roller.tick(session,30)
+        self.assertEqual(session.catalog_job.terms,original.terms)
+        self.assertNotEqual(session.catalog_job.timed_scope,original.timed_scope)
+
+    def test_timed_catalog_resumes_by_reopening_the_term_after_spare_owns_cursor(self):
+        native = self.timed_set(['a','b'],seen=[])
+        session = self.session
+        RollingQueue().tick(session,30)
+        job = session.catalog_job
+        job.phase='read';job.folder=session.folder;job.deadline=60;job.clock=lambda:3
+        job.seen={native['c']['id']};job.examined=2;job.per_term=1
+        session.background_job = Mock()
+        session.background_job.navigation_idle.return_value = False
+        session.service_catalog(None,25)
+        self.assertEqual(job.phase,'begin')
+        session.background_job.navigation_idle.return_value = True
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'search') as restart,
+              patch.object(session.catalog,'selected') as read):
+            session.service_catalog(None,25)
+        restart.assert_called_once()
+        read.assert_not_called()
+        self.assertEqual(job.seen,{native['c']['id']})
+        self.assertEqual((job.deadline,job.examined,job.per_term),(60,2,1))
+
     def test_timed_queue_replaces_exact_failed_scan_in_parallel_batch(self):
-        self.session.plan(['a','b'])
-        self.session.update(index=0,active=True,phase='playing',rollingQueue={'status':'ready'},
-                            entryCadence=[60,30],executionPlan={'applied':True,'targetBpm':125})
+        native = self.timed_set(['a','b'])
         roller=RollingQueue()
-        roller.live_matches.update(t['id'] for t in self.tracks)
         roller.tick(self.session,35)
         pending=self.session.state['queuedUpdate']
         good,miss=pending['rollingTrackIds']
@@ -471,28 +672,23 @@ class QueuePlanningTests(unittest.TestCase):
         roller.tick(self.session,35)
         replacement=self.session.state['queuedUpdate']
         ids=[track['id'] for track in replacement['tracks']]
-        self.assertEqual(ids[:2],['a','b'])
+        self.assertEqual(ids[:2],[native[key]['id'] for key in ('a','b')])
         self.assertIn(good,ids)
         self.assertNotIn(miss,ids)
         self.assertNotIn('analysisMissId',replacement)
 
     def test_timed_queue_prepares_explicit_opening_tail_in_order(self):
-        self.session.plan(['a','b'])
-        self.session.update(index=0, active=True, phase='playing', rollingQueue={'status':'ready'},
-                            timedContinuation=[self.tracks[-1], self.tracks[-2]],
-                            entryCadence=[60,30], executionPlan={'id':'plan','applied':True,'targetBpm':125})
+        native = self.timed_set(['a','b'],seen=[])
+        self.session.update(timedContinuation=[{**native[key],'queueSource':'operator'} for key in ('x','d')])
         RollingQueue().tick(self.session, 20)
         state = self.session.snapshot()
-        self.assertEqual([row['id'] for row in state['queuedUpdate']['tracks']], ['a','b','x'])
-        self.assertEqual([row['id'] for row in state['timedContinuation']], ['d'])
+        self.assertEqual([row['id'] for row in state['queuedUpdate']['tracks']], [native[key]['id'] for key in ('a','b','x')])
+        self.assertEqual([row['id'] for row in state['timedContinuation']], [native['d']['id']])
 
     def test_timed_queue_commits_the_measured_prefix_and_keeps_its_preparation_owner(self):
-        self.session.plan(['a','b'])
+        native = self.timed_set(['a','b'])
         original = self.session.snapshot()['order']
-        self.session.update(index=0, active=True, phase='playing', rollingQueue={'status':'ready'},
-                            entryCadence=[60,30], executionPlan={'id':'plan','applied':True,'targetBpm':125})
         roller = RollingQueue()
-        roller.live_matches.update(t['id'] for t in self.tracks)
         roller.tick(self.session, 30)
         queued = self.session.state['queuedUpdate']
         first, second = queued['tracks'][-2:]
@@ -504,7 +700,7 @@ class QueuePlanningTests(unittest.TestCase):
                 patch('hyphy_engine.cue_planner.verify_receipts'):
             self.session.publish_prepared_prefix(job)
             order, plan = self.session.adopt_queue(0)
-        self.assertEqual([t['id'] for t in order], ['a','b',first['id']])
+        self.assertEqual([t['id'] for t in order], [native['a']['id'],native['b']['id'],first['id']])
         self.assertTrue(plan['applied'])
         self.assertIs(self.session.background_job, job)
         pending = self.session.state['queuedUpdate']
@@ -521,7 +717,7 @@ class QueuePlanningTests(unittest.TestCase):
         with patch.object(self.session, 'fit_background_tracks', side_effect=ValueError('No protected tempo route')):
             self.session.service_background(Mock(), 24)
         self.assertEqual(self.session.state['queuedUpdate']['measuredFitMissId'], second['id'])
-        self.assertEqual([track['id'] for track in self.session.state['order']], ['a','b',first['id']])
+        self.assertEqual([track['id'] for track in self.session.state['order']], [native['a']['id'],native['b']['id'],first['id']])
 
     def test_agent_requests_insertion_and_executor_stages_existing_order(self):
         self.session.update(index=0, active=True, phase='playing',

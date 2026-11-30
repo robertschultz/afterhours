@@ -339,6 +339,34 @@ class ExactRestoreTests(unittest.TestCase):
         self.assertFalse(descriptor['loadPending'])
         self.assertFalse(peer.values['deck 3 play'])
 
+    def test_scoped_spare_restoration_clears_private_stage_after_authority_changes(self):
+        peer, job, helper = self.background()
+        original_query = peer.query
+        changed = False
+        folder_reads = 0
+
+        def query(script, kind=None):
+            nonlocal changed, folder_reads
+            value = original_query(script, kind)
+            if script == 'get_browsed_folder_path':
+                folder_reads += 1
+                if folder_reads == 2:changed = True
+            return value
+
+        def authorize():
+            if changed:raise BridgeError('Timed catalog source changed.')
+
+        peer.query = query
+        job.authorize = authorize
+        with self.assertRaisesRegex(BridgeError,'source changed'):
+            job.load(helper,peer,TRACK,3)
+        self.assertEqual(folder_reads,2)
+        self.assertFalse(peer.sent)
+        self.assertEqual(len(peer.stages),1)
+        self.assertEqual(peer.variables['$hyphy_engine_restore_3'],'0.0')
+        self.assertEqual(job.load_dispatches,0)
+        self.assertIsNone(job.requested_load)
+
     def test_uncertain_spare_send_and_catalog_interrupt_cannot_replay_load(self):
         peer, job, helper = self.background()
         def uncertain():

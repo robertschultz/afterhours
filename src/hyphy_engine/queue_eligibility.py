@@ -15,30 +15,33 @@ class QueueEligibilityHeld(BridgeError):
         super().__init__(failure['reason'])
 
 
-def automatic_scan_miss(state):
-    """Return the exact uncommitted automatic recording with a confirmed scan miss."""
-    queued = state.get('queuedUpdate') or {}
-    miss = queued.get('durationMissId') or (not state.get('entryCadence') and queued.get('endMarkerMissId'))
-    copilot = state.get('copilot') or {}
-    if (not miss or queued.get('status') != 'blocked'
-            or state.get('resumeBlocked') or miss not in (queued.get('rollingTrackIds') or [queued.get('rollingTrackId')])
-            or copilot.get('held') or copilot.get('mode') == 'off' or (copilot.get('command') or {}).get('status') == 'pending'
-            or queued.get('sourceById', {}).get(miss) != 'planner'
-            or miss in queued.get('protectedIds', [])
-            or miss in state.get('setPins', [])
-            or miss in state.get('setlist', {}).get('lockedIds', [])
-            or any(track['id'] == miss for track in state.get('order', []))
-            or not any(track['id'] == miss for track in queued.get('tracks', []))):
-        return None
-    if miss == queued.get('durationMissId'):
-        committed = {row['id'] for row in state.get('order', [])}
-        retained = set(queued.get('protectedIds', ())) | set(state.get('setPins', ()))
-        retained.update(state.get('setlist', {}).get('lockedIds', ()))
-        retained.update(track_id for track_id, source in queued.get('sourceById', {}).items()
-                        if source == 'operator')
+def unprotected_automatic_choice(state, queued, track_id, *, keep_siblings=False):
+    """Check that this automatic draft can be changed without losing an operator choice."""
+    committed = {row['id'] for row in state.get('order', [])}
+    retained = set(queued.get('protectedIds', ())) | set(state.get('setPins', ()))
+    retained.update(state.get('setlist', {}).get('lockedIds', ()))
+    sources = queued.get('sourceById', {})
+    if (not track_id or track_id in committed or track_id in retained or sources.get(track_id) != 'planner'
+            or track_id not in (queued.get('rollingTrackIds') or [queued.get('rollingTrackId')])
+            or not any(track['id'] == track_id for track in queued.get('tracks', []))):
+        return False
+    if keep_siblings:
+        retained.update(tid for tid, source in sources.items() if source == 'operator')
         if any(row['id'] not in committed and row['id'] in retained for row in queued['tracks']):
-            return None  # Retiring this draft must not discard another protected choice.
-    return miss
+            return False
+    return True
+
+
+def automatic_scan_miss(state):
+    """Return the exact uncommitted automatic recording with a confirmed preparation failure."""
+    queued = state.get('queuedUpdate') or {}
+    exact_miss = queued.get('durationMissId') or queued.get('metadataMissId')
+    miss = exact_miss or (not state.get('entryCadence') and queued.get('endMarkerMissId'))
+    copilot = state.get('copilot') or {}
+    if (queued.get('status') != 'blocked' or state.get('resumeBlocked') or copilot.get('held')
+            or copilot.get('mode') == 'off' or (copilot.get('command') or {}).get('status') == 'pending'):
+        return None
+    return miss if unprotected_automatic_choice(state, queued, miss, keep_siblings=bool(exact_miss)) else None
 
 
 def preview_failure(availability, tracks, reason=None):

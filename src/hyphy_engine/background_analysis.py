@@ -473,6 +473,8 @@ class BackgroundAnalysis:
         helper.check=self.check;helper.sleep=self.wait
         helper.load=lambda client,track,deck:self.load(helper,client,track,deck)
         client=MailboxClient(self)
+        pending = s.get('queuedUpdate') or {}
+        recheck = pending.get('metadataRecheckId') if pending.get('id')==self.revision else None
         try:
             for track in self.tracks:
                 self.session.availability.require_track(track)
@@ -517,7 +519,11 @@ class BackgroundAnalysis:
         except (RecordingUnavailable,LimitedAudio) as exc:
             code='recording-unavailable' if isinstance(exc,RecordingUnavailable) else 'limited-decoded-audio'
             if isinstance(exc,RecordingUnavailable):self.catalog_miss=track['id']
-            self.session.availability.record(track['id'],code,str(exc))
+            if not recheck:
+                self.session.availability.record(track['id'],code,str(exc))
+            elif (isinstance(exc,LimitedAudio) and recheck==track['id'] and self.owned
+                    and self.loaded==track['engine']['selection_id']):
+                self.analysis_miss=recheck
             self.status='blocked';self.error=str(exc);self.message=str(exc)
         except Exception as exc:
             self.opening_read_failure = (isinstance(exc, SpareLoadIdentityUnconfirmed)

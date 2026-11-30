@@ -278,17 +278,20 @@ class RollingQueue:
                     self.measured_fit_scope = scope
                     self.measured_fit_misses.clear()
             scan_miss = automatic_scan_miss(state)
-            miss = pending.get('catalogMissId') or scan_miss
-            if timed_set:
-                miss = miss or pending.get('analysisMissId') or fit_miss
-            elif not miss:
-                if pending.get('sourceById', {}).get(fit_miss) == 'planner':
+            metadata_recheck = pending.get('metadataRecheckId')
+            if metadata_recheck:
+                miss = scan_miss if scan_miss == metadata_recheck == pending.get('metadataMissId') else None
+            else:
+                miss = pending.get('catalogMissId') or scan_miss
+                if timed_set:
+                    miss = miss or pending.get('analysisMissId') or fit_miss
+                elif not miss and pending.get('sourceById', {}).get(fit_miss) == 'planner':
                     miss = fit_miss
             quarantined = session.quarantined_preparation_decks() if state.get('resumeBlocked') else ()
             if quarantined:
                 # Keep an unresolved native Load off the retry path. A single
                 # confirmed spare can be replaced by the other preparation deck.
-                miss = (miss or pending.get('analysisMissId')) if len(quarantined) == 1 else None
+                miss = (miss or pending.get('analysisMissId')) if not metadata_recheck and len(quarantined) == 1 else None
             elif timed_set and state.get('resumeBlocked'):
                 return
             attempted = pending.get('rollingTrackIds') or [pending.get('rollingTrackId')]
@@ -299,8 +302,8 @@ class RollingQueue:
                     self.measured_fit_misses.add(miss)
                 else:
                     self.missed.add(miss)
-                duration_miss = miss == scan_miss == pending.get('durationMissId')
-                if not duration_miss and not route_rejected and (timed_set or quarantined):
+                exact_scan_miss = miss == scan_miss and miss in (pending.get('durationMissId'), pending.get('metadataMissId'))
+                if not exact_scan_miss and not route_rejected and (timed_set or quarantined):
                     rejected = next((t for t in pending.get('tracks', []) if t['id'] == miss), None)
                     if rejected:
                         self.missed_titles.add(song_identity(rejected)[0])

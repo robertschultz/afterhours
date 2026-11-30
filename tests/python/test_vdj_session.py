@@ -628,13 +628,39 @@ class SessionTests(unittest.TestCase):
         def sleep(seconds):now[0]+=seconds
         def telemetry(c,preloading=False):
             samples.append(now[0]);s.update(telemetry={'sampledAt':now[0]})
-        with patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),patch.object(s,'send') as send:
+        with (patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),
+              patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]),
+              patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),
+              patch.object(s,'snapshot',side_effect=AssertionError('Ordinary waits do not copy the set')),
+              patch.object(s,'send') as send):
             s.wait_observed(None,5)
             self.assertGreaterEqual(len(samples),8)
             self.assertLessEqual(max(b-a for a,b in zip(samples,samples[1:])),.81)
             send.assert_not_called()
             s.cancel.set()
             with self.assertRaises(Cancelled):s.wait_observed(None,5)
+
+    def test_observer_refresh_reads_only_a_playing_pair_without_copying_the_set(self):
+        session=DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        reading={'sampledAt':10.}
+        session.update(phase='playing',index=0,telemetry=reading)
+        with (patch('hyphy_engine.vdj_session.time.time',return_value=10.1),
+              patch.object(session,'snapshot',side_effect=AssertionError('Ordinary refresh does not copy the set')),
+              patch.object(session,'telemetry',side_effect=[reading,BridgeError('No native readback')]) as observe,
+              patch.object(session,'sleep') as sleep):
+            self.assertIsNone(session.service_telemetry(None))
+            observe.assert_not_called()
+            self.assertIs(session.service_telemetry(None,refresh=True),reading)
+            self.assertIsNone(session.service_telemetry(None,refresh=True))
+            self.assertIs(session.state['telemetry'],reading)
+            session.update(index=-1)
+            self.assertIsNone(session.service_telemetry(None,refresh=True))
+            session.update(phase='loading')
+            session.wait_observed(None,.2)
+            self.assertEqual(observe.call_count,2)
+            observe.assert_called_with(None,preloading=True)
+            sleep.assert_called_once_with(.2)
 
     def test_loading_deck_does_not_erase_valid_audible_clock(self):
         s=DJSession(threading.Lock())

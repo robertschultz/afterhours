@@ -76,6 +76,30 @@ def context(snapshot):
             'trackIds': [t['id'] for t in snapshot.get('order', [])[max(0, index):max(0, index)+2]]}
 
 
+def cadence_context(snapshot, *, index=None):
+    """Bind the incumbent handoff and its successor, independent of refills."""
+    index = snapshot.get('index', -1) if index is None else index
+    plan = snapshot.get('executionPlan') or {}
+    if (snapshot.get('active') is not True or not snapshot.get('entryCadence') or
+            type(index) is not int or index < 0 or not isinstance(plan, dict) or not plan.get('applied')):
+        return None
+    collections = (snapshot.get('order') or (), plan.get('selections') or (), plan.get('tempoSchedule') or ())
+    if any(not isinstance(value, (list, tuple)) for value in collections):
+        return None
+    protected = slice(index, index + 3)
+    tracks, cues, tempos = (value[protected] for value in collections)
+    if (len(tracks) != 3 or len(cues) != 3 or
+            any(not isinstance(row, dict) for row in (*tracks, *cues, *tempos))):
+        return None
+    tempo_keys = ('trackId', 'fromBpm', 'toBpm', 'startOffsetBeats', 'durationBeats', 'settleBeats',
+                  'maxPitchPercent')
+    return {'sessionId': snapshot.get('id'), 'startedAt': snapshot.get('startedAt'), 'index': index,
+            'trackIds': [track['id'] for track in tracks], 'cueIds': [cue.get('id') for cue in cues],
+            'tempoRoute': [{key: row.get(key) for key in tempo_keys} for row in tempos],
+            'selectionEpoch': (snapshot.get('copilot') or {}).get('selectionEpoch', 0),
+            'cadenceRevision': snapshot.get('entryCadenceRevision')}
+
+
 def check_context(snapshot, expected):
     if not isinstance(expected, dict) or expected != context(snapshot):
         raise ValueError('The set changed before this command arrived. No control was sent.')

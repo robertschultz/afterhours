@@ -498,6 +498,9 @@ class Handler(RuntimeStaticHandler):
                 elif action == 'copilot':
                     guard = {'held_recording': data['heldRecording']} if 'heldRecording' in data else {}
                     result = DJ_AGENT.copilot_action(data.get('command'), data.get('commandId'), data.get('expected'), **guard)
+                elif action == 'cadence':
+                    receipt = DJ_SESSION.request_cadence(data.get('intervalsSeconds'), data.get('requestId'), data.get('expected'))
+                    return self.reply(receipt, 202 if receipt['status']=='pending' else 200)
                 elif action in {'stop','takeover'}:
                     guard = {'expected':data['expected']} if 'expected' in data else {}
                     result = DJ_SESSION.stop(pause=action=='stop',**guard)

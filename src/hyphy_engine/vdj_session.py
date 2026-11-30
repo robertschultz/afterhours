@@ -276,6 +276,8 @@ class DJSession:
         self.analysis_cache = {}
         self.tempo_ramp = None
         self.copilot_requests = {}
+        self.cadence_requests = {}
+        self.pending_cadence = None
         self.availability = availability if availability is not None else RecordingAvailability()
         self.crate = crate if crate is not None else RecordCrate()
         self.crate.availability = self.availability
@@ -296,7 +298,7 @@ class DJSession:
                       'queuedUpdate': None, 'lastQueueApplication': None, 'lastQueueRepair': None, 'catalogSearch': None,
                       'backgroundAnalysis': None, 'tempoControl': None, 'tempoTargets': None, 'rollingQueue': None,
                       'mixerBaselines': None, 'startup': None, 'lastError': None,
-                      'copilotTargets': None,
+                      'copilotTargets': None, 'cadenceControl': None,
                       'copilot': {'mode': 'leading', 'held': False, 'command': None, 'selectionEpoch': 0},
                       'setlist': {'allowReorder': True, 'lockedIds': [], 'sourceById': {}},
                       'updated': time.time()}
@@ -311,7 +313,8 @@ class DJSession:
         with self.lock:
             state = self.state
             keys = ('id', 'phase', 'active', 'startedAt', 'message', 'lastError', 'resumeBlocked',
-                    'index', 'startup', 'copilot', 'telemetry', 'setPins', 'setPlayedPins')
+                    'index', 'startup', 'copilot', 'telemetry', 'setPins', 'setPlayedPins',
+                    'entryCadence', 'entryCadenceAnchor', 'entryCadenceRevision', 'cadenceControl')
             result = copy.deepcopy({key: state[key] for key in keys if key in state})
             result['order'] = [{'id': track['id']} for track in state['order']]
             result['setlist'] = {'allowReorder': (state.get('setlist') or {}).get('allowReorder', True)}
@@ -338,6 +341,7 @@ class DJSession:
                     source['queuedUpdate'] = {key: queued.get(key) for key in ('id','tracks','status','reason')}
             result = copy.deepcopy(source)
             result['catalogFolder'] = copy.deepcopy(self.folder)
+            result['cadenceContext'] = copilot_commands.cadence_context(self.state)
         result['copilotContext'] = copilot_commands.context(result)
         result['copilot']['supportedCommands'] = ['hold', 'go', 'skip', 'off', 'on', 'mix', 'resume']
         result['copilot']['leadMode'] = {'leading':'all','mix':'mix','off':'off'}[result['copilot']['mode']]
@@ -515,6 +519,154 @@ class DJSession:
             requested = {'all': 'leading', 'mix': 'mix', 'off': 'off'}[mode]
             if state['mode'] != requested:
                 state.update(mode=requested, held=False, selectionEpoch=state.get('selectionEpoch', 0)+1)
+
+    def request_cadence(self, intervals, request_id, expected):
+        """Schedule a measured cadence change after the current prepared handoff."""
+        pattern = validate_entry_cadence(intervals)
+        if pattern is None:
+            raise ValueError('Choose at least one supported entry interval.')
+        if not isinstance(request_id, str) or not 1 <= len(request_id) <= 100:
+            raise ValueError('A cadence request ID is required.')
+        with self.lock:
+            previous = self.cadence_requests.get(request_id)
+            if previous is not None:
+                if previous['expected'] != expected or previous['receipt']['intervals'] != pattern:
+                    raise ValueError('This cadence request ID already belongs to a different change.')
+                return copy.deepcopy(previous['receipt'])
+            state = self.state
+            if not isinstance(expected, dict) or expected != copilot_commands.cadence_context(state):
+                raise ValueError('The prepared set changed before the cadence request arrived. Ask again.')
+            plan = state.get('executionPlan') or {}
+            control = state['copilot']
+            if (not state['active'] or state['phase'] != 'playing' or not state.get('startedAt')
+                    or state['mixStyle'] != 'phrase' or not plan.get('applied') or not state.get('entryCadence')
+                    or self.cancel.is_set() or state.get('resumeBlocked')
+                    or control['mode'] not in ('leading', 'mix') or control['held']
+                    or (control.get('command') or {}).get('status') == 'pending'):
+                raise ValueError('A cadence change needs a running timed set outside a blend or hold.')
+            index = state['index']
+            tracks = state['order'][index:index + 3]
+            cues = plan.get('selections', ())[index:index + 3]
+            ids = tuple(track['id'] for track in tracks)
+            if (len(ids) != 3 or tuple(cue.get('trackId') for cue in cues) != ids
+                    or not all(cue.get('id') and cue.get('replayVerified') is True for cue in cues)):
+                raise ValueError('The current handoff stays scheduled. Ask again when another recording is prepared.')
+            current, cued = copilot_commands.playing_pair(state)
+            timing = state.get('timing') or {}
+            end_beat, beat, bpm = timing.get('endBeat'), current.get('beatPosition'), current.get('bpm')
+            if (not all(type(value) in (int, float) and math.isfinite(value) for value in (end_beat, beat, bpm))
+                    or bpm <= 0 or timing.get('basis') != 'cadence-measured-exit'):
+                raise ValueError('Wait for the current verified handoff to be scheduled before changing cadence.')
+            remaining = max(0, end_beat - beat) * 60 / bpm
+            now = time.time()
+            receipt = {'id':request_id, 'action':'cadence', 'status':'pending', 'at':now,
+                       'intervals':list(pattern), 'effectiveIndex':index+1,
+                       'message':'The current handoff stays scheduled. Checking the cadence for the following pair.'}
+            self._finish_cadence('superseded', 'A newer cadence request replaced this change.')
+            request = {'expected':copy.deepcopy(expected), 'receipt':receipt,
+                       'decks':(cued['deck'], deck_rotation.following(cued['deck'], self.decks)),
+                       'command':copy.deepcopy(control.get('command')),
+                       'expiresAt':time.monotonic()+min(240, max(30, remaining+30))}
+            self.pending_cadence = request
+            self.cadence_requests[request_id] = request
+            if len(self.cadence_requests)>32:
+                self.cadence_requests.pop(next(iter(self.cadence_requests)))
+            state.update(cadenceControl=receipt, updated=now)
+            return copy.deepcopy(receipt)
+
+    def cadence_receipt(self, request_id):
+        """Read the exact request even after another cadence supersedes it."""
+        if not isinstance(request_id, str):
+            return None
+        with self.lock:
+            request = self.cadence_requests.get(request_id)
+            return copy.deepcopy(request['receipt']) if request is not None else None
+
+    def cancel_cadence(self, request_id):
+        """Revoke this exact pending change, without touching the mixer."""
+        with self.lock:
+            if not self.pending_cadence or self.pending_cadence['receipt']['id'] != request_id:
+                return False
+            self._finish_cadence('cancelled', 'The cadence request ended before it took effect.')
+            return True
+
+    def _finish_cadence(self, status, message, **facts):
+        """Settle the current cadence mailbox while holding the session lock."""
+        if self.pending_cadence is None:
+            return
+        receipt = self.pending_cadence['receipt']
+        receipt.update(status=status, message=message, completedAt=time.time(), **facts)
+        self.pending_cadence = None
+        self.event(message, 'cadence-control', status=status)
+
+    def service_cadence(self, reading, window, elapsed_loop_seconds):
+        """Apply a pending cadence only at the prepared following pair."""
+        with self.lock:
+            request = self.pending_cadence
+            if not request:
+                return None
+            state = self.state
+            receipt = request['receipt']
+            context = request['expected']
+            index = state['index']
+            expected_index = receipt['effectiveIndex']
+            first = context['index']
+            control = state['copilot']
+            selection = state.get('executionPlan') or {}
+            current_context = copilot_commands.cadence_context(state, index=first)
+            cues = selection['selections'][first:first + 3] if current_context == context else ()
+            if (time.monotonic() >= request['expiresAt'] or self.cancel.is_set() or not state['active']
+                    or state['phase'] != 'playing' or state.get('resumeBlocked')
+                    or control['mode'] not in ('leading', 'mix') or control['held']
+                    or control.get('command') != request['command']
+                    or index not in (first, expected_index)
+                    or current_context != context or not selection.get('id')
+                    or [cue.get('trackId') for cue in cues] != context['trackIds']
+                    or any(cue.get('replayVerified') is not True for cue in cues)):
+                self._finish_cadence('blocked', 'The verified pair or control changed before the new cadence could start. Ask again.')
+                return None
+            if index == first:
+                return None
+            try:
+                old = (state.get('transitions') or [{}])[-1]
+                completed_at = old.get('completedAt')
+                if (old.get('verified') is not True or [old.get('from'), old.get('to')] != context['trackIds'][:2]
+                        or type(completed_at) not in (int, float) or not math.isfinite(completed_at)
+                        or completed_at < receipt['at']):
+                    raise ValueError('The preceding handoff was not confirmed.')
+                current, cued = copilot_commands.playing_pair({**state, 'telemetry':reading})
+                if (current['deck'], cued['deck']) != request['decks']:
+                    raise ValueError('The physical decks changed.')
+                beat, bpm = current.get('beatPosition'), current.get('bpm')
+                if not all(type(value) in (int, float) and math.isfinite(value) for value in (beat, bpm)) or bpm <= 0:
+                    raise ValueError('The native beat clock is unavailable.')
+                lead = max(copilot_commands.HANDOFF_LEAD_BEATS, bpm * 4 / 60)
+                minimum = beat + lead
+                if window['mixAtBeat'] <= minimum:
+                    raise ValueError('The next prepared handoff is already too close.')
+                ramp = self.tempo_ramp
+                if ramp and ramp.running:
+                    raise ValueError('A tempo ramp is already running for this handoff.')
+                reserved = self.reserved_tempo_exit(state, current)
+                changed = copilot_commands.retime(state, current, window['fadeBeats'],
+                    entry_interval=receipt['intervals'][0], actual_entry=window,
+                    elapsed_loop_seconds=elapsed_loop_seconds,
+                    minimum_exit_beat=max(minimum, reserved) if reserved is not None else minimum,
+                    latest_beat=reserved)
+                if changed['mixAtBeat'] <= minimum or abs(changed['plannedEntryInterval'] - receipt['intervals'][0]) > 2:
+                    raise ValueError('No verified full blend fits the requested interval.')
+            except ValueError as error:
+                self._finish_cadence('blocked', f'{error} The previous cadence stays in effect.')
+                return None
+            pattern = list(receipt['intervals'])
+            state.update(entryCadence=pattern, entryCadenceAnchor=index, entryCadenceRevision=receipt['id'],
+                         timing=dict(changed), targetBeat=changed['mixAtBeat'], fadeBeats=changed['fadeBeats'],
+                         segmentBeats=changed['segmentBeats'], updated=time.time())
+            label = ', then '.join(str(interval) for interval in pattern)
+            self._finish_cadence('confirmed', f'Entry cadence scheduled: {label} seconds.',
+                plannedEntryInterval=changed['plannedEntryInterval'], handoffBeat=changed['mixAtBeat'],
+                planId=selection['id'])
+            return pattern, index, changed
 
     def copilot_command(self, action, command_id, expected, *, held_recording=None):
         """Accept once against an exact run/plan/pair. Only the OSC owner loads.
@@ -754,6 +906,8 @@ class DJSession:
             self.catalog_job=None
             self.analysis_cache={}
             self.copilot_requests={}
+            self.cadence_requests={}
+            self.pending_cadence=None
             self.state['message']='Fresh set. Tell the DJ what you want to hear.'
             return self.snapshot()
 
@@ -1022,6 +1176,7 @@ class DJSession:
         index=snapshot['index']
         plan=snapshot.get('executionPlan') or {}
         cadence=snapshot.get('entryCadence')
+        cadence_anchor=snapshot.get('entryCadenceAnchor', 0)
         active=ramp.deck
         start=ramp.entry+ramp.row['startOffsetBeats']
         expected=snapshot['order'][index:index+2]
@@ -1037,7 +1192,8 @@ class DJSession:
         epoch=dj_settings.selection_epoch(snapshot)
         expected_ids=[row['id'] for row in expected]
         fade_beats=plan['transitions'][index]['fadeBeats']
-        options={'entry_interval':cadence[index % len(cadence)], 'elapsed_loop_seconds':elapsed_loop_seconds}
+        options={'entry_interval':cue_planner.cadence_interval(cadence,index,cadence_anchor),
+                 'elapsed_loop_seconds':elapsed_loop_seconds}
         selected_window=None
 
         def fit_exit(beat):
@@ -1062,6 +1218,8 @@ class DJSession:
             if (self.tempo_ramp is not ramp or state['id']!=snapshot['id'] or state['startedAt']!=snapshot['startedAt']
                     or not state['active'] or state['phase']!='playing' or state['index']!=index
                     or state.get('entryCadence')!=cadence
+                    or state.get('entryCadenceAnchor',0)!=cadence_anchor
+                    or state.get('entryCadenceRevision')!=snapshot.get('entryCadenceRevision')
                     or [row['id'] for row in state['order'][index:index+2]]!=expected_ids
                     or (state.get('executionPlan') or {}).get('id')!=plan.get('id')
                     or dj_settings.selection_epoch(state)!=epoch or control['mode']=='off' or control['held']
@@ -1272,7 +1430,7 @@ class DJSession:
         state = self.state
         index = state['index']
         return (timed_catalog_scope(state,self.folder),index,(state.get('executionPlan') or {}).get('id'),
-                tuple(row['id'] for row in state['order'][index:index+2]))
+                tuple(row['id'] for row in state['order'][index:index+2]),state.get('entryCadenceRevision'))
 
     def owns_timed_play_window(self, scope, pair):
         control = self.state['copilot']
@@ -1480,6 +1638,7 @@ class DJSession:
                 if not (self.stop_audio and terminal.get('endedAt') is not None):
                     self.update(endedAt=time.time())
             with self.lock:
+                self._finish_cadence('cancelled', 'The set ended before the cadence took effect.')
                 self.state['copilot']['held'] = False
                 command=self.state['copilot'].get('command') or {}
                 if command.get('status') == 'pending':
@@ -1521,6 +1680,7 @@ class DJSession:
                 state['scopedStop'] = {**expected,'status':'pending'}
             else:
                 self.state.pop('scopedStop',None)
+            self._finish_cadence('cancelled', 'Playback control changed before the cadence took effect.')
             self.state['copilot']['held'] = False
             if not pause:
                 if self.state['copilot']['mode']!='off':
@@ -1652,7 +1812,9 @@ class DJSession:
             if source=='operator':
                 sources.update({track:'operator' for i,track in enumerate(ids) if i>=len(previous) or previous[i]!=track})
             if _archive_boundary:self.archive_call('boundary')
+            self._finish_cadence('cancelled', 'The set was replanned before the cadence took effect.')
             self.state.update(order=order, recoveryRemainder=[], secondsPerTrack=seconds, excerptBars=excerpt_bars,
+                              entryCadence=None, entryCadenceAnchor=0, entryCadenceRevision=None,
                               setlist={**policy,'sourceById':sources},
                               maxTempoShift=max_tempo_shift, mixStyle=mix_style, quickBlendSeconds=quick_blend_seconds, quickTargetBpm=None,
                               **MIX_STYLES[mix_style],
@@ -2439,7 +2601,8 @@ class DJSession:
             before=client.status()
             if before['automix'] or any(d['playing'] for d in before['decks']):
                 raise BridgeError('Pause both decks and turn Automix off before preparing analysis.')
-            self.update(analysis=None,aiReview=None,executionPlan=None,preparationSelection=None)
+            self.update(analysis=None, aiReview=None, executionPlan=None, preparationSelection=None,
+                        entryCadence=None, entryCadenceAnchor=0, entryCadenceRevision=None)
             checked=[];candidates={};skipped=[]
             def omit(track,exc,code):
                 if code!=PREVIEW_ONLY:self.availability.record(track['id'],code,str(exc))
@@ -2497,7 +2660,8 @@ class DJSession:
             prepared = {}
             if entry_cadence:
                 source = 'Local measured timed-set preparation'
-                seed = {**snapshot, 'entryCadence':entry_cadence, 'rollingQueue':True, 'analysis':report,
+                seed = {**snapshot, 'entryCadence':entry_cadence, 'entryCadenceAnchor':0,
+                        'entryCadenceRevision':None, 'rollingQueue':True, 'analysis':report,
                         'executionPlan':{'orderIds':[], 'targetBpm':report['targetBpm']},
                         'aiReview':{'decision':'propose', 'secondsBetweenEntries':snapshot['secondsPerTrack'],
                                     'selections':[], 'transitions':[]}}
@@ -2521,7 +2685,8 @@ class DJSession:
                         self.prepare_deck(client,checked[i],i+1,plan['tempoSchedule'][i]['fromBpm'],
                                           cue=plan['selections'][i],checked=exc.track)
                 plan['applied'] = True
-                prepared.update(executionPlan=plan, mixPlans=plan['transitions'], entryCadence=entry_cadence)
+                prepared.update(executionPlan=plan, mixPlans=plan['transitions'], entryCadence=entry_cadence,
+                                entryCadenceAnchor=0,entryCadenceRevision=None)
             else:
                 estimate=tempo_planner.estimate(checked,snapshot['secondsPerTrack'],snapshot.get('maxTempoShift',8),targets)
                 for i in range(2):self.prepare_deck(client,checked[i],i+1,estimate[i]['fromBpm'])
@@ -3765,6 +3930,7 @@ class DJSession:
             self.require_recording_identity(track)
         self.dig_restart()
         entry_cadence = validate_entry_cadence(entry_cadence)
+        cadence_anchor = 0
         if loop_strategy is None:
             loop_strategy = 'outgoing' if loop_handoffs else snapshot.get('loopStrategy', 'none') if resume else 'none'
         if loop_strategy not in ('none', 'outgoing', 'incoming'):
@@ -3876,9 +4042,10 @@ class DJSession:
             if index < len(order):
                 ready(client,order[index],deck,target,index)
         def work(client):
-            nonlocal order,planned
+            nonlocal order,planned,entry_cadence,cadence_anchor
             self.update(rollingQueue={'status': 'ready'} if rolling else None,
-                        entryCadence=entry_cadence, loopHandoffs=loop_strategy == 'outgoing',
+                        entryCadence=entry_cadence, entryCadenceAnchor=0, entryCadenceRevision=None,
+                        loopHandoffs=loop_strategy == 'outgoing',
                         loopStrategy=loop_strategy, timedContinuation=[])
             if not immediate and not resume:self.update(startup=None)
             before = client.status()
@@ -4011,7 +4178,7 @@ class DJSession:
 
                 def choose_exit(outgoing):
                     return copilot_commands.retime(candidate, outgoing, next_recipe['fadeBeats'],
-                        entry_interval=entry_cadence[index % len(entry_cadence)] if entry_cadence else None,
+                        entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor) if entry_cadence else None,
                         actual_entry=actual_entry, elapsed_loop_seconds=elapsed_loop_seconds, continuation=True,
                         minimum_exit_beat=self.tempo_ramp.reserved_exit if self.tempo_ramp else None)
 
@@ -4256,7 +4423,7 @@ class DJSession:
                         reserved_exit=self.tempo_ramp.reserved_exit if tempo_row else None
                         try:
                             resume_window = copilot_commands.retime(self.snapshot(), current, recipe['fadeBeats'],
-                                entry_interval=entry_cadence[index % len(entry_cadence)],
+                                entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor),
                                 elapsed_loop_seconds=elapsed_loop_seconds,
                                 minimum_exit_beat=reserved_exit,latest_beat=reserved_exit)
                         except ValueError as exc:
@@ -4324,6 +4491,11 @@ class DJSession:
                     current = t['decks'][active-1]
                     if current['id'] != track['id'] or not current['playing']:
                         raise BridgeError('A deck changed or was paused. Scheduling stopped for manual control.')
+                    cadence_change = self.service_cadence(t, window, elapsed_loop_seconds)
+                    if cadence_change:
+                        entry_cadence,cadence_anchor,window = cadence_change
+                        start_beat,goal = window['entryBeat'],window['mixAtBeat']
+                        continue  # Re-observe clocks before any timed native preparation.
                     if tempo_row:
                         ramp=self.tempo_ramp
                         next_deck=t['decks'][incoming-1]
@@ -4472,7 +4644,7 @@ class DJSession:
                             missed_goal = goal
                             try:
                                 window=copilot_commands.retime(self.snapshot(),current,recipe['fadeBeats'],
-                                    entry_interval=entry_cadence[index % len(entry_cadence)],actual_entry=window,
+                                    entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor),actual_entry=window,
                                     latest_beat=goal+min(16,current['bpm']*8/60),
                                     elapsed_loop_seconds=elapsed_loop_seconds)
                             except ValueError as exc:
@@ -4520,7 +4692,7 @@ class DJSession:
                             if (queued.get('status') == 'analyzing' and queued.get('timedScope')
                                     and self.queue_revision_authorized(queued)):
                                 lookahead_slack = min(runway,exit_runway,copilot_commands.continuation_lookup_margin(
-                                    self.state,current,window,entry_cadence[index % len(entry_cadence)],elapsed_loop_seconds))
+                                    self.state,current,window,cue_planner.cadence_interval(entry_cadence,index,cadence_anchor),elapsed_loop_seconds))
                     slack=max(slack,runway)
                     if final_rolling and (self.state.get('queuedUpdate') or {}).get('metadataRecheckId'):
                         slack=min(slack,exit_runway)

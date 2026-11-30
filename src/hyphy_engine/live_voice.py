@@ -117,6 +117,9 @@ operator commands too: delegate them once without asking for another Play confir
 Delegate a request to hold future mixes while a recording keeps playing, or to resume a held
 queue, once using the operator's original words. The backend distinguishes these from pausing or
 starting playback. Report its actual receipt, asking the operator to retry if a blend is underway.
+Delegate a request to change the interval between mixes in the current set once, using the original
+words and keeping the order of the intervals. The engine decides when it can safely take effect.
+Keep the difference between a queued timing request and a confirmed change clear as you speak.
 "Take back over" returns mixing control to Copilot. "Have the guest DJ take over from the resident DJ"
 changes the DJ character: delegate it once, preserving the named people. After the application
 confirms a character handoff, continue as the newly assigned AI DJ. The current audio voice stays

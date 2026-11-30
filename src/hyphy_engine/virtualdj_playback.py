@@ -25,6 +25,7 @@ READ_FIELDS = {
     'original_bpm': ('get_bpm absolute', None),
     'key': ('get_key', 'text'),
     'first_beat_ms': ('get_firstbeat', None),
+    'local_first_beat_ms': ('get_firstbeat_local', None),
     'position_ms': ('get_time elapsed absolute', None),
     'duration_ms': ('get_time total absolute', None),
     'beat_position': ('get_beatpos', None),
@@ -168,6 +169,7 @@ class VirtualDJPlayback:
 
 
 class VirtualDJConnection:
+    supports_local_first_beat = True
     supports_stems = True
     supports_continuous_loops = True
 

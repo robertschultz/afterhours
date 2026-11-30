@@ -25,6 +25,12 @@ class PausedMetadataPeer:
         self.on_identity_read = None
         self.sample_starts = []
         self.first_beat_reads = 0
+        self.supports_local_first_beat = False
+        self.local_first_beat = 22.665
+        self.position = 23
+        self.beat_position = .0004
+        self.local_reads = 0
+        self.on_local_read = None
         self.timeouts = 0
         self.commands = []
 
@@ -36,6 +42,15 @@ class PausedMetadataPeer:
             self.first_beat_reads += 1
             self.now += self.first_beat_delay.get(self.first_beat_reads, 0)
             return self.reply(next(self.first_beats))
+        if command == 'deck 4 get_firstbeat_local':
+            self.local_reads += 1
+            if self.on_local_read:
+                self.on_local_read(self.local_reads)
+            return self.reply(self.local_first_beat)
+        if command == 'deck 4 get_time elapsed absolute':
+            return self.position
+        if command == 'deck 4 get_beatpos':
+            return self.beat_position
         if command == 'deck 4 get_filepath':
             self.identity_reads += 1
             self.now += self.identity_delay.get(self.identity_reads, 0)
@@ -105,6 +120,103 @@ class NativeAnalysisMetadataTests(unittest.TestCase):
         self.assertTrue(all(start < peer.sample_starts[0] + 15 for start in peer.sample_starts))
         self.assertGreater(peer.first_beat_reads, 1)
         self.assert_one_preparation(session, peer, track)
+
+    def local_fixture(self):
+        session, peer, track = self.paused_analysis(repeat(PlaybackReadTimeout('No direct first-beat reply.')))
+        peer.supports_local_first_beat = True
+        peer.bpm = 76.00181579589844
+        track['bpm'] = 76
+        return session, peer, track
+
+    def test_supported_local_field_is_not_used_for_one_first_beat_miss_or_for_other_fields(self):
+        failure = PlaybackReadTimeout('A native read did not reply.')
+        session, peer, track = self.paused_analysis([failure,23,23,23,23])
+        peer.supports_local_first_beat = True
+        measured = session.analyze_deck(peer,track,4,clock=lambda: peer.now)
+        self.assertNotIn('firstBeatReadback',measured)
+        self.assertEqual(peer.local_reads,0)
+
+        session, peer, track = self.local_fixture()
+        query = peer.query
+        def no_key(command,kind=None):
+            if command=='deck 4 get_key':return peer.reply(failure)
+            return query(command,kind)
+        peer.query = no_key
+        with self.assertRaises(PausedMetadataReadTimeout):
+            session.analyze_deck(peer,track,4,clock=lambda: peer.now)
+        self.assertEqual((peer.first_beat_reads,peer.local_reads),(0,0))
+        self.assert_one_preparation(session,peer,track)
+
+    def test_missing_local_reply_returns_to_the_preferred_direct_measurement(self):
+        failure = PlaybackReadTimeout('No first-beat reply.')
+        session, peer, track = self.paused_analysis([failure,failure,23,23,23,23])
+        peer.supports_local_first_beat = True
+        peer.local_first_beat = failure
+        measured = session.analyze_deck(peer,track,4,clock=lambda: peer.now)
+        self.assertNotIn('firstBeatReadback',measured)
+        self.assertEqual((peer.first_beat_reads,peer.local_reads),(6,1))
+        self.assert_one_preparation(session,peer,track)
+
+    def test_local_fallback_requires_four_matching_reads_with_absolute_pointer_at_grid_origin(self):
+        session, peer, track = self.local_fixture()
+        # A small first measurement variation still needs four subsequent
+        # matching observations, even if both values are individually plausible.
+        peer.on_local_read = lambda count: setattr(peer,'local_first_beat',22.650 if count==1 else 22.665)
+        measured = session.analyze_deck(peer,track,4,clock=lambda: peer.now)
+        self.assertEqual(measured['bpm'],peer.bpm)
+        self.assertEqual(measured['firstBeatReadback'],{
+            'source':'native-first-phrase-at-beat-zero','milliseconds':22.665,
+            'positionMilliseconds':23,'beatPosition':.0004})
+        self.assertEqual(peer.first_beat_reads,2)
+        self.assertEqual(peer.local_reads,5)
+        self.assert_one_preparation(session,peer,track)
+
+    def test_local_fallback_does_not_back_project_the_actual_good_day_mid_track_sample(self):
+        session, peer, track = self.local_fixture()
+        peer.beat_position = 74.86094665527344
+        peer.position = 59122
+        peer.local_first_beat = 50547.91796875
+        with self.assertRaises(PausedMetadataReadTimeout):
+            session.analyze_deck(peer,track,4,clock=lambda: peer.now)
+        self.assertGreater(peer.first_beat_reads,2)
+        self.assertEqual(peer.local_reads,0)
+        self.assert_one_preparation(session,peer,track)
+
+    def test_local_fallback_rejects_absolute_pointer_that_does_not_agree_with_origin(self):
+        session, peer, track = self.local_fixture()
+        peer.position = 27  # A beat near zero alone does not establish the downbeat.
+        with self.assertRaises(PausedMetadataReadTimeout):
+            session.analyze_deck(peer,track,4,clock=lambda: peer.now)
+        self.assertGreater(peer.local_reads,0)
+        self.assert_one_preparation(session,peer,track)
+
+    def test_local_fallback_yields_on_manually_changed_transport_or_selection(self):
+        for field, value in (('playing',True),('locator','another recording'),('loaded',False)):
+            with self.subTest(field=field):
+                session, peer, track = self.local_fixture()
+                peer.on_local_read = lambda _count:setattr(peer,field,value)
+                session.remember_record = Mock()
+                with self.assertRaisesRegex(PlaybackError,'paused deck or recording changed|paused recording was unloaded'):
+                    session.analyze_deck(peer,track,4,clock=lambda: peer.now)
+                session.remember_record.assert_not_called()
+                self.assert_one_preparation(session,peer,track)
+
+    def test_stop_or_late_clock_during_final_local_read_prevents_publish(self):
+        for stop in (True,False):
+            with self.subTest(stop=stop):
+                session, peer, track = self.local_fixture()
+                session.remember_record = Mock()
+
+                def disrupt(count):
+                    if count==4:
+                        if stop:session.stop()
+                        else:peer.now += 15
+                peer.on_local_read = disrupt
+                with self.assertRaises(Cancelled if stop else PlaybackReadTimeout):
+                    session.analyze_deck(peer,track,4,clock=lambda: peer.now)
+                session.remember_record.assert_not_called()
+                self.assertEqual(peer.local_reads,4)
+                self.assert_one_preparation(session,peer,track)
 
     def test_other_playback_error_propagates_without_repeating_the_read(self):
         failure = PlaybackError('Native metadata was unusable.')

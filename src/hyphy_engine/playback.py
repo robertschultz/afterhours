@@ -38,6 +38,10 @@ class Reading:
     and normalized mixer controls. pitch_range is the positive fractional
     limit around zero pitch. pitch_slider is normalized with .5 at zero pitch.
 
+    local_first_beat_ms is optional. Adapters exposing
+    supports_local_first_beat report the current phrase onset in original
+    signed milliseconds. This is only a first-beat witness at beat zero.
+
     source_signal_level is optional. It reports a normalized signal peak
     before the channel is opened into the mix. Adapters that can read it
     while the crossfader is closed expose supports_source_signal=True.

@@ -90,7 +90,7 @@ class RecapHTTPTests(unittest.TestCase):
                 self.assertNotIn('exact recordings',native_answer['messages'][-1]['text'])
                 self.assertEqual(agent.remaining,0);self.assertIsNone(agent.playback_request)
                 for source in ('typed','voice'):
-                    voice=Mock();voice.status.return_value={'status':'idle'}
+                    voice=Mock(lock=threading.RLock());voice.status.return_value={'status':'idle'}
                     with patch.object(server,'LIVE_VOICE',voice):
                         question={'action':'message','source':source,'sessionId':'fixture-voice','messageId':'question-'+source,
                                   'text':'Should I start music and export clips of the crowd?','surface':'recap','recapContext':context,'approveRequest':True}

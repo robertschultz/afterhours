@@ -53,6 +53,22 @@ def intent(text):
     return next((name for name, values in phrases.items() if value in values), None)
 
 
+
+def conversational_queue_action(text):
+    """Identify the scope of a candidate operator directive for model review."""
+    if not isinstance(text, str) or re.search(r'[?";“”‘’]|\b(?:if|unless|when|once|until|before|after|later|tomorrow|not|never)\b', text, re.I):
+        return None
+    value = ' '.join(text.casefold().strip().rstrip('.!').split())
+    value = re.sub(r'^(?:(?:okay|ok|yes|please)[, ]+|(?:you can|could you|would you|go ahead and) )+', '', value)
+    target = r'(?:the |this )?(?:queue|mix(?:ing)?|(?:next )?(?:mix|transition))'
+    keep_playing = r'(?:,? (?:but |and )?(?:let|keep) (?:the |this |current )*(?:song|track|record|music|it) (?:keep )?(?:playing|play|continue))?'
+    if re.fullmatch(rf'(?:hold|pause|wait on) {target}(?: for now)?{keep_playing}(?: please)?', value):
+        return 'hold'
+    if re.fullmatch(rf'(?:resume|continue|go back to|get back to|carry on|carry on with|pick back up) {target}(?: now)?(?: please)?', value):
+        return 'resume'
+    return None
+
+
 def context(snapshot):
     index = snapshot.get('index', -1)
     return {'sessionId': snapshot.get('id'), 'startedAt': snapshot.get('startedAt'),

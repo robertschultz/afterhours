@@ -607,6 +607,7 @@ class CopilotHTTPTests(unittest.TestCase):
             response=connection.getresponse();result=response.status,json.loads(response.read());connection.close();return result
         try:
             with patch('time.time',return_value=100),patch.object(server,'DJ_SESSION',s),patch.object(server,'DJ_AGENT',agent),patch.object(server,'LIVE_VOICE') as voice:
+                voice.lock=threading.RLock()
                 body={'action':'copilot','command':'hold','commandId':'native','expected':cc.context(s.snapshot())}
                 self.assertEqual(call('/api/set-session',body,token=False)[0],403)
                 self.assertEqual(call('/api/set-session',body,origin='https://example.com')[0],403)

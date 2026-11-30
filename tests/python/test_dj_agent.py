@@ -49,6 +49,157 @@ class StandingBriefTests(unittest.TestCase):
         self.assertNotIn('useful small opening',dj_agent.INSTRUCTIONS)
 
 
+class QueueControlTests(unittest.TestCase):
+    def booth(self, evaluator, *, held=False, phase='playing'):
+        from hyphy_engine import copilot_commands
+        s=Session()
+        s.update(active=True,phase=phase,index=0,startedAt=100,executionPlan={'id':'measured','applied':True},
+                 copilot={'mode':'leading','held':held,'command':None})
+
+        def command(action, identifier, expected):
+            copilot_commands.check_context(s.snapshot(),expected)
+            s.calls.append((action,identifier,expected))
+            control=s.state['copilot']
+            control['command']={'id':identifier,'action':action,'status':'pending','message':'Awaiting native receipt.'}
+            return s.snapshot()
+
+        s.copilot_command=command
+        return s,DJAgent(s,evaluator=evaluator)
+
+    @staticmethod
+    def evaluate_control(packet):
+        return {**decision(),'queueControl':packet['queueControlPolicy']},{'responseId':'model-decision'}
+
+    def test_voice_hold_and_resume_use_exact_requests_and_native_receipts(self):
+        e=Mock(side_effect=self.evaluate_control)
+        s,a=self.booth(e)
+        phrases=[('Hold the queue but let this song keep playing.','hold','hold',True),
+                 ('You can go back to mixing now.','resume','go',False)]
+        for phrase,action,primitive,held in phrases:
+            identifier='test-'+action
+            state=a.message(phrase,source='voice',message_id=identifier,approved=True)
+            state=settled(a)
+            packet=e.call_args.args[0]
+            self.assertEqual(packet['operatorRequest']['text'],phrase)
+            self.assertEqual(packet['queueControlPolicy'],{'requestId':identifier,'action':action})
+            self.assertEqual(s.calls[-1],(primitive,identifier,{'sessionId':'fixture','startedAt':100,
+                              'planId':'measured','index':0,'trackIds':['a','b']}))
+            self.assertEqual(state['copilotControl']['status'],'pending')
+            s.state['copilot']['held']=held
+            s.state['copilot']['command'].update(status='confirmed',message='Confirmed by native worker.')
+            state=a.snapshot()
+            self.assertEqual(state['copilotControl']['status'],'confirmed')
+            self.assertEqual(state['messages'][-1]['id'],identifier+'-reply')
+            self.assertEqual(state['messages'][-1]['text'],'Confirmed by native worker.')
+        self.assertEqual([r[0] for r in s.calls],['hold','go'])
+        self.assertEqual([t['id'] for t in s.state['order']],['a','b','c'])
+
+    def test_questions_and_conditional_or_combined_language_never_grant_control(self):
+        for phrase in ('Can you hold the queue?', 'If the next song is bad, hold the queue.',
+                       'Hold the queue and stop the current track.',
+                       'She said “hold the queue.”', 'Do not pause the queue.'):
+            with self.subTest(phrase=phrase):
+                e=Mock(return_value=({**decision(),'queueControl':{'requestId':'test','action':'hold'}},{}))
+                s,a=self.booth(e)
+                a.message(phrase,source='voice',message_id='test',approved=True)
+                state=settled(a)
+                self.assertNotIn('queueControlPolicy',e.call_args.args[0])
+                self.assertIsNone(state.get('copilotControl'))
+                self.assertEqual(s.calls,[])
+
+    def test_approved_hold_needs_same_pair_and_settled_playback(self):
+        for changed in ('new-track','blend','new-control','wrong-request','wrong-action','expired'):
+            with self.subTest(changed=changed):
+                s=None;a=None
+                def unsettled(packet):
+                    action=packet['queueControlPolicy'].copy()
+                    if changed=='new-track':s.update(index=1)
+                    if changed=='blend':s.update(phase='mixing')
+                    if changed=='new-control':s.state['copilot']['command']={'id':'concurrent','status':'confirmed'}
+                    if changed=='wrong-request':action['requestId']='other'
+                    if changed=='wrong-action':action['action']='resume'
+                    if changed=='expired':a.clock=lambda:9999
+                    return {**decision(),'queueControl':action},{}
+                s,a=self.booth(unsettled)
+                a.clock=lambda:100
+                a.message('Please pause the queue for now.',source='voice',message_id='test',approved=True)
+                state=settled(a)
+                self.assertEqual(s.calls,[])
+                self.assertEqual(state['copilotControl']['status'],'blocked')
+                self.assertEqual(state['messages'][-1]['id'],'test-reply')
+
+    def test_ending_talk_cancels_unaccepted_queue_control_and_preserves_audio(self):
+        arrived=threading.Event()
+        release=threading.Event()
+
+        def delayed(packet):
+            arrived.set()
+            release.wait(1)
+            return self.evaluate_control(packet)
+
+        s,a=self.booth(delayed)
+        a.message('Please pause the queue for now.',source='voice',message_id='close',approved=True)
+        self.assertTrue(arrived.wait(1))
+        a.disable(preserve_playback=True)
+        release.set()
+        state=settled(a)
+        self.assertTrue(s.state['active'])
+        self.assertEqual(s.calls,[])
+        self.assertEqual(state['copilotControl']['status'],'cancelled')
+
+    def test_request_during_blend_gets_retry_without_model_or_transport(self):
+        e=Mock(side_effect=self.evaluate_control)
+        s,a=self.booth(e,phase='mixing')
+        state=a.message('Hold the queue but let this song keep playing.',source='voice',message_id='during',approved=True)
+        self.assertEqual(state['copilotControl']['status'],'blocked')
+        self.assertIn('Ask again between blends',state['copilotControl']['message'])
+        e.assert_not_called()
+        self.assertEqual(s.calls,[])
+
+    def test_pending_control_uses_its_original_turn_after_fast_status_question(self):
+        e=Mock(side_effect=self.evaluate_control)
+        s,a=self.booth(e)
+        with patch.object(a,'worker',Mock(is_alive=Mock(return_value=True))):
+            a.message('Please pause the queue for now.',source='voice',message_id='hold',approved=True)
+            a.message('What is playing?',source='voice',message_id='status',approved=True)
+        a.tick(force=True)
+        settled(a)
+        packet=e.call_args.args[0]
+        self.assertEqual(packet['operatorRequest']['id'],'hold')
+        self.assertEqual(packet['queueControlPolicy']['requestId'],'hold')
+        self.assertEqual(s.calls[0][:2],('hold','hold'))
+
+    def test_pending_control_without_its_original_turn_cannot_dispatch(self):
+        e=Mock(side_effect=self.evaluate_control)
+        s,a=self.booth(e)
+        with patch.object(a,'worker',Mock(is_alive=Mock(return_value=True))):
+            a.message('Please pause the queue for now.',source='voice',message_id='hold',approved=True)
+        a.state['messages']=[]
+        a.tick(force=True)
+        self.assertEqual(settled(a)['copilotControl']['status'],'blocked')
+        self.assertEqual(s.calls,[])
+        e.assert_not_called()
+
+    def test_queue_control_provider_schema_grants_one_action_and_no_search_or_tracks(self):
+        from hyphy_engine.dj_agent import planning_request
+        e=Mock(side_effect=self.evaluate_control)
+        s,a=self.booth(e)
+        a.message('Hold the queue but let this song keep playing.',source='voice',message_id='test',approved=True)
+        settled(a)
+        request,packet=planning_request(e.call_args.args[0])
+        schema=json.loads(request)['text']['format']['schema']['properties']
+        control=schema['queueControl']['anyOf'][1]['properties']
+        self.assertEqual(control['requestId']['enum'],['test'])
+        self.assertEqual(control['action']['enum'],['hold'])
+        self.assertEqual(schema['trackIds']['maxItems'],0)
+        self.assertEqual(schema['search'],{'type':'null'})
+        self.assertEqual(set(packet),{'operatorRequest','queueControlPolicy'})
+        mismatch={**e.call_args.args[0],
+                  'operatorRequest':{'id':'status','role':'user','text':'What is playing?'}}
+        with self.assertRaisesRegex(ValueError,'approved operator turn'):
+            planning_request(mismatch)
+
+
 class AgentTests(unittest.TestCase):
     def test_planner_distinguishes_track_cadence_seconds_from_blend_beats(self):
         s=Session();s.update(secondsPerTrack=30,executionPlan={'secondsBetweenEntries':30,'transitions':[{'fadeBeats':16},{'fadeBeats':32}]})

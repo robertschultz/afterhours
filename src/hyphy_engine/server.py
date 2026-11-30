@@ -1,4 +1,5 @@
 """Local DJ services and the client command API."""
+from contextlib import nullcontext
 from http.server import SimpleHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -376,12 +377,15 @@ class Handler(RuntimeStaticHandler):
                         source='typed' if action=='start-new-queue' else data.get('source','typed')
                         text=data.get('text','Start a fresh queue.') if action=='start-new-queue' else data.get('text')
                         mode='fresh-start' if action=='start-new-queue' else data.get('queueMode','steer')
-                        if source=='voice':LIVE_VOICE.require(data.get('sessionId'))
-                        if source!='voice' and (mode in ('replace','fresh-start') or playback_requests.intent(text)=='fresh-start') and LIVE_VOICE.status()['status'] not in ('idle','closed','error'):
-                            raise ValueError('Stop Talk before starting a fresh queue. You can still steer this queue.')
-                        DJ_AGENT.handoff_commit=self.commit_handoff
-                        DJ_AGENT.reset_profile=self.reset_default_profile
-                        result=DJ_AGENT.message(text,source,data.get('messageId'),data.get('approveRequest') is True,mode,data.get('performanceContext'),data.get('approvePreparation') is True,data.get('surface'),data.get('nativeSettingsContext'),data.get('recapContext'),data.get('approveSessionCuration') is True)
+                        # Match Talk shutdown's voice-then-agent lock order so a
+                        # closed session cannot admit a checked but unaccepted turn.
+                        with LIVE_VOICE.lock if source=='voice' else nullcontext():
+                            if source=='voice':LIVE_VOICE.require(data.get('sessionId'))
+                            if source!='voice' and (mode in ('replace','fresh-start') or playback_requests.intent(text)=='fresh-start') and LIVE_VOICE.status()['status'] not in ('idle','closed','error'):
+                                raise ValueError('Stop Talk before starting a fresh queue. You can still steer this queue.')
+                            DJ_AGENT.handoff_commit=self.commit_handoff
+                            DJ_AGENT.reset_profile=self.reset_default_profile
+                            result=DJ_AGENT.message(text,source,data.get('messageId'),data.get('approveRequest') is True,mode,data.get('performanceContext'),data.get('approvePreparation') is True,data.get('surface'),data.get('nativeSettingsContext'),data.get('recapContext'),data.get('approveSessionCuration') is True)
                     elif action in ('catalog-play-next','catalog-put-back'):
                         result=DJ_AGENT.catalog_action(action,data.get('requestId'),data.get('trackId'),data.get('expected'),data.get('searchId'))
                     elif action=='track-feedback':

@@ -236,20 +236,20 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
 
     try:
         direction = opening_recovery.provisional_direction(s,snapshot,order)
-        semantic_recovery = bool(direction)
+        needs_successor = bool(direction)
         while True:
             pair=order[:2] if can_omit else order
-            if direction:
+            if needs_successor:
                 failed = pair[1]
                 rejected[failed['id']] = {'fromId':first['id'],'toId':failed['id'],
                     'reason':'The proposed opening successor conflicts with the set direction.'}
-            scans = pair[:1] if direction else pair
+            scans = pair[:1] if needs_successor else pair
             job=BackgroundAnalysis(s,startup['id'],scans,s.analysis_cache);s.background_job=job
             if s.native_analysis and s.decks == TWO and isolated_spare is None:
                 job.opening_spare_fallback = recover_opening_spare
             if rejected or isolated_spare is not None:
                 require_paused_spares()
-                job.authorize=lambda: require_recovery(None if direction else pair[1]['id'])
+                job.authorize=lambda: require_recovery(None if needs_successor else pair[1]['id'])
             previous=None
             while not job.done:
                 if rejected or isolated_spare is not None:require_recovery()
@@ -267,7 +267,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
                     row=measured[track['id']];track.update(bpm=row['bpm'],camelot=row.get('camelot'),engineChecked=True)
                 current,_=observe()
                 if abs(current['bpm']-target)>.15:raise BridgeError('Opening tempo changed during analysis. Music keeps playing; the handoff is held.')
-                if direction:
+                if needs_successor:
                     require_recovery()
                     try:
                         replacement = opening_recovery.successor(s,client,snapshot,startup,committed_ids,order,
@@ -281,7 +281,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
                     order=[first,copy.deepcopy(replacement),*[row for row in order[2:] if row['id']!=replacement['id']]]
                     s.event('Preparing a compatible opening successor on the spare deck.', 'queue',
                             previousId=pair[1]['id'],nextId=replacement['id'])
-                    direction = None
+                    needs_successor = False
                     continue
                 targets=snapshot.get('tempoTargets')
                 subset={**snapshot,'tempoTargets':[r for r in targets if r['trackId'] in {t['id'] for t in pair}] if targets else targets}
@@ -300,7 +300,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
                     try:
                         replacement=opening_recovery.successor(s,client,snapshot,startup,committed_ids,order,
                                                                rejected,measured[first['id']],observe,searched,
-                                                               isolated_spare=isolated_spare)
+                                                               isolated_spare=isolated_spare,direction=direction)
                     except opening_recovery.OpeningRecoveryHeld as changed:
                         raise OpeningHandoffHeld(str(changed)) from changed
                     if replacement is None:
@@ -357,7 +357,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
                           segmentBeats=window['endBeat']-startup['entryBeat'])
         startup.update(status='ready',preparedAt=time.time(),skipped=copy.deepcopy(skipped))
         if rejected:
-            startup['openingSuccessorRecovery' if semantic_recovery else 'measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
+            startup['openingSuccessorRecovery' if direction else 'measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
         edition_omissions = []
         with s.lock:
             s.check()

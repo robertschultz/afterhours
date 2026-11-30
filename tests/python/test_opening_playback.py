@@ -333,6 +333,31 @@ class OpeningTests(unittest.TestCase):
                         self.assertIsNone(session.availability.blocked(ids[1]))
                     session.stop();session.worker.join(2)
 
+    def test_opening_keeps_requested_direction_after_measured_successor_rejection(self):
+        session,report,trace,prepared,analysis,arm,ready=self.forrest_opening(retained_tail=True)
+        opener,fast_house,christian,noise,house=report['tracks']
+        fast_house.update(genre='House',artist='House artist A')
+        noise.update(genre='Noise')
+        house.update(genre='House',artist='House artist B')
+        candidates=copy.deepcopy([opener,noise,fast_house,christian,house])
+        candidates[2]['bpm']=120  # Measured 123.0063 BPM falls outside the opener's pitch limit.
+        session.update(candidates=candidates,agentDirection='switch to house')
+        session.plan([row['id'] for row in candidates],max_tempo_shift=2,source='planner')
+        with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+              patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analysis),
+              patch('hyphy_engine.cue_planner.verify_receipts'),patch('hyphy_engine.tempo_planner.TempoRamp')):
+            mixer.return_value.baselines={}
+            mixer.return_value.arm.side_effect=arm
+            session.start(initialize_mixer=True,immediate=True,rolling_queue=True)
+            self.assertTrue(ready.wait(4),session.snapshot()['message'])
+            recovery=session.snapshot()['startup']['openingSuccessorRecovery']
+            self.assertEqual([row['toId'] for row in recovery['rejected']],[noise['id'],fast_house['id']])
+            self.assertEqual(prepared,[house['id']])
+            self.assertEqual([item for item in trace if item.startswith('measure:')],
+                             ['measure:'+row['title'] for row in (opener,fast_house,house)])
+            self.assertEqual(trace.count('deck 1 play'),1)
+            session.stop();session.worker.join(2)
+
     def test_forrest_opening_recovers_exact_measured_tempo_route_with_retained_or_catalog_successor(self):
         for discover in (False,True):
             with self.subTest(discover=discover):

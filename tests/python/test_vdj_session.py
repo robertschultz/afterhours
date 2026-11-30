@@ -51,6 +51,177 @@ class SessionTests(unittest.TestCase):
                 110 if command.endswith('get_beatpos') and position==52 else query(command,kind))
             self.assertEqual(session.recheck_cue_grid(client,2,track,{'cueCandidates':[cue]},24),[])
 
+    def padded_cue_fixture(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from test_audio_analysis import LOCATOR, SID, Peer, report
+        from hyphy_engine.audio_analysis import read_scan, scan_track, verified_energy
+
+        saved, decoded = 137.14, 137.682
+        root = Path(self.enterContext(TemporaryDirectory()))
+        data = report()
+        frames = round(decoded*data['sampleRate'])
+        data.update(duration=decoded,totalFrames=frames,coveredFrames=frames)
+        prototype = data['features'][0]
+        data['features'] = [{**prototype,'seconds':i/2,'duration':min(.5,decoded-i/2),
+                             'rmsDb':-20 if i<272 else -80} for i in range(276)]
+        peer = Peer(root)
+        track = {'id':'virtualdj:'+SID,'title':'Quiet decoder padding fixture','artist':'Fixture',
+                 'bpm':128.0023193359375,'camelot':'4B','engine':{'selection_id':SID}}
+        end = 135.590667
+        with patch('test_audio_analysis.report',side_effect=lambda:copy.deepcopy(data)):
+            scan_track(peer,track,end,root=root,clock=peer.clock,wait=peer.wait)
+        energy = verified_energy(SID,saved,root,require_duration_match=True)
+        self.enterContext(patch('hyphy_engine.cue_planner.read_scan',side_effect=lambda sid:read_scan(sid,root)))
+        self.enterContext(patch('hyphy_engine.vdj_session.verified_energy',side_effect=lambda sid,length:verified_energy(sid,length,root)))
+        evidence = {'id':track['id'],'title':track['title'],'duration':saved,'energyMap':energy,
+                    'points':[{'label':'realEnd','seconds':end}],'variableTempo':False}
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        self.enterContext(patch.object(session,'sleep'))
+        self.enterContext(patch.object(session,'wait_observed'))
+        self.enterContext(patch.object(session,'match_tempo'))
+        return session,track,evidence,LOCATOR
+
+    def fraction_peer(self, track, locator, *, scale=137.682, deck=1, offset=0, read_duration=True):
+        from types import SimpleNamespace
+
+        anchor = 15.6
+        period = 60/track['bpm']
+        peer = SimpleNamespace(position=anchor,commands=[],playing=False,locator=locator)
+        def duration():
+            if not read_duration:
+                raise BridgeError('No absolute duration read')
+            return round(scale*1000)
+        peer.duration = duration
+        def query(command,kind=None):
+            if command in (f'deck {deck} play','deck 2 play'):
+                return peer.playing
+            fields = {f'deck {deck} get_time elapsed absolute':lambda:round(peer.position*1000),
+                      f'deck {deck} get_time total absolute':lambda:peer.duration(),
+                      f'deck {deck} get_beatpos':lambda:(peer.position-anchor)/period+.0+offset,
+                      f'deck {deck} get_filepath':lambda:peer.locator}
+            return fields[command]()
+        def send(command):
+            peer.commands.append(command)
+            if command == f'deck {deck} goto_first_beat':
+                peer.position = anchor
+            elif command.startswith(f'deck {deck} goto +'):
+                peer.position += int(command.rsplit('+',1)[1])*period
+            elif command == f'deck {deck} master_tempo on':
+                return
+            elif command.startswith(f'deck {deck} play ? nothing : deck {deck} goto '):
+                if not peer.playing:
+                    peer.position = float(command.split()[-1][:-1])*scale/100
+            elif command.startswith(f'deck {deck} goto '):
+                peer.position = float(command.split()[-1][:-1])*scale/100
+            else:
+                raise AssertionError(command)
+        peer.query,peer.send = query,send
+        return peer
+
+    def test_quiet_padding_replays_later_cues_with_native_fraction_duration(self):
+        from hyphy_engine import copilot_commands
+
+        session,track,evidence,locator = self.padded_cue_fixture()
+        test_bpm = 118.75
+        baseline = self.fraction_peer(track,locator,read_duration=False)
+        previous = session.measure_cues(baseline,track,evidence,track['bpm'],30,timed=True)
+        self.assertEqual([cue['offsetBeats'] for cue in previous],[0,16])
+        self.assertTrue(all('seekCalibration' not in cue for cue in previous))
+        old_exit = copilot_commands.verified_outro(previous,20,test_bpm,8,allow_bar_shift=True)
+        self.assertAlmostEqual(old_exit['exitBeat'],104,places=3)
+
+        paused = self.fraction_peer(track,locator)
+        cues = session.measure_cues(paused,track,evidence,track['bpm'],30,timed=True)
+        self.assertIn(32,[cue['offsetBeats'] for cue in cues])
+        chosen = copilot_commands.verified_outro(cues,20,test_bpm,8,allow_bar_shift=True)
+        self.assertAlmostEqual(chosen['exitBeat'],120,places=3)
+        self.assertAlmostEqual(chosen['exitBeat']*60/test_bpm,60.632,places=3)
+        self.assertEqual(cues[0]['recordingDuration'],137.14)
+        self.assertEqual(cues[0]['seekCalibration'],{'duration':137.682,'reportDigest':evidence['energyMap']['reportDigest']})
+        self.assertTrue(any('play ? nothing : deck 1 goto ' in command for command in paused.commands))
+
+        cue = next(row for row in cues if row['offsetBeats']==32)
+        # The isolated recording and the later performance deck can expose
+        # different supported denominators. Re-read the exact paused target.
+        target = self.fraction_peer(track,locator,scale=137.14,deck=2)
+        session.prepare_deck(target,track,2,test_bpm,cue=cue,checked=track)
+        self.assertAlmostEqual(target.position,cue['entrySeconds'],places=3)
+        session.match_tempo.assert_called_once_with(target,track,2,test_bpm)
+        self.assertEqual(len([cmd for cmd in target.commands if 'goto ' in cmd]),1)
+
+        shifted = self.fraction_peer(track,locator,deck=2,offset=24)
+        replayed, = session.recheck_cue_grid(shifted,2,track,{'cueCandidates':[cue]},24)
+        self.assertAlmostEqual(replayed['entryBeat'],cue['entryBeat']+24,places=3)
+        self.assertEqual(replayed['seekCalibration'],cue['seekCalibration'])
+        self.assertEqual(len(shifted.commands),4)
+        self.assertTrue(all(cmd.startswith('deck 2 play ? nothing : deck 2 goto ') for cmd in shifted.commands))
+
+    def test_calibrated_cue_guards_uncertain_duration_identity_and_lease_before_writes(self):
+        from hyphy_engine.vdj_session import TimedRefillRevoked
+
+        session,track,evidence,locator = self.padded_cue_fixture()
+        saved_peer = self.fraction_peer(track,locator)
+        cues = session.measure_cues(saved_peer,track,evidence,track['bpm'],30,timed=True)
+        cue = next(row for row in cues if row['offsetBeats']==32)
+        for problem in ('unknown scale','unavailable','unstable','identity','playing','revoked','wrong receipt'):
+            with self.subTest(problem=problem):
+                changed = copy.deepcopy(cue)
+                target = self.fraction_peer(track,locator,deck=2,
+                                            scale=138.15 if problem=='unknown scale' else 137.682,
+                                            read_duration=problem!='unavailable')
+                reads = []
+                plain = target.duration
+                def duration():
+                    reads.append(True)
+                    if problem=='unstable':
+                        return 137682+len(reads)*50
+                    if len(reads)==2:
+                        if problem=='identity':target.locator = 'different exact recording'
+                        if problem=='playing':target.playing = True
+                    return plain()
+                target.duration = duration
+                def authorize():
+                    if problem=='revoked' and len(reads)>=2:
+                        raise TimedRefillRevoked('Automatic lease was revoked')
+                if problem=='wrong receipt':
+                    changed['seekCalibration']['reportDigest'] = 'changed'
+                with session.preparation_authority(authorize), self.assertRaises(BridgeError):
+                    session.prepare_deck(target,track,2,118.75,cue=changed,checked=track)
+                self.assertEqual(target.commands,[])
+        session.match_tempo.assert_not_called()
+
+    def test_calibration_keeps_cue_readback_tolerance_and_refreshes_only_padded_timed_cache(self):
+        from hyphy_engine import cue_planner
+        from hyphy_engine.preparation_pool import PreparationPool
+
+        session,track,evidence,locator = self.padded_cue_fixture()
+        peer = self.fraction_peer(track,locator)
+        cues = session.measure_cues(peer,track,evidence,track['bpm'],30,timed=True)
+        cue = next(row for row in cues if row['offsetBeats']==32)
+        session.update(entryCadence=[30,60],secondsPerTrack=30)
+        cached = {**evidence,'cueCandidates':[cue],'preparationSeconds':30,'timedPreparation':True}
+        old_pool = PreparationPool(session,'old',[track],{track['id']:cached})
+        self.assertEqual(old_pool.pending,[track])
+        current = {**cached,'cueSeekVersion':cue_planner.CUE_SEEK_VERSION}
+        current_pool = PreparationPool(session,'current',[track],{track['id']:current})
+        self.assertEqual(current_pool.result,[current])
+        usual = {**cached,'energyMap':{**evidence['energyMap'],'duration':137.14}}
+        self.assertTrue(cue_planner.cached_cue_preparation(usual,30,True))
+
+        target = self.fraction_peer(track,locator,deck=2)
+        send = target.send
+        def drift(command):
+            send(command)
+            if 'goto ' in command:
+                target.position += .12  # The time fits, but the beat has moved beyond .2.
+        target.send = drift
+        with self.assertRaisesRegex(BridgeError,'selected cue moved'):
+            session.prepare_deck(target,track,2,118.75,cue=cue,checked=track)
+        session.match_tempo.assert_not_called()
+        self.assertEqual(len([cmd for cmd in target.commands if 'goto ' in cmd]),1)
+
     def test_key_change_keeps_exact_preparation_but_invalidates_partial_fit(self):
         session = DJSession(threading.Lock())
         current, cued, upcoming = tracks()

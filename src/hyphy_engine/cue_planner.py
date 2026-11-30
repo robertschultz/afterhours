@@ -49,6 +49,26 @@ def measured_rows(evidence, *, read_features=None):
     return observed[0]['features']
 
 
+CUE_SEEK_VERSION = 1
+
+
+def padded_cue_duration(saved, energy):
+    """Identify the quiet-padding receipt class that needs a new seek check."""
+    decoded = (energy or {}).get('duration')
+    if (type(saved) in (int,float) and type(decoded) in (int,float)
+            and .05 < decoded-saved <= 1):
+        return decoded
+    return None
+
+
+def cached_cue_preparation(cached, seconds, timed):
+    if (not cached or not cached.get('cueCandidates') or cached.get('preparationSeconds') != seconds
+            or bool(cached.get('timedPreparation')) != timed):
+        return False
+    return (not timed or not padded_cue_duration(cached.get('duration'),cached.get('energyMap'))
+            or cached.get('cueSeekVersion') == CUE_SEEK_VERSION)
+
+
 def window_stats(rows, start, end):
     if not (0 <= start < end) or end > rows[-1]['seconds'] + rows[-1]['duration'] + .05:
         raise ValueError('Cue window is outside the measured audio.')

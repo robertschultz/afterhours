@@ -44,7 +44,7 @@ Clones of the historical Afterhours repository that includes the native Cue app 
 
 - [VirtualDJ OSC](VDJ-BRIDGE.md) provides native playback and mixer controls.
 - [Native analysis](../native/analysis-bridge/README.md) measures decoded audio features on supported VirtualDJ hosts.
-- [Hyphy Curator](https://github.com/robertschultz/hyphy-curator) can propose related recordings when the rolling queue runs low. Run `HYPHY_ENGINE_HYPHY_CURATOR=1 ./setup` once, then launch with `HYPHY_ENGINE_HYPHY_CURATOR=1 ./start-hyphy-engine`. Hyphy Engine resolves and verifies the proposed recordings through the native catalog before adding them to the queue.
+- [Hyphy Curator](https://github.com/robertschultz/hyphy-curator) proposes recordings when the rolling queue runs low. It weighs recording-level genre evidence and measured mix quality, and can use a release-level tag when stronger evidence is scarce. Run `HYPHY_ENGINE_HYPHY_CURATOR=1 ./setup` once, then launch with `HYPHY_ENGINE_HYPHY_CURATOR=1 ./start-hyphy-engine`. Hyphy Engine resolves and verifies the proposed recordings through the native catalog before adding them to the queue.
 - To build browser provider assets, run `pnpm install --frozen-lockfile && pnpm build` from the repository root. The default music and performance servers start without this optional bundle.
 - For video continuation, run `.venv/bin/python -m hyphy_engine.performance_server` with a positive `--approved-h3-jobs` and a user-provided `--h3-seed-url`. The URL must refer to media on the configured provider that the operator is entitled to use. Live performer sessions require approved references supplied by the operator.
 

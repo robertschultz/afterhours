@@ -330,6 +330,31 @@ class QueuePlanningTests(unittest.TestCase):
                 self.assertEqual([row['id'] for row in queued['tracks']], ['a','b',expected])
                 self.assertEqual(queued['protectedIds'], ['a','b'])
 
+    def test_distinct_refill_follows_the_operator_style_not_a_planner_tail(self):
+        edge = RelatedArtist('Neighbor', '00000000-0000-0000-0000-000000000002',
+            'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
+            'Seed', datetime.now(timezone.utc))
+        for source, expected, style in (('planner', 'c', 'christian pop'), ('operator', 'd', 'deep house')):
+            with self.subTest(source=source):
+                opener = {**track('a'), 'artist':'Seed', 'genre':'Christian Pop'}
+                tail = {**track('b'), 'artist':'Tail Artist', 'genre':'Deep House'}
+                in_brief = {**track('c', bpm=127), 'artist':'Christian Artist', 'genre':'Christian Pop'}
+                related = {**track('d'), 'artist':'Neighbor', 'genre':'House'}
+                self.session.update(candidates=[opener, tail, in_brief, related], active=False, queuedUpdate=None)
+                self.session.plan(['a','b'])
+                policy = {**self.session.state['setlist'], 'sourceById':{'a':'planner','b':source}}
+                self.session.update(active=True, phase='playing', index=1, setlist=policy,
+                                    rollingQueue={'status':'ready'},
+                                    executionPlan={'id':'plan','applied':True,'targetBpm':125})
+                curator = Mock(enabled=True)
+                curator.related_artists.return_value = (edge,)
+                curator.hints.return_value = ()
+                RollingQueue(curator).tick(self.session, 30)
+                self.assertEqual(curator.hints.call_args.args[2:4], (style, (edge,)))
+                queued = self.session.snapshot()['queuedUpdate']
+                self.assertEqual([row['id'] for row in queued['tracks']], ['a','b',expected])
+                self.assertEqual(queued['protectedIds'], ['a','b'])
+
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')
         self.assertEqual(result['ids'], ['a', 'b', 'c', 'x', 'd'])

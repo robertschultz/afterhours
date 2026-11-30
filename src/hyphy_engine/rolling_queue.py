@@ -470,11 +470,11 @@ class RollingQueue:
                 requested_style = direction if redirect or direction in DIRECTED_GENRES else ''
                 requested_family = timed_genre(requested_style)
                 destination = ordinary_families(requested_style)
-                landing_families = destination or ordinary_families(tail.get('genre'))
                 if requested_style:
                     style = requested_style
                 elif state['setlist'].get('sourceById', {}).get(tail['id']) == 'operator':
                     style = timed_genre(tail.get('genre')) or style
+                landing_families = destination or ordinary_families(style)
             if not timed_set and self.hyphy_curator.enabled and len(order) - state['index'] - 1 <= 2:
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
                 anchors = (order[0], tail)

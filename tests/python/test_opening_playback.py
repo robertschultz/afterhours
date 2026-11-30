@@ -574,20 +574,96 @@ class OpeningTests(unittest.TestCase):
     def test_fast_opening_preserves_mixing_only_while_preparing_spare_decks(self):
         self.check_opening('mix')
 
+    def test_timed_opening_edition_omission_keeps_exact_start_receipt_and_live_controls(self):
+        for change in (None, 'sparse', 'operator', 'pin', 'late-pin', 'late-unpin', 'reorder-off', 'queue-changed'):
+            with self.subTest(change=change):
+                s, report, trace, _, _ = self.setup_session()
+                tracks = s.snapshot()['order']
+                tracks[1].update(title='JESUS IS COMING BACK SOON', artist='Forrest Frank')
+                repeated = {**tracks[1], 'id':'virtualdj:'+identity('lofi'), 'title':'JESUS IS COMING BACK SOON (LOFI)',
+                            'artist':'Forrest Frank & The Figs', 'engine':{'selection_id':identity('lofi')}}
+                later = {**tracks[2], 'id':'fourth', 'title':'Fourth song'}
+                tail = [] if change=='sparse' else [tracks[2],later]
+                requested = [*tracks[:2],repeated,*tail]
+                requested_ids = [row['id'] for row in requested]
+                s.update(candidates=requested)
+                s.plan(requested_ids,source='operator' if change=='operator' else 'planner')
+                if change in ('pin','late-unpin'):
+                    s.set_pins([repeated['id']])
+                s.update(entryCadence=[30],rollingQueue={'status':'ready'})
+                job = Mock(done=True,error=None,cache={},result=copy.deepcopy(report['tracks'][:2]),
+                           snapshot=Mock(return_value={'message':'Checked','status':'ready'}))
+                independent = {'id':'new-staged-edit','status':'needs-analysis','tracks':tracks}
+
+                def during_analysis(*_args):
+                    self.assertEqual(trace.count('deck 1 play'),1)
+                    if change=='late-pin':s.set_pins([repeated['id']])
+                    if change=='late-unpin':s.set_pins([])
+                    if change=='reorder-off':s.set_reorder_preference(False)
+                    if change=='queue-changed':
+                        s.update(queuedUpdate=independent)
+                    return job
+
+                with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=during_analysis),
+                      patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+                      patch('hyphy_engine.cue_planner.verify_receipts')):
+                    mixer.return_value.baselines={}
+                    if change=='queue-changed':
+                        with self.assertRaisesRegex(OpeningHandoffHeld,'new queue stays in place'):
+                            start_and_prepare(s,None,s.snapshot()['order'])
+                        self.assertEqual(s.state['queuedUpdate'],independent)
+                        self.assertNotIn('timedEditionOmission',s.state['startup'])
+                        self.assertTrue(s.state['telemetry']['decks'][0]['playing'])
+                        continue
+                    start_and_prepare(s,None,s.snapshot()['order'])
+                state = s.snapshot()
+                self.assertEqual([row['id'] for row in state['order']], ['0','1'])
+                queued = state['queuedUpdate']
+                receipt = state['startup'].get('timedEditionOmission')
+                if change in ('operator','pin','late-pin','reorder-off'):
+                    expected = requested_ids if change=='reorder-off' else requested_ids[:3]
+                    self.assertEqual([row['id'] for row in queued['tracks']],expected)
+                    self.assertIsNone(receipt)
+                    if change=='reorder-off':self.assertFalse(state['setlist']['allowReorder'])
+                    continue
+                if change=='sparse':
+                    self.assertIsNone(queued)
+                    self.assertEqual(state['timedContinuation'],[])
+                else:
+                    self.assertEqual([row['id'] for row in queued['tracks']],['0','1','2'])
+                    self.assertEqual([row['id'] for row in state['timedContinuation']],['fourth'])
+                self.assertEqual(receipt['omittedIds'],[repeated['id']])
+                self.assertEqual(receipt['retainedIds'],['0','1'] if change=='sparse' else ['0','1','2','fourth'])
+                self.assertEqual(state['startup']['skipped'][0]['code'],'duplicate-work-edition')
+                self.assertIsNone(s.availability.blocked(repeated['id']))
+
+                agent = dj_agent.DJAgent(s,evaluator=Mock())
+                agent.save = Mock()
+                request = {'status':'starting','sessionId':state['id'],'revision':agent.state['revision'],
+                           'orderIds':requested_ids}
+                agent.playback_request = copy.deepcopy(request)
+                agent.advance_playback()
+                self.assertEqual(agent.playback_request['status'],'playing')
+                s.update(startedAt=state['startedAt']+1)
+                agent.playback_request = copy.deepcopy(request)
+                agent.advance_playback()
+                self.assertEqual(agent.playback_request['status'],'failed')
+
     def test_timed_opening_deferral_preserves_only_a_trusted_operator_edition(self):
-        for source in ('operator','planner','unknown'):
+        for source in ('operator','planner','unknown','pinned'):
             with self.subTest(source=source):
                 s,report,_,_,_=self.setup_session()
                 tracks=s.snapshot()['order']
                 s.folder={'id':identity('test catalog')}
                 for row in tracks:row['genre']='House'
                 tracks[0].update(title='House + Disco = Love',artist='Fixture Producer')
-                edition={**tracks[0],'id':'edition','title':'House + Disco = Love (Extended Remix)',
+                edition={**tracks[0],'id':'virtualdj:'+identity('edition'),'title':'House + Disco = Love (Extended Remix)',
                          'engine':{'selection_id':identity('edition')}}
                 alternative={**tracks[0],'id':'virtualdj:'+identity('other'),'title':'Another Work','artist':'Another Producer',
                              'engine':{'selection_id':identity('other'),'folder_id':s.folder['id']}}
                 s.update(candidates=[*tracks,edition,alternative])
                 s.plan([row['id'] for row in [*tracks,edition]],source='operator' if source=='operator' else 'planner')
+                if source=='pinned':s.set_pins([edition['id']])
                 s.update(entryCadence=[30,60],rollingQueue={'status':'ready'})
                 job=Mock(done=True,error=None,cache={},result=copy.deepcopy(report['tracks'][:2]),
                          snapshot=Mock(return_value={'message':'Checked','status':'ready'}))
@@ -598,7 +674,7 @@ class OpeningTests(unittest.TestCase):
                     start_and_prepare(s,None,s.snapshot()['order'])
                 state=s.snapshot()
                 deferred=state['timedContinuation']
-                self.assertEqual([row['id'] for row in deferred],['edition'])
+                self.assertEqual([row['id'] for row in deferred],[edition['id']])
                 self.assertEqual(deferred[0]['queueSource'],'operator' if source=='operator' else 'planner')
                 if source=='unknown':deferred[0].pop('queueSource')
                 # The first staged continuation has been adopted as the pair advances.
@@ -610,10 +686,10 @@ class OpeningTests(unittest.TestCase):
                 catalog.done=True;catalog.seen={alternative['id']};s.catalog_job=catalog
                 roller.tick(s,25)
                 pending=s.snapshot()['queuedUpdate']
-                chosen='edition' if source=='operator' else alternative['id']
+                chosen=edition['id'] if source in ('operator','pinned') else alternative['id']
                 self.assertEqual([row['id'] for row in pending['tracks']],['0','1','2',chosen])
-                self.assertEqual(pending['sourceById'][chosen],'operator' if source=='operator' else 'planner')
-                self.assertEqual(pending.get('rollingTrackId'),None if source=='operator' else alternative['id'])
+                self.assertEqual(pending['sourceById'][chosen],'operator' if source in ('operator','pinned') else 'planner')
+                self.assertEqual(pending.get('rollingTrackId'),None if source in ('operator','pinned') else alternative['id'])
 
     def check_opening(self,mode):
         s,report,trace,playing,beat=self.setup_session()

@@ -6,6 +6,7 @@ from hyphy_engine import session_curation
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.playback_requests import named_recording
 from hyphy_engine.program_timeline import BeatTime
+from hyphy_engine.track_metadata import repeats_work, work_history
 from hyphy_engine.vdj_mixing import transition_recipe
 from hyphy_engine.vdj_session import validate_order
 
@@ -41,7 +42,9 @@ def quick_opening(session, query, found):
         qualified=bool(title and first_title==title and artist in first_artists)
         if wanted!=first_title and wanted not in first_artists and not qualified:
             continue
+        used_work = work_history([first])
         followups=sorted((row for row in candidates if row['id']!=first['id']
+                          and not repeats_work(row, used_work)
                           and (not qualified or normalized(row.get('title'))!=first_title)),
                          key=lambda row: abs(first['bpm']-row['bpm']))
         for second in followups:

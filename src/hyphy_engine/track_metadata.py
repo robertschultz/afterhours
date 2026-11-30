@@ -4,6 +4,7 @@ import math
 import re
 
 from hyphy_engine.catalog import is_digest, recording_id
+from hyphy_engine.dj_discovery import credit, normalized
 
 SCHEMA = "afterhours.track.v1"
 TEXT_FIELDS = ("title", "artist", "album", "genre", "remix", "label")
@@ -15,6 +16,58 @@ WHEEL = {
 }
 NOTES = ("C", "D-flat", "D", "E-flat", "E", "F", "G-flat", "G", "A-flat", "A", "B-flat", "B")
 PITCH = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
+
+
+BRACKETED_EDITION = re.compile(r'\(([^()]+)\)\s*$|\[([^\[\]]+)\]\s*$')
+SEPARATED_EDITION = re.compile(r'^(.*)\s+[-–—]\s+(.+)$')
+KNOWN_EDITION = re.compile(r'(?:original mix|extended (?:mix|remix|edit|version)|radio (?:edit|mix)|'
+                           r'club (?:mix|remix|edit)|remastered(?: \d{4})?|'
+                           r'(?:lofi|lo fi)(?: (?:mix|remix|edit|version))?)')
+EDITION_TYPE = re.compile(r'\b(?:mix|remix|edit|version|dub|remaster|remastered)\b')
+
+
+def work_credits(track):
+    """Match track editions by a recognized title suffix and overlapping credits."""
+    title = str(track.get('title') or '').strip()
+    edition = normalized(track.get('remix') or (track.get('metadata') or {}).get('remix'))
+    variant = False
+    while title:
+        bracketed = BRACKETED_EDITION.search(title)
+        separated = None if bracketed else SEPARATED_EDITION.fullmatch(title)
+        if bracketed:
+            base, suffix = title[:bracketed.start()].rstrip(), bracketed[1] or bracketed[2]
+        elif separated:
+            base, suffix = separated[1].rstrip(), separated[2]
+        else:
+            break
+        label = normalized(suffix)
+        if not normalized(base) or not (KNOWN_EDITION.fullmatch(label)
+                                       or (label == edition and EDITION_TYPE.search(label))):
+            break
+        title, variant = base, True
+    work = normalized(title)
+    return {(work, artist) for artist in credit(track.get('artist')) if work}, variant
+
+
+def remember_work(history, track):
+    keys, variant = work_credits(track)
+    all_works, known_editions = history
+    all_works.update(keys)
+    if variant:
+        known_editions.update(keys)
+
+
+def work_history(order):
+    history = (set(), set())
+    for track in order:
+        remember_work(history, track)
+    return history
+
+
+def repeats_work(track, history):
+    keys, variant = work_credits(track)
+    all_works, known_editions = history
+    return bool(keys & (all_works if variant else known_editions))
 
 
 def clean_text(value, limit=300):

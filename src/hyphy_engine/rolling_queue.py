@@ -5,18 +5,15 @@ from hyphy_engine import dj_settings
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.dj_bridge import BridgeError
-from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, normalized, rank_candidates, set_slot, style_for
+from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, normalized, rank_candidates, set_slot, style_for
 from hyphy_engine.queue_eligibility import automatic_end_marker_miss
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import TIMED_CATALOG_RESERVE_SECONDS, timed_catalog_scope, timed_refill_allowed
 from hyphy_engine.vdj_session import song_identity
+from hyphy_engine.track_metadata import repeats_work, work_history
 
 
 MAX_VERIFIED_REFERENCES = 128
-BRACKETED_EDITION = re.compile(r'\(([^()]+)\)\s*$|\[([^\[\]]+)\]\s*$')
-KNOWN_EDITION = re.compile(r'\b(?:original mix|extended (?:mix|remix|edit|version)|radio (?:edit|mix)|'
-                           r'club (?:mix|remix|edit)|remastered(?: \d{4})?)$')
-EDITION_TYPE = re.compile(r'\b(?:mix|remix|edit|version|dub|remaster|remastered)\b')
 CHRISTIAN_GENRES = frozenset(('christian','christian gospel','christian and gospel','christian contemporary',
                               'contemporary christian','christian pop','ccm'))
 UNSPECIFIED_GENRES = frozenset(('', 'other', 'unknown', 'music', 'dance', 'electronic', 'dance electronic',
@@ -25,34 +22,6 @@ DIRECTED_GENRES = frozenset((*HOUSE_STYLES, *CHRISTIAN_GENRES, 'gospel', 'disco'
                             'pop', 'hip hop', 'r and b', 'techno', 'trance', 'drum and bass', 'garage'))
 GENRE_REDIRECT = re.compile(r'(?:(?:switch|shift|change|move|transition|go)(?: the set)? '
                             r'(?:from .{1,60}? )?(?:to|into)|genre|new direction) (.+)')
-
-
-def work_credits(track):
-    """Use a confirmed version suffix only to prevent automatic work repeats."""
-    title, edition = song_identity(track)
-    match = BRACKETED_EDITION.search(title)
-    base = normalized(title[:match.start()]) if match else ''
-    suffix = normalized(match[1] or match[2]) if base else ''
-    variant = bool(suffix and (KNOWN_EDITION.search(suffix)
-                              or (suffix == normalized(edition) and EDITION_TYPE.search(suffix))))
-    name = base if variant else normalized(title)
-    return {(name, artist) for artist in credit(track.get('artist')) if name}, variant
-
-
-def work_history(order):
-    all_works, known_editions = set(), set()
-    for track in order:
-        keys, variant = work_credits(track)
-        all_works.update(keys)
-        if variant:
-            known_editions.update(keys)
-    return all_works, known_editions
-
-
-def repeats_work(track, history):
-    keys, variant = work_credits(track)
-    all_works, known_editions = history
-    return bool(keys & (all_works if variant else known_editions))
 
 
 def discovery_style(state, order):
@@ -223,7 +192,9 @@ class RollingQueue:
             used_work = work_history(order)
             deferred = state.get('timedContinuation') or []
             deferred_ids = {row['id'] for row in deferred if row.get('queueSource')=='planner'}
-            operator_deferred = {row['id'] for row in deferred if row.get('queueSource') == 'operator'}
+            pins = set(state.get('setPins', ()))
+            operator_deferred = {row['id'] for row in deferred
+                                 if row.get('queueSource') == 'operator' or row['id'] in pins}
             unavailable = {row['trackId'] for row in state.get('recordingAvailability', [])}
             tail = order[-1]
             artists = [normalized(track.get('artist')) for track in order[-2:]]

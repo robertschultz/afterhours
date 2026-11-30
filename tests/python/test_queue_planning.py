@@ -374,7 +374,7 @@ class QueuePlanningTests(unittest.TestCase):
     def test_automatic_refill_skips_an_alternate_mix_from_another_provider(self):
         original = catalog_track('netsearch://bp100','House + Disco = Love','Fixture Producer')
         remix = catalog_track('netsearch://ap100','House + Disco = Love (Windy City Classics Extended Remix)',
-                              'Fixture Producer & Guest Remixer')
+                              'Fixture Producer & Guest Remixer',remix='Windy City Classics Extended Remix')
         opening = catalog_track('netsearch://bp099','Lift Off','Fixture Producer')
         alternative = catalog_track('netsearch://bp101','New Direction','Fixture Producer',bpm=128)
         order = [opening, original]
@@ -395,6 +395,41 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(explicit['tracks'][-1],remix)
         self.assertEqual(explicit['sourceById'][remix['id']],'operator')
 
+    def test_timed_native_refill_and_direct_planner_stage_skip_lofi_editions(self):
+        original = catalog_track('netsearch://bp100','JESUS IS COMING BACK SOON','Forrest Frank')
+        opener = catalog_track('netsearch://bp099','joy.','Forrest Frank')
+        fresh = catalog_track('netsearch://bp101','Different Song','Related Artist',bpm=127)
+        for suffix in (' (LOFI)', ' [Lo-Fi Remix]', ' – Lo‑Fi', ' (Extended Mix) [LOFI]'):
+            with self.subTest(suffix=suffix):
+                duplicate = catalog_track('netsearch://ap100',original['title']+suffix,'The Figs & Forrest Frank')
+                order = [opener,original]
+                native = self.timed_set([row['id'] for row in order], rows=[*order,duplicate,fresh],
+                                        seen=[duplicate['id'],fresh['id']], index=1)
+                prefix = [native[row['id']]['id'] for row in order]
+                repeated = native[duplicate['id']]['id']
+                alternate = native[fresh['id']]['id']
+                with self.assertRaisesRegex(ValueError, 'another version'):
+                    self.session.revise_queue([*prefix,repeated],source='planner')
+                self.assertIsNone(self.session.state['queuedUpdate'])
+                RollingQueue().tick(self.session,25)
+                queued = self.session.snapshot()['queuedUpdate']
+                self.assertEqual([row['id'] for row in queued['tracks']], [*prefix,alternate])
+                self.assertEqual(queued['protectedIds'],prefix)
+                self.session.update(queuedUpdate=None)
+                self.session.revise_queue([*prefix,repeated],source='operator')
+                self.assertEqual(self.session.state['queuedUpdate']['tracks'][-1]['id'],repeated)
+                self.session.update(active=False)
+
+    def test_quick_named_opening_keeps_requested_version_and_chooses_another_work(self):
+        original = catalog_track('netsearch://bp100','Hello','Fixture Producer',bpm=125)
+        lofi = catalog_track('netsearch://ap100','Hello (LOFI)','Fixture Producer',bpm=125)
+        distinct = catalog_track('netsearch://bp101','Other Song','Fixture Producer',bpm=127)
+        rows = [original,lofi,distinct]
+        candidates = {'candidates':rows,'maxTempoShift':8}
+        found = [row['id'] for row in rows]
+        self.assertEqual(queue_planning.quick_opening(candidates,'Hello (LOFI)',found),[lofi['id'],distinct['id']])
+        self.assertEqual(queue_planning.quick_opening(candidates,'Hello',found),[original['id'],distinct['id']])
+
     def test_automatic_work_repeat_checks_past_the_recent_queue_window(self):
         first = catalog_track('netsearch://bp100','Old Favorite (Radio Edit)','Fixture Producer')
         order = [first]+[catalog_track(f'netsearch://bp{i}',f'Work {i}','Another Fixture') for i in range(101,117)]
@@ -410,6 +445,10 @@ class QueuePlanningTests(unittest.TestCase):
 
     def test_distinct_works_keep_lyrics_and_require_overlapping_artist_credits(self):
         for title, artist in (('Hello (In the Mix)','Fixture Producer'),
+                              ('Hello (Not the Original Mix)','Fixture Producer'),
+                              ('Hello (Not the Extended Mix)','Fixture Producer'),
+                              ('Hello (LOFI can wait)','Fixture Producer'),
+                              ('Hello (Lofi)','Unrelated Artist'),
                               ('Hello (I Miss You)','Fixture Producer'),
                               ('Hello (Extended Mix)','Unrelated Artist')):
             with self.subTest(title=title,artist=artist):

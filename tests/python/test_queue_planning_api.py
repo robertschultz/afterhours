@@ -41,6 +41,7 @@ class QueuePlanningHTTPTests(unittest.TestCase):
         committed=self.post('/api/set-session', {'action':'insert-track','trackId':'x'})
         self.assertEqual(preview['insertion'],committed['insertion'])
         self.assertEqual([track['id'] for track in committed['order']],['a','x','b'])
+        self.assertEqual(committed['setlist']['sourceById']['x'],'operator')
 
     def test_explicit_fresh_start_routes_to_the_authorized_agent_action(self):
         with patch.object(server.DJ_AGENT,'message',return_value={'status':'pending'}) as planner:

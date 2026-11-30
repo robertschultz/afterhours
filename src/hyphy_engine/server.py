@@ -476,7 +476,7 @@ class Handler(RuntimeStaticHandler):
                             return self.reply({'sessionId':snapshot['id'],'trackId':track_id,'insertion':receipt})
                         DJ_SESSION.hydrate_records([track_id],keep=placement['ids'])
                         result=DJ_SESSION.revise_queue(placement['ids'],reason='Operator requested a fitted queue insertion.',
-                                                       tempo_targets=placement['tempoTargets'])
+                                                       tempo_targets=placement['tempoTargets'],source='operator')
                         result={**result,'insertion':receipt}
                 elif action == 'prepare':
                     result = DJ_SESSION.prepare()

@@ -7,71 +7,156 @@ import os
 from pathlib import Path
 import threading
 import uuid
-from hyphy_engine.catalog import is_recording_id
+from hyphy_engine.catalog import recording_digest
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.background_analysis import merge_cleanup_pending
+from hyphy_engine.record_crate import WORKING_LIMIT
 
 FIELDS=('candidates','order','setlist','secondsPerTrack','excerptBars','maxTempoShift',
         'mixStyle','quickBlendSeconds','tempoTargets','query','artistFilter','genreFilter','bpmMin','bpmMax',
-        'analysis','aiReview','resumeBlocked','cleanupPending','recoveryHistory','recoveryRemainder')
-MAX_BYTES=2_000_000
+        'analysis','aiReview','resumeBlocked','cleanupPending','recoveryHistory','recoveryRemainder',
+        'recoveryHistoryTruncated')
+VERSION = 2
+MAX_BYTES = 2_000_000
+MAX_REMAINING = 12
+LEGACY_HISTORY_ROWS = 256
+# At the shortest supported 15-second cadence, three hours need 720 rows.
+AUDIT_HISTORY_ROWS = 1024
+
+
+def _operator_draft(session, state, committed):
+    """Select a pending operator choice only while its reserved prefix still holds."""
+    draft = state.get('queuedUpdate') or {}
+    if (draft.get('source') != 'operator' or draft.get('status') not in ('needs-analysis', 'analyzing', 'ready')
+            or not draft.get('tracks') or not session.queue_revision_authorized(draft)):
+        return {}
+    reserved = draft.get('protectedIds')
+    if not isinstance(reserved, list) or len(reserved)>len(committed):
+        return {}
+    index = state.get('index', -1)
+    protected = max(len(reserved), min(len(committed), max(0, index)+2))
+    current = [track['id'] for track in committed[:protected]]
+    proposed = [track['id'] for track in draft['tracks'][:protected]]
+    if reserved != current[:len(reserved)] or proposed != current:
+        return {}
+    return draft
 
 
 def recovery_state(session):
     # Copy only recovery metadata while holding the state lock. Live telemetry,
     # waveform samples, command receipts and running workers are never saved.
     with session.lock:
-        saved={key:copy.deepcopy(session.state[key]) for key in FIELDS if key in session.state}
-        saved['catalogFolder']=copy.deepcopy(session.folder)
-        pending=copy.deepcopy(session.state.get('queuedUpdate') or {})
-        index=session.state.get('index',-1)
-        current_ids=[t['id'] for t in session.state.get('order',[])]
-    if len(saved.get('candidates',[]))<2:return None
-    saved['recordingAvailability']=session.availability.snapshot()
-    if pending.get('tracks'):
-        # A selected tail belongs to the user's queue even while its audio is
-        # unprepared. Rebuild its cues after recovery; never revive its worker.
-        saved.update(order=pending['tracks'],analysis=None,aiReview=None,
-                     tempoTargets=pending.get('tempoTargets'))
-        saved['setlist']['sourceById'].update(pending.get('sourceById',{}))
-    order_ids=[track['id'] for track in saved['order']]
-    if len(order_ids)>12:
-        if (type(index) is not int or not 0<index<len(order_ids) or index>256 or
-                not 1<=len(order_ids)-index<=12 or order_ids[:index]!=current_ids[:index]):
-            raise ValueError('The long queue has no valid heard-history boundary.')
-        saved['recoveryWindow']={'heardIds':order_ids[:index],'remainingIds':order_ids[index:]}
-    ids=set(order_ids)
-    saved['setlist']['sourceById']={key:value for key,value in saved['setlist']['sourceById'].items() if key in ids}
+        state = session.state
+        catalog = state.get('candidates', [])
+        if len(catalog) < 2:
+            return None
+        current_order = state.get('order', [])
+        pending = _operator_draft(session, state, current_order)
+        order = pending.get('tracks') or current_order
+        index = state.get('index', -1)
+        compact_queue = len(order) > MAX_REMAINING or (bool(state.get('recoveryHistory')) and index > 0)
+        fields = [key for key in FIELDS if key in state and key not in ('order', 'candidates')]
+        if compact_queue:
+            fields = [key for key in fields if key not in ('analysis', 'aiReview')]
+        saved = {key: copy.deepcopy(state[key]) for key in fields}
+        saved['catalogFolder'] = copy.deepcopy(session.folder)
+        if pending.get('tracks'):
+            # Keep even an unprepared operator choice. Never revive its worker.
+            saved.update(analysis=None, aiReview=None, tempoTargets=copy.deepcopy(pending.get('tempoTargets')))
+            saved['setlist']['sourceById'].update(pending.get('sourceById', {}))
+        ids = [track['id'] for track in order]
+        selected = set(ids)
+        saved['setlist']['sourceById'] = {key: value for key, value in saved['setlist']['sourceById'].items()
+                                          if key in selected}
+        if compact_queue:
+            _compact_window(saved, order, ids, current_order, index, catalog, session.loader.namespace)
+        else:
+            saved.update(order=copy.deepcopy(order), candidates=copy.deepcopy(catalog))
+    saved['recordingAvailability'] = session.availability.snapshot()
     return saved
 
 
-
-def _audit_tracks(rows):
-    if (not isinstance(rows,list) or len(rows)>256 or
+def _audit_tracks(rows, *, limit=AUDIT_HISTORY_ROWS, namespace=None):
+    if (not isinstance(rows,list) or len(rows)>limit or
             any(not isinstance(t,dict) or set(t)!={'id','title','artist'} or
-                not is_recording_id(t['id']) or
+                recording_digest(t['id'], namespace=namespace) is None or
                 not isinstance(t['title'],str) or not t['title'].strip() or not isinstance(t['artist'],str)
                 for t in rows) or len({t['id'] for t in rows})!=len(rows)):
         raise ValueError('Saved recovery history is invalid.')
     return copy.deepcopy(rows)
 
 
-def _restore_window(saved):
+def _audit_reference(track):
+    return {'id':track['id'], 'title':track.get('title'), 'artist':track.get('artist')}
+
+
+def _compact_window(saved, order, ids, current_order, index, catalog, namespace):
+    """Save exact selected recordings and a separate non-playable audit history."""
+    if (type(index) is not int or not 0<index<len(ids) or
+            not 1<=len(ids)-index<=MAX_REMAINING or ids[:index]!=[t['id'] for t in current_order[:index]]):
+        raise ValueError('The long queue has no valid heard-history boundary.')
+    catalog_ids = [track['id'] for track in catalog]
+    available = set(catalog_ids)
+    queue_ids = set(ids)
+    if len(available) != len(catalog_ids) or len(queue_ids) != len(ids) or not queue_ids <= available:
+        raise ValueError('Saved long queue history does not match its exact order.')
+
+    remaining_ids = ids[index:]
+    keep = set(remaining_ids)
+    old = _audit_tracks(saved.get('recoveryHistory', []), namespace=namespace)
+    history = {row['id']: row for row in old if row['id'] not in keep}
+    for track in order[max(0, index-AUDIT_HISTORY_ROWS):index]:
+        history.pop(track['id'], None)
+        history[track['id']] = _audit_reference(track)
+    retained = _audit_tracks(list(history.values())[-AUDIT_HISTORY_ROWS:], namespace=namespace)
+
+    saved.update(candidates=copy.deepcopy(_working_catalog(catalog, queue_ids, keep, ids[index-1])),
+                 order=copy.deepcopy(order[index:]), analysis=None, aiReview=None,
+                 recoveryHistory=retained, recoveryRemainder=[],
+                 recoveryHistoryTruncated=(saved.get('recoveryHistoryTruncated') is True
+                                           or max(index, len(history))>AUDIT_HISTORY_ROWS),
+                 recoveryWindow={'remainingIds':remaining_ids, 'heardCount':len(retained)})
+    _project_window_preferences(saved, queue_ids, set(remaining_ids))
+
+
+def _working_catalog(catalog, queue_ids, remaining, fallback):
+    # Keep exact remaining tracks first, then the latest other catalog finds.
+    extras = [track['id'] for track in catalog if track['id'] not in queue_ids]
+    keep = remaining.union(extras[-(WORKING_LIMIT-len(remaining)):])
+    if len(keep) < 2:
+        keep.add(fallback)
+    return [track for track in catalog if track['id'] in keep]
+
+
+def _restore_window(saved, version, session):
     """Retain heard identities for audit, never restore a running index/grant."""
-    saved=copy.deepcopy(saved)
-    history=_audit_tracks(saved.get('recoveryHistory',[]))
-    remainder=_audit_tracks(saved.get('recoveryRemainder',[]))
-    if len(remainder)>1:raise ValueError('Saved recovery remainder is invalid.')
-    window=saved.get('recoveryWindow')
+    saved = copy.deepcopy(saved)
+    namespace = session.loader.namespace
+    if 'recoveryHistoryTruncated' in saved and type(saved['recoveryHistoryTruncated']) is not bool:
+        raise ValueError('The recovery history retention marker is invalid.')
+    history = _audit_tracks(saved.get('recoveryHistory', []),
+                            limit=LEGACY_HISTORY_ROWS if version==1 else AUDIT_HISTORY_ROWS,
+                            namespace=namespace if version==VERSION else None)
+    remainder = _audit_tracks(saved.get('recoveryRemainder', []), limit=1,
+                              namespace=namespace if version==VERSION else None)
+    window = saved.get('recoveryWindow')
     if window is None:
         # A new selected queue supersedes the old final-single recovery note.
-        if saved.get('order'):remainder=[]
+        if saved.get('order'):
+            remainder = []
+        elif version == VERSION and remainder:
+            catalog = saved.get('candidates')
+            if not isinstance(catalog, list) or not any(isinstance(row, dict) and row.get('id')==remainder[0]['id']
+                                                        for row in catalog):
+                raise ValueError('The final recovery recording is missing from the saved catalog.')
         return saved,history,remainder,False
+    if version == VERSION:
+        return _restore_compact_window(saved, window, history, remainder)
     order=saved.get('order')
     if (not isinstance(window,dict) or set(window)!={'heardIds','remainingIds'} or
-            not isinstance(order,list) or not 13<=len(order)<=268 or
-            not isinstance(window['heardIds'],list) or not 1<=len(window['heardIds'])<=256 or
-            not isinstance(window['remainingIds'],list) or not 1<=len(window['remainingIds'])<=12 or
+            not isinstance(order,list) or not MAX_REMAINING<len(order)<=LEGACY_HISTORY_ROWS+MAX_REMAINING or
+            not isinstance(window['heardIds'],list) or not 1<=len(window['heardIds'])<=LEGACY_HISTORY_ROWS or
+            not isinstance(window['remainingIds'],list) or not 1<=len(window['remainingIds'])<=MAX_REMAINING or
             any(not isinstance(t,dict) or not isinstance(t.get('id'),str) for t in order)):
         raise ValueError('Saved long queue history is invalid.')
     ids=[t['id'] for t in order]
@@ -82,13 +167,51 @@ def _restore_window(saved):
     if window['heardIds']+window['remainingIds']!=ids or len(set(ids))!=len(ids) or any(tid not in catalog_ids for tid in ids):
         raise ValueError('Saved long queue history does not match its exact order.')
     offset=len(window['heardIds'])
-    refs=[{'id':t['id'],'title':t.get('title'),'artist':t.get('artist')} for t in order]
-    history=_audit_tracks(refs[:offset]);tail=order[offset:]
-    remainder=_audit_tracks(refs[offset:]) if len(tail)==1 else []
-    # One last recording stays in Catalog with an explicit recovery receipt;
-    # do not invent a second recording or replay a heard one to make a pair.
-    saved.update(order=tail if len(tail)>=2 else [],analysis=None,aiReview=None)
-    kept={t['id'] for t in saved['order']}
+    history=_audit_tracks([_audit_reference(t) for t in order[:offset]], limit=LEGACY_HISTORY_ROWS,
+                          namespace=namespace)
+    if len(catalog)>100:
+        # Version 1 could write a catalog containing every heard track, past
+        # the ordinary restore limit. Check all of it before dropping history.
+        if len(catalog)>LEGACY_HISTORY_ROWS+WORKING_LIMIT:
+            raise ValueError('Saved long queue catalog is invalid.')
+        _, folders = session._restore_catalog_bindings(catalog)
+        if saved.get('catalogFolder') is None and len(folders)!=1:
+            raise ValueError('A saved multi-catalog crate needs a current catalog folder binding.')
+        saved['candidates'] = _working_catalog(catalog, set(ids), set(ids[offset:]), ids[offset-1])
+    return _restore_tail(saved, order[offset:], history, set(ids))
+
+
+def _restore_compact_window(saved, window, history, remainder):
+    if (not isinstance(window,dict) or set(window)!={'remainingIds','heardCount'} or
+            type(window['heardCount']) is not int or window['heardCount']!=len(history) or not history or remainder or
+            not isinstance(window['remainingIds'],list) or not 1<=len(window['remainingIds'])<=MAX_REMAINING):
+        raise ValueError('Saved long queue history is invalid.')
+    order = saved.get('order')
+    catalog = saved.get('candidates')
+    if (not isinstance(order,list) or not 1<=len(order)<=MAX_REMAINING or
+            not isinstance(catalog,list) or not 2<=len(catalog)<=WORKING_LIMIT or
+            any(not isinstance(t,dict) or not isinstance(t.get('id'),str) for t in (*order, *catalog))):
+        raise ValueError('Saved long queue catalog is invalid.')
+    ids = [track['id'] for track in order]
+    remaining = set(ids)
+    heard = {track['id'] for track in history}
+    if (window['remainingIds']!=ids or len(remaining)!=len(ids) or remaining & heard or
+            not remaining <= {track['id'] for track in catalog} or saved.get('analysis') is not None or
+            saved.get('aiReview') is not None):
+        raise ValueError('Saved long queue history does not match its exact order.')
+    return _restore_tail(saved, order, history, remaining)
+
+
+def _restore_tail(saved, tail, history, ids):
+    # One last recording stays in Catalog with a receipt. No substitute is
+    # selected to make a pair.
+    remainder = _audit_tracks([_audit_reference(tail[0])], limit=1) if len(tail)==1 else []
+    saved.update(order=tail if len(tail)>=2 else [], analysis=None, aiReview=None)
+    _project_window_preferences(saved, ids, {t['id'] for t in saved['order']})
+    return saved,history,remainder,True
+
+
+def _project_window_preferences(saved, ids, kept):
     policy=saved.get('setlist')
     if not isinstance(policy,dict):raise ValueError('Saved setlist preferences are invalid.')
     if (type(policy.get('allowReorder')) is not bool or not isinstance(policy.get('lockedIds'),list) or
@@ -103,12 +226,11 @@ def _restore_window(saved):
     targets=saved.get('tempoTargets')
     if targets is not None:
         if (not isinstance(targets,list) or any(not isinstance(row,dict) or set(row)!={'trackId','bpm'} or
-                row.get('trackId') not in ids or type(row.get('bpm')) not in (int,float) or
+                not isinstance(row.get('trackId'),str) or row['trackId'] not in ids or type(row.get('bpm')) not in (int,float) or
                 not math.isfinite(row['bpm']) or not 40<=row['bpm']<=300 for row in targets) or
                 len({row['trackId'] for row in targets})!=len(targets)):
             raise ValueError('Saved tempo targets are invalid.')
         saved['tempoTargets']=[row for row in targets if row['trackId'] in kept] or None
-    return saved,history,remainder,True
 
 
 def _restore_cleanup_metadata(session, saved):
@@ -136,9 +258,9 @@ class SessionRecovery:
             # uncertain native automation must survive even without a queue.
             cleanup=({'resumeBlocked':True,'cleanupPending':copy.deepcopy(session.state.get('cleanupPending'))}
                      if session.state.get('resumeBlocked') else None)
-        record={'version':1,'session':state,'cleanup':cleanup}
+        record={'version':VERSION,'session':state,'cleanup':cleanup}
         body=json.dumps(record,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
-        if len(body)>MAX_BYTES and state is not None:
+        if len(body)>MAX_BYTES and state is not None and (state.get('analysis') is not None or state.get('aiReview') is not None):
             state['analysis']=None;state['aiReview']=None
             body=json.dumps(record,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
         if len(body)>MAX_BYTES:raise ValueError('The queue recovery record exceeds its size limit.')
@@ -162,7 +284,8 @@ class SessionRecovery:
         if self.path.is_symlink() or not self.path.is_file() or self.path.stat().st_size>MAX_BYTES:
             raise ValueError('The queue recovery record is not a bounded regular file.')
         record=json.loads(self.path.read_bytes())
-        if not isinstance(record,dict) or record.get('version')!=1 or 'session' not in record:
+        if (not isinstance(record,dict) or type(record.get('version')) is not int or
+                record['version'] not in (1, VERSION) or 'session' not in record):
             raise ValueError('The queue recovery record has an unsupported format.')
         _restore_cleanup_metadata(session,record.get('cleanup'))
         state=record['session']
@@ -175,25 +298,30 @@ class SessionRecovery:
         # Legacy version 1 records stored cleanup only inside the queue. Keep
         # that safety evidence even if unrelated queue validation then fails.
         _restore_cleanup_metadata(session,state)
-        state,history,remainder,windowed=_restore_window(state)
+        if 'final' in state:
+            raise ValueError('The saved queue cannot contain an archive wrapper.')
+        state,history,remainder,windowed=_restore_window(state, record['version'], session)
         # The existing restore transaction validates exact recording identity,
         # catalog scope, ordering, cue digests and policy before committing.
         try:
             session.restore(state)
-            session.update(recoveryHistory=history,recoveryRemainder=remainder)
+            truncated = state.get('recoveryHistoryTruncated', False)
+            session.update(recoveryHistory=history, recoveryRemainder=remainder, recoveryHistoryTruncated=truncated)
             if windowed or remainder:
                 message=('The final remaining recording is retained in Catalog. Add another recording to prepare a new queue; playback is paused.' if remainder else
                     f'The remaining {len(state["order"])} records are restored, paused and awaiting fresh preparation. Earlier played records are retained in recovery history.')
                 session.update(message=message)
                 return {'status':'needs-analysis' if not remainder else 'catalog-only','restored':True,'tracks':len(state['order']),
-                    'playedHistoryCount':len(history),'remainingInCatalog':len(remainder),'analysisPreserved':False,'autoplay':False}
+                    'playedHistoryCount':len(history),'playedHistoryTruncated':truncated,
+                    'remainingInCatalog':len(remainder),'analysisPreserved':False,'autoplay':False}
             return {'status':'restored','restored':True,'tracks':len(state['order']),
                     'analysisPreserved':bool(state.get('analysis')),'autoplay':False}
         except (ValueError,OSError,BridgeError):
             if not state.get('analysis') and not state.get('aiReview'):raise
             crate=copy.deepcopy(state);crate.update(analysis=None,aiReview=None)
             session.restore(crate)
-            session.update(recoveryHistory=history,recoveryRemainder=remainder)
+            session.update(recoveryHistory=history, recoveryRemainder=remainder,
+                           recoveryHistoryTruncated=state.get('recoveryHistoryTruncated', False))
             session.update(message='The saved queue is restored. Its previous mix analysis needs refreshing.')
             return {'status':'needs-analysis','restored':True,'tracks':len(crate['order']),
                     'analysisPreserved':False,'autoplay':False}

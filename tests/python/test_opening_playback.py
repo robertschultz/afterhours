@@ -135,7 +135,7 @@ class OpeningTests(unittest.TestCase):
             self.assertIs(threading.current_thread(),s.worker)
             self.assertTrue(playing[0])
             expected=[row['id'] for row in tracks]
-            trace.append('measure:'+tracks[1]['title'])
+            trace.append('measure:'+tracks[-1]['title'])
             if protected=='late-pin':
                 if tracks[1]['title']=='UP!':
                     s.set_pins([chosen[1]['id']])
@@ -301,6 +301,71 @@ class OpeningTests(unittest.TestCase):
                     else:
                         self.assertFalse(s.snapshot().get('resumeBlocked'))
                         self.assertIn('deck 4 play ? nothing : deck 4 unload', peer.commands)
+
+    def test_ordinary_opening_stages_only_an_affine_successor_after_exact_play(self):
+        for scope in ('ongoing','finite','pinned','operator'):
+            with self.subTest(scope=scope):
+                session,report,trace,prepared,analysis,arm,ready=self.forrest_opening(
+                    protected='operator' if scope=='operator' else None)
+                rows=copy.deepcopy(report['tracks'][:3])
+                rows[1].update(artist='Forrest Frank Tribute',genre='Noise',bpm=120)
+                report['tracks'][1].update(artist='Forrest Frank Tribute',genre='Noise',bpm=120)
+                ids=[row['id'] for row in rows]
+                session.update(candidates=rows)
+                session.plan(ids,max_tempo_shift=2,source='operator' if scope=='operator' else 'planner')
+                if scope=='pinned':
+                    session.set_pins([ids[1]])
+                with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+                      patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analysis),
+                      patch('hyphy_engine.cue_planner.verify_receipts'),patch('hyphy_engine.tempo_planner.TempoRamp')):
+                    mixer.return_value.baselines={}
+                    mixer.return_value.arm.side_effect=arm
+                    session.start(initialize_mixer=True,immediate=True,rolling_queue=scope!='finite')
+                    self.assertTrue(ready.wait(4),session.snapshot()['message'])
+                    state=session.snapshot()
+                    self.assertEqual(trace.count('deck 1 play'),1)
+                    self.assertLess(trace.index('deck 1 play'),next(i for i,v in enumerate(trace) if v.startswith('measure:')))
+                    self.assertEqual(state['startup']['openingId'],ids[0])
+                    self.assertEqual(prepared,[ids[2] if scope=='ongoing' else ids[1]])
+                    self.assertEqual(bool(state['startup'].get('openingSuccessorRecovery')),scope=='ongoing')
+                    if scope=='ongoing':
+                        self.assertNotIn('measure:Oceans',trace)
+                        self.assertIsNone(session.availability.blocked(ids[1]))
+                    session.stop();session.worker.join(2)
+
+    def test_opening_keeps_requested_direction_after_measured_successor_rejection(self):
+        self.check_requested_opening_recovery(reject_noise=True)
+
+    def test_opening_keeps_requested_direction_when_initial_house_track_fails_tempo(self):
+        self.check_requested_opening_recovery(reject_noise=False)
+
+    def check_requested_opening_recovery(self, *, reject_noise):
+        session,report,trace,prepared,analysis,arm,ready=self.forrest_opening(retained_tail=True)
+        opener,fast_house,christian,noise,house=report['tracks']
+        fast_house.update(genre='House',artist='House artist A')
+        noise.update(genre='Noise')
+        house.update(genre='House',artist='House artist B')
+        lead=[opener,noise] if reject_noise else [opener]
+        candidates=copy.deepcopy([*lead,fast_house,christian,house])
+        candidates[len(lead)]['bpm']=120  # Measured 123.0063 BPM falls outside the opener's pitch limit.
+        session.update(candidates=candidates,agentDirection='switch to house')
+        session.plan([row['id'] for row in candidates],max_tempo_shift=2,source='planner')
+        with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+              patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analysis),
+              patch('hyphy_engine.cue_planner.verify_receipts'),patch('hyphy_engine.tempo_planner.TempoRamp')):
+            mixer.return_value.baselines={}
+            mixer.return_value.arm.side_effect=arm
+            session.start(initialize_mixer=True,immediate=True,rolling_queue=True)
+            self.assertTrue(ready.wait(4),session.snapshot()['message'])
+            field='openingSuccessorRecovery' if reject_noise else 'measuredRouteRecovery'
+            recovery=session.snapshot()['startup'][field]
+            rejected=[noise,fast_house] if reject_noise else [fast_house]
+            self.assertEqual([row['toId'] for row in recovery['rejected']],[row['id'] for row in rejected])
+            self.assertEqual(prepared,[house['id']])
+            self.assertEqual([item for item in trace if item.startswith('measure:')],
+                             ['measure:'+row['title'] for row in ([opener] if reject_noise else [])+[fast_house,house]])
+            self.assertEqual([v for v in trace if v.endswith(' play')],['deck 1 play'])
+            session.stop();session.worker.join(2)
 
     def test_forrest_opening_recovers_exact_measured_tempo_route_with_retained_or_catalog_successor(self):
         for discover in (False,True):

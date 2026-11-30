@@ -26,6 +26,31 @@ def genre_family(track):
     return 'christian and gospel' if value in GOSPEL_GENRES else value
 
 
+def provisional_direction(session, state, order):
+    """Return the recovery genre and whether the proposed successor already conflicts."""
+    from hyphy_engine.rolling_queue import ordinary_affinity, requested_genre, DIRECTED_GENRES, artist_matches
+    from hyphy_engine.hyphy_curator_refill import RelatedArtist
+
+    first, second = order[:2]
+    policy = state['setlist']
+    if (not state.get('rollingQueue') or state.get('entryCadence') or state.get('tempoTargets')
+            or state.get('mixStyle') != 'phrase' or dj_settings.lead(state) != 'all'
+            or not policy['allowReorder'] or policy['lockedIds'] or second['id'] in state.get('setPins',())
+            or policy['sourceById'].get(second['id']) != 'planner'):
+        return None, False
+    genre, redirect = requested_genre(state)
+    requested = genre if redirect or genre in DIRECTED_GENRES else None
+    style = requested or first.get('genre')
+    if not style or ordinary_affinity(second,style,(first,),()):
+        return requested, False
+    lookup = getattr(session.discovery, 'related_artists', None)
+    relations = [edge for edge in lookup((first,)) if isinstance(edge,RelatedArtist) and edge.public_seed_id()
+                 and artist_matches(first,edge.anchor)] if callable(lookup) else ()
+    if ordinary_affinity(second,style,(first,),relations):
+        return requested, False
+    return style, True
+
+
 def require_authority(session, snapshot, startup, committed_ids, rejected_ids, successor_id=None, *, isolated_spare=None):
     """Only the original automatic owner may omit its uncommitted next track."""
     session.check()
@@ -59,13 +84,13 @@ def require_authority(session, snapshot, startup, committed_ids, rejected_ids, s
 
 
 def successor(session, client, snapshot, startup, committed_ids, order, rejected, measured, observe, searched, *,
-              isolated_spare=None):
+              isolated_spare=None, direction=None):
     """Prefer retained candidates, then search the active native catalog within verified runway."""
     from hyphy_engine.track_metadata import repeats_work, work_history
     from hyphy_engine.vdj_session import song_identity
 
     opener = order[0]
-    family = genre_family(opener)
+    family = genre_family({'genre':direction}) if direction else genre_family(opener)
     namespace = session.loader.namespace
     if family in NON_SPECIFIC_GENRES or not recording_digest(opener['id'],namespace=namespace):
         return None
@@ -97,6 +122,10 @@ def successor(session, client, snapshot, startup, committed_ids, order, rejected
                 or type(bpm) not in (int,float) or not math.isfinite(bpm)
                 or not low-1e-6<=bpm<=high+1e-6):
             return False
+        if direction:
+            from hyphy_engine.rolling_queue import ordinary_affinity
+            if not ordinary_affinity(row,direction,(opener,),()):
+                return False
         try:
             session.require_recording_identity(row)
         except BridgeError:
@@ -128,7 +157,7 @@ def successor(session, client, snapshot, startup, committed_ids, order, rejected
     deadline = time.monotonic() + min(MAX_RECOVERY_SEARCH_SECONDS,bound)
     artists = credited_names(opener.get('artist'))
     terms = ((next(iter(artists.values()),''),frozenset(artists)),
-             (str(opener.get('genre') or '').strip(),frozenset()))
+             (str(direction or opener.get('genre') or '').strip(),frozenset()))
     for term, expected_credits in terms:
         key = normalized(term)
         if not key or key in searched or len(term)>95 or ';' in term or time.monotonic()>=deadline or runway()<9:

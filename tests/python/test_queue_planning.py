@@ -258,19 +258,43 @@ class QueuePlanningTests(unittest.TestCase):
                 if should_stage:
                     self.assertEqual(pending['tracks'][-1]['id'],'c')
 
-    def test_ordinary_refill_prefers_distinct_artist_at_equal_musical_fit(self):
-        for alt_key, expected in [('8A','d'),('2B','c')]:
-            with self.subTest(alt_key=alt_key):
+    def test_ordinary_refill_prefers_compatible_distinct_credits(self):
+        scenarios = (
+            ('same musical fit', 'Other', 'House', '8A', 125, 'd'),
+            ('small tempo difference', 'Other', 'House', '8A', 127, 'd'),
+            ('compatible neighbor style', 'Other', 'Deep House', '7A', 126, 'd'),
+            ('key clash', 'Other', 'House', '2B', 125, 'c'),
+            ('outside pitch limit', 'Other', 'House', '8A', 240, 'c'),
+            ('genre mismatch', 'Other', 'Techno', '8A', 125, 'c'),
+            ('co-credit overlap', 'Other feat. Seed', 'House', '8A', 125, 'c'),
+            ('missing credit', '', 'House', '8A', 125, 'c'),
+        )
+        for name, artist, genre, key, bpm, expected in scenarios:
+            with self.subTest(name=name):
                 seed = {**track('a'), 'artist':'Seed', 'genre':'House'}
                 tail = {**seed, **track('b')}
                 same = {**seed, **track('c')}
-                other = {**track('d',alt_key), 'artist':'Other', 'genre':'House'}
+                other = {**track('d',key,bpm), 'artist':artist, 'genre':genre}
                 self.session.update(candidates=[seed,tail,same,other],active=False,queuedUpdate=None)
                 self.session.plan(['a','b'])
                 self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
                                     executionPlan={'id':'plan','applied':True,'targetBpm':125})
-                RollingQueue().tick(self.session, 30)
-                self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],expected)
+                roller = RollingQueue()
+                roller.tick(self.session, 30)
+                snapshot = self.session.snapshot()
+                self.assertEqual([row['id'] for row in snapshot['order']], ['a','b'])
+                self.assertEqual([row['id'] for row in snapshot['queuedUpdate']['tracks']], ['a','b',expected])
+                self.assertEqual(snapshot['queuedUpdate']['rollingTrackId'], expected)
+                self.assertEqual(snapshot['queuedUpdate']['status'], 'needs-analysis')
+
+                if name == 'small tempo difference':
+                    self.session.state['queuedUpdate'].update(
+                        status='blocked', measuredFitMissId='d', error='No safe route in the measured cue windows.')
+                    roller.tick(self.session, 30)
+                    fallback = self.session.snapshot()['queuedUpdate']
+                    self.assertEqual([row['id'] for row in fallback['tracks']], ['a','b','c'])
+                    self.assertEqual(fallback['protectedIds'], ['a','b'])
+                    self.assertEqual(fallback['status'], 'needs-analysis')
 
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')

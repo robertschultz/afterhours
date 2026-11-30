@@ -14,6 +14,7 @@ from hyphy_engine.queue_eligibility import automatic_scan_miss
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         related_catalog_witness, timed_catalog_scope, timed_refill_allowed)
+from hyphy_engine.vdj_mixing import transition_recipe
 from hyphy_engine.vdj_session import song_identity
 from hyphy_engine.track_metadata import repeats_work, work_history
 
@@ -450,7 +451,10 @@ class RollingQueue:
                 distinct = bool(names and tail_credit and not names & tail_credit)
                 exact_style = bool(destination and timed_genre(candidate.get('genre')) == requested_family)
                 matches_direction = bool(destination and destination & ordinary_families(candidate.get('genre')))
-                return not exact_style, not matches_direction, musical_cost, not distinct, candidate['id']
+                # Within the requested style, prefer distinct credits with compatible keys.
+                # The existing queue admission and measured cue proof still decide whether it can play.
+                preferred_credit = distinct and transition_recipe(tail, candidate)['harmonicCompatible']
+                return not exact_style, not matches_direction, not preferred_credit, musical_cost, not distinct, candidate['id']
 
             folder = ((session.folder if timed_set else state.get('catalogFolder')) or {}).get('id')
             candidates = [track for track in state['candidates']

@@ -669,6 +669,57 @@ class SessionTests(unittest.TestCase):
                 self.doCleanups()
                 self.simulate_run(30,8,128,background=True,late_background=True,tail=tail)
 
+    def test_finite_request_retires_automatic_draft_without_regranting_rolling(self):
+        from test_copilot_commands import running
+        from hyphy_engine.dj_agent import DJAgent
+        from hyphy_engine.rolling_queue import RollingQueue
+        from hyphy_engine.vdj_discovery import timed_catalog_scope
+        from hyphy_engine.vdj_session import TimedRefillRevoked
+
+        for index in (0,1):
+            for origin in ('timed','ordinary','operator'):
+                with self.subTest(index=index,origin=origin):
+                    session = running()
+                    full = session.snapshot()
+                    session.update(order=full['order'][:2],index=index,entryCadence=[30,60],
+                                   rollingQueue={'status':'preparing'})
+                    session.folder = {'id':'current-catalog'}
+                    draft = {'id':'old-draft','status':'ready','tracks':full['order'],
+                             'protectedIds':['0','1'],'prepared':{field:full[field]
+                                 for field in ('analysis','aiReview','executionPlan')}}
+                    if origin != 'operator':
+                        draft['rollingTrackId'] = '2'
+                    if origin == 'timed':
+                        draft['timedScope'] = timed_catalog_scope(session.state,session.folder)
+                    session.update(queuedUpdate=draft)
+                    self.assertTrue(session.queue_revision_authorized(draft))
+                    agent = DJAgent(session,evaluator=Mock())
+                    agent.playback_request={'status':'playing','sessionId':full['id'],'scope':'ongoing'}
+                    message = 'Play those two and end the set'
+                    agent.accept_session_scope({'sessionScope':{'mode':'finite','message':message},
+                                                'trackIds':['0','1'],'search':None},
+                                               agent.state['revision'],session.snapshot(),
+                                               {'reason':'operator message','operatorRequest':{'text':message,'source':'voice'}})
+                    self.assertIsNone(session.state['rollingQueue'])
+                    if origin == 'operator':
+                        with patch.object(session,'verify_analysis_receipts'):
+                            self.assertIsNotNone(session.adopt_queue(index))
+                        continue
+                    with self.assertRaises(TimedRefillRevoked):
+                        session.require_queue_revision(draft['id'])
+                    self.assertIsNone(session.adopt_queue(index))
+                    session.update(agentDirection='Finish these two tracks')
+                    RollingQueue().tick(session,0)
+                    self.assertIsNone(session.state['queuedUpdate'])
+                    self.assertIsNone(session.state['rollingQueue'])
+                    self.assertEqual([row['id'] for row in session.state['order']],['0','1'])
+                    job = Mock(revision=draft['id'],cache={},done=False)
+                    session.background_job = job
+                    session.service_background(Mock(),30)
+                    job.step.assert_not_called()
+                    job.close.assert_called_once()
+                    self.assertIsNone(session.background_job)
+
     def test_rolling_set_preloads_before_committing_and_uses_a_later_bar_in_the_same_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='shifted')
 

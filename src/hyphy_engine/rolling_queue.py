@@ -543,7 +543,8 @@ class RollingQueue:
                 return
             redirect = genre_redirect.active(state)
             crate_only_redirect = genre_redirect.crate_only(state)
-            if (not crate_only_redirect and not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
+            discovery_allowed = not crate_only_redirect and (not trajectory or trajectory['canDiscover'])
+            if (discovery_allowed and not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
                     and len(order) - state['index'] - 1 <= 2):
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
                 anchors = (order[0], tail)
@@ -588,7 +589,7 @@ class RollingQueue:
             # verified tracks cover the next two handoffs. The pool pauses
             # native analysis before the mix and resumes it in the next gap.
             upcoming = len(order) - state['index'] - 1
-            if (trajectory and candidates and upcoming and not operator_deferred
+            if (trajectory and discovery_allowed and candidates and upcoming and not operator_deferred
                     and all(genre_trajectory.genre_label(row.get('genre')) not in trajectory['genres']
                             or tail_credit & credit(row.get('artist')) for row in candidates)):
                 if (catalog and not catalog.done and getattr(catalog,'trajectory_scope',None)==trajectory_scope
@@ -709,7 +710,7 @@ class RollingQueue:
                     self.unresolved_exact_results = 0
             if session.catalog_job and not session.catalog_job.done:
                 return
-            if crate_only_redirect or slack < (9 if quick else TIMED_CATALOG_RESERVE_SECONDS):
+            if not discovery_allowed or slack < (9 if quick else TIMED_CATALOG_RESERVE_SECONDS):
                 return
             prioritize_neighbor = timed_set and upcoming <= 2 and lookahead_seconds > RELATED_PREFETCH_START_SECONDS
             early_authority = (self.early_native_authority(session)
@@ -979,7 +980,8 @@ class RollingQueue:
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         exact_subject = direction_limit and direction_limit.kind != 'genre'
         trajectory = state.get('curatorGenrePhase')
-        if trajectory and (not (state.get('catalogFolder') or {}).get('id') or not ordinary_curator_allowed(state)):
+        if trajectory and (not trajectory['canDiscover'] or not (state.get('catalogFolder') or {}).get('id')
+                           or not ordinary_curator_allowed(state)):
             return False
         if timed_set and (not (style or exact_subject) or not scope[1] or not scope[2]):
             return False

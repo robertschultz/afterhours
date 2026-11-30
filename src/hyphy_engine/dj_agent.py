@@ -1372,6 +1372,7 @@ class DJAgent:
                 elif change['kind']=='discover':
                     self.settings.state['discover']=change['value']
                     redirect=s.get('genreRedirect')
+                    self.session.update(genreTrajectoryDiscover=change['value'])
                     if redirect:
                         self.session.update(genreRedirect={**redirect,'canDiscover':change['value']})
                     message=('New music discovery is on for future choices. Current preparation stays in place.' if change['value'] else
@@ -3562,7 +3563,9 @@ class DJAgent:
                  and (request.get('scope')=='ongoing' or bool(request.get('fastOpeningQuery'))))
         trajectory=request.get('genreTrajectory')
         if rolling or trajectory:options['rolling_queue']=True
-        if trajectory:options['trajectory']=trajectory
+        if trajectory:
+            self.session.update(genreTrajectoryDiscover=self.settings.state['discover'])
+            options['trajectory']=trajectory
         try:self.session.start(initialize_mixer=True,immediate=True,**options)
         except (ValueError,OSError,BridgeError) as exc:return fail(str(exc))
         self.state.update(status='starting',message='Starting the opening recording. Waiting for deck confirmation.')

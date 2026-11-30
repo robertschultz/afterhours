@@ -195,6 +195,31 @@ class GenreRedirectRefillTests(unittest.TestCase):
         self.assertEqual(kept['protectedIds'], pair_ids)
         self.session.require_queue_revision(kept['id'])
 
+    def test_discover_setting_controls_new_trajectory_lookups(self):
+        trajectory = genre_trajectory.begin({'requestId':'start-trajectory', 'phases':[
+            {'genres':['soulful house'],'minEntries':2,'basis':'requested'},
+            {'genres':['techno'],'minEntries':0,'basis':'requested'},
+        ]})
+        self.session.update(genreTrajectory=genre_trajectory.observe(trajectory,10,0,self.rows[0]),
+                            candidates=self.rows[:2])
+        self.roller.hyphy_curator=Mock(enabled=True,clock=lambda:11)
+        self.roller.hyphy_curator.related_artists.return_value=()
+        self.roller.hyphy_curator.hints.return_value=()
+
+        def set_discover(value):
+            expected=self.agent.settings.expected(self.session.snapshot(),self.agent.state['revision'])
+            self.agent.settings_action(f'catalog-{value}',{'kind':'discover','value':value},expected)
+
+        set_discover(False)
+        with patch.object(self.session,'discover_more',wraps=self.session.discover_more) as discover:
+            self.roller.tick(self.session,30,lookahead_seconds=28)
+            discover.assert_not_called()
+            self.roller.hyphy_curator.hints.assert_not_called()
+            set_discover(True)
+            self.roller.tick(self.session,30,lookahead_seconds=28)
+            discover.assert_called_once()
+            self.assertEqual(discover.call_args.args[0],'soulful house')
+
     def test_pending_target_survives_one_handoff_but_not_second_or_changed_owner(self):
         draft = self.stage_soul()
         state = self.session.state

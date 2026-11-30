@@ -373,7 +373,7 @@ class DJSession:
         """Detach the inputs to refill selection, including exact earlier recordings."""
         fields = ('id', 'startedAt', 'index', 'active', 'phase', 'order', 'candidates', 'entryCadence',
                   'agentDirection', 'genreRedirect', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
-                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'genreTrajectory')
+                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'genreTrajectory', 'genreTrajectoryDiscover')
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
             selected['catalogFolder'] = self.folder

@@ -108,7 +108,7 @@ def refill_target(state):
     desired = target_index(runtime)
     fallback = current if desired!=current else max(0,current-1)
     return {'requestId':runtime['requestId'], 'phaseIndex':desired,
-            'startedAt':runtime['startedAt'],
+            'startedAt':runtime['startedAt'], 'canDiscover':state.get('genreTrajectoryDiscover',True),
             'genres':tuple(runtime['phases'][desired]['genres']),
             'fallbackGenres':tuple(runtime['phases'][fallback]['genres']) if fallback!=desired else ()}
 

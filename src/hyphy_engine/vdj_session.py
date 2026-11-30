@@ -5178,8 +5178,12 @@ class DJSession:
                                 lookahead_slack = min(runway,exit_runway,copilot_commands.continuation_lookup_margin(
                                     self.state,current,window,cue_planner.cadence_interval(entry_cadence,index,cadence_anchor),elapsed_loop_seconds))
                     slack=max(slack,runway)
-                    if final_rolling and (self.state.get('queuedUpdate') or {}).get('metadataRecheckId'):
-                        slack=min(slack,exit_runway)
+                    if final_rolling:
+                        queued = self.state.get('queuedUpdate') or {}
+                        if queued.get('ordinaryTailScope'):
+                            slack = min(slack,max(0,exit_runway-(time.monotonic()-observed_at)))
+                        elif queued.get('metadataRecheckId'):
+                            slack = min(slack,exit_runway)
                     self.service_background(client,slack)
                     if timed_rolling:
                         verified = ready_timed_continuation()
@@ -5204,7 +5208,9 @@ class DJSession:
                     if rolling:
                         clock_elapsed = time.monotonic()-observed_at
                         options = {'lookahead_seconds':lookahead_slack-clock_elapsed}
-                        if can_budget_catalog and keep_rolling_tail and not timed_rolling:
+                        if can_budget_catalog and final_rolling and has_rolling_lease and not timed_rolling:
+                            # A penultimate lookup can expire in the first few seconds of
+                            # the final record. The measured exit already bounds a retry.
                             options['tail_runway'] = max(0,exit_runway-clock_elapsed)
                         rolling.tick(self,discovery_slack,**options)
                     self.service_catalog(client,discovery_slack,

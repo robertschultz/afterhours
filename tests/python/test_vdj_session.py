@@ -1159,6 +1159,7 @@ class SessionTests(unittest.TestCase):
         finite_before_exit = tail in ('finite-before-exit','finite-ready')
         before_preload = []
         tail_lookup_budgets = []
+        earlier_tail_runway = []
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
         timed_retry = control.removeprefix('slow-mixer-retry-') if control and control.startswith('slow-mixer-retry-') else None
@@ -1284,7 +1285,7 @@ class SessionTests(unittest.TestCase):
             def query(self,script,kind=None):return query(self,script,kind)
             def native_deadline(self,cutoff):return nullcontext()
 
-            catalog_step_budget = (lambda self,seconds:nullcontext()) if ready_priority else None
+            catalog_step_budget = (lambda self,seconds:nullcontext()) if ready_priority or tail=='missing' else None
 
         def sleep(seconds):
             if tail:
@@ -1626,6 +1627,18 @@ class SessionTests(unittest.TestCase):
             fn(Peer())
         if tail or rolling_rescue and rolling_rescue != 'missing-end':
             roller = self.enterContext(patch('hyphy_engine.rolling_queue.RollingQueue'))
+        if tail=='missing':
+            def observe_tail_retry_budget(session, slack, *, lookahead_seconds, tail_runway=0):
+                current = decks[1]
+                if (not earlier_tail_runway and session.state['index']==1 and current['playing']
+                        and current['beatPosition']<session.state['targetBeat'] and tail_runway>0):
+                    from hyphy_engine.copilot_commands import continuation_runway
+                    verified = continuation_runway(session.state['analysis'],current)
+                    earlier_tail_runway.append(tail_runway)
+                    self.assertGreater(tail_runway,26)
+                    self.assertLessEqual(tail_runway,verified)
+
+            roller.return_value.tick.side_effect = observe_tail_retry_budget
         if metadata_fallback:
             def recover_alternate(session, slack, *, lookahead_seconds):
                 pending = session.state.get('queuedUpdate') or {}
@@ -1877,6 +1890,8 @@ class SessionTests(unittest.TestCase):
             elif tail:
                 s.start(rolling_queue=tail!='finite')
                 result, = tail_terminal
+                if tail=='missing':
+                    self.assertEqual(len(earlier_tail_runway),1)
                 finite = tail.startswith('finite')
                 self.assertEqual(len(tail_observations),0 if tail=='finite' or finite_before_exit else 1)
                 self.assertEqual([row['id'] for row in result['order']],['0','1'])

@@ -6,9 +6,11 @@ import time
 import unittest
 from unittest.mock import Mock
 
+from hyphy_engine.dj_agent import DJAgent
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.vdj_session import DJSession, Cancelled
 from hyphy_engine.catalog import locator_digest, recording_id
+from hyphy_engine.voice_stop_requests import HISTORY_LIMIT, MESSAGES, WAIT_SECONDS
 
 
 class Peer:
@@ -86,6 +88,92 @@ class VoiceStopReceiptTests(unittest.TestCase):
         self.assertFalse(session.worker.is_alive())
         self.assertFalse(session.snapshot()['active'])
         return session.snapshot()
+
+    def agent(self, session):
+        return DJAgent(session, evaluator=Mock(side_effect=AssertionError('Spoken Stop needs no inference.')))
+
+    def test_agent_settles_the_exact_spoken_stop_from_the_worker(self):
+        for case, expected in (('exact', 'confirmed'), ('changed-track', 'unconfirmed')):
+            with self.subTest(case=case):
+                session, peer, release, _ = self.active(case)
+                agent = self.agent(session)
+                def readout(status):
+                    return {'id':'spoken-stop','status':status,'message':MESSAGES[status],'current':True}
+                accepted = agent.message('Stop the music', source='voice', message_id='spoken-stop')
+                self.assertEqual(accepted['voiceStopRequest'], readout('pending'))
+                self.assertEqual(accepted['messages'][-1]['text'], MESSAGES['pending'])
+                result = self.finish(session, release)
+                after = agent.snapshot()
+                self.assertEqual(after['voiceStopRequest'], readout(expected))
+                self.assertEqual(after['messages'][-1]['text'], MESSAGES['pending'])
+                self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
+                self.assertEqual('voiceStop' in result, expected == 'confirmed')
+                self.assertEqual(agent.snapshot(voice_stop_request_id='another-id')['voiceStopRequest'], None)
+
+    def test_agent_stop_timeout_is_bounded_and_never_upgrades_an_issued_uncertainty(self):
+        session, peer, release, _ = self.active()
+        agent = self.agent(session)
+        clock = [10.0]
+        agent.voice_stop_requests.clock = lambda: clock[0]
+        agent.message('Stop.', source='voice', message_id='timeout')
+        clock[0] += WAIT_SECONDS
+        for _ in range(2):
+            timed_out = agent.snapshot()['voiceStopRequest']
+            self.assertEqual((timed_out['status'],timed_out['current']), ('unconfirmed',True))
+        state = self.finish(session, release)
+        self.assertIn('voiceStop',state)
+        repeated = agent.message('Stop.', source='voice', message_id='timeout')
+        self.assertEqual(repeated['voiceStopRequest'],timed_out)
+        self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
+
+    def test_agent_duplicate_and_new_spoken_stops_keep_exact_request_scope(self):
+        session, peer, release, _ = self.active()
+        agent = self.agent(session)
+        first = agent.message('Stop.',source='voice',message_id='first')
+        duplicate = agent.message('Stop.',source='voice',message_id='first')
+        self.assertEqual(first['voiceStopRequest'], duplicate['voiceStopRequest'])
+        second = agent.message('Stop.',source='voice',message_id='second')
+        self.assertEqual(second['voiceStopRequest']['id'],'second')
+        older = agent.snapshot(voice_stop_request_id='first')['voiceStopRequest']
+        self.assertEqual(older,{'id':'first','status':'superseded','message':MESSAGES['superseded'],'current':False})
+        state = self.finish(session, release)
+        self.assertEqual(state['voiceStop']['requestIdDigest'], sha256(b'first').hexdigest())
+        latest = agent.snapshot()['voiceStopRequest']
+        self.assertEqual((latest['id'],latest['status'],latest['current']),('second','unconfirmed',True))
+        self.assertEqual(agent.message('Stop.', source='voice', message_id='first')['voiceStopRequest'], older)
+        self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
+
+    def test_agent_stop_never_masks_a_replacement_start_under_the_same_session(self):
+        for replacement in ('direct', 'new-startup', 'new-intent'):
+            with self.subTest(replacement=replacement):
+                session, _, release, _ = self.active()
+                agent = self.agent(session)
+                agent.message('Stop.',source='voice',message_id='old-stop')
+                stopped = self.finish(session, release)
+                self.assertEqual(agent.snapshot()['voiceStopRequest']['status'],'confirmed')
+                if replacement == 'direct':
+                    session.update(active=True,phase='loading')
+                elif replacement == 'new-startup':
+                    session.update(active=True,phase='playing',startup={'id':'b'*32,'playingAt':stopped['startedAt']})
+                else:
+                    agent.playback_request={'id':'new-play','sessionId':stopped['id'],'status':'choosing'}
+                old = agent.snapshot(voice_stop_request_id='old-stop')['voiceStopRequest']
+                self.assertEqual((old['status'],old['current']),('superseded',False))
+                self.assertEqual(session.state['id'],stopped['id'])
+
+    def test_agent_stop_history_is_bounded_and_rejects_an_unchanged_worker_receipt(self):
+        session, _, release, _ = self.active()
+        agent = self.agent(session)
+        agent.message('Stop.',source='voice',message_id='prior')
+        self.finish(session, release)
+        other = self.agent(session)
+        session.stop_voice = Mock()
+        unchanged = other.message('Stop.',source='voice',message_id='prior')['voiceStopRequest']
+        self.assertEqual(unchanged['status'],'unconfirmed')
+        for index in range(HISTORY_LIMIT):
+            other.message('Stop.',source='voice',message_id=f'new-{index}')
+        self.assertIsNone(other.snapshot(voice_stop_request_id='prior')['voiceStopRequest'])
+        self.assertEqual(len(other.voice_stop_requests.requests),HISTORY_LIMIT)
 
     def test_only_the_first_voice_stop_owns_the_active_pause(self):
         session, peer, release, track = self.active()

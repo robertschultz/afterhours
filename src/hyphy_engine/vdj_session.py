@@ -938,14 +938,8 @@ class DJSession:
         evidence=next((t for t in (snapshot.get('analysis') or {}).get('tracks',[]) if t.get('id')==track_id),None)
         return self._waveform(track_id, evidence) if evidence else None
 
-    def restore(self, saved):
-        """Explicit local recovery of a crate. Never restore active transport."""
-        if not isinstance(saved, dict):
-            raise ValueError('Saved set must be a session object.')
-        saved = saved.get('final', saved)
-        candidates = saved.get('candidates') if isinstance(saved, dict) else None
-        if not isinstance(candidates, list) or not 2 <= len(candidates) <= 100:
-            raise ValueError('Saved set needs 2–100 catalog records.')
+    def _restore_catalog_bindings(self, candidates):
+        """Validate exact backend identities before a catalog can be restored."""
         positions, folders, seen_ids = {}, set(), set()
         for track in candidates:
             if not isinstance(track, dict) or not isinstance(track.get('engine'), dict):
@@ -966,6 +960,17 @@ class DJSession:
             if query := self.catalog.keywords(track['artist'], track['title']):
                 positions[track['id']] = {'position': 0, 'query': query}
             folders.add(engine['folder_id'])
+        return positions, folders
+
+    def restore(self, saved):
+        """Explicit local recovery of a crate. Never restore active transport."""
+        if not isinstance(saved, dict):
+            raise ValueError('Saved set must be a session object.')
+        saved = saved.get('final', saved)
+        candidates = saved.get('candidates') if isinstance(saved, dict) else None
+        if not isinstance(candidates, list) or not 2 <= len(candidates) <= 100:
+            raise ValueError('Saved set needs 2–100 catalog records.')
+        positions, folders = self._restore_catalog_bindings(candidates)
         # A crate can retain recordings found in earlier folders. Their origin
         # is provenance, not the current search scope. Recover that scope
         # explicitly; all later search/load identity and folder guards remain.

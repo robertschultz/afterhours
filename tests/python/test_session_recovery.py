@@ -3,7 +3,7 @@ import copy,json,stat,tempfile,threading,unittest
 from pathlib import Path
 from unittest.mock import patch
 from hyphy_engine.dj_bridge import BridgeError
-from hyphy_engine.session_recovery import SessionRecovery,recovery_state
+from hyphy_engine.session_recovery import AUDIT_HISTORY_ROWS, MAX_BYTES, VERSION, SessionRecovery, recovery_state
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession
 
@@ -17,13 +17,27 @@ def session():
 
 
 class RecoveryTests(unittest.TestCase):
-    def long_session(self, index=24):
-        source=session()
-        tracks=[{'id':'virtualdj:'+identity('long-'+str(i)),'title':f'House record {i}','artist':'Fixture','bpm':125,
-                 'engine':{'selection_id':identity('long-'+str(i)),'folder_id':identity('long-folder')}} for i in range(32)]
-        source.update(candidates=tracks,order=tracks[:28],active=True,phase='playing',index=index,
-                      telemetry={'decks':[{'playing':True}]},executionPlan={'applied':True})
+    def long_session(self, index=24, size=28, extras=4):
+        source = session()
+        tracks = [{'id':'virtualdj:'+identity('long-'+str(i)), 'title':f'House record {i}',
+                   'artist':'Fixture', 'bpm':125,
+                   'engine':{'selection_id':identity('long-'+str(i)), 'folder_id':identity('long-folder')}}
+                  for i in range(size+extras)]
+        source.update(candidates=tracks, order=tracks[:size], active=True, phase='playing', index=index,
+                      telemetry={'decks':[{'playing':True}]}, executionPlan={'applied':True})
         return source
+
+    def legacy_window(self, source):
+        state = recovery_state(source)
+        order = source.state['order']
+        index = source.state['index']
+        state.update(order=copy.deepcopy(order), candidates=copy.deepcopy(source.state['candidates']),
+                     recoveryHistory=[], recoveryWindow={
+                         'heardIds':[track['id'] for track in order[:index]],
+                         'remainingIds':[track['id'] for track in order[index:]],
+                     })
+        state.pop('recoveryHistoryTruncated')
+        return state
 
     def test_checkpoint_keeps_provider_punctuation_out_of_native_search(self):
         source = session()
@@ -47,8 +61,10 @@ class RecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store=SessionRecovery(Path(directory)/'queue.json');store.save(source)
             stored=json.loads(store.path.read_text())['session']
-            self.assertEqual(stored['order'],original)
-            self.assertEqual(stored['recoveryWindow']['heardIds'],[t['id'] for t in original[:24]])
+            self.assertEqual(stored['order'], original[24:])
+            self.assertEqual(stored['recoveryWindow']['heardCount'], 24)
+            self.assertEqual(stored['recoveryWindow']['remainingIds'], [t['id'] for t in original[24:]])
+            self.assertEqual([t['id'] for t in stored['recoveryHistory']], [t['id'] for t in original[:24]])
             target=session();receipt=store.restore(target);restored=target.snapshot()
             self.assertEqual(receipt['status'],'needs-analysis');self.assertEqual(receipt['playedHistoryCount'],24)
             self.assertEqual(restored['order'],original[24:])
@@ -97,7 +113,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(again.state['recoveryRemainder'],[])
 
     def test_forged_long_history_and_oversized_fresh_queue_are_rejected_transactionally(self):
-        source=self.long_session();saved=recovery_state(source)
+        source=self.long_session();saved=self.legacy_window(source)
         for change in ('missing-boundary','wrong-prefix','wrong-tail','duplicate-prefix','unknown-history','fresh-invalid'):
             bad=copy.deepcopy(saved)
             if change=='missing-boundary':bad.pop('recoveryWindow')
@@ -115,6 +131,173 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(target.snapshot(),before)
         source.update(active=False,phase='ready',index=-1)
         with self.assertRaisesRegex(ValueError,'history boundary'):recovery_state(source)
+
+    def test_v1_long_checkpoint_retains_tail_and_history_at_its_original_writer_limit(self):
+        for index, size in ((24, 28), (256, 259)):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as directory:
+                source = self.long_session(index, size)
+                path = Path(directory)/'queue.json'
+                saved = self.legacy_window(source)
+                path.write_text(json.dumps({'version':1, 'session':saved}))
+                target = session()
+                restored = SessionRecovery(path).restore(target)
+                self.assertEqual(restored['playedHistoryCount'], index)
+                self.assertEqual(target.state['order'], source.state['order'][index:])
+                self.assertEqual(target.state['phase'], 'stopped')
+                self.assertFalse(restored['autoplay'])
+                # A discarded legacy history row still has to pass the backend guard.
+                saved['candidates'][0]['engine']['selection_id'] = identity('forged-legacy')
+                path.write_text(json.dumps({'version':1, 'session':saved}))
+                previous = target.snapshot()
+                with self.assertRaisesRegex(ValueError, 'identity'):
+                    SessionRecovery(path).restore(target)
+                self.assertEqual(target.snapshot(), previous)
+
+    def test_checkpoint_advances_on_disk_from_256_to_257(self):
+        source = self.long_session(256, 259)
+        order = source.state['order']
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionRecovery(Path(directory)/'queue.json')
+            self.assertTrue(store.save(source))
+            earlier = store.path.read_bytes()
+            source.update(index=257)
+            self.assertTrue(store.save(source))
+            self.assertNotEqual(store.path.read_bytes(), earlier)
+            target = session()
+            receipt = store.restore(target)
+            self.assertEqual(receipt['playedHistoryCount'], 257)
+            self.assertEqual(target.state['order'], order[257:])
+            self.assertFalse(receipt['autoplay'])
+
+    def test_checkpoint_preserves_three_hours_of_exact_history(self):
+        for index, size, seconds in ((360, 372, 30), (720, 732, 15)):
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as directory:
+                self.assertEqual(index*seconds, 3*3600)
+                source = self.long_session(index, size)
+                source.update(secondsPerTrack=seconds, mixStyle='phrase')
+                order = source.state['order']
+                # Existing cleanup uncertainty survives, without reviving its owner.
+                source.update(resumeBlocked=True, cleanupPending={'analysis':[{'deck':3, 'identityChanged':True}]})
+                source.state['analysis'] = {'history': 'x' * MAX_BYTES}
+                source.state['aiReview'] = {'unused': True}
+                source.state['setlist'] = {'allowReorder':False,
+                    'lockedIds':[order[0]['id'], order[index]['id']],
+                    'sourceById':dict.fromkeys((track['id'] for track in order), 'operator')}
+                source.state['tempoTargets'] = [{'trackId':order[i]['id'], 'bpm':125} for i in (0,index)]
+                path = Path(directory)/'queue.json'
+                store = SessionRecovery(path)
+                self.assertTrue(store.save(source))
+                self.assertLess(path.stat().st_size, MAX_BYTES)
+                compact = json.loads(path.read_bytes())
+                self.assertEqual(compact['version'], VERSION)
+                self.assertIsNone(compact['session']['analysis'])
+                self.assertLessEqual(len(compact['session']['candidates']), 48)
+                target = session()
+                result = store.restore(target)
+                self.assertEqual(result['playedHistoryCount'], index)
+                self.assertFalse(result['playedHistoryTruncated'])
+                self.assertEqual([track['id'] for track in target.state['recoveryHistory']],
+                                 [track['id'] for track in order[:index]])
+                self.assertEqual(target.state['order'], order[index:])
+                self.assertEqual(target.state['setlist']['lockedIds'], [order[index]['id']])
+                self.assertEqual(target.state['tempoTargets'], [{'trackId':order[index]['id'], 'bpm':125}])
+                self.assertEqual(set(target.state['setlist']['sourceById']),
+                                 {track['id'] for track in order[index:]})
+                self.assertEqual(target.state['index'], -1)
+                self.assertIsNone(target.state['executionPlan'])
+                self.assertTrue(target.state['resumeBlocked'])
+                self.assertFalse(result['autoplay'])
+
+    def test_long_checkpoint_keeps_operator_tail_before_analysis_finishes(self):
+        source = self.long_session(257, 260)
+        order = source.state['order']
+        recording = {**order[-1], 'id':'virtualdj:'+identity('pending-selection'), 'title':'Pending choice',
+                     'engine':{**order[-1]['engine'], 'selection_id':identity('pending-selection')}}
+        source.state['candidates'].append(recording)
+        source.state['queuedUpdate'] = {'tracks':order[:259]+[recording], 'status':'analyzing',
+                                        'sourceById':{recording['id']:'operator'}, 'worker':'runtime-only'}
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionRecovery(Path(directory)/'queue.json')
+            store.save(source)
+            target = session()
+            receipt = store.restore(target)
+            self.assertEqual(target.state['order'], order[257:259]+[recording])
+            self.assertEqual(target.state['setlist']['sourceById'][recording['id']], 'operator')
+            self.assertIsNone(target.state['queuedUpdate'])
+            self.assertIsNone(target.state['analysis'])
+            self.assertFalse(receipt['autoplay'])
+
+    def test_audit_budget_keeps_most_recent_identities_and_reports_omission(self):
+        count = AUDIT_HISTORY_ROWS+2
+        source = self.long_session(count, count+2)
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionRecovery(Path(directory)/'queue.json')
+            self.assertTrue(store.save(source))
+            target = session()
+            receipt = store.restore(target)
+            self.assertEqual(receipt['playedHistoryCount'], AUDIT_HISTORY_ROWS)
+            self.assertTrue(receipt['playedHistoryTruncated'])
+            self.assertEqual([track['id'] for track in target.state['recoveryHistory']],
+                             [track['id'] for track in source.state['order'][2:count]])
+            self.assertEqual(target.state['order'], source.state['order'][count:])
+            self.assertTrue(store.save(target))
+            again = session()
+            store.restore(again)
+            self.assertTrue(again.state['recoveryHistoryTruncated'])
+            self.assertEqual(again.state['recoveryHistory'], target.state['recoveryHistory'])
+
+    def test_compact_window_rejects_conflicting_boundaries_and_native_metadata(self):
+        source = self.long_session()
+        saved = recovery_state(source)
+        for change in ('wrong-tail', 'overlapping-history', 'duplicate-history', 'forged-backend',
+                       'bad-selection-id', 'missing-candidate', 'malformed-tempo', 'oversized-tail', 'archive-wrapper'):
+            bad = copy.deepcopy(saved)
+            if change == 'wrong-tail':
+                bad['recoveryWindow']['remainingIds'].reverse()
+            elif change == 'overlapping-history':
+                bad['recoveryHistory'][0]['id'] = bad['order'][0]['id']
+            elif change == 'duplicate-history':
+                bad['recoveryHistory'][1]['id'] = bad['recoveryHistory'][0]['id']
+            elif change == 'forged-backend':
+                bad['recoveryHistory'][0]['id'] = 'other:'+identity('elsewhere')
+            elif change == 'bad-selection-id':
+                bad['candidates'][0]['engine']['selection_id'] = identity('changed')
+            elif change == 'missing-candidate':
+                tid = bad['order'][0]['id']
+                bad['candidates'] = [track for track in bad['candidates'] if track['id'] != tid]
+            elif change == 'malformed-tempo':
+                bad['tempoTargets'] = [{'trackId':[], 'bpm':123}]
+            elif change == 'archive-wrapper':
+                replacement = session()
+                bad['final'] = {'candidates':replacement.state['candidates'], 'order':replacement.state['order']}
+            else:
+                bad['recoveryWindow']['remainingIds'] = bad['recoveryWindow']['remainingIds'] * 4
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)/'queue.json'
+                path.write_text(json.dumps({'version':VERSION, 'session':bad}))
+                target = session()
+                before = target.snapshot()
+                with self.assertRaises(ValueError):
+                    SessionRecovery(path).restore(target)
+                self.assertEqual(target.snapshot(), before)
+
+    def test_oversize_compact_save_retains_last_valid_file_and_oversize_read_fails_closed(self):
+        source = self.long_session()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)/'queue.json'
+            store = SessionRecovery(path)
+            store.save(source)
+            verified = path.read_bytes()
+            source.state['order'][0]['title'] = 'x' * MAX_BYTES
+            with self.assertRaisesRegex(ValueError, 'size limit'):
+                store.save(source)
+            self.assertEqual(path.read_bytes(), verified)
+            path.write_bytes(b' ' * (MAX_BYTES+1))
+            target = session()
+            before = target.snapshot()
+            with self.assertRaisesRegex(ValueError, 'bounded regular file'):
+                store.restore(target)
+            self.assertEqual(target.snapshot(), before)
 
     def test_short_prepared_checkpoint_preserves_verified_plan_identity(self):
         from test_cue_planner import fixture
@@ -221,6 +404,6 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):store.restore(session())
             backup=store.retain_invalid();store.save(session())
             self.assertEqual(backup.read_text(),'{invalid')
-            self.assertEqual(json.loads(store.path.read_text())['version'],1)
+            self.assertEqual(json.loads(store.path.read_text())['version'], VERSION)
 
 if __name__=='__main__':unittest.main()

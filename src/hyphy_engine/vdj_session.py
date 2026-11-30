@@ -1994,7 +1994,7 @@ class DJSession:
         if (rolling is True or isinstance(getattr(job,'timed_scope',None),tuple)) and not self.state.get('rollingQueue'):
             job.finish(str(RollingCatalogRevoked()))
             return
-        if isinstance(getattr(job,'related_prefetch',None),RelatedArtist) or getattr(job,'genre_redirect',None):
+        if isinstance(getattr(job,'related_prefetch',None),RelatedArtist) or isinstance(getattr(job,'genre_redirect',None),str):
             self.service_related_artist(client,job,lookahead_seconds)
             return
         if isinstance(getattr(job,'timed_scope',None),tuple):
@@ -2029,7 +2029,7 @@ class DJSession:
             try:job.authorize()
             except BridgeError as error:
                 job.finish(str(error));return
-            genre_search = bool(getattr(job,'genre_redirect',None))
+            genre_search = isinstance(getattr(job,'genre_redirect',None),str)
             reserve = genre_redirect.CATALOG_RESERVE_SECONDS if genre_search else RELATED_PREFETCH_YIELD_SECONDS
             margin = seconds_available - reserve
             remaining = job.deadline - job.clock()
@@ -2252,6 +2252,12 @@ class DJSession:
         cue_choices = [row for row in pending.get('cueChoices') or () if row['trackId'] in ids] or None
         if ids == committed:
             return None
+        transitions = pending.get('mixTransitions')
+        if transitions:
+            previous_edges = {(row.get('fromId'),row.get('toId')):row for row in transitions if isinstance(row,dict)}
+            # Keep the accepted explicit edges. Background fitting chooses
+            # a measured transition only for newly adjacent recordings.
+            transitions = [previous_edges.get(pair) for pair in zip(ids,ids[1:])]
         try:
             if not state['active']:
                 raise ValueError('The current run ended before the edited queue could be checked.')
@@ -2263,7 +2269,7 @@ class DJSession:
             replacement = {'id':uuid.uuid4().hex, 'tracks':tracks, 'protectedIds':protected,
                            'status':'blocked', 'prepared':None, 'reason':pending['reason'], 'error':message,
                            'source':'operator', 'tempoTargets':tempo_targets, 'cueChoices':cue_choices}
-        replacement.update(sourceById=sources, standingStyle=pending.get('standingStyle'))
+        replacement.update(sourceById=sources, mixTransitions=transitions, standingStyle=pending.get('standingStyle'))
         return replacement
 
     def service_background(self,client,seconds_available):

@@ -79,3 +79,11 @@ def draft_authorized(stamp, state, folder):
         and 0 <= state['index'] - expected['index'] <= 1
         and context(state, index=expected['index'], folder=folder, allow_mixing=True) == expected
         and context(state, index=approved['index'], folder=folder, allow_mixing=True) == approved)
+
+
+def crate_only(state):
+    """The accepted discovery preference survives fallback for this run."""
+    receipt = state.get('genreRedirect') or {}
+    approved = receipt.get('context') or {}
+    return (state.get('active') is True and receipt.get('canDiscover') is False
+            and (state.get('id'), state.get('startedAt')) == (approved.get('sessionId'), approved.get('startedAt')))

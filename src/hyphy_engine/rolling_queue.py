@@ -288,7 +288,7 @@ class RollingQueue:
             self.observe_genre_redirect(session, state)
             rolling = state.get('rollingQueue') or {}
             ordinary_reservation = not state.get('entryCadence') and rolling.get('reason')=='curator-pending'
-            if ordinary_reservation and (session.cancel.is_set() or not state['active']
+            if ordinary_reservation and (session.cancel.is_set() or not state['active'] or genre_redirect.crate_only(state)
                     or dj_settings.lead(state) != 'all' or not state['setlist']['allowReorder']
                     or not ordinary_curator_allowed(state)):
                 # Await a fresh runway calculation before using another source.
@@ -518,7 +518,7 @@ class RollingQueue:
                 self.release_curator_reservation(session)
                 return
             redirect = genre_redirect.active(state)
-            crate_only_redirect = redirect and not redirect.get('canDiscover')
+            crate_only_redirect = genre_redirect.crate_only(state)
             if (not crate_only_redirect and not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
                     and len(order) - state['index'] - 1 <= 2):
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
@@ -700,7 +700,7 @@ class RollingQueue:
             self.finish_genre_redirect(session, request)
 
     def reserve_genre_redirect(self, session, state, order, redirect, relations, lookahead):
-        if (not redirect.get('canDiscover') or not finite(lookahead) or lookahead <= genre_redirect.CATALOG_RESERVE_SECONDS
+        if (genre_redirect.crate_only(state) or not finite(lookahead) or lookahead <= genre_redirect.CATALOG_RESERVE_SECONDS
                 or state['index']+1 >= len(order)):
             return False
         request = redirect['requestId']
@@ -744,7 +744,9 @@ class RollingQueue:
         def authorize():
             with session.lock:
                 current = {**session.state, 'catalogFolder':session.folder}
-                if (session.cancel.is_set() or session.catalog_job is not job or genre_redirect.active(current) != redirect
+                active = genre_redirect.active(current)
+                if (session.cancel.is_set() or session.catalog_job is not job or not active
+                        or any(active[key] != redirect[key] for key in ('requestId', 'genre', 'status', 'context'))
                         or genre_redirect.context(current)!=context or job.clock()>=job.deadline):
                     raise RollingCatalogRevoked()
 

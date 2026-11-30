@@ -149,16 +149,24 @@ class GenreRedirectRefillTests(unittest.TestCase):
 
     def test_revision_keeps_manual_pick_without_inheriting_old_direction(self):
         first = self.stage_soul()
-        requested = [row['id'] for row in self.rows[:3] + self.rows[4:]]
-        self.session.revise_queue(requested, reason='Retain this operator pick.', source='operator')
+        second_manual = self.track(5, 'Second manual pick', 'Disco', 126)
+        self.session.update(candidates=self.rows+[second_manual])
+        requested = [row['id'] for row in self.rows[:3] + self.rows[4:] + [second_manual]]
+        transitions = [{'fromId':first, 'toId':second, 'technique':'short-handoff', 'blendBeats':8,
+                        'reason':'Requested explicit timing.'} for first,second in zip(requested,requested[1:])]
+        self.session.revise_queue(requested, reason='Retain these operator picks.', source='operator',
+                                 mix_transitions=transitions)
         mixed = self.session.state['queuedUpdate']
-        self.assertEqual(mixed['sourceById'], {self.rows[2]['id']:'planner', self.rows[4]['id']:'operator'})
+        manual = {self.rows[4]['id']:'operator', second_manual['id']:'operator'}
+        self.assertEqual(mixed['sourceById'], {self.rows[2]['id']:'planner', **manual})
         self.request('techno', 'techno')
         self.assert_stale(first)
         self.assert_stale(mixed)
         kept = self.session.state['queuedUpdate']
-        self.assertEqual([row['id'] for row in kept['tracks']], [row['id'] for row in self.rows[:2] + self.rows[4:]])
-        self.assertEqual(kept['sourceById'], {self.rows[4]['id']:'operator'})
+        self.assertEqual([row['id'] for row in kept['tracks']], [requested[0],requested[1],*requested[3:]])
+        self.assertEqual(kept['sourceById'], manual)
+        self.assertEqual(kept['mixTransitions'], [transitions[0],None,transitions[-1]])
+        self.assertEqual(kept['status'], 'needs-analysis')
         self.session.require_queue_revision(kept['id'])
 
     def test_pending_target_survives_one_handoff_but_not_second_or_changed_owner(self):
@@ -206,10 +214,19 @@ class GenreRedirectRefillTests(unittest.TestCase):
         self.agent.settings.state['discover'] = False
         self.request('soul', 'soulful house')
         self.assertFalse(self.session.state['genreRedirect']['canDiscover'])
+        self.roller.missed.update(row['id'] for row in self.rows[3:])
         with patch.object(self.session, 'discover_more') as discover:
             self.roller.tick(self.session, 30, lookahead_seconds=28)
+            self.assertEqual(self.session.state['genreRedirect']['status'], 'fallback')
+            self.assertIsNone(self.session.state['queuedUpdate'])
+            self.roller.tick(self.session, 30, lookahead_seconds=28)
             discover.assert_not_called()
-        self.assertEqual(self.session.state['genreRedirect']['status'], 'fallback')
+
+        expected = self.agent.settings.expected(self.session.snapshot(), self.agent.state['revision'])
+        self.agent.settings_action('enable-catalog', {'kind':'discover','value':True}, expected)
+        with patch.object(self.session, 'discover_more', wraps=self.session.discover_more) as discover:
+            self.roller.tick(self.session, 30, lookahead_seconds=28)
+            discover.assert_called_once()
 
 
 if __name__ == '__main__':

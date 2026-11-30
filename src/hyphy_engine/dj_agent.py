@@ -1356,6 +1356,9 @@ class DJAgent:
                     message=f'{name} preference saved: {label.lower()}. Future planning uses it within the available evidence; prepared music stays in place.'
                 elif change['kind']=='discover':
                     self.settings.state['discover']=change['value']
+                    redirect=s.get('genreRedirect')
+                    if redirect:
+                        self.session.update(genreRedirect={**redirect,'canDiscover':change['value']})
                     message=('New music discovery is on for future choices. Current preparation stays in place.' if change['value'] else
                              'New music discovery is off for future choices. Copilot draws from the saved crate; accepted searches and preparation can finish.')
                 elif change['kind']=='pin':

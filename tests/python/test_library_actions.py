@@ -15,6 +15,46 @@ class LibraryTests(unittest.TestCase):
         with patch.object(self.s,'revise_queue',wraps=self.s.revise_queue) as revise:
             s=library_action(self.s,{'action':'queue','trackId':'b'});revise.assert_called_once()
         self.assertEqual([t['id'] for t in s['order']],['a','b']);self.assertEqual(s['setlist']['sourceById']['b'],'operator')
+
+    def library_queue(self, heard, upcoming, *, playing):
+        tracks = [{'id': f'fixture-{index}', 'title': f'Record {index}', 'artist': 'Fixture',
+                   'bpm': 125, 'camelot': '8A'}
+                  for index in range(heard + upcoming + 2)]
+        order = tracks[:heard + upcoming]
+        self.s.update(candidates=tracks, order=order, index=heard, active=playing,
+                      phase='playing' if playing else 'paused',
+                      telemetry={'decks': [{'playing': playing}]},
+                      executionPlan={'applied': True} if playing else None,
+                      rollingQueue={'status': 'ready'} if playing else None)
+        return order, tracks[-2], tracks[-1]
+
+    def test_live_library_addition_counts_only_the_upcoming_window(self):
+        order, planned, picked = self.library_queue(40, 3, playing=True)
+        self.s.revise_queue([track['id'] for track in [*order, planned]], source='planner')
+        result = library_action(self.s, {'action': 'queue', 'trackId': picked['id']})
+        self.assertEqual(result['order'], order)
+        draft = result['queuedUpdate']
+        self.assertEqual(draft['tracks'], [*order, planned, picked])
+        self.assertEqual(draft['protectedIds'], [track['id'] for track in order[:42]])
+        self.assertEqual(draft['sourceById'], {planned['id']: 'planner', picked['id']: 'operator'})
+        self.assertEqual(draft['status'], 'needs-analysis')
+
+    def test_live_library_rejects_addition_when_the_staged_window_is_full(self):
+        order, planned, picked = self.library_queue(40, 11, playing=True)
+        self.s.revise_queue([track['id'] for track in [*order, planned]], source='planner')
+        before = self.s.snapshot()['queuedUpdate']
+        with self.assertRaisesRegex(ValueError, 'holds twelve tracks'):
+            library_action(self.s, {'action': 'queue', 'trackId': picked['id']})
+        self.assertEqual(self.s.snapshot()['queuedUpdate'], before)
+
+    def test_paused_library_does_not_infer_history_from_a_position(self):
+        order, picked, extra = self.library_queue(2, 9, playing=False)
+        result = library_action(self.s, {'action': 'queue', 'trackId': picked['id']})
+        self.assertEqual(result['order'], [*order, picked])
+        with self.assertRaisesRegex(ValueError, 'holds twelve tracks'):
+            library_action(self.s, {'action': 'queue', 'trackId': extra['id']})
+        self.assertEqual(self.s.snapshot()['order'], [*order, picked])
+
     def test_invalid_track_and_manual_playback_cannot_replace_set(self):
         with self.assertRaises(ValueError):library_action(self.s,{'action':'queue','trackId':'wrong'})
         self.s.update(telemetry={'decks':[{'playing':True}]})

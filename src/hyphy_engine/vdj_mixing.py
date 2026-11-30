@@ -18,6 +18,8 @@ from hyphy_engine.playback import (
 CONTROLS = ('eq_low_freq', 'eq_mid_freq', 'eq_high_freq', 'level')
 LEAD_CONTROLS = ('stem Vocal', 'stem Instru')
 LEAD_POLICY = 'single-lead-v1'
+CONTROL_LABELS = dict(zip(CONTROLS + LEAD_CONTROLS,
+                          ('bass', 'midrange', 'treble', 'channel fader', 'vocal stem', 'instrumental stem')))
 
 
 class MixerControlChanged(BridgeError):
@@ -83,6 +85,10 @@ def value(raw):
     if not math.isfinite(result) or not 0 <= result <= 1:
         raise BridgeError('Mixer control reading is outside 0–1.')
     return result
+
+
+def mixer_control_readback(controls):
+    return ', '.join(f'{CONTROL_LABELS[name]} {position:.0%}' for name,position in controls.items())
 
 
 def loop_cleanup_descriptor(value):
@@ -452,6 +458,7 @@ class TransitionMixer(PlaybackAutomation):
         self.outgoing = None
         self.lead_mode = None
         self.armed = None
+        self.arm_readback = None
         self.resume_controls = {}
         self.signal_pair = None
 
@@ -481,8 +488,12 @@ class TransitionMixer(PlaybackAutomation):
             if as_bool(self.read_field(client, 'playing', deck)):
                 raise BridgeError('Pause both decks before initializing EQ mixing.')
             controls = self.read(client,deck)
-            if any(abs(controls[k]-.5)>.025 for k in CONTROLS[:3]+self.lead_controls(client)) or controls['level']<.1:
-                raise BridgeError('Restore both decks’ frequency EQ and vocal/instrument stems to neutral, and raise their channel faders before mixing.')
+            blocked = {name:position for name,position in controls.items()
+                       if (position < .1 if name == 'level' else abs(position-.5) > .025)}
+            if blocked:
+                raise BridgeError('Restore both decks’ frequency EQ and vocal/instrument stems to neutral, '
+                                  'and raise their channel faders before mixing. '
+                                  f'Deck {deck_rotation.letter(deck)} readback shows {mixer_control_readback(blocked)}.')
             self.baselines[deck] = controls
 
     def initialize_opening(self,client):
@@ -570,6 +581,7 @@ class TransitionMixer(PlaybackAutomation):
         return actual
 
     def arm(self, client, outgoing, incoming, recipe):
+        self.arm_readback = None
         if as_bool(self.read_field(client, 'playing', incoming)):
             raise BridgeError('Incoming deck started manually; EQ was not changed.')
         self.outgoing,self.incoming,self.recipe = outgoing,incoming,recipe
@@ -597,6 +609,7 @@ class TransitionMixer(PlaybackAutomation):
         if self.lead_mode=='stems':settings.update(dict.fromkeys(LEAD_CONTROLS,0))
         actual=self.set_controls(client,incoming,settings)
         self.armed={outgoing:controls,incoming:actual}
+        self.arm_readback=(incoming_controls,settings)
         self.resume_controls.pop(outgoing,None)
         return actual
 
@@ -607,8 +620,11 @@ class TransitionMixer(PlaybackAutomation):
                 or abs(value(self.read_field(client, 'crossfader'))-deck_rotation.crossfader_end(self.outgoing))>.02):
             raise MixerControlChanged('The incoming channel is no longer silent. No transition was started.')
         self.validate_armed(client,check_stems=False)
-        self.armed[self.incoming]=self.set_controls(client,self.incoming,
-            {'eq_mid_freq':0,**dict.fromkeys(LEAD_CONTROLS,.5)})
+        settings = {'eq_mid_freq':0,**dict.fromkeys(LEAD_CONTROLS,.5)}
+        self.armed[self.incoming]=self.set_controls(client,self.incoming,settings)
+        if self.arm_readback is not None:
+            before,written = self.arm_readback
+            self.arm_readback=(before,{**written,**settings})
         self.lead_mode='frequency-eq'
         self.recipe.update(leadControl=self.lead_mode,
             leadControlNote='Stems lost readiness before the mix; midrange EQ reduces overlap but cannot isolate vocals.')
@@ -639,9 +655,22 @@ class TransitionMixer(PlaybackAutomation):
         self.execute(client, Action('ramp', clock, (f'hyphy_engine_{name}', control, deck, start, end, beats)))
 
     def begin(self, client):
+        self.arm_readback = None
         level=self.baselines[self.incoming]['level']
         beats=self.recipe['fadeBeats']
         self.ramp(client,'in_level',self.incoming,'level',level*self.recipe['entryLevel'],level,beats//2)
+
+    def unstarted_arm_readback(self, client, recipe):
+        if self.recipe is not recipe or self.arm_readback is None or self.ramps or self.done:
+            return {}
+        actual = self.read(client,self.incoming)
+        expected = self.armed[self.incoming]
+        before,written = self.arm_readback
+        if any(name not in actual or abs(actual[name]-position)>.001
+               for settings in (expected,written) for name,position in settings.items()):
+            return {}
+        return {name:{'before':before[name],'observed':actual[name]} for name in written
+                if abs(actual[name]-before[name])>.001}
 
     @staticmethod
     def signal_proof(incoming, outgoing):
@@ -765,6 +794,8 @@ class TransitionMixer(PlaybackAutomation):
         if as_bool(self.read_field(client, 'playing', deck)):
             raise BridgeError('Deck is still playing; its EQ was not reset.')
         self.set_controls(client,deck,self.baselines[deck])
+        if deck == self.incoming:
+            self.arm_readback = None
 
     def cancel_ramps(self, client):
         # Direct sends intentionally ignore the session cancel flag so takeover

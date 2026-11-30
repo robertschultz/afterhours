@@ -5,7 +5,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from hyphy_engine import dj_agent, dj_discovery, queue_planning
+from hyphy_engine import dj_agent, dj_discovery, queue_planning, tempo_planner
 from hyphy_engine.agent_loop import Lookups
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
@@ -559,6 +559,36 @@ class QueuePlanningTests(unittest.TestCase):
             roller.tick(self.session, 35)
         self.assertEqual(self.session.state['rollingQueue']['status'], 'held')
         self.assertIsNone(self.session.state['queuedUpdate'])
+
+    def test_timed_refill_uses_distinct_catalog_credit_before_shared_credit(self):
+        rows = [{**track(key, bpm=120), 'artist': artist, 'genre': 'Christian'} for key, artist in (
+            ('a', 'Forrest Frank'), ('b', 'Jordan & Joy'), ('c', 'Jordan & New Friend'),
+            ('d', 'Unrelated Artist'), ('e', 'Unrelated Artist feat. Sam'), ('f', 'Joy & Producer'))]
+        native = self.timed_set(['a', 'b'], rows=rows, seen=['c', 'd', 'e', 'f'])
+        # The ranker alone prefers a shared credit and would follow a fresh
+        # artist with a second recording by the same fresh artist.
+        order = [native[key] for key in ('c', 'd', 'e', 'f')]
+        with patch('hyphy_engine.rolling_queue.rank_candidates', return_value=(order, {row['id']: {} for row in order})):
+            RollingQueue().tick(self.session, 35)
+        staged = self.session.state['queuedUpdate']
+        self.assertEqual(staged['rollingTrackIds'], [native['d']['id'], native['c']['id']])
+        self.assertEqual(staged['protectedIds'], [native[key]['id'] for key in ('a', 'b')])
+        events = [row['musicEvidence'] for row in self.session.state['events'] if 'musicEvidence' in row]
+        self.assertEqual([row['adjacentCreditOverlap'] for row in events], [[], []])
+
+    def test_timed_refill_retries_a_distinct_recording_after_a_compatible_bridge(self):
+        rows = [{**track(key, bpm=bpm), 'artist': artist} for key, artist, bpm in (
+            ('a', 'Artist A', 125), ('b', 'Artist B', 125), ('c', 'Artist C', 136.3),
+            ('d', 'Artist D', 125), ('e', 'Artist D feat. Artist E', 125))]
+        native = self.timed_set(['a', 'b'], rows=rows, seen=['c', 'd', 'e'])
+        prefix = self.session.state['order']
+        self.session.state['executionPlan']['tempoSchedule'] = tempo_planner.estimate(prefix)
+        ranked = [native[key] for key in ('c', 'd', 'e')]
+        with (patch('hyphy_engine.rolling_queue.rank_candidates', return_value=(ranked, {row['id']: {} for row in ranked})),
+              patch.object(self.session, 'revise_queue', wraps=self.session.revise_queue) as stage):
+            RollingQueue().tick(self.session, 35)
+        self.assertEqual([call.args[0][-1] for call in stage.call_args_list], [native[key]['id'] for key in 'cdc'])
+        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackIds'], [native[key]['id'] for key in 'dc'])
 
     def related_fixture(self, *, relations=True):
         self.session = DJSession(threading.Lock(),client_factory=Mock(side_effect=AssertionError('No native connection')))

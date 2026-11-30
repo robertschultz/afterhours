@@ -27,7 +27,7 @@ def genre_family(track):
 
 
 def provisional_direction(session, state, order):
-    """Return the native genre to search only for a conflicting automatic handoff."""
+    """Return the recovery genre and whether the proposed successor already conflicts."""
     from hyphy_engine.rolling_queue import ordinary_affinity, requested_genre, DIRECTED_GENRES, artist_matches
     from hyphy_engine.hyphy_curator_refill import RelatedArtist
 
@@ -37,15 +37,18 @@ def provisional_direction(session, state, order):
             or state.get('mixStyle') != 'phrase' or dj_settings.lead(state) != 'all'
             or not policy['allowReorder'] or policy['lockedIds'] or second['id'] in state.get('setPins',())
             or policy['sourceById'].get(second['id']) != 'planner'):
-        return None
+        return None, False
     genre, redirect = requested_genre(state)
-    style = genre if redirect or genre in DIRECTED_GENRES else first.get('genre')
+    requested = genre if redirect or genre in DIRECTED_GENRES else None
+    style = requested or first.get('genre')
     if not style or ordinary_affinity(second,style,(first,),()):
-        return None
+        return requested, False
     lookup = getattr(session.discovery, 'related_artists', None)
     relations = [edge for edge in lookup((first,)) if isinstance(edge,RelatedArtist) and edge.public_seed_id()
                  and artist_matches(first,edge.anchor)] if callable(lookup) else ()
-    return None if ordinary_affinity(second,style,(first,),relations) else style
+    if ordinary_affinity(second,style,(first,),relations):
+        return requested, False
+    return style, True
 
 
 def require_authority(session, snapshot, startup, committed_ids, rejected_ids, successor_id=None, *, isolated_spare=None):

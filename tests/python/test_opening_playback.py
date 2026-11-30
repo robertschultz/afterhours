@@ -334,13 +334,20 @@ class OpeningTests(unittest.TestCase):
                     session.stop();session.worker.join(2)
 
     def test_opening_keeps_requested_direction_after_measured_successor_rejection(self):
+        self.check_requested_opening_recovery(reject_noise=True)
+
+    def test_opening_keeps_requested_direction_when_initial_house_track_fails_tempo(self):
+        self.check_requested_opening_recovery(reject_noise=False)
+
+    def check_requested_opening_recovery(self, *, reject_noise):
         session,report,trace,prepared,analysis,arm,ready=self.forrest_opening(retained_tail=True)
         opener,fast_house,christian,noise,house=report['tracks']
         fast_house.update(genre='House',artist='House artist A')
         noise.update(genre='Noise')
         house.update(genre='House',artist='House artist B')
-        candidates=copy.deepcopy([opener,noise,fast_house,christian,house])
-        candidates[2]['bpm']=120  # Measured 123.0063 BPM falls outside the opener's pitch limit.
+        lead=[opener,noise] if reject_noise else [opener]
+        candidates=copy.deepcopy([*lead,fast_house,christian,house])
+        candidates[len(lead)]['bpm']=120  # Measured 123.0063 BPM falls outside the opener's pitch limit.
         session.update(candidates=candidates,agentDirection='switch to house')
         session.plan([row['id'] for row in candidates],max_tempo_shift=2,source='planner')
         with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
@@ -350,12 +357,14 @@ class OpeningTests(unittest.TestCase):
             mixer.return_value.arm.side_effect=arm
             session.start(initialize_mixer=True,immediate=True,rolling_queue=True)
             self.assertTrue(ready.wait(4),session.snapshot()['message'])
-            recovery=session.snapshot()['startup']['openingSuccessorRecovery']
-            self.assertEqual([row['toId'] for row in recovery['rejected']],[noise['id'],fast_house['id']])
+            field='openingSuccessorRecovery' if reject_noise else 'measuredRouteRecovery'
+            recovery=session.snapshot()['startup'][field]
+            rejected=[noise,fast_house] if reject_noise else [fast_house]
+            self.assertEqual([row['toId'] for row in recovery['rejected']],[row['id'] for row in rejected])
             self.assertEqual(prepared,[house['id']])
             self.assertEqual([item for item in trace if item.startswith('measure:')],
-                             ['measure:'+row['title'] for row in (opener,fast_house,house)])
-            self.assertEqual(trace.count('deck 1 play'),1)
+                             ['measure:'+row['title'] for row in ([opener] if reject_noise else [])+[fast_house,house]])
+            self.assertEqual([v for v in trace if v.endswith(' play')],['deck 1 play'])
             session.stop();session.worker.join(2)
 
     def test_forrest_opening_recovers_exact_measured_tempo_route_with_retained_or_catalog_successor(self):

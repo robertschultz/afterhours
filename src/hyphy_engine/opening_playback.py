@@ -235,8 +235,8 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
         return lambda: require_recovery(failed_job.tracks[0]['id'])
 
     try:
-        direction = opening_recovery.provisional_direction(s,snapshot,order)
-        needs_successor = bool(direction)
+        direction, semantic_rejection = opening_recovery.provisional_direction(s,snapshot,order)
+        needs_successor = semantic_rejection
         while True:
             pair=order[:2] if can_omit else order
             if needs_successor:
@@ -357,7 +357,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
                           segmentBeats=window['endBeat']-startup['entryBeat'])
         startup.update(status='ready',preparedAt=time.time(),skipped=copy.deepcopy(skipped))
         if rejected:
-            startup['openingSuccessorRecovery' if direction else 'measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
+            startup['openingSuccessorRecovery' if semantic_rejection else 'measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
         edition_omissions = []
         with s.lock:
             s.check()

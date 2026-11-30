@@ -7,6 +7,7 @@ Commands preview by default; --execute permits a single live action.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import math
 import platform
@@ -27,6 +28,10 @@ SETUP_HINT = (
 
 
 from hyphy_engine.playback import PlaybackError as BridgeError, PlaybackReadTimeout, as_bool
+
+
+class BridgeDeadlineReached(BridgeError):
+    """The reserved time for a bounded metadata operation elapsed."""
 
 
 def osc_string(value: str) -> bytes:
@@ -163,7 +168,20 @@ class VirtualDJ:
 
     def check_budget(self):
         if self.deadline is not None and time.monotonic() >= self.deadline:
-            raise BridgeError("VirtualDJ request deadline reached; inspect current state before retrying.")
+            raise BridgeDeadlineReached("VirtualDJ request deadline reached; inspect current state before retrying.")
+
+    @contextmanager
+    def catalog_step_budget(self, seconds):
+        if type(seconds) not in (int,float) or not math.isfinite(seconds) or not 0 < seconds <= 1:
+            raise ValueError('A speculative catalog step needs up to one second.')
+        prior, socket_timeout = self.deadline, self.sock.gettimeout()
+        cutoff = time.monotonic()+seconds
+        self.deadline = min(cutoff,prior) if prior is not None else cutoff
+        try:
+            yield
+        finally:
+            self.deadline = prior
+            self.sock.settimeout(socket_timeout)
 
     def query(self, script, kind=None):
         self.check_budget()

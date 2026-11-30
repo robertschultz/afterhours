@@ -218,6 +218,22 @@ class DeadlineTests(unittest.TestCase):
                     operation()
         self.sock.sendto.assert_not_called()
 
+    def test_speculative_browser_budget_uses_earlier_cutoff_and_restores_socket(self):
+        from hyphy_engine.dj_bridge import BridgeDeadlineReached
+
+        self.sock.gettimeout.return_value=.45
+        with VirtualDJ(budget_seconds=4) as client:
+            with client.catalog_step_budget(.5):
+                self.assertEqual(client.deadline,10.5)
+                with client.catalog_step_budget(1):
+                    self.assertEqual(client.deadline,10.5)
+                self.now=10.5
+                with self.assertRaises(BridgeDeadlineReached):
+                    client.query('get_browsed_title')
+            self.assertEqual(client.deadline,14)
+            self.sock.settimeout.assert_called_with(.45)
+        self.sock.sendto.assert_not_called()
+
     def test_timeout_after_dispatch_is_unverified_and_never_retried(self):
         with VirtualDJ(budget_seconds=1) as client:
             with patch.object(client, "status", return_value={"decks":[{"title":"Test"}]*2, "automix":False}):

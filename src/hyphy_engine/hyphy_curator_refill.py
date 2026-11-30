@@ -25,6 +25,23 @@ CatalogRef = tuple[str, str]
 
 
 @dataclass(frozen=True)
+class RelatedArtist:
+    name: str
+    artist_id: str
+    source_url: str
+
+
+def artist_relation_cache():
+    try:
+        from hyphy_curator.artist_relations import ArtistRelationCache
+    except ModuleNotFoundError as error:
+        if error.name not in ('hyphy_curator','hyphy_curator.artist_relations'):
+            raise
+        return None
+    return ArtistRelationCache()
+
+
+@dataclass(frozen=True)
 class PlaybackConstraints:
     unavailable_recordings: frozenset[CatalogRef] = frozenset()
     public_references: tuple[tuple[str, CatalogRef], ...] = ()
@@ -129,7 +146,7 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
 
 
 class HyphyCuratorRefill:
-    def __init__(self, lookup=propose, *, enabled=None, clock=monotonic, wall_clock=None):
+    def __init__(self, lookup=propose, *, enabled=None, clock=monotonic, wall_clock=None, artist_relations=None):
         self.enabled = setting('HYPHY_CURATOR', os.getenv('AFTERHOURS_ALGORHYTHM')) == '1' if enabled is None else enabled
         self.lookup = lookup
         self.clock = clock
@@ -141,6 +158,46 @@ class HyphyCuratorRefill:
         self.memory = None
         self.requested_at = -float('inf')
         self.search_position = None
+        self.artist_relations = artist_relations if artist_relations is not None else artist_relation_cache() if self.enabled else None
+        self.relation_worker = None
+        self.relation_requested_at = -float('inf')
+
+    def related_artists(self, anchors):
+        """Read Curator's verified artist cache and refresh it off the playback worker."""
+        cache = self.artist_relations
+        if not self.enabled or cache is None:
+            return ()
+        names = {}
+        for track in anchors:
+            artist = str(track.get('artist') or '').strip()
+            if artist and len(artist) <= 120:
+                # Try the complete display credit first, including band names
+                # that use an ampersand. Individual co-credits can warm next.
+                names.setdefault(normalized(artist),artist)
+                for key, name in credited_names(artist).items():
+                    names.setdefault(key,name)
+        views = [(name,cache.get(name)) for name in tuple(names.values())[:4] if normalized(name)]
+        now = self.clock()
+        if (now-self.relation_requested_at >= RETRY_INTERVAL
+                and (self.relation_worker is None or not self.relation_worker.is_alive())):
+            missing = next((name for name, view in views if view.status == 'missing'),None)
+            if missing:
+                def refresh():
+                    try:cache.refresh(missing)
+                    except Exception as error:
+                        LOG.debug('Curator artist relations unavailable: %s',type(error).__name__)
+
+                self.relation_requested_at = now
+                self.relation_worker = Thread(target=refresh,name='hyphy-curator-artist-relations',daemon=True)
+                self.relation_worker.start()
+        results = {}
+        for _, view in views:
+            if view.status=='ready' and view.radio is not None:
+                for artist_id, name in view.radio.related_artists:
+                    key = normalized(name)
+                    if key and key not in names and 0 < len(name) <= 95 and ';' not in name:
+                        results.setdefault(key, RelatedArtist(name,artist_id,view.radio.source_url))
+        return tuple(results.values())[:12]
 
     def suggest_opening_artist(self, name):
         if not self.enabled:

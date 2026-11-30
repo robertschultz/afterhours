@@ -38,7 +38,10 @@ from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
 from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
 from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
-from hyphy_engine.vdj_discovery import CatalogSearch, TIMED_CATALOG_RESERVE_SECONDS, timed_refill_allowed, timed_scope_matches
+from hyphy_engine.dj_bridge import BridgeDeadlineReached
+from hyphy_engine.hyphy_curator_refill import RelatedArtist
+from hyphy_engine.vdj_discovery import (CatalogSearch, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
+                                        timed_refill_allowed, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import automatic_end_marker_miss, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message
 
@@ -339,16 +342,22 @@ class DJSession:
         """Persist first, then keep a bounded selection in the working set."""
         archived, inserted = self.crate.upsert(track, source=source, query=query, position=position, analysis=analysis)
         record = {k: v for k, v in archived.items() if k not in ('crate', 'crateSlot')}
+        self.keep_catalog_candidate(record, query, position, replace=True)
+        return record, inserted
+
+    def keep_catalog_candidate(self, record, query, position, *, replace=False):
+        """Keep a native candidate and its browser locator in the working set."""
         with self.lock:
             known = {t['id'] for t in self.state['candidates']}
-            if record['id'] in known:
-                self.state['candidates'] = [copy.deepcopy(record) if t['id'] == record['id'] else t for t in self.state['candidates']]
-            else:
+            inserted = record['id'] not in known
+            if inserted:
                 self.state['candidates'].append(copy.deepcopy(record))
+            elif replace:
+                self.state['candidates'] = [copy.deepcopy(record) if t['id'] == record['id'] else t for t in self.state['candidates']]
             if query:
                 self.positions[record['id']] = {'position': position or 0, 'query': query}
             self._trim_candidates()
-        return record, inserted
+            return inserted
 
     def hydrate_records(self, ids, keep=()):
         """Recall exact archived metadata; this never loads or plays audio.
@@ -1437,6 +1446,10 @@ class DJSession:
         if any(type(v) not in (int,float) or not math.isfinite(v) for v in (bpm_min,bpm_max)) or not 40<=bpm_min<=bpm_max<=300:
             raise ValueError('Choose a tempo range from 40 to 300 BPM.')
         with self.lock:
+            job = self.catalog_job
+            if (isinstance(getattr(job,'related_prefetch',None),RelatedArtist) and not job.done
+                    and not job.related_prefetch_running):
+                job.finish('Related-artist search yielded the catalog.')
             if self.catalog_job and not self.catalog_job.done:raise ValueError('A crate search is already in progress.')
             job=CatalogSearch(self,terms,artist,genre,bpm_min,bpm_max,recheck_missing=recheck_missing,
                               external_request_id=external_request_id,authorize=authorize,finish=finish,
@@ -1562,11 +1575,14 @@ class DJSession:
         """A new playing loop: the browser may show anything, so the dig searches its name again."""
         self._dig_resume=True
 
-    def service_catalog(self,client,seconds_available):
+    def service_catalog(self,client,seconds_available,*,lookahead_seconds=0):
         job=self.catalog_job
         # Audio timing has priority. Metadata work never loads a deck and stops
         # well before the beat-critical handoff. It resumes after that handoff.
         if not job or job.done:return
+        if isinstance(getattr(job,'related_prefetch',None),RelatedArtist):
+            self.service_related_artist(client,job,lookahead_seconds)
+            return
         rolling=getattr(job,'rolling',False)
         if isinstance(getattr(job,'timed_scope',None),tuple):
             try:job.authorize()
@@ -1590,6 +1606,33 @@ class DJSession:
         try:job.step(client)
         except (BridgeError,ValueError,OSError) as exc:
             job.done=True;job.publish('error',str(exc));self.event(str(exc),'catalog')
+
+    def service_related_artist(self, client, job, seconds_available):
+        limit = getattr(client,'catalog_step_budget',None)
+        with self.lock:
+            if self.catalog_job is not job or job.done:
+                return
+            try:job.authorize()
+            except BridgeError as error:
+                job.finish(str(error));return
+            margin = seconds_available-RELATED_PREFETCH_YIELD_SECONDS
+            if (not callable(limit) or not math.isfinite(margin) or margin <= 0
+                    or not self.background_job.navigation_idle() or job.clock()>=job.deadline):
+                job.finish('Related-artist search yielded to the next measured handoff.')
+                return
+            job.related_prefetch_running=True
+        try:
+            with limit(min(1,margin)):
+                job.step(client)
+        except (BridgeError,ValueError,OSError) as error:
+            message = ('The related-artist catalog step reached its timing limit.'
+                       if isinstance(error,BridgeDeadlineReached) else str(error))
+            with self.lock:
+                if self.catalog_job is job and not job.done:
+                    job.finish(message)
+        finally:
+            with self.lock:
+                job.related_prefetch_running=False
 
     def revise_queue(self,ids,reason='',mix_transitions=None,tempo_targets=None,preserve_prefix=0,cue_choices=None, *, source=None):
         """Stage a future revision without touching the playing/cued prefix."""
@@ -3670,7 +3713,10 @@ class DJSession:
                 waiting_for_continuation=False
                 stems_check_at=0
                 retried_mixer_window=False
+                can_prefetch_while_playing=bool(entry_cadence and planned and not final
+                                               and callable(getattr(client,'catalog_step_budget',None)))
                 while True:
+                    observed_at = time.monotonic()
                     # A near-boundary sample still reads identity, transport,
                     # tempo, meter and phase. Defer only console UI readbacks.
                     if not final and current['beatPosition'] >= goal-12:
@@ -3794,6 +3840,7 @@ class DJSession:
                                     continue  # adopt an insertion received as the last window ended
                                 self.state['phase']='stopping'
                         break
+                    measured_slack=slack if can_prefetch_while_playing else 0
                     slack=max(slack,runway)
                     self.service_background(client,slack)
                     with self.lock:
@@ -3810,8 +3857,10 @@ class DJSession:
                                 return_to_verified_exit=bool(planned)
                                 revised_final=True;break
                     discovery_slack = min(slack, exit_runway) if final_rolling else slack
-                    if rolling:rolling.tick(self,discovery_slack)
-                    self.service_catalog(client,discovery_slack)
+                    if rolling:
+                        rolling.tick(self,discovery_slack,lookahead_seconds=measured_slack-(time.monotonic()-observed_at))
+                    self.service_catalog(client,discovery_slack,
+                                         lookahead_seconds=measured_slack-(time.monotonic()-observed_at))
                     self.service_dig(client,discovery_slack)
                     job = self.background_job
                     if entry_cadence and job and not job.done and slack >= 14:

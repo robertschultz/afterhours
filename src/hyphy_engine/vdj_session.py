@@ -2077,10 +2077,23 @@ class DJSession:
                         raise ValueError(f"{row['title']} is another version of a work already in the queue.")
                     remember_work(history, row)
             prepared=cue_planner.revise_prepared_queue(s,order,mix_transitions,reason,protected,tempo_targets,cue_choices=cue_choices) if mix_transitions and not quick else None
+            provenance = {}
+            if source:
+                previous_draft = s.get('queuedUpdate') or {}
+                inherited = {}
+                if (previous_draft.get('status') in ('needs-analysis', 'analyzing', 'ready')
+                        and self.queue_revision_authorized(previous_draft)):
+                    previous_sources = previous_draft.get('sourceById', {})
+                    previous_tail = previous_draft.get('tracks', ())[len(previous_draft.get('protectedIds', ())):]
+                    inherited = {row['id']: previous_sources.get(row['id'], 'planner')
+                                 for row in previous_tail}
+                committed_ids = set(old)
+                provenance = {'source': source,
+                              'sourceById': {tid: inherited.get(tid, source) for tid in ids if tid not in committed_ids}}
             self.state['queuedUpdate']={'id':uuid.uuid4().hex,'tracks':order,'protectedIds':old[:protected],
                 'status':'ready' if prepared or quick else 'needs-analysis','reason':reason,'prepared':prepared,
                 **({'quick':True} if quick else {}),
-                **({'source':source, 'sourceById':{tid:source for tid in ids if tid not in old}} if source else {}),
+                **provenance,
                 'mixTransitions':copy.deepcopy(mix_transitions),'tempoTargets':copy.deepcopy(tempo_targets),
                 'cueChoices':copy.deepcopy(cue_choices) if cue_choices else None,
                 'standingStyle':copy.deepcopy(getattr(self,'standing_style',None))}

@@ -322,6 +322,24 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual([row['id'] for row in restored.state['recoveryHistory']],
                              [row['id'] for row in order[:258]])
 
+    def test_operator_queue_edit_keeps_the_existing_planner_pick_provenance(self):
+        source = session()
+        playing, cued, planned, picked = source.state['candidates']
+        source.update(active=True, phase='playing', index=0, order=[playing, cued],
+                      executionPlan={'applied': True}, telemetry={'decks':[
+                          {'id': playing['id'], 'playing': True}, {'id': cued['id'], 'playing': False},
+                      ]})
+        source.revise_queue([row['id'] for row in (playing, cued, planned)], source='planner')
+        library_action(source, {'action': 'queue', 'trackId': picked['id']})
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionRecovery(Path(directory)/'queue.json')
+            store.save(source)
+            restored = session()
+            self.assertFalse(store.restore(restored)['autoplay'])
+            self.assertEqual(restored.state['order'], [playing, cued, planned, picked])
+            self.assertEqual(restored.state['setlist']['sourceById'][planned['id']], 'planner')
+            self.assertEqual(restored.state['setlist']['sourceById'][picked['id']], 'operator')
+
     def test_audit_budget_keeps_most_recent_identities_and_reports_omission(self):
         count = AUDIT_HISTORY_ROWS+2
         source = self.long_session(count, count+2)

@@ -664,7 +664,7 @@ class SessionTests(unittest.TestCase):
         self.simulate_run(30,8,128,background=True,late_background=True)
 
     def test_rolling_tail_keeps_playing_after_an_untagged_verified_audio_block(self):
-        for tail in ('missing', 'blocked', 'stop', 'finite'):
+        for tail in ('missing','blocked','stop','takeover','finite','finite-before-exit','finite-after-exit','finite-ready'):
             with self.subTest(tail=tail):
                 self.doCleanups()
                 self.simulate_run(30,8,128,background=True,late_background=True,tail=tail)
@@ -755,6 +755,7 @@ class SessionTests(unittest.TestCase):
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None):
         """Deterministic peer simulation; this does not play or assess music."""
         ready_priority = rolling_rescue == 'ready-priority'
+        finite_before_exit = tail in ('finite-before-exit','finite-ready')
         before_preload = []
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
@@ -780,6 +781,9 @@ class SessionTests(unittest.TestCase):
             later.update(id='verified-later',entryBeat=128,exitBeat=late_exit,endBeat=late_exit+32,
                          entrySeconds=128*60/155,exitSeconds=late_exit*60/155,endSeconds=(late_exit+32)*60/155)
             extended['cueCandidates'].append(later)
+            if tail:
+                extended['cueCandidates'].append({**later,'id':'verified-nearer','exitBeat':256,'endBeat':288,
+                    'exitSeconds':256*60/155,'endSeconds':288*60/155})
             report['fingerprint']=cue_planner.fingerprint(report['tracks'])
         if bpms:
             for t,e,bpm in zip(pool,report['tracks'],bpms):
@@ -811,6 +815,7 @@ class SessionTests(unittest.TestCase):
         insertions=[]
         tail_observations=[]
         tail_terminal=[]
+        finite_scopes=[]
         failed_scan_beat=[]
         revoked_draft=[]
         scan_jobs=[]
@@ -876,12 +881,29 @@ class SessionTests(unittest.TestCase):
             s.update(telemetry=t);reads.append(now[0])
             if tail and s.state['index']==1 and s.state['phase']=='playing' and s.state['fadeBeats']==0:
                 current = decks[1]
-                if (current['playing'] and current['beatPosition']>=s.state['targetBeat']+12
-                        and not tail_observations):
+                goal = s.state['targetBeat']
+                if current['playing'] and current['beatPosition']>=goal+12 and not tail_observations:
                     tail_observations.append(current['beatPosition'])
                     self.assertEqual(s.final_preparation_runway(pool[1],1,current),0)
                     if tail=='stop':
                         s.stop(expected={'sessionId':s.state['id'],'startedAt':s.state['startedAt']})
+                    elif tail=='takeover':
+                        s.stop(pause=False)
+                if ((finite_before_exit or tail=='finite-after-exit') and not finite_scopes
+                        and current['playing'] and current['beatPosition']>=goal+(-4 if finite_before_exit else 12)):
+                    from hyphy_engine.dj_agent import DJAgent
+                    agent = DJAgent(s,evaluator=Mock())
+                    agent.playback_request={'status':'playing','sessionId':s.state['id'],'scope':'ongoing'}
+                    message = 'Play those two and end the set'
+                    agent.accept_session_scope({'sessionScope':{'mode':'finite','message':message},
+                                                'trackIds':['0','1'],'search':None},
+                                               agent.state['revision'],s.snapshot(),
+                                               {'reason':'operator message','operatorRequest':{'text':message,'source':'voice'}})
+                    self.assertIsNone(s.state['rollingQueue'])
+                    self.assertEqual(agent.playback_request['scope'],'finite')
+                    finite_scopes.append(goal)
+                    if tail=='finite-ready':
+                        s.state['queuedUpdate'].update(status='ready')
             if ramp_command and s.state['phase']=='playing' and s.state['index']==1:
                 from hyphy_engine.copilot_commands import context
                 active_beat=decks[1]['beatPosition']
@@ -920,7 +942,8 @@ class SessionTests(unittest.TestCase):
                 if tail:
                     if tail!='missing':
                         s.revise_queue(ids[:3],source='planner')
-                        s.state['queuedUpdate'].update(status='blocked',error='Verified audio changed. Scan the recording again.')
+                        s.state['queuedUpdate'].update(status='blocked',rollingTrackId='2',
+                                                       error='Verified audio changed. Scan the recording again.')
                     s.update(rollingQueue={'status':'held'})
                     return t
                 if changed_preload:
@@ -1162,18 +1185,28 @@ class SessionTests(unittest.TestCase):
             elif tail:
                 s.start(rolling_queue=tail!='finite')
                 result, = tail_terminal
-                self.assertEqual(len(tail_observations),0 if tail=='finite' else 1)
+                finite = tail.startswith('finite')
+                self.assertEqual(len(tail_observations),0 if tail=='finite' or finite_before_exit else 1)
                 self.assertEqual([row['id'] for row in result['order']],['0','1'])
                 self.assertEqual(sync_sources,[(2,1)])
                 self.assertEqual(loads,[('0',1),('1',2)])
-                self.assertEqual(any(e['kind']=='completed' for e in result['events']),tail=='finite')
-                if tail=='finite':
+                self.assertEqual(any(e['kind']=='completed' for e in result['events']),finite)
+                if finite:
                     self.assertEqual(result['phase'],'completed')
                     self.assertFalse(any(d['playing'] for d in decks))
+                    if finite_scopes:
+                        self.assertIsNone(result['rollingQueue'])
+                        target = finite_scopes[0] if finite_before_exit else 256
+                        self.assertTrue(target<=decks[1]['beatPosition']<=target+1)
                 elif tail=='stop':
                     self.assertEqual(result['phase'],'stopped')
                     self.assertEqual(result['scopedStop']['status'],'paused')
                     self.assertFalse(any(d['playing'] for d in decks))
+                elif tail=='takeover':
+                    self.assertEqual(result['phase'],'takeover')
+                    self.assertEqual(result['copilot']['mode'],'off')
+                    self.assertTrue(decks[1]['playing'])
+                    self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],['deck 1 pause'])
                 else:
                     self.assertEqual(result['phase'],'takeover')
                     self.assertEqual(result['rollingQueue'],{'status':'held','reason':'verified-exit'})

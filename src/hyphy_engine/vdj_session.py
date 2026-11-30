@@ -1335,8 +1335,9 @@ class DJSession:
                                     f"({mixer_control_readback(readings)}).")
                 control = self.state['copilot']
                 control.update(mode='off', held=False, selectionEpoch=control.get('selectionEpoch', 0)+1)
+                if self.state.get('rollingQueue'):
+                    self.state['rollingQueue']={'status': 'held', 'reason': 'verified-exit'}
                 self.state.update(phase='error' if cleanup_failed else 'takeover',
-                                  rollingQueue={'status': 'held', 'reason': 'verified-exit'},
                                   message=message, lastError=message if cleanup_failed else None)
                 self.event(message, 'queue', reason='verified-exit', **({'mixerArm':arm} if arm else {}))
         except (BridgeError, OSError, ValueError) as exc:
@@ -3773,11 +3774,18 @@ class DJSession:
             elapsed_loop_seconds = 0
             rolling_continuation = None
 
+            def automatic_continuation(queued):
+                return any(queued.get(field) for field in ('timedScope','rollingTrackId','rollingTrackIds'))
+
+            def continuation_authorized(queued):
+                return (self.timed_revision_authorized(queued)
+                        and (not automatic_continuation(queued) or bool(self.state.get('rollingQueue'))))
+
             def prepare_rolling_continuation(reading, actual_entry):
                 with self.lock:
                     pending = self.snapshot()
                     queued = pending.get('queuedUpdate') or {}
-                    if queued.get('status') != 'ready' or not self.timed_revision_authorized(queued):
+                    if queued.get('status') != 'ready' or not continuation_authorized(queued):
                         return None
                 tracks = queued.get('partialTracks') or queued['tracks']
                 prepared = queued.get('partialPrepared') or queued['prepared']
@@ -3801,13 +3809,19 @@ class DJSession:
                     self.check()
                     control = self.state['copilot']
                     current = self.state.get('queuedUpdate') or {}
-                    return (current.get('id') == queued['id'] and self.timed_revision_authorized(current)
+                    return (current.get('id') == queued['id'] and continuation_authorized(current)
                             and not control['held'] and (control.get('command') or {}).get('status') != 'pending')
 
                 def prepare_current(operation,*args,**kwargs):
-                    if not queued.get('timedScope'):
+                    if not automatic_continuation(queued):
                         return operation(*args,**kwargs)
-                    with self.preparation_authority(lambda: self.require_timed_revision(queued['id'])):
+
+                    def require_continuation_revision():
+                        with self.lock:
+                            if not revision_is_current():
+                                raise TimedRefillRevoked('The automatic queue request changed. The playing track was kept.')
+
+                    with self.preparation_authority(require_continuation_revision):
                         return operation(*args,**kwargs)
 
                 try:
@@ -4000,6 +4014,7 @@ class DJSession:
                     self._copilot_result('confirmed', 'Copilot resumed from the playing recording at a verified future cue.')
                 revised_final=False
                 waiting_for_continuation=False
+                waiting_for_rolling_tail=False
                 stems_check_at=0
                 retried_mixer_window=False
                 prepared_handoff = None
@@ -4024,12 +4039,13 @@ class DJSession:
                                                and callable(getattr(client,'catalog_step_budget',None)))
                 final_rolling = bool(final and planned and rolling)
                 timed_rolling = bool(entry_cadence and final_rolling)
+                had_rolling_lease = bool(final_rolling and self.snapshot().get('rollingQueue'))
 
                 def ready_timed_continuation():
                     with self.lock:
                         queued = self.state.get('queuedUpdate') or {}
                         if (queued.get('status') == 'ready' and queued.get('timedScope')
-                                and self.timed_revision_authorized(queued)):
+                                and continuation_authorized(queued)):
                             return queued['id']
                     return None
 
@@ -4042,6 +4058,7 @@ class DJSession:
                         t = self.telemetry(client, clock_only=True)
                     else:
                         t = self.telemetry(client)
+                    self.check()
                     current = t['decks'][active-1]
                     if current['id'] != track['id'] or not current['playing']:
                         raise BridgeError('A deck changed or was paused. Scheduling stopped for manual control.')
@@ -4109,12 +4126,27 @@ class DJSession:
                     if final_rolling:
                         with self.lock:
                             queued = self.state.get('queuedUpdate') or {}
-                            if queued.get('status') == 'ready':
+                            has_rolling_lease = bool(self.state.get('rollingQueue'))
+                            draft_authorized = continuation_authorized(queued)
+                            if queued.get('status') == 'ready' and draft_authorized:
                                 attempted_revision = queued['id']
                             exit_runway = copilot_commands.continuation_runway(self.state['analysis'], current)
-                            keep_rolling_tail = (current['beatPosition'] >= goal
+                            keep_rolling_tail = (has_rolling_lease and current['beatPosition'] >= goal
                                                  and dj_settings.lead(self.state) == 'all'
                                                  and self.state['setlist']['allowReorder'])
+                        if not has_rolling_lease:
+                            if not draft_authorized:
+                                runway = 0
+                            if had_rolling_lease and (waiting_for_rolling_tail or current['beatPosition'] > goal + 1):
+                                self.check()
+                                window = copilot_commands.retime(self.snapshot(),current,0,final=True,actual_entry=window)
+                                start_beat,goal=window['entryBeat'],window['mixAtBeat']
+                                self.update(targetBeat=goal,timing=dict(window),segmentBeats=window['segmentBeats'],
+                                            message='Finishing the requested set at the next verified exit.')
+                                self.event('Finishing the requested set at the next verified exit.','timing')
+                                slack=(goal-current['beatPosition'])*60/max(40,current['bpm'])
+                            waiting_for_rolling_tail = False
+                        had_rolling_lease = has_rolling_lease
                         if attempted_revision:
                             continuation = prepare_rolling_continuation(t, window)
                             if continuation:
@@ -4129,15 +4161,15 @@ class DJSession:
                             self.check()
                             if not exit_runway:
                                 raise RollingContinuationHeld('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
-                            if not waiting_for_continuation:
+                            if not waiting_for_rolling_tail:
                                 message = 'The next handoff is unverified. The current track keeps playing.'
                                 self.update(message=message)
                                 self.event(message,'queue')
-                                waiting_for_continuation = True
+                                waiting_for_rolling_tail = True
                         elif current['beatPosition'] >= goal and (runway or waiting_for_continuation):
                             if not exit_runway or runway < 16:
                                 raise RollingContinuationHeld('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
-                    if current['beatPosition']>=goal and runway>=16 and not waiting_for_continuation:
+                    if not keep_rolling_tail and current['beatPosition']>=goal and runway>=16 and not waiting_for_continuation:
                         waiting_for_continuation=True
                         self.event('Keeping the current track playing while the upcoming handoff is verified.', 'queue')
                     guard_plain_play = bool(planned and loop_strategy=='none')
@@ -4214,7 +4246,8 @@ class DJSession:
                         break
                     measured_slack=slack if can_prefetch_while_playing else 0
                     slack=max(slack,runway)
-                    self.service_background(client,slack)
+                    if not final_rolling or draft_authorized:
+                        self.service_background(client,slack)
                     if timed_rolling:
                         verified = ready_timed_continuation()
                         if verified and verified != attempted_revision:

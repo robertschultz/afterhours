@@ -298,21 +298,23 @@ class QueuePlanningTests(unittest.TestCase):
 
     def test_trusted_related_artist_does_not_override_the_ordinary_mix_style(self):
         scenarios = (
-            ('Techno', '', 'c'),
-            ('Unknown', '', 'c'),
-            ('Deep House', '', 'd'),
-            ('Techno', 'switch to techno', 'd'),
+            ('Techno', 'House', '', 'c'),
+            ('Unknown', 'House', '', 'c'),
+            ('Techno', 'Deep House', '', 'c'),
+            ('Unknown', 'Deep House', '', 'c'),
+            ('Deep House', 'House', '', 'd'),
+            ('Techno', 'House', 'switch to techno', 'd'),
         )
         edge = RelatedArtist('Neighbor', '00000000-0000-0000-0000-000000000002',
             'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
             'Seed', datetime.now(timezone.utc))
         self.assertTrue(edge.public_seed_id())
-        for genre, direction, expected in scenarios:
-            with self.subTest(genre=genre, direction=direction):
+        for genre, repeat_genre, direction, expected in scenarios:
+            with self.subTest(genre=genre, repeat_genre=repeat_genre, direction=direction):
                 opener = {**track('a'), 'artist':'Seed', 'genre':'House'}
                 tail = {**opener, **track('b')}
-                repeat = {**opener, **track('c')}
-                related = {**track('d', bpm=126), 'artist':'Neighbor', 'genre':genre}
+                repeat = {**opener, **track('c'), 'genre':repeat_genre}
+                related = {**track('d'), 'artist':'Neighbor', 'genre':genre}
                 self.session.update(candidates=[opener, tail, repeat, related], active=False, queuedUpdate=None)
                 self.session.plan(['a','b'])
                 self.session.update(active=True, phase='playing', index=1, agentDirection=direction,

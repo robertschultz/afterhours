@@ -453,9 +453,9 @@ class RollingQueue:
                 families = ordinary_families(candidate.get('genre'))
                 matches_direction = bool(destination & families)
                 # A related artist can be a useful lead without being in this mix's style.
-                preferred_credit = (distinct and bool(landing_families & families)
-                                    and camelot_compatible(tail.get('camelot'), candidate.get('camelot')))
-                return not exact_style, not matches_direction, not preferred_credit, musical_cost, not distinct, candidate['id']
+                distinct_landing = distinct and bool(landing_families & families)
+                preferred_credit = distinct_landing and camelot_compatible(tail.get('camelot'), candidate.get('camelot'))
+                return not exact_style, not matches_direction, not preferred_credit, musical_cost, not distinct_landing, candidate['id']
 
             folder = ((session.folder if timed_set else state.get('catalogFolder')) or {}).get('id')
             candidates = [track for track in state['candidates']

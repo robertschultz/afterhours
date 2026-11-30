@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from hyphy_engine.dj_bridge import BridgeError, VirtualDJ, as_bool, decode_osc, doctor, encode_osc, perform
+from hyphy_engine.playback import PlaybackReadTimeout
 
 
 class FakeDJ:
@@ -40,6 +41,24 @@ class BridgeTests(unittest.TestCase):
 
     def test_osc_wire_encoding(self):
         self.assertEqual(encode_osc("/x", 1), b"/x\0\0,i\0\0\0\0\0\1")
+
+    def test_no_matching_osc_reply_is_a_read_timeout_without_resending(self):
+        with patch("hyphy_engine.dj_bridge.socket.socket") as factory:
+            sock = factory.return_value
+            sock.recvfrom.side_effect = socket.timeout
+            with VirtualDJ() as client, self.assertRaises(PlaybackReadTimeout):
+                client.query("deck 4 get_firstbeat")
+            sock.sendto.assert_called_once()
+
+    def test_a_matching_but_unusable_osc_reply_is_a_distinct_error(self):
+        with patch("hyphy_engine.dj_bridge.socket.socket") as factory:
+            factory.return_value.recvfrom.return_value = (
+                encode_osc("/vdj/deck/4/get_firstbeat", None), ("127.0.0.1", 7474)
+            )
+            with VirtualDJ() as client, self.assertRaises(BridgeError) as error:
+                client.query("deck 4 get_firstbeat")
+            self.assertNotIsInstance(error.exception, PlaybackReadTimeout)
+            self.assertIn("No usable value", str(error.exception))
 
     def test_decode_types_and_unicode(self):
         address, values = decode_osc(encode_osc("/test", 128.5, -2, "Beyoncé", True, False, None))

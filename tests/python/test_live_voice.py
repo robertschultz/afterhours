@@ -94,6 +94,55 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(self.agent.remaining,6);self.assertEqual(self.agent.deadline,deadline)
         self.voice.create('v=0\r\noffer','second_request','nova',True)
         self.assertEqual(self.agent.remaining,6);self.assertFalse(self.agent.background_allowance)
+
+    def test_broad_spoken_artist_keeps_rolling_after_a_four_track_opening_and_hangup(self):
+        from test_dj_agent import decision, settled
+        from test_session_curation import RunSession, scoped
+
+        session = self.agent.session = RunSession()
+        catalog = session.snapshot()['candidates'][:6]
+        for row in catalog[:4]:
+            row.update(artist='Forrest Frank', genre='Christian Contemporary')
+        opening = [row['id'] for row in catalog[:4]]
+        proposal = scoped('finite',opening)
+        proposal['sessionScope']['message'] = 'Four-track fresh start focused on Forrest Frank.'
+        proposal['reply'] = proposal['sessionScope']['message']
+        evaluator = self.agent.evaluator = Mock(return_value=(proposal,{}))
+        self.start()
+        deadline = self.agent.deadline
+        with patch.object(session,'start',wraps=session.start) as start:
+            self.agent.message('Play Forest Fran—',source='voice',message_id='broad-artist',
+                               approved=True,approve_preparation=True)
+            session.update(phase='catalog-ready',candidates=catalog,
+                           catalogSearch={'status':'complete','query':'forest fran—','matched':4,'foundIds':opening})
+            for _ in range(5):
+                self.agent.tick(force=True);settled(self.agent)
+                if (self.agent.playback_request or {}).get('status')=='playing':break
+        start.assert_called_once_with(initialize_mixer=True,immediate=True,rolling_queue=True)
+        self.assertEqual(self.agent.playback_request['status'],'playing')
+        self.assertEqual(self.agent.playback_request['scope'],'ongoing')
+        self.assertEqual(self.agent.snapshot()['sessionScope']['mode'],'ongoing')
+        self.assertNotIn('Four-track fresh start', self.agent.snapshot()['messages'][-1]['text'])
+        self.assertIsNone(self.agent.snapshot()['curation'])
+        self.assertEqual(self.agent.remaining,5)
+        self.voice.end()
+        self.assertEqual(self.voice.status()['status'],'closed')
+        self.assertTrue(self.agent.background_allowance)
+        self.assertEqual(self.agent.deadline,deadline)
+        self.assertEqual(self.agent.remaining,5)
+
+        session.update(index=1)
+        evaluator.return_value=(decision([*opening,catalog[4]['id']]),{})
+        self.agent.tick(force=True);settled(self.agent)
+        self.assertEqual(evaluator.call_args.args[0]['reason'],'refill upcoming queue')
+        self.assertEqual([row['id'] for row in session.snapshot()['order']],[*opening,catalog[4]['id']])
+        self.assertEqual(self.agent.remaining,4)
+        self.assertEqual(self.agent.deadline,deadline)
+        self.assertIsNone(self.agent.snapshot()['curation'])
+        self.agent.message('Stop the music',source='voice',message_id='stop-artist')
+        self.assertIn(('stop',),session.calls)
+        self.assertFalse(self.agent.background_allowance)
+        self.assertEqual(self.agent.remaining,0)
     def test_uncertain_start_has_no_automatic_retry(self):
         self.voice.opener=Mock(side_effect=URLError('Synthetic network failure'))
         with self.assertRaisesRegex(ValueError,'No automatic retry'):self.start()

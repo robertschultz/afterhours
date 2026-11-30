@@ -3,6 +3,7 @@
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -1420,16 +1421,17 @@ class QueuePlanningTests(unittest.TestCase):
             self.read_timed_catalog_rows(misses)
             self.assertEqual((job.examined,job.matched,job.done),(12,0,True))
 
-    def read_timed_catalog_rows(self, rows):
+    def read_timed_catalog_rows(self, rows, *, lookahead_seconds=0):
         session = self.session
-        client = Mock()
+        client = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
         with (patch.object(session.catalog,'folder',return_value=session.folder),
               patch.object(session.catalog,'selected',side_effect=[
                   {'id':row['id'],'artist':row['artist'],'metadata':row} for row in rows]),
               patch.object(session,'send') as send):
             for _ in rows:
-                session.service_catalog(client,30)
+                session.service_catalog(client,30,lookahead_seconds=lookahead_seconds)
             self.assertTrue(all(call.args[1].startswith('browser_') for call in send.call_args_list))
+        return client
 
     def test_timed_tail_searches_native_performer_after_two_exact_misses_and_stages_only_exact_credit(self):
         rows = [{**track('a'),'artist':'Opening Artist'}, {**track('b'),'artist':'Tail Artist'},
@@ -1462,6 +1464,181 @@ class QueuePlanningTests(unittest.TestCase):
         roller.tick(session,30)
         self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['e']['id'])
         self.assertEqual([row['id'] for row in session.state['order']],[native['a']['id'],native['b']['id']])
+
+    def test_two_committed_successors_leave_time_to_prepare_an_earlier_native_fallback(self):
+        from hyphy_engine import ai_mix, cue_planner
+        from test_cue_planner import fixture
+
+        artists = ('Opening Artist','Cued Artist','Prepared Artist','Catalog Artist','Catalog Artist')
+        rows = [{**track(key,'2A',155),'artist':artist,'genre':'Christian Pop'}
+                for key,artist in zip('abcde',artists)]
+        native = self.timed_set(['a','b','c'],rows=rows,seen=[])
+        session = self.session
+        order = session.state['order']
+        _,full,review = fixture(count=len(rows))
+        ids = [native[key]['id'] for key in 'abcde']
+        for evidence,track_id in zip(full['tracks'],ids):
+            evidence['id'] = track_id
+        prefix = {**full,'tracks':full['tracks'][:3]}
+        prefix['fingerprint'] = cue_planner.fingerprint(prefix['tracks'])
+        review['selections'] = [{**selection,'trackId':track_id}
+                                for selection,track_id in zip(review['selections'],ids[:3])]
+        review['transitions'] = [{**transition,'fromId':first,'toId':second,'technique':'short-handoff','blendBeats':8}
+                                 for transition,first,second in zip(review['transitions'],ids,ids[1:3])]
+        approved = ai_mix.validate_plan(review,prefix,30)
+        plan = cue_planner.compile_plan(approved,prefix,order,30)
+        session.update(analysis=prefix,aiReview=approved,executionPlan={**plan,'applied':True},secondsPerTrack=30,
+                       setPins=[ids[2]],
+                       telemetry={'sampledAt':time.time(),'crossfader':0,'decks':[
+                           {'deck':1,'id':ids[0],'playing':True}, {'deck':2,'id':ids[1],'playing':False}]})
+
+        curator = Mock(enabled=True)
+        curator.related_artists.return_value = ()
+        roller = RollingQueue(curator)
+        self.exhaust_timed_exact_leads(roller, (
+            {'artist':'Lead A','title':'Unavailable One'}, {'artist':'Lead B','title':'Unavailable Two'},
+        ))
+        curator.hints.return_value = ({'artist':'Catalog Artist','title':'Metadata Lead'},)
+
+        roller.tick(session,40,lookahead_seconds=40)
+        job = session.catalog_job
+        self.assertEqual(job.terms,['Catalog Artist'])
+        self.assertEqual((job.target,job.max_rows,job.seconds),(2,8,12))
+        job.phase = 'read'
+        client = self.read_timed_catalog_rows([native['d'],native['e']],lookahead_seconds=20.5)
+        self.assertEqual([call.args for call in client.catalog_step_budget.call_args_list],[(.5,),(.5,)])
+        self.assertEqual(job.seen,set(ids[3:]))
+        job.finish()
+        roller.tick(session,40)
+        pending = session.state['queuedUpdate']
+        self.assertEqual(pending['rollingTrackIds'],ids[3:])
+        self.assertEqual(pending['protectedIds'],ids[:2])
+
+        # The catalog returned exact recordings, but a separate measured
+        # spare response is still required before they can be adopted.
+        complete = Mock(done=True,error=None,revision=pending['id'],cache={},result=full['tracks'][3:])
+        complete.snapshot.return_value = {'message':'Synthetic replay-verified audio'}
+        with (patch('hyphy_engine.vdj_session.BackgroundAnalysis',return_value=complete),
+              patch.object(session,'verify_preparation_quarantine'),
+              patch.object(session,'verify_analysis_receipts')):
+            session.service_background(Mock(),35)
+        pending = session.state['queuedUpdate']
+        self.assertEqual(pending['status'],'ready')
+        self.assertEqual(pending['prepared']['executionPlan']['orderIds'],ids)
+        self.assertEqual(pending['prepared']['executionPlan']['selections'][:3],plan['selections'][:3])
+        self.assertEqual([row['id'] for row in session.state['order']],ids[:3])
+
+    def test_early_native_fallback_leaves_ownership_and_short_windows_to_the_ordinary_policy(self):
+        for condition in ('open','short','no adapter','no loader','changed plan','wrong cue','stale read',
+                          'pending handoff','resume blocked','exclusive request','already tried'):
+            with self.subTest(condition=condition):
+                self.session.crate.close()
+                self.setUp()
+                native = self.timed_set(['a','b','c'],seen=[])
+                session = self.session
+                ids = [native[key]['id'] for key in 'abc']
+                state = session.state
+                state['executionPlan']['orderIds'] = ids
+                state['telemetry'] = {'sampledAt':time.time(),'crossfader':0,'decks':[
+                    {'deck':1,'id':ids[0],'playing':True}, {'deck':2,'id':ids[1],'playing':False}]}
+                runway = 40
+                if condition=='short':
+                    runway = 24
+                elif condition=='no adapter':
+                    session.native_analysis = False
+                elif condition=='no loader':
+                    session.loader = Mock(supports_scoped_load=False,namespace=session.loader.namespace)
+                elif condition=='changed plan':
+                    state['executionPlan']['orderIds'] = ids[:2]
+                elif condition=='wrong cue':
+                    state['telemetry']['decks'][1]['id'] = ids[2]
+                elif condition=='stale read':
+                    state['telemetry']['sampledAt'] -= 4
+                elif condition=='pending handoff':
+                    state['copilot']['command'] = {'status':'pending'}
+                elif condition=='resume blocked':
+                    state['resumeBlocked'] = True
+                elif condition=='exclusive request':
+                    state['agentDirection'] = 'Play only Fixture Artist'
+
+                curator = Mock(enabled=True)
+                curator.related_artists.return_value = ()
+                curator.hints.return_value = ({'artist':'Catalog Artist','title':'Missing Title'},)
+                roller = RollingQueue(curator)
+                roller.timed_scope = timed_catalog_scope(state,session.folder)
+                roller.exact_native_misses = 2
+                if condition=='already tried':
+                    roller.early_native_slot = roller.timed_scope,0,tuple(ids)
+
+                roller.tick(session,40,lookahead_seconds=runway)
+                expected = ['Catalog Artist'] if condition=='open' else ['Catalog Artist Missing Title']
+                if condition in ('pending handoff','resume blocked'):
+                    expected = ['Fixture search']
+                elif condition=='exclusive request':
+                    expected = ['Fixture Artist']
+                self.assertEqual(session.catalog_job.terms,expected)
+                self.assertIsNone(state['queuedUpdate'])
+
+    def test_early_catalog_rechecks_authority_before_search_and_before_using_a_seen_row(self):
+        for cause in ('cue changed','fader changed','plan replaced','command confirmed','cadence changed',
+                      'budget spent','stale result','cue changed during selection'):
+            with self.subTest(cause=cause):
+                self.session.crate.close()
+                self.setUp()
+                rows = self.timed_set(['a','b','c'],seen=[])
+                session = self.session
+                state = session.state
+                ids = [rows[key]['id'] for key in 'abc']
+                state['executionPlan']['orderIds'] = ids
+                state['telemetry'] = {'sampledAt':time.time(),'crossfader':0,'decks':[
+                    {'deck':1,'id':ids[0],'playing':True}, {'deck':2,'id':ids[1],'playing':False}]}
+                curator = Mock(enabled=True)
+                curator.related_artists.return_value = ()
+                curator.hints.return_value = ({'artist':'Fixture Artist','title':'Unusable Exact Lead'},)
+                roller = RollingQueue(curator)
+                roller.timed_scope = timed_catalog_scope(state,session.folder)
+                roller.exact_native_misses = 2
+                roller.tick(session,40,lookahead_seconds=40)
+                job = session.catalog_job
+                self.assertEqual(job.terms,['Fixture Artist'])
+                self.assertGreater(job.deadline,job.clock())
+
+                if cause in ('cue changed','stale result'):
+                    state['telemetry']['decks'][1]['id'] = ids[2]
+                elif cause=='fader changed':
+                    state['telemetry']['crossfader'] = .2
+                elif cause=='plan replaced':
+                    state['executionPlan']['id'] = 'replacement plan'
+                elif cause=='command confirmed':
+                    state['copilot']['command'] = {'id':'manual skip','status':'confirmed'}
+                elif cause=='cadence changed':
+                    state['entryCadenceRevision'] = 'replacement cadence'
+
+                peer = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
+                if cause=='stale result':
+                    job.seen.add(rows['d']['id'])
+                    job.finish()
+                    roller.tick(session,40,lookahead_seconds=40)
+                    self.assertNotIn(rows['d']['id'],roller.live_matches)
+                elif cause=='cue changed during selection':
+                    job.phase = 'read'
+                    def move_cue(*args):
+                        state['telemetry']['decks'][1]['id'] = ids[2]
+                        row = rows['d']
+                        return {'id':row['id'],'artist':row['artist'],'metadata':row}
+                    with (patch.object(session.catalog,'folder',return_value=session.folder),
+                          patch.object(session.catalog,'selected',side_effect=move_cue),
+                          patch.object(session,'send') as send):
+                        session.service_catalog(peer,40,lookahead_seconds=40)
+                        send.assert_not_called()
+                    self.assertFalse(job.seen)
+                else:
+                    with patch.object(session.catalog,'search') as search:
+                        session.service_catalog(peer,40,lookahead_seconds=20 if cause=='budget spent' else 40)
+                        search.assert_not_called()
+                self.assertTrue(job.done)
+                self.assertIsNone(state['queuedUpdate'])
+                self.assertEqual([row['id'] for row in state['order']],ids)
 
     def test_timed_tail_alternates_sourced_artist_then_requested_genre_without_resetting_search_scope(self):
         rows = [{**track('a'),'artist':'Original'}, {**track('b'),'artist':'Original'},

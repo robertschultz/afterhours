@@ -1995,7 +1995,12 @@ class DJSession:
         if (rolling is True or isinstance(getattr(job,'timed_scope',None),tuple)) and not self.state.get('rollingQueue'):
             job.finish(str(RollingCatalogRevoked()))
             return
-        if isinstance(getattr(job,'related_prefetch',None),RelatedArtist) or isinstance(getattr(job,'genre_redirect',None),str):
+        early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
+        genre_search = isinstance(getattr(job,'genre_redirect',None),str)
+        if early_native or genre_search or isinstance(getattr(job,'related_prefetch',None),RelatedArtist):
+            if early_native and (self.state.get('queuedUpdate') or {}).get('status') == 'needs-analysis':
+                job.finish('Preparation takes priority over the early catalog search.')
+                return
             self.service_related_artist(client,job,lookahead_seconds)
             return
         if isinstance(getattr(job,'timed_scope',None),tuple):
@@ -2041,7 +2046,8 @@ class DJSession:
             remaining = job.deadline - job.clock()
             if (not callable(limit) or not math.isfinite(margin) or margin <= 0
                     or (self.background_job is not None and not self.background_job.navigation_idle()) or remaining <= 0):
-                purpose = 'Genre' if genre_search else 'Related-artist'
+                early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
+                purpose = 'Genre' if genre_search else 'Early catalog' if early_native else 'Related-artist'
                 job.finish(f'{purpose} search yielded to the next measured handoff.')
                 return
             job.related_prefetch_running=True

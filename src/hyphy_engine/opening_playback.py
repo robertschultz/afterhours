@@ -235,14 +235,21 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
         return lambda: require_recovery(failed_job.tracks[0]['id'])
 
     try:
+        direction = opening_recovery.provisional_direction(s,snapshot,order)
+        semantic_recovery = bool(direction)
         while True:
             pair=order[:2] if can_omit else order
-            job=BackgroundAnalysis(s,startup['id'],pair,s.analysis_cache);s.background_job=job
+            if direction:
+                failed = pair[1]
+                rejected[failed['id']] = {'fromId':first['id'],'toId':failed['id'],
+                    'reason':'The proposed opening successor conflicts with the set direction.'}
+            scans = pair[:1] if direction else pair
+            job=BackgroundAnalysis(s,startup['id'],scans,s.analysis_cache);s.background_job=job
             if s.native_analysis and s.decks == TWO and isolated_spare is None:
                 job.opening_spare_fallback = recover_opening_spare
             if rejected or isolated_spare is not None:
                 require_paused_spares()
-                job.authorize=lambda: require_recovery(pair[1]['id'])
+                job.authorize=lambda: require_recovery(None if direction else pair[1]['id'])
             previous=None
             while not job.done:
                 if rejected or isolated_spare is not None:require_recovery()
@@ -256,10 +263,26 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
             s.analysis_cache.update(job.cache);job.close(client);s.background_job=None
             if not job.error:
                 measured={row['id']:row for row in job.result}
-                for track in pair:
+                for track in scans:
                     row=measured[track['id']];track.update(bpm=row['bpm'],camelot=row.get('camelot'),engineChecked=True)
                 current,_=observe()
                 if abs(current['bpm']-target)>.15:raise BridgeError('Opening tempo changed during analysis. Music keeps playing; the handoff is held.')
+                if direction:
+                    require_recovery()
+                    try:
+                        replacement = opening_recovery.successor(s,client,snapshot,startup,committed_ids,order,
+                            rejected,measured[first['id']],observe,searched,isolated_spare=isolated_spare,
+                            direction=direction)
+                    except opening_recovery.OpeningRecoveryHeld as exc:
+                        raise OpeningHandoffHeld(str(exc)) from exc
+                    if replacement is None:
+                        raise OpeningHandoffHeld('The opener is playing. No compatible verified successor was found within its runway.')
+                    require_recovery(replacement['id'])
+                    order=[first,copy.deepcopy(replacement),*[row for row in order[2:] if row['id']!=replacement['id']]]
+                    s.event('Preparing a compatible opening successor on the spare deck.', 'queue',
+                            previousId=pair[1]['id'],nextId=replacement['id'])
+                    direction = None
+                    continue
                 targets=snapshot.get('tempoTargets')
                 subset={**snapshot,'tempoTargets':[r for r in targets if r['trackId'] in {t['id'] for t in pair}] if targets else targets}
                 try:
@@ -334,7 +357,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
                           segmentBeats=window['endBeat']-startup['entryBeat'])
         startup.update(status='ready',preparedAt=time.time(),skipped=copy.deepcopy(skipped))
         if rejected:
-            startup['measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
+            startup['openingSuccessorRecovery' if semantic_recovery else 'measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
         edition_omissions = []
         with s.lock:
             s.check()

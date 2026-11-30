@@ -40,7 +40,8 @@ def correction_successor(first, incoming, requested_artist):
     return requested_artist in credit(incoming.get('artist'))
 
 
-def quick_opening(session, query, found, *, corrected_artist=None, requested_title=None, opener_ids=None, phase_genres=()):
+def quick_opening(session, query, found, *, corrected_artist=None, requested_title=None, opener_ids=None, phase_genres=(),
+                  prefer_distinct=True):
     """Use an exact live match and a feasible next slot before audio analysis."""
     wanted=normalized(query)
     title,artist=(requested_title,corrected_artist) if corrected_artist else named_recording(query)
@@ -64,12 +65,22 @@ def quick_opening(session, query, found, *, corrected_artist=None, requested_tit
         elif not phase_genres and wanted!=first_title and wanted not in first_artists and not qualified:
             continue
         used_work = work_history([first])
+        family = genre_family(first)
+        ordinary_variety = (prefer_distinct and not (corrected_artist or phase_genres)
+                            and wanted in first_artists and family not in NON_SPECIFIC_GENRES)
+
+        def credit_priority(row):
+            artists = credit(row.get('artist'))
+            if ordinary_variety:
+                return not (artists and first_artists.isdisjoint(artists) and genre_family(row)==family)
+            return bool((corrected_artist or phase_genres) and first_artists & artists)
+
         followups=sorted((row for row in candidates if row['id']!=first['id']
                           and not repeats_work(row, used_work)
                           and (not qualified or normalized(row.get('title'))!=first_title)
                           and (not corrected_artist or correction_successor(first,row,artist))),
                          key=lambda row:(bool(phase_genres and genre_label(row.get('genre'))==genre_label(first.get('genre'))),
-                                         bool((corrected_artist or phase_genres) and first_artists & credit(row.get('artist'))),
+                                         credit_priority(row),
                                          abs(first['bpm']-row['bpm'])))
         for second in followups:
             pair=[first['id'],second['id']]
@@ -79,6 +90,29 @@ def quick_opening(session, query, found, *, corrected_artist=None, requested_tit
                 continue
             return pair
     return None
+
+
+def quick_start_order(state, query, found, cache, *, prefer_distinct):
+    """Keep the original fast pair and let a ready alternate compete before cueing."""
+    from hyphy_engine.cue_planner import cached_cue_preparation
+
+    pair = quick_opening(state,query,found,prefer_distinct=False)
+    if not pair or not prefer_distinct:
+        return pair
+    incoming = next((deck for deck in (state.get('telemetry') or {}).get('decks', ()) if deck.get('deck')==2),{})
+    alternate = incoming.get('id')
+    if (alternate not in found or alternate in pair or incoming.get('loaded') is not True
+            or incoming.get('playing') is not False
+            or not cached_cue_preparation(cache.get(alternate),state['secondsPerTrack'],False)):
+        return pair
+    if quick_opening(state,query,{*pair,alternate}) != [pair[0],alternate]:
+        return pair
+    order = [*pair,alternate]
+    try:
+        validate_order(order,state['candidates'],state.get('maxTempoShift',8),state['secondsPerTrack'])
+    except ValueError:
+        return pair
+    return order
 
 
 def placement(session, track_id):

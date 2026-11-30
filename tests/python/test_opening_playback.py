@@ -1,5 +1,5 @@
 """Real planning with simulated native I/O; never touches live decks."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import copy
 import queue
 import threading
@@ -9,7 +9,7 @@ from unittest.mock import Mock,patch
 from hyphy_engine import ai_mix, copilot_commands, dj_agent
 from hyphy_engine import cue_planner
 from hyphy_engine.background_analysis import BackgroundAnalysis
-from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.native_recording import ExactRecording
 from hyphy_engine.opening_playback import OpeningHandoffHeld,measured_plan,start_and_prepare
@@ -335,6 +335,173 @@ class OpeningTests(unittest.TestCase):
 
     def test_opening_keeps_requested_direction_after_measured_successor_rejection(self):
         self.check_requested_opening_recovery(reject_noise=True)
+
+    def test_ordinary_opening_prefers_only_a_ready_alternate_and_keeps_the_measured_fallback(self):
+        for scope in ('ready','cold','unloaded','incompatible','short-runway','invalid-receipt','slow-cache',
+                      'native-grid','native-key','native-cue','native-tempo','native-timeout','no-native-deadline','unscoped-loader',
+                      'explicit-only','pinned','operator','finite','late-pin','late-native-pin','late-adoption-pin',
+                      'native-hold','native-stop','native-different-opener'):
+            with self.subTest(scope=scope):
+                session,report,trace,prepared,analysis,arm,ready=self.forrest_opening(
+                    protected='operator' if scope=='operator' else None)
+                for row,title,artist,bpm in zip(report['tracks'][:3],('First','Shared credit','Distinct credit'),
+                                             ('Forrest Frank','Forrest Frank & Guest','Independent Neighbor'),
+                                             (118,118.1,118.2)):
+                    row.update(title=title,artist=artist,bpm=bpm,genre='Christian')
+                rows=copy.deepcopy(report['tracks'][:3])
+                ids=[row['id'] for row in rows]
+                session.update(candidates=rows)
+                session.plan(ids,max_tempo_shift=8,source='operator' if scope=='operator' else 'planner')
+                if scope=='unscoped-loader':
+                    session.loader.supports_scoped_load=False
+                    ordinary_prepare=session.prepare_deck.side_effect
+
+                    def prepare_without_scoped_loader(client, track, deck, *args, **kwargs):
+                        if getattr(session._preparation_authority,'authorize',None) is not None:
+                            session.load(client,track,deck)
+                        return ordinary_prepare(client,track,deck,*args,**kwargs)
+
+                    session.prepare_deck.side_effect=prepare_without_scoped_loader
+                if scope=='pinned':
+                    session.set_pins([ids[1]])
+                if scope!='cold':
+                    cached=copy.deepcopy(report['tracks'][2])
+                    cached['preparationSeconds']=30
+                    if scope=='incompatible':
+                        cached['bpm']=149
+                    session.analysis_cache[ids[2]]=cached
+                normal_telemetry=session.telemetry
+                normal_read=session.read
+                normal_connect=session.connect
+                normal_window=cue_planner.execution_window
+                native_reads=[]
+                native_clock_seen=threading.Event()
+                adoption_pin=threading.Event()
+
+                @contextmanager
+                def native_deadline(cutoff):
+                    self.assertGreater(cutoff,time.monotonic())
+                    if scope=='native-timeout':
+                        raise BridgeDeadlineReached('The read-only native proof expired.')
+                    yield
+
+                @contextmanager
+                def connect(**kwargs):
+                    with normal_connect(**kwargs) as peer:
+                        if scope!='no-native-deadline':
+                            peer.native_deadline=native_deadline
+                        yield peer
+
+                def read(client,field,deck=None,argument=None):
+                    values={'selection_id':rows[2]['engine']['selection_id'],'playing':False,
+                            'original_bpm':149 if scope in ('native-grid','unscoped-loader') else 118.2,
+                            'key':'8A' if scope=='native-key' else rows[2]['camelot'],
+                            'key_lock':True,'variable_beat_grid':False}
+                    if deck==2 and field in values:
+                        native_reads.append(field)
+                        return values[field]
+                    return normal_read(client,field,deck,argument)
+
+                def telemetry(client,*,clock_only=False):
+                    reading=normal_telemetry(client)
+                    if not prepared and scope!='unloaded':
+                        cue=rows[2]['cueCandidates'][0]
+                        reading['decks'][1].update(id=ids[2],loaded=True,bpm=124 if scope=='native-tempo' else 118,
+                            position=cue['entrySeconds'],beatPosition=cue['entryBeat']+(4 if scope=='native-cue' else 0))
+                    # A fresh alternative scan would consume the original exit.
+                    if scope=='cold' and 'measure:Distinct credit' in trace:
+                        reading['decks'][0].update(position=79,beatPosition=79*118/60)
+                    elif scope=='short-runway' and 'measure:Shared credit' in trace:
+                        reading['decks'][0].update(position=2.25,beatPosition=2.25*118/60)
+                    if clock_only:
+                        native_clock_seen.set()
+                        if scope=='late-native-pin':
+                            session.set_pins([ids[2]])
+                        elif scope=='native-hold':
+                            with session.lock:
+                                session.state['copilot']['held']=True
+                        elif scope=='native-stop':
+                            session.stop()
+                        elif scope=='native-different-opener':
+                            reading['decks'][0]['id']=ids[1]
+                    return reading
+
+                session.telemetry=telemetry
+                session.connect=connect
+                session.read=read
+                cache_started=threading.Event()
+                cache_returned=threading.Event()
+                release_cache=threading.Event()
+                self.addCleanup(release_cache.set)
+
+                def receipts(measured):
+                    if [row['id'] for row in measured['tracks']]==[ids[2]]:
+                        if scope=='invalid-receipt':
+                            raise ValueError('The cached audio digest changed.')
+                        if scope=='late-pin':
+                            session.set_pins([ids[2]])
+                        if scope=='slow-cache':
+                            cache_started.set()
+                            release_cache.wait(2)
+                            cache_returned.set()
+
+                def at_adoption(*args,**kwargs):
+                    if scope=='late-adoption-pin' and native_clock_seen.is_set() and not adoption_pin.is_set():
+                        adoption_pin.set()
+                        session.set_pins([ids[2]])
+                    return normal_window(*args,**kwargs)
+
+                with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+                      patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analysis),
+                      patch('hyphy_engine.cue_planner.verify_receipts',side_effect=receipts),
+                      patch('hyphy_engine.cue_planner.execution_window',side_effect=at_adoption),
+                      patch('hyphy_engine.tempo_planner.TempoRamp')):
+                    mixer.return_value.baselines={}
+                    mixer.return_value.arm.side_effect=arm
+                    session.start(initialize_mixer=True,immediate=True,rolling_queue=scope!='finite',
+                                  opening_variety=scope!='explicit-only')
+                    if scope in ('native-hold','native-stop','native-different-opener'):
+                        session.worker.join(4)
+                        self.assertFalse(session.worker.is_alive())
+                        self.assertTrue(native_clock_seen.is_set())
+                        self.assertFalse(ready.is_set())
+                        self.assertEqual(prepared,[])
+                        self.assertEqual([row['id'] for row in session.snapshot()['order']],ids)
+                        self.assertEqual(trace.count('deck 1 play'),1)
+                        continue
+                    self.assertTrue(ready.wait(4),session.snapshot()['message'])
+                    state=session.snapshot()
+                    self.assertEqual(prepared,[] if scope=='ready' else [ids[1]])
+                    self.assertEqual([item for item in trace if item.endswith(' play')],['deck 1 play'])
+                    scans=[item for item in trace if item.startswith('measure:')]
+                    self.assertEqual(scans,['measure:Shared credit'])
+                    self.assertLess(trace.index('deck 1 play'),trace.index(scans[0]))
+                    self.assertEqual(state['startup']['openingId'],ids[0])
+                    if scope=='ready':
+                        proof=state['startup']['openingSuccessorRecovery']
+                        self.assertEqual(proof['orderIds'],[ids[0],ids[2],ids[1]])
+                        self.assertEqual(proof['rejected'],[])
+                        self.assertEqual([row['id'] for row in state['queuedUpdate']['tracks']],proof['orderIds'])
+                        session.prepare_deck.assert_not_called()
+                    else:
+                        self.assertNotIn('openingSuccessorRecovery',state['startup'])
+                        self.assertNotIn('checked',session.prepare_deck.call_args.kwargs)
+                    if scope in ('ready','native-grid','native-key','native-cue','native-tempo'):
+                        self.assertIn('original_bpm',native_reads)
+                    if scope=='unscoped-loader':
+                        self.assertNotIn('original_bpm',native_reads)
+                    if scope in ('late-native-pin','late-adoption-pin'):
+                        self.assertTrue(native_clock_seen.is_set())
+                        self.assertEqual(state['setPins'],[ids[2]])
+                        self.assertEqual([row['id'] for row in state['queuedUpdate']['tracks']],ids)
+                    if scope=='late-adoption-pin':
+                        self.assertTrue(adoption_pin.is_set())
+                    self.assertFalse(any(command.startswith('deck 2 ') for command in trace))
+                    if scope=='slow-cache':
+                        self.assertTrue(cache_started.is_set())
+                        self.assertFalse(cache_returned.is_set())
+                        release_cache.set()
+                    session.stop();session.worker.join(2)
 
     def test_opening_keeps_requested_direction_when_initial_house_track_fails_tempo(self):
         self.check_requested_opening_recovery(reject_noise=False)

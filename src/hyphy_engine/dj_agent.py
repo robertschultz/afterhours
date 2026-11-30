@@ -2224,7 +2224,8 @@ class DJAgent:
                         return
                     pair,confirmed=self.corrected_opening_pair(s,correction,catalog.get('foundIds',()))
                 else:
-                    pair=queue_planning.quick_opening(s,query,found)
+                    pair=queue_planning.quick_start_order(s,query,found,self.session.analysis_cache,
+                        prefer_distinct=not opening_recovery.explicit_rotation_limit(request.get('intent')))
                 if pair:
                     with self.session.lock if correction else nullcontext():
                         if correction:
@@ -3563,6 +3564,8 @@ class DJAgent:
                  and (request.get('scope')=='ongoing' or bool(request.get('fastOpeningQuery'))))
         trajectory=request.get('genreTrajectory')
         if rolling or trajectory:options['rolling_queue']=True
+        if rolling and opening_recovery.explicit_rotation_limit(request.get('intent')):
+            options['opening_variety']=False
         if trajectory:
             self.session.update(genreTrajectoryDiscover=self.settings.state['discover'])
             options['trajectory']=trajectory

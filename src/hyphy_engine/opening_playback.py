@@ -6,6 +6,8 @@ request, audible-deck scan, speculative transition, or repeated Play occurs.
 """
 from contextlib import nullcontext
 import copy
+import queue
+import threading
 import time
 import uuid
 from hyphy_engine.playback import Action, PlaybackError as BridgeError, as_bool
@@ -17,12 +19,19 @@ from hyphy_engine.deck_rotation import TWO
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
 from hyphy_engine.recording_availability import PREVIEW_ONLY
-from hyphy_engine.track_metadata import repeats_work, work_history
+from hyphy_engine.track_metadata import musical_key, repeats_work, work_history
+
+
+OPENING_VARIETY_PROBE_SECONDS = .25
 
 
 class OpeningHandoffHeld(BridgeError):
     """The opening is confirmed playing, but its next handoff needs evidence."""
     pass
+
+
+class OpeningAlternateRevoked(OpeningHandoffHeld):
+    """Only the optional pick lost authority. The original handoff still owns the slot."""
 
 
 def measured_plan(snapshot, order, measured, current, lead_seconds=28):
@@ -95,7 +104,100 @@ def confirm_started(session, client, deck, track_id, entry_beat):
     raise BridgeError('Playback was reported but the playhead did not advance. Check the audio output. No second Play was sent.')
 
 
-def start_and_prepare(session,client,requested,*,startup_id=None):
+def ready_opening_alternate(session, state, order, prepared, direction, current, incoming):
+    """Consider only a cached exact cue already loaded on the paused incoming deck."""
+    if incoming.get('loaded') is not True or incoming.get('playing') is not False:
+        return None
+    baseline = prepared['executionPlan']
+    original = baseline['selections'][0]
+    runway = (original['exitBeat'] - current['beatPosition']) * 60 / current['bpm']
+    # Reserve the local comparison, the native readback and an equal margin.
+    reserve = opening_recovery.REPLAN_LEAD_SECONDS + 3 * OPENING_VARIETY_PROBE_SECONDS
+    if runway < reserve:
+        return None
+    track = opening_recovery.prefer_distinct_successor(session,state,order,direction,current['bpm'],incoming.get('id'))
+    if track is None:
+        return None
+    cached = session.analysis_cache.get(track['id'])
+    if (not cue_planner.cached_cue_preparation(cached,state['secondsPerTrack'],False)
+            or cached.get('id')!=track['id'] or not any(cue.get('replayVerified') is True for cue in cached['cueCandidates'])):
+        return None
+    results = queue.SimpleQueue()
+
+    def compare():
+        # This worker never sees the native connection or updates the session.
+        # Slow cache storage cannot keep the original prepared exit waiting.
+        try:
+            cue_planner.verify_receipts({'tracks':[cached]})
+            candidate = {**track,'bpm':cached['bpm'],'camelot':cached.get('camelot'),'engineChecked':True}
+            alternate = measured_plan(state,[order[0],candidate],[prepared['analysis']['tracks'][0],cached],current)
+        except (OSError,ValueError,KeyError,TypeError):
+            results.put(None)
+        else:
+            results.put((candidate,alternate))
+
+    before = time.monotonic()
+    try:
+        threading.Thread(target=compare,daemon=True,name='opening-variety-cache').start()
+        result = results.get(timeout=OPENING_VARIETY_PROBE_SECONDS)
+    except (queue.Empty,RuntimeError):
+        return None
+    if result is None:
+        return None
+    candidate, alternate = result
+    plan = alternate['executionPlan']
+    if (time.monotonic()-before > OPENING_VARIETY_PROBE_SECONDS
+            or plan['selections'][0]['exitBeat'] != original['exitBeat']
+            or plan['transitions'][0]['fadeBeats'] != baseline['transitions'][0]['fadeBeats']):
+        return None
+    return candidate, alternate
+
+
+def confirm_ready_alternate(session, client, candidate, plan, opener, authorize):
+    """Read a pre-cued deck only. Optional rotation never seeks or changes pitch."""
+    from hyphy_engine.vdj_session import number
+
+    deadline = getattr(client,'native_deadline',None)
+    if not callable(deadline):
+        return None
+    cutoff = time.monotonic() + OPENING_VARIETY_PROBE_SECONDS
+    cue = plan['selections'][1]
+    target = plan['tempoSchedule'][1]['fromBpm']
+    try:
+        with deadline(cutoff):
+            authorize()
+            if not session.matches_recording(client,candidate,2) or as_bool(session.read(client,'playing',2)):
+                raise OpeningHandoffHeld('The paused opening deck changed. No alternate cue was used.')
+            native_bpm = number(session.read(client,'original_bpm',2),40,300)
+            _, native_key = musical_key(session.read(client,'key',2))
+            if (not native_key or native_key != candidate.get('camelot')
+                    or abs(native_bpm-candidate['bpm']) > .15
+                    or abs(target/native_bpm-1) > session.tempo_shift_limit()
+                    or not as_bool(session.read(client,'key_lock',2))
+                    or (as_bool(session.read(client,'variable_beat_grid',2))
+                        and not as_bool(session.read(client,'tempo_stabilizer',2)))):
+                return None
+            reading = session.telemetry(client,clock_only=True)
+            current, paused = reading['decks'][:2]
+            if (current.get('id') != opener['id'] or current.get('playing') is not True
+                    or reading['crossfader'] > .02 or paused.get('id') != candidate['id']
+                    or paused.get('loaded') is not True or paused.get('playing') is not False):
+                raise OpeningHandoffHeld('The opening decks changed during alternate cue verification.')
+            if abs(number(current.get('bpm'),40,300)-plan['tempoSchedule'][0]['fromBpm']) > .15:
+                raise OpeningHandoffHeld('The opening tempo changed during alternate cue verification.')
+            if (abs(number(paused.get('bpm'),40,300)-target) > .03
+                    or abs(number(paused.get('beatPosition'),-10000,100000)-cue['entryBeat']) > .2
+                    or abs(number(paused.get('position'),-3600,3600)-cue['entrySeconds']) > .2):
+                return None
+            authorize()
+            return reading if time.monotonic() < cutoff else None
+    except OpeningHandoffHeld:
+        raise
+    except (BridgeError,OSError,ValueError):
+        return None
+
+
+def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True):
     from hyphy_engine.vdj_session import RecordingUnavailable,TrackMetadataChanged,number,validate_order
     s=session;snapshot=s.snapshot();order=copy.deepcopy(requested);skipped=[]
     startup={'id':startup_id or uuid.uuid4().hex,'status':'loading','requestedIds':[t['id'] for t in order],
@@ -181,6 +283,8 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
     rejected={}
     searched=set()
     isolated_spare = None
+    preferred = None
+    incoming_readback = t['decks'][1]
 
     def require_isolated_spare():
         if isolated_spare is None:return
@@ -193,6 +297,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
             raise OpeningHandoffHeld('Preparation deck isolation could not be confirmed. The opening keeps playing.')
 
     def observe():
+        nonlocal incoming_readback
         s.check()
         require_isolated_spare()
         reading=s.telemetry(client)
@@ -201,12 +306,23 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
                 or incoming.get('playing') is not False or incoming.get('id')!=initial_incoming
                 or rejected and any(deck.get('playing') is not False for deck in reading['decks'][2:])):
             raise BridgeError('The opening decks changed. Background preparation yielded to manual control.')
+        incoming_readback = incoming
         return current,duration-current['position']
 
     def require_recovery(successor_id=None):
         try:
-            opening_recovery.require_authority(s,snapshot,startup,committed_ids,rejected,successor_id,
-                                               isolated_spare=isolated_spare)
+            with s.lock:
+                original = committed_ids[1] if preferred is not None else successor_id
+                opening_recovery.require_authority(s,snapshot,startup,committed_ids,rejected,original,
+                                                   isolated_spare=isolated_spare)
+                if preferred is not None:
+                    if not opening_recovery.automatic_successor(s.state,preferred):
+                        raise OpeningAlternateRevoked('The alternate opening pick is no longer automatic.')
+                    try:
+                        opening_recovery.require_authority(s,snapshot,startup,committed_ids,rejected,preferred['id'],
+                                                           isolated_spare=isolated_spare)
+                    except opening_recovery.OpeningRecoveryHeld as exc:
+                        raise OpeningAlternateRevoked(str(exc)) from exc
         except opening_recovery.OpeningRecoveryHeld as exc:
             raise OpeningHandoffHeld(str(exc)) from exc
 
@@ -238,7 +354,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
         direction, semantic_rejection = opening_recovery.provisional_direction(s,snapshot,order)
         needs_successor = semantic_rejection
         while True:
-            pair=order[:2] if can_omit else order
+            pair = order[:2] if can_omit else order
             if needs_successor:
                 failed = pair[1]
                 rejected[failed['id']] = {'fromId':first['id'],'toId':failed['id'],
@@ -247,12 +363,13 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
             job=BackgroundAnalysis(s,startup['id'],scans,s.analysis_cache);s.background_job=job
             if s.native_analysis and s.decks == TWO and isolated_spare is None:
                 job.opening_spare_fallback = recover_opening_spare
-            if rejected or isolated_spare is not None:
+            scoped_preparation = bool(rejected) or isolated_spare is not None
+            if scoped_preparation:
                 require_paused_spares()
                 job.authorize=lambda: require_recovery(None if needs_successor else pair[1]['id'])
             previous=None
             while not job.done:
-                if rejected or isolated_spare is not None:require_recovery()
+                if scoped_preparation:require_recovery()
                 _,remaining=observe()
                 if remaining<12:raise BridgeError('The opening recording is nearly finished; no unverified handoff was started.')
                 job.step(client,remaining)
@@ -332,10 +449,108 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
             startup['skipped']=copy.deepcopy(skipped);s.update(order=order,startup=copy.deepcopy(startup))
             committed_ids=[row['id'] for row in order]
         cue_planner.verify_receipts(prepared['analysis'])
-        plan=prepared['executionPlan']
         recovered = bool(rejected) or isolated_spare is not None
+        original_required = False
+
+        def finish_opening(pair, order, prepared, t):
+            plan = prepared['executionPlan']
+            if (t['decks'][0].get('id')!=first['id'] or not t['decks'][0].get('playing') or t['crossfader']>.02
+                    or t['decks'][1].get('id')!=pair[1]['id'] or t['decks'][1].get('playing')):
+                raise BridgeError('Opening pair was not confirmed; no handoff was started.')
+            if recovered:require_paused_spares()
+            plan['applied']=True
+            if cadence:=snapshot.get('entryCadence'):
+                window=timed_opening_window(prepared,t['decks'][0],startup,cadence[0],plan['transitions'][0]['fadeBeats'])
+            else:
+                window=cue_planner.execution_window(plan['selections'][0],t['decks'][0]['beatPosition'],plan['transitions'][0]['fadeBeats'])
+                window.update(entryBeat=startup['entryBeat'],entrySeconds=startup['entrySeconds'],
+                              segmentBeats=window['endBeat']-startup['entryBeat'])
+            edition_omissions = []
+            with s.lock:
+                s.check()
+                live = s.state
+                if ((live.get('startup') or {}).get('id') != startup['id']
+                        or [row['id'] for row in live['order']] != committed_ids or live.get('queuedUpdate')):
+                    raise OpeningHandoffHeld('The upcoming queue changed during opening preparation. The new queue stays in place.')
+                if recovered or preferred is not None or original_required:require_recovery(pair[1]['id'])
+                startup.update(status='ready',preparedAt=time.time(),skipped=copy.deepcopy(skipped))
+                if rejected:
+                    startup['openingSuccessorRecovery' if semantic_rejection else 'measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
+                elif preferred is not None:
+                    startup['openingSuccessorRecovery']={'orderIds':[row['id'] for row in order],'rejected':[],
+                                                         'basis':'distinct-opening-artist'}
+                live_policy = live['setlist']
+                sources = live_policy['sourceById']
+                current_ids = {row['id'] for row in pair}
+                policy = {**live_policy,'sourceById':{tid:source for tid,source in sources.items() if tid in current_ids}}
+                if rejected:
+                    policy['sourceById'].setdefault(pair[1]['id'],'planner')
+                future = None
+                deferred = []
+                tail = order[len(pair):]
+                if tail and live.get('entryCadence') and live.get('rollingQueue') and can_omit and not targets and (
+                        live_policy['allowReorder'] and not live_policy['lockedIds']):
+                    pins = set(live.get('setPins', ()))
+                    history = work_history([*pair, *(row for row in tail if sources.get(row['id']) == 'operator' or row['id'] in pins)])
+                    first_next = next((i for i, row in enumerate(tail)
+                                       if sources.get(row['id']) == 'operator' or row['id'] in pins
+                                       or not repeats_work(row, history)), len(tail))
+                    edition_omissions = [{'trackId':row['id'],'title':row['title'],'code':'duplicate-work-edition',
+                                          'reason':'Another recording of this work is already in the set.'}
+                                         for row in tail[:first_next]]
+                    tail = tail[first_next:first_next+1]
+                    deferred = [{**row,'queueSource':sources.get(row['id'],'planner')}
+                                for row in order[len(pair)+first_next+1:]]
+                    if edition_omissions:
+                        startup['timedEditionOmission'] = {'omittedIds':[row['trackId'] for row in edition_omissions],
+                            'retainedIds':[row['id'] for row in [*pair,*tail,*deferred]]}
+                        startup['skipped'].extend(edition_omissions)
+                if tail:
+                    future={'id':uuid.uuid4().hex,'tracks':copy.deepcopy([*pair,*tail]),'protectedIds':[t['id'] for t in pair],
+                            'status':'needs-analysis','reason':'Continue the selected session after the opening pair.',
+                            'prepared':None,'mixTransitions':None,'tempoTargets':targets,
+                            'startId':startup['id'],'skipped':copy.deepcopy(startup['skipped']),
+                            'sourceById':copy.deepcopy(sources)}
+                s.update(order=pair,**prepared,queuedUpdate=future,timedContinuation=deferred,setlist=policy,startup=copy.deepcopy(startup),
+                         tempoTargets=subset['tempoTargets'],mixPlans=plan['transitions'],
+                         backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening handoff verified. Music has continued playing.'})
+                checked={t['id']:t for t in pair}
+                s.state['candidates']=[copy.deepcopy(checked.get(t['id'],t)) for t in s.state['candidates']]
+            if edition_omissions:
+                s.event('Skipped alternate editions of works already in the set.', 'queue-skipped', skipped=edition_omissions)
+            if preferred is not None:
+                s.event('The first handoff is prepared with a different artist.', 'queue',trackId=preferred['id'])
+            s.event('Opening handoff verified without stopping or seeking the playing deck.','queue-ready')
+            return pair,plan,t,window
+
+        if (opening_variety and not recovered and not semantic_rejection and len(order)>2
+                and getattr(s.loader,'supports_scoped_load',False) is True
+                and callable(getattr(client,'native_deadline',None))):
+            alt = ready_opening_alternate(s,{**subset,'startup':startup},order,prepared,direction,current,incoming_readback)
+            if alt is not None:
+                preferred, alternate_plan = alt
+
+                def authorize_alternate():
+                    require_recovery()
+                    require_paused_spares()
+
+                try:
+                    alternate_readback = confirm_ready_alternate(s,client,preferred,alternate_plan['executionPlan'],
+                                                                first,authorize_alternate)
+                    if alternate_readback is not None:
+                        rotated = [first,preferred,*(row for row in order[1:] if row['id']!=preferred['id'])]
+                        # finish_opening rechecks authority under the same lock as adoption.
+                        return finish_opening(rotated[:2],rotated,alternate_plan,alternate_readback)
+                except OpeningAlternateRevoked:
+                    pass
+                preferred = None
+                require_recovery(pair[1]['id'])
+                original_required = True
+
+        plan = prepared['executionPlan']
         if recovered:require_paused_spares()
-        authority=s.preparation_authority(lambda: require_recovery(pair[1]['id'])) if recovered else nullcontext()
+        authority=(s.preparation_authority(lambda: require_recovery(pair[1]['id']))
+                   if recovered or original_required else nullcontext())
         with authority:
             try:s.prepare_deck(client,pair[1],2,plan['tempoSchedule'][1]['fromBpm'],cue=plan['selections'][1])
             except TrackMetadataChanged as exc:
@@ -344,69 +559,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None):
                 plan=prepared['executionPlan']
                 s.prepare_deck(client,pair[1],2,plan['tempoSchedule'][1]['fromBpm'],cue=plan['selections'][1],checked=exc.track)
         t=s.telemetry(client)
-        if (t['decks'][0].get('id')!=first['id'] or not t['decks'][0].get('playing') or t['crossfader']>.02
-                or t['decks'][1].get('id')!=pair[1]['id'] or t['decks'][1].get('playing')):
-            raise BridgeError('Opening pair was not confirmed; no handoff was started.')
-        if recovered:require_paused_spares()
-        plan['applied']=True
-        if cadence:=snapshot.get('entryCadence'):
-            window=timed_opening_window(prepared,t['decks'][0],startup,cadence[0],plan['transitions'][0]['fadeBeats'])
-        else:
-            window=cue_planner.execution_window(plan['selections'][0],t['decks'][0]['beatPosition'],plan['transitions'][0]['fadeBeats'])
-            window.update(entryBeat=startup['entryBeat'],entrySeconds=startup['entrySeconds'],
-                          segmentBeats=window['endBeat']-startup['entryBeat'])
-        startup.update(status='ready',preparedAt=time.time(),skipped=copy.deepcopy(skipped))
-        if rejected:
-            startup['openingSuccessorRecovery' if semantic_rejection else 'measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
-        edition_omissions = []
-        with s.lock:
-            s.check()
-            live = s.state
-            if ((live.get('startup') or {}).get('id') != startup['id']
-                    or [row['id'] for row in live['order']] != committed_ids or live.get('queuedUpdate')):
-                raise OpeningHandoffHeld('The upcoming queue changed during opening preparation. The new queue stays in place.')
-            if recovered:require_recovery(pair[1]['id'])
-            live_policy = live['setlist']
-            sources = live_policy['sourceById']
-            current_ids = {row['id'] for row in pair}
-            policy = {**live_policy,'sourceById':{tid:source for tid,source in sources.items() if tid in current_ids}}
-            if rejected:
-                policy['sourceById'].setdefault(pair[1]['id'],'planner')
-            future = None
-            deferred = []
-            tail = order[len(pair):]
-            if tail and live.get('entryCadence') and live.get('rollingQueue') and can_omit and not targets and (
-                    live_policy['allowReorder'] and not live_policy['lockedIds']):
-                pins = set(live.get('setPins', ()))
-                history = work_history([*pair, *(row for row in tail if sources.get(row['id']) == 'operator' or row['id'] in pins)])
-                first_next = next((i for i, row in enumerate(tail)
-                                   if sources.get(row['id']) == 'operator' or row['id'] in pins
-                                   or not repeats_work(row, history)), len(tail))
-                edition_omissions = [{'trackId':row['id'],'title':row['title'],'code':'duplicate-work-edition',
-                                      'reason':'Another recording of this work is already in the set.'}
-                                     for row in tail[:first_next]]
-                tail = tail[first_next:first_next+1]
-                deferred = [{**row,'queueSource':sources.get(row['id'],'planner')}
-                            for row in order[len(pair)+first_next+1:]]
-                if edition_omissions:
-                    startup['timedEditionOmission'] = {'omittedIds':[row['trackId'] for row in edition_omissions],
-                        'retainedIds':[row['id'] for row in [*pair,*tail,*deferred]]}
-                    startup['skipped'].extend(edition_omissions)
-            if tail:
-                future={'id':uuid.uuid4().hex,'tracks':copy.deepcopy([*pair,*tail]),'protectedIds':[t['id'] for t in pair],
-                        'status':'needs-analysis','reason':'Continue the selected session after the opening pair.',
-                        'prepared':None,'mixTransitions':None,'tempoTargets':targets,
-                        'startId':startup['id'],'skipped':copy.deepcopy(startup['skipped']),
-                        'sourceById':copy.deepcopy(sources)}
-            s.update(order=pair,**prepared,queuedUpdate=future,timedContinuation=deferred,setlist=policy,startup=copy.deepcopy(startup),
-                     tempoTargets=subset['tempoTargets'],mixPlans=plan['transitions'],
-                     backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening handoff verified. Music has continued playing.'})
-            checked={t['id']:t for t in pair}
-            s.state['candidates']=[copy.deepcopy(checked.get(t['id'],t)) for t in s.state['candidates']]
-        if edition_omissions:
-            s.event('Skipped alternate editions of works already in the set.', 'queue-skipped', skipped=edition_omissions)
-        s.event('Opening handoff verified without stopping or seeking the playing deck.','queue-ready')
-        return pair,plan,t,window
+        return finish_opening(pair,order,prepared,t)
     except OpeningHandoffHeld:
         with s.lock:
             if (s.state.get('startup') or {}).get('id') == startup['id']:

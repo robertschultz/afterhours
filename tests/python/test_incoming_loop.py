@@ -143,14 +143,16 @@ class IncomingLoopTests(unittest.TestCase):
 
     def test_armed_loop_uses_absolute_native_budgets_for_final_read_and_play(self):
         class BoundedDecks(LoopDecks):
-            def __init__(self, reply_delay):
+            def __init__(self, reply_delay, skip):
                 super().__init__()
+                self.roll = skip
                 self.clock = 10.
                 self.bpm = 150
                 self.reply_delay = reply_delay
                 self.deadline = None
                 self.final_read_deadline = None
                 self.play_deadline = None
+                self.tempo_read_while_armed = []
 
             @contextmanager
             def native_deadline(self, cutoff):
@@ -163,7 +165,9 @@ class IncomingLoopTests(unittest.TestCase):
 
             def read(self, reading):
                 value = super().read(reading)
-                if reading.field == 'beat_position' and reading.deck == 1 and self.looping:
+                if reading.field == 'bpm':
+                    self.tempo_read_while_armed.append(self.looping)
+                if reading.field == 'beat_position' and reading.deck == 1 and (self.looping or self.roll):
                     self.final_read_deadline = self.deadline
                     self.clock += self.reply_delay
                     if self.clock >= self.deadline:
@@ -175,10 +179,12 @@ class IncomingLoopTests(unittest.TestCase):
                     self.play_deadline = self.deadline
                 return super().execute(*actions)
 
-        for delay, rejection in ((.1, None), (.3, 'beat reply was too old for the loop launch. No Play'),
-                                 (.95, 'beat read missed the loop launch window. No Play')):
-            with self.subTest(delay=delay):
-                decks = BoundedDecks(delay)
+        for delay, skip, rejection in (
+                (.1, False, None),
+                (.3, True, 'beat reply was too old for the loop launch. No Play'),
+                (.95, False, 'beat read missed the loop launch window. No Play')):
+            with self.subTest(delay=delay, skip=skip):
+                decks = BoundedDecks(delay, skip)
                 with patch('hyphy_engine.vdj_mixing.time.monotonic', side_effect=lambda: decks.clock):
                     if rejection is None:
                         self.start(decks)
@@ -188,9 +194,90 @@ class IncomingLoopTests(unittest.TestCase):
                         with self.assertRaisesRegex(PlaybackError, rejection):
                             self.start(decks)
                         self.assertIsNone(decks.play_deadline)
-                        self.assertEqual(decks.kinds(), ['set_master_deck', 'enter_continuous_loop_if_paused'])
-                self.assertAlmostEqual(decks.final_read_deadline, 10.34)
+                        expected = ['set_master_deck'] if skip else ['set_master_deck', 'enter_continuous_loop_if_paused']
+                        self.assertEqual(decks.kinds(), expected)
+                self.assertAlmostEqual(decks.final_read_deadline, 10.34 if skip else 10.26)
+                self.assertEqual(decks.tempo_read_while_armed, [False])
                 self.assertIsNone(decks.deadline)
+
+    def test_final_loop_launch_rejects_changed_recording_crossfader_or_markers(self):
+        class ChangedDecks(LoopDecks):
+            def __init__(self, change):
+                super().__init__()
+                self.change = change
+                self.changed = False
+
+            def read(self, reading):
+                if reading.field == 'beat_position' and reading.deck == 1 and self.looping and not self.changed:
+                    self.changed = True
+                    if self.change == 'crossfader':
+                        self.crossfader = .35
+                    elif self.change == 'markers':
+                        self.loop_end += 100
+                if self.changed and self.change == 'recording' and reading.deck == 2:
+                    if reading.field == 'recording_id':
+                        return 'fixture:' + 'c' * 64
+                    if reading.field == 'selection_id':
+                        return 'c' * 64
+                return super().read(reading)
+
+        for change in ('recording', 'crossfader', 'markers'):
+            with self.subTest(change=change):
+                decks = ChangedDecks(change)
+                handoff = NativeHandoff(None, None, lambda _: None)
+                plan = schedule_loop(ShortIntro(2, 1000, 500, 8), 100, 16)
+                with self.assertRaisesRegex(MixerControlChanged, 'changed before launch. No Play'):
+                    handoff.dispatch(decks, 1, 2, 16, incoming_loop=plan,
+                                     incoming_recording=RECORDING, incoming_track_id=TRACK)
+                self.assertTrue(decks.changed)
+                self.assertFalse(handoff.dispatched)
+                self.assertEqual(decks.kinds(), ['set_master_deck', 'enter_continuous_loop_if_paused'])
+                if change != 'crossfader':
+                    self.assertEqual(handoff.release_loop(decks), 'already-inactive' if change == 'recording' else 'ownership-changed')
+                    self.assertNotIn('exit_loop', decks.kinds())
+
+    def test_late_runtime_skip_never_falls_through_to_plain_play(self):
+        class LateRollMode(LoopDecks):
+            def read(self, reading):
+                if reading.field == 'loop_roll_mode' and reading.deck == 2:
+                    self.master_beat = 101.9
+                return super().read(reading)
+
+        decks = LateRollMode()
+        decks.roll = True
+        with self.assertRaisesRegex(PlaybackError, 'missed the launch beat. No Play'):
+            self.start(decks)
+        self.assertEqual(decks.kinds(), ['set_master_deck'])
+        self.assertFalse(decks.playing[2])
+
+    def test_hard_stop_at_last_armed_recording_read_reaches_session_send_guard(self):
+        from threading import Lock
+
+        from hyphy_engine.vdj_session import Cancelled, DJSession
+
+        session = DJSession(Lock())
+        self.addCleanup(session.crate.close)
+
+        class StopAfterReading(LoopDecks):
+            armed_identity_reads = 0
+
+            def read(self, reading):
+                value = super().read(reading)
+                if reading.field == 'recording_id' and reading.deck == 2 and self.looping:
+                    self.armed_identity_reads += 1
+                    if self.armed_identity_reads == 2:
+                        session.cancel.set()
+                return value
+
+        decks = StopAfterReading()
+        handoff = NativeHandoff(session.q, session.send, session.sleep)
+        plan = schedule_loop(ShortIntro(2, 1000, 500, 8), 100, 16)
+        with self.assertRaises(Cancelled):
+            handoff.dispatch(decks, 1, 2, 16, incoming_loop=plan,
+                             incoming_recording=RECORDING, incoming_track_id=TRACK)
+        self.assertEqual(decks.armed_identity_reads, 2)
+        self.assertEqual(decks.kinds(), ['set_master_deck', 'enter_continuous_loop_if_paused'])
+        self.assertEqual(handoff.release_loop(decks), 'released')
 
     def test_skipped_roll_leaves_the_original_fade_intact(self):
         decks = LoopDecks()

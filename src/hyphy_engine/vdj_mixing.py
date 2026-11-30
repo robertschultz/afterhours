@@ -212,13 +212,21 @@ class NativeHandoff(PlaybackAutomation):
         if loop_recording is not None and incoming_loop is not None:
             raise ValueError('Only one deck can be looped per handoff.')
         if incoming_loop is not None:
-            self.prepare_incoming_loop(client, outgoing, incoming, beats, incoming_loop,
-                                       incoming_recording, incoming_track_id)
-        if loop_recording is not None:
-            self.engage_loop(client, outgoing, loop_recording, 8 if beats >= 16 else 4)
-        if self.incoming_plan:
-            self.start_armed_incoming_loop(client, outgoing, incoming)
+            bpm = self.read_field(client, 'bpm', outgoing)
+            if type(bpm) not in (int, float) or not 40 <= bpm <= 300:
+                raise BridgeError('The outgoing tempo was unavailable for the loop launch. No Play was sent.')
+            seconds_per_beat = 60 / bpm
+            outgoing_id = self.read_field(client, 'recording_id', outgoing)
+            native_deadline = getattr(client, 'native_deadline', None)
+            bound = native_deadline if callable(native_deadline) else lambda _: nullcontext()
+            arm_cutoff = self.prepare_incoming_loop(client, outgoing, incoming, beats, incoming_loop,
+                                                    incoming_recording, incoming_track_id, outgoing_id,
+                                                    seconds_per_beat, bound)
+            self.start_at_loop_launch(client, outgoing, incoming, start, incoming_loop.mix_master_beat,
+                                      outgoing_id, incoming_track_id, seconds_per_beat, bound, arm_cutoff)
         elif play_guard is None:
+            if loop_recording is not None:
+                self.engage_loop(client, outgoing, loop_recording, 8 if beats >= 16 else 4)
             self.dispatched=True
             self.execute(client, Action('start_synced', incoming))
         else:
@@ -269,18 +277,13 @@ class NativeHandoff(PlaybackAutomation):
             self.execute(client, Action('ramp', clock, ('hyphy_engine_crossfade', 'crossfader', None, start, end, beats)))
         return self.incoming_progress
 
-    def start_armed_incoming_loop(self, client, outgoing, incoming):
-        bpm = self.read_field(client, 'bpm', outgoing)
-        if type(bpm) not in (int, float) or not 40 <= bpm <= 300:
-            raise BridgeError('The outgoing tempo was unavailable for the loop launch. No Play was sent.')
-        seconds_per_beat = 60 / bpm
-        native_deadline = getattr(client, 'native_deadline', None)
-        bound = native_deadline if callable(native_deadline) else lambda _: nullcontext()
-
+    def loop_launch_sample(self, client, outgoing, goal, seconds_per_beat, bound, maximum=None):
         # A reply can carry a beat sampled as early as the read's issue time.
         # Never add its remaining beat allowance to the time it returned.
         issued_at = time.monotonic()
         read_cutoff = issued_at + (LOOP_LAUNCH_EARLY_BEATS + RELEASE_DEADLINE_BEATS) * seconds_per_beat
+        if maximum is not None:
+            read_cutoff = min(read_cutoff, maximum)
         try:
             with bound(read_cutoff):
                 master = float(self.read_field(client, 'beat_position', outgoing))
@@ -288,15 +291,46 @@ class NativeHandoff(PlaybackAutomation):
             raise BridgeError('The outgoing beat read missed the loop launch window. No Play was sent.') from error
         except (TypeError, ValueError) as error:
             raise BridgeError('The outgoing beat was unavailable for the loop launch. No Play was sent.') from error
-        offset = master - self.incoming_plan.mix_master_beat
+        offset = master - goal
         if not -LOOP_LAUNCH_EARLY_BEATS <= offset <= RELEASE_DEADLINE_BEATS:
             raise BridgeError('Loop preparation missed the launch beat. No Play was sent.')
-        play_cutoff = issued_at + (RELEASE_DEADLINE_BEATS - offset) * seconds_per_beat
-        with bound(play_cutoff):
-            if time.monotonic() >= play_cutoff:
-                raise BridgeError('The outgoing beat reply was too old for the loop launch. No Play was sent.')
-            self.dispatched = True
-            self.execute(client, Action('start_synced', incoming))
+        cutoff = issued_at + (RELEASE_DEADLINE_BEATS - offset) * seconds_per_beat
+        if maximum is not None:
+            cutoff = min(cutoff, maximum)
+        if time.monotonic() >= cutoff:
+            raise BridgeError('The outgoing beat reply was too old for the loop launch. No Play was sent.')
+        return master, cutoff
+
+    def start_at_loop_launch(self, client, outgoing, incoming, start, goal,
+                             outgoing_id, incoming_id, seconds_per_beat, bound, arm_cutoff):
+        _, cutoff = self.loop_launch_sample(client, outgoing, goal, seconds_per_beat, bound, arm_cutoff)
+        try:
+            with bound(cutoff):
+                if (not as_bool(self.read_field(client, 'playing', outgoing))
+                        or not as_bool(self.read_field(client, 'master_deck', outgoing))
+                        or self.read_field(client, 'recording_id', outgoing) != outgoing_id
+                        or as_bool(self.read_field(client, 'playing', incoming))):
+                    raise MixerControlChanged('The playing or cued deck changed before the loop launch. No Play was sent.')
+                if self.incoming_plan:
+                    if (not as_bool(self.read_field(client, 'loop_active', incoming))
+                            or not self.continuous_mode(client, incoming, query=self.q)):
+                        raise MixerControlChanged('The armed incoming loop changed before launch. No Play was sent.')
+                    markers = self.loop_markers(client, incoming, query=self.q)
+                    if (markers['beats'] != self.loop['beats']
+                            or abs(markers['startMs'] - self.loop['startMs']) > 3
+                            or abs(markers['endMs'] - self.loop['endMs']) > 3):
+                        raise MixerControlChanged('The armed incoming loop markers changed before launch. No Play was sent.')
+                if (abs(value(self.read_field(client, 'crossfader')) - start) > .02
+                        or self.read_field(client, 'recording_id', incoming) != incoming_id):
+                    raise MixerControlChanged('The incoming recording or crossfader changed before launch. No Play was sent.')
+                if time.monotonic() >= cutoff:
+                    raise BridgeError('The final loop launch checks missed their window. No Play was sent.')
+                self.dispatched = True
+                self.execute(client, Action('start_synced', incoming))
+        except (BridgeDeadlineReached, PlaybackReadTimeout) as error:
+            if self.dispatched:
+                raise
+            raise BridgeError('The final loop launch checks missed their window. No Play was sent.') from error
 
     def finish_short_fade(self, client, guard):
         stage = self.short_fade
@@ -307,7 +341,8 @@ class NativeHandoff(PlaybackAutomation):
                          None, stage['hold'], stage['end'], SHORT_EQ_FINAL_BEATS)))
             stage.update(phase='finishing', finalDispatchedAt=time.time(), finalStartBeat=beat)
 
-    def prepare_incoming_loop(self, client, outgoing, incoming, fade_beats, plan, recording, track_id):
+    def prepare_incoming_loop(self, client, outgoing, incoming, fade_beats, plan, recording, track_id,
+                              outgoing_id, seconds_per_beat, bound):
         if (not isinstance(plan, IncomingLoopPlan)
                 or not re.fullmatch(r'[a-f0-9]{64}', str(recording))
                 or not isinstance(track_id, str) or not track_id.endswith(':' + recording)):
@@ -329,7 +364,7 @@ class NativeHandoff(PlaybackAutomation):
         if as_bool(self.read_field(client, 'loop_active', incoming)):
             raise MixerControlChanged('The incoming deck already has a loop. No loop or Play was sent.')
         try:
-            continuous = self.continuous_mode(client, incoming)
+            continuous = self.continuous_mode(client, incoming, query=self.q)
         except (BridgeError, OSError):
             self.incoming_progress['reason'] = 'The backend did not confirm continuous loop mode.'
             return
@@ -340,29 +375,31 @@ class NativeHandoff(PlaybackAutomation):
                 or abs(float(self.read_field(client, 'position_ms', incoming)) - plan.start_ms) > 45):
             self.incoming_progress['reason'] = 'The incoming pause does not match the verified loop anchor.'
             return
-        master = float(self.read_field(client, 'beat_position', outgoing))
-        if not -LOOP_LAUNCH_EARLY_BEATS <= master - start_master <= RELEASE_DEADLINE_BEATS:
-            self.incoming_progress['reason'] = 'Loop checks missed the launch beat.'
-            return
-        outgoing_track_id = self.read_field(client, 'recording_id', outgoing)
-        self.loop = {'kind': 'incoming', 'deck': incoming, 'recording': recording, 'beats': plan.beats,
-                     'startMs': None, 'endMs': None}
-        self.execute(client, Action('enter_continuous_loop_if_paused', incoming, (plan.beats,)))
-        if not as_bool(self.read_field(client, 'loop_active', incoming)):
-            self.loop = None
-            raise BridgeError('Incoming loop activation was not confirmed. No Play was sent.')
-        if (self.read_field(client, 'recording_id', incoming) != track_id
-                or as_bool(self.read_field(client, 'playing', incoming))
-                or not self.continuous_mode(client, incoming)):
-            raise MixerControlChanged('The incoming deck changed during loop activation. No Play was sent.')
-        actual = self.loop_markers(client, incoming)
-        if (actual['beats'] != plan.beats or abs(actual['startMs'] - plan.start_ms) > 35
-                or abs(actual['endMs'] - plan.end_ms) > 45):
-            raise BridgeError('Incoming loop anchors did not match the plan. No Play was sent.')
+        master, cutoff = self.loop_launch_sample(client, outgoing, start_master, seconds_per_beat, bound)
+        try:
+            with bound(cutoff):
+                if time.monotonic() >= cutoff:
+                    raise BridgeError('Loop activation missed the launch window. No Play was sent.')
+                self.loop = {'kind': 'incoming', 'deck': incoming, 'recording': recording, 'beats': plan.beats,
+                             'startMs': None, 'endMs': None}
+                self.execute(client, Action('enter_continuous_loop_if_paused', incoming, (plan.beats,)))
+                if not as_bool(self.read_field(client, 'loop_active', incoming)):
+                    self.loop = None
+                    raise BridgeError('Incoming loop activation was not confirmed. No Play was sent.')
+                if (self.read_field(client, 'recording_id', incoming) != track_id
+                        or as_bool(self.read_field(client, 'playing', incoming))
+                        or not self.continuous_mode(client, incoming, query=self.q)):
+                    raise MixerControlChanged('The incoming deck changed during loop activation. No Play was sent.')
+                actual = self.loop_markers(client, incoming, query=self.q)
+                if (actual['beats'] != plan.beats or abs(actual['startMs'] - plan.start_ms) > 35
+                        or abs(actual['endMs'] - plan.end_ms) > 45):
+                    raise BridgeError('Incoming loop anchors did not match the plan. No Play was sent.')
+        except (BridgeDeadlineReached, PlaybackReadTimeout) as error:
+            raise BridgeError('Loop activation was not verified in the launch window. No Play was sent.') from error
         self.loop.update(startMs=actual['startMs'], endMs=actual['endMs'])
         self.incoming_plan = plan
         self.incoming_outgoing = outgoing
-        self.incoming_outgoing_id = outgoing_track_id
+        self.incoming_outgoing_id = outgoing_id
         self.incoming_last_master_move = time.monotonic()
         self.incoming_last_position = plan.start_beat
         self.incoming_last_master = master
@@ -370,18 +407,19 @@ class NativeHandoff(PlaybackAutomation):
                                       startMasterBeat=start_master, releaseMasterBeat=plan.release_master_beat,
                                       landingMasterBeat=plan.landing_master_beat, landmarkBeat=plan.landmark_beat,
                                       wraps=0, released=False, **actual)
+        return cutoff
 
     @staticmethod
-    def continuous_mode(client, deck):
-        return not (as_bool(read_playback(client, Reading('loop_back', deck)))
-                    or as_bool(read_playback(client, Reading('loop_roll_mode', deck))))
+    def continuous_mode(client, deck, *, query=None):
+        return not (as_bool(read_playback(client, Reading('loop_back', deck), query=query))
+                    or as_bool(read_playback(client, Reading('loop_roll_mode', deck), query=query)))
 
     @staticmethod
-    def loop_markers(client, deck):
+    def loop_markers(client, deck, *, query=None):
         markers = {
-            'beats': float(read_playback(client, Reading('loop_beats', deck))),
-            'startMs': float(read_playback(client, Reading('loop_start_ms', deck))),
-            'endMs': float(read_playback(client, Reading('loop_end_ms', deck))),
+            'beats': float(read_playback(client, Reading('loop_beats', deck), query=query)),
+            'startMs': float(read_playback(client, Reading('loop_start_ms', deck), query=query)),
+            'endMs': float(read_playback(client, Reading('loop_end_ms', deck), query=query)),
         }
         if (markers['beats'] not in (4, 8) or not all(math.isfinite(n) for n in markers.values())
                 or not 0 <= markers['startMs'] < markers['endMs'] <= 86_400_000):

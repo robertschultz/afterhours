@@ -134,9 +134,10 @@ class TempoFitError(ValueError):
         super().__init__(' '.join(self.reasons.values()))
 
 
-def validate_order(ids, candidates, max_tempo_shift=8, seconds=30, tempo_targets=None, frozen=None, opening=None, fixed=False, history_prefix=(), retained_final_resume=False):
+def validate_order(ids, candidates, max_tempo_shift=8, seconds=30, tempo_targets=None, frozen=None, opening=None,
+                   fixed=False, history_prefix=(), retained_final_resume=False, *, committed_prefix=()):
     # Only an engine-owned exact heard prefix may extend the 12-record window.
-    if len(history_prefix)>256 or not isinstance(ids,list) or ids[:len(history_prefix)]!=list(history_prefix):
+    if not isinstance(ids,list) or ids[:len(history_prefix)]!=list(history_prefix):
         raise ValueError("Played queue history must stay unchanged.")
     minimum=1 if retained_final_resume is True and history_prefix else 2
     if (not isinstance(ids, list) or len(ids)<2 or not minimum <= len(ids)-len(history_prefix) <= 12
@@ -145,7 +146,9 @@ def validate_order(ids, candidates, max_tempo_shift=8, seconds=30, tempo_targets
     by_id = {t['id']: t for t in candidates}
     if any(i not in by_id for i in ids):
         raise ValueError("A track is no longer in the analyzed catalog. Discover music again.")
-    tracks = [by_id[i] for i in ids]
+    if committed_prefix and ids[:len(committed_prefix)]!=[track['id'] for track in committed_prefix]:
+        raise ValueError('The committed queue prefix changed.')
+    tracks = [*committed_prefix, *(by_id[i] for i in ids[len(committed_prefix):])]
     if not fixed and (long_recording:=next((t for t in tracks if exceeds_scan_duration(t)),None)):
         raise ValueError(f'{long_recording["title"]} exceeds the measured-mix scan limit. Choose an individual recording.')
     if len({song_identity(t)[0] for t in tracks}) != len(tracks):
@@ -156,7 +159,11 @@ def validate_order(ids, candidates, max_tempo_shift=8, seconds=30, tempo_targets
         outside=[t for t in tracks if abs(target/t['bpm']-1)>max_tempo_shift/100+1e-6]
         if outside:raise TempoFitError(target,outside,max_tempo_shift)
         return copy.deepcopy(tracks)
-    try:tempo_planner.estimate(tracks,seconds,max_tempo_shift,tempo_targets,opening,frozen)
+    try:
+        if 1<len(history_prefix)<=len(committed_prefix) and frozen and len(frozen)>=len(history_prefix):
+            tempo_planner.check_extension(tracks,seconds,max_tempo_shift,tempo_targets,opening,frozen,len(history_prefix))
+        else:
+            tempo_planner.estimate(tracks,seconds,max_tempo_shift,tempo_targets,opening,frozen)
     except tempo_planner.TempoRouteError as exc:
         err=TempoFitError(opening or tracks[0]['bpm'],[exc.track],max_tempo_shift)
         pitch=((opening or tracks[0]['bpm'])/exc.track['bpm']-1)*100
@@ -2036,7 +2043,7 @@ class DJSession:
     def revise_queue(self,ids,reason='',mix_transitions=None,tempo_targets=None,preserve_prefix=0,cue_choices=None, *, source=None):
         """Stage a future revision without touching the playing/cued prefix."""
         with self.lock:
-            s=self.snapshot()
+            s=self.state
             if source not in (None,'operator','planner'):
                 raise ValueError('Unknown setlist source.')
             if type(preserve_prefix) is not int or not 0<=preserve_prefix<=len(s['order']):
@@ -2053,7 +2060,8 @@ class DJSession:
             if quick and s['order']:opening=s.get('quickTargetBpm') or s['order'][0]['bpm']
             order=validate_order(ids,s['candidates'],s.get('maxTempoShift',8),s['secondsPerTrack'],tempo_targets,
                                  frozen or None,opening if audible else None,fixed=quick,
-                                 history_prefix=[t['id'] for t in s['order'][:max(0,s['index'])]] if audible else [])
+                                 history_prefix=[t['id'] for t in s['order'][:max(0,s['index'])]] if audible else [],
+                                 committed_prefix=s['order'][:protected] if audible else ())
             keep_prepared=preserve_prefix>0 and old_plan.get('applied')
             if not audible and not keep_prepared:
                 return self.plan(ids,s['secondsPerTrack'],s['excerptBars'],s.get('maxTempoShift',8),s['mixStyle'],source=source or 'planner',tempo_targets=tempo_targets,quick_blend_seconds=s.get('quickBlendSeconds'))
@@ -2065,10 +2073,12 @@ class DJSession:
             policy=s.get('setlist',{})
             if source!='operator' and not policy.get('allowReorder',True) and ids!=old:
                 raise ValueError('Planner reordering is off.')
-            if any(i>=len(ids) or ids[i]!=tid for i,tid in enumerate(old) if tid in policy.get('lockedIds',[])):
+            locked = set(policy.get('lockedIds', ()))
+            if any(i>=len(ids) or ids[i]!=tid for i,tid in enumerate(old) if tid in locked):
                 raise ValueError('A locked track must keep its position.')
+            committed_ids = set(old)
             if source == 'planner':
-                retained = set(old) | set(s.get('setPins', ()))
+                retained = committed_ids | set(s.get('setPins', ()))
                 history = work_history(row for row in order if row['id'] in retained)
                 for row in order:
                     if row['id'] in retained:
@@ -2087,7 +2097,6 @@ class DJSession:
                     previous_tail = previous_draft.get('tracks', ())[len(previous_draft.get('protectedIds', ())):]
                     inherited = {row['id']: previous_sources.get(row['id'], 'planner')
                                  for row in previous_tail}
-                committed_ids = set(old)
                 provenance = {'source': source,
                               'sourceById': {tid: inherited.get(tid, source) for tid in ids if tid not in committed_ids}}
             self.state['queuedUpdate']={'id':uuid.uuid4().hex,'tracks':order,'protectedIds':old[:protected],

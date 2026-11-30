@@ -1,8 +1,10 @@
 """Validate continuous-loop planning and handoff with semantic deck readbacks."""
+from contextlib import contextmanager
 import unittest
 from unittest.mock import Mock, patch
 
 from hyphy_engine.cue_planner import window_stats
+from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.incoming_loop import ShortIntro, find_short_intro, schedule_loop
 from hyphy_engine.playback import Action, PlaybackError, Reading
 from hyphy_engine.vdj_mixing import MixerControlChanged, NativeHandoff, loop_cleanup_descriptor
@@ -26,6 +28,7 @@ class LoopDecks:
         self.loop_start = 1000
         self.loop_end = 3000
         self.master_beat = 100
+        self.bpm = 120
         self.local_beat = 2
         self.playhead = self.loop_start
         self.crossfader = 0
@@ -39,7 +42,7 @@ class LoopDecks:
                   'loop_back': self.back, 'loop_roll_mode': self.roll, 'loop_beats': 4,
                   'loop_start_ms': self.loop_start, 'loop_end_ms': self.loop_end,
                   'beat_position': self.master_beat if deck == 1 else self.local_beat,
-                  'position_ms': self.playhead, 'source_signal_level': self.source_signal}
+                  'position_ms': self.playhead, 'source_signal_level': self.source_signal, 'bpm': self.bpm}
         return values[field]
 
     def execute(self, *actions):
@@ -111,6 +114,83 @@ class IncomingLoopTests(unittest.TestCase):
         self.assertEqual(decks.kinds().count('exit_loop'), 1)
         self.assertFalse(decks.looping)
         self.assertEqual(plan.release_master_beat, receipt['releaseMasterBeat'])
+
+    def test_aged_outgoing_sample_without_native_deadline_blocks_play(self):
+        class DelayedReply(LoopDecks):
+            clock = 10.
+
+            def read(self, reading):
+                value = super().read(reading)
+                if reading.field == 'beat_position' and reading.deck == 1 and self.looping:
+                    self.clock += .95
+                    self.master_beat += .95 * self.bpm / 60
+                return value
+
+        decks = DelayedReply()
+        handoff = NativeHandoff(None, None, lambda _: None)
+        plan = schedule_loop(ShortIntro(2, 1000, 500, 8), 100, 16)
+        with patch('hyphy_engine.vdj_mixing.time.monotonic', side_effect=lambda: decks.clock):
+            with self.assertRaisesRegex(PlaybackError, 'too old for the loop launch. No Play'):
+                handoff.dispatch(decks, 1, 2, 16, incoming_loop=plan,
+                                 incoming_recording=RECORDING, incoming_track_id=TRACK)
+        self.assertFalse(handoff.dispatched)
+        self.assertEqual(decks.kinds(), ['set_master_deck', 'enter_continuous_loop_if_paused'])
+        self.assertTrue(decks.playing[1])
+        self.assertFalse(decks.playing[2])
+        self.assertEqual(decks.crossfader, 0)
+        self.assertEqual(handoff.release_loop(decks), 'released')
+        self.assertEqual(decks.kinds().count('exit_loop'), 1)
+
+    def test_armed_loop_uses_absolute_native_budgets_for_final_read_and_play(self):
+        class BoundedDecks(LoopDecks):
+            def __init__(self, reply_delay):
+                super().__init__()
+                self.clock = 10.
+                self.bpm = 150
+                self.reply_delay = reply_delay
+                self.deadline = None
+                self.final_read_deadline = None
+                self.play_deadline = None
+
+            @contextmanager
+            def native_deadline(self, cutoff):
+                previous = self.deadline
+                self.deadline = cutoff if previous is None else min(previous, cutoff)
+                try:
+                    yield
+                finally:
+                    self.deadline = previous
+
+            def read(self, reading):
+                value = super().read(reading)
+                if reading.field == 'beat_position' and reading.deck == 1 and self.looping:
+                    self.final_read_deadline = self.deadline
+                    self.clock += self.reply_delay
+                    if self.clock >= self.deadline:
+                        raise BridgeDeadlineReached('Native read budget expired.')
+                return value
+
+            def execute(self, *actions):
+                if any(action.kind == 'start_synced' for action in actions):
+                    self.play_deadline = self.deadline
+                return super().execute(*actions)
+
+        for delay, rejection in ((.1, None), (.3, 'beat reply was too old for the loop launch. No Play'),
+                                 (.95, 'beat read missed the loop launch window. No Play')):
+            with self.subTest(delay=delay):
+                decks = BoundedDecks(delay)
+                with patch('hyphy_engine.vdj_mixing.time.monotonic', side_effect=lambda: decks.clock):
+                    if rejection is None:
+                        self.start(decks)
+                        self.assertEqual(decks.kinds()[-2:], ['start_synced', 'ramp'])
+                        self.assertAlmostEqual(decks.play_deadline, 10.26)
+                    else:
+                        with self.assertRaisesRegex(PlaybackError, rejection):
+                            self.start(decks)
+                        self.assertIsNone(decks.play_deadline)
+                        self.assertEqual(decks.kinds(), ['set_master_deck', 'enter_continuous_loop_if_paused'])
+                self.assertAlmostEqual(decks.final_read_deadline, 10.34)
+                self.assertIsNone(decks.deadline)
 
     def test_skipped_roll_leaves_the_original_fade_intact(self):
         decks = LoopDecks()

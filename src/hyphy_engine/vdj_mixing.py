@@ -4,14 +4,17 @@ Native stems protect a lead handoff when high-quality separation is ready.
 This controls competing parts; it does not identify vocals or musical phrases.
 Frequency-specific EQ remains the explicit, less selective fallback.
 """
+from contextlib import nullcontext
+
 from hyphy_engine import deck_rotation
 from hyphy_engine.bass_swap import LOOP_BASS_SWAP, valid_swap
+from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.incoming_loop import IncomingLoopPlan, LANDING_TOLERANCE_BEATS, MAX_WRAPS, RELEASE_DEADLINE_BEATS
 import math
 import re
 import time
 from hyphy_engine.playback import (
-    Action, PlaybackError as BridgeError, Reading, as_bool, execute_playback, read_playback,
+    Action, PlaybackError as BridgeError, PlaybackReadTimeout, Reading, as_bool, execute_playback, read_playback,
 )
 
 
@@ -20,6 +23,7 @@ LEAD_CONTROLS = ('stem Vocal', 'stem Instru')
 LEAD_POLICY = 'single-lead-v1'
 CONTROL_LABELS = dict(zip(CONTROLS + LEAD_CONTROLS,
                           ('bass', 'midrange', 'treble', 'channel fader', 'vocal stem', 'instrumental stem')))
+LOOP_LAUNCH_EARLY_BEATS = .2
 SHORT_EQ_FADE_BEATS = 8
 SHORT_EQ_FIRST_BEATS = 3
 SHORT_EQ_FINAL_BEATS = 2
@@ -213,10 +217,8 @@ class NativeHandoff(PlaybackAutomation):
         if loop_recording is not None:
             self.engage_loop(client, outgoing, loop_recording, 8 if beats >= 16 else 4)
         if self.incoming_plan:
-            master = float(self.read_field(client, 'beat_position', outgoing))
-            if not -.2 <= master - self.incoming_plan.mix_master_beat <= RELEASE_DEADLINE_BEATS:
-                raise BridgeError('Loop preparation missed the launch beat. No Play was sent.')
-        if play_guard is None:
+            self.start_armed_incoming_loop(client, outgoing, incoming)
+        elif play_guard is None:
             self.dispatched=True
             self.execute(client, Action('start_synced', incoming))
         else:
@@ -267,6 +269,35 @@ class NativeHandoff(PlaybackAutomation):
             self.execute(client, Action('ramp', clock, ('hyphy_engine_crossfade', 'crossfader', None, start, end, beats)))
         return self.incoming_progress
 
+    def start_armed_incoming_loop(self, client, outgoing, incoming):
+        bpm = self.read_field(client, 'bpm', outgoing)
+        if type(bpm) not in (int, float) or not 40 <= bpm <= 300:
+            raise BridgeError('The outgoing tempo was unavailable for the loop launch. No Play was sent.')
+        seconds_per_beat = 60 / bpm
+        native_deadline = getattr(client, 'native_deadline', None)
+        bound = native_deadline if callable(native_deadline) else lambda _: nullcontext()
+
+        # A reply can carry a beat sampled as early as the read's issue time.
+        # Never add its remaining beat allowance to the time it returned.
+        issued_at = time.monotonic()
+        read_cutoff = issued_at + (LOOP_LAUNCH_EARLY_BEATS + RELEASE_DEADLINE_BEATS) * seconds_per_beat
+        try:
+            with bound(read_cutoff):
+                master = float(self.read_field(client, 'beat_position', outgoing))
+        except (BridgeDeadlineReached, PlaybackReadTimeout) as error:
+            raise BridgeError('The outgoing beat read missed the loop launch window. No Play was sent.') from error
+        except (TypeError, ValueError) as error:
+            raise BridgeError('The outgoing beat was unavailable for the loop launch. No Play was sent.') from error
+        offset = master - self.incoming_plan.mix_master_beat
+        if not -LOOP_LAUNCH_EARLY_BEATS <= offset <= RELEASE_DEADLINE_BEATS:
+            raise BridgeError('Loop preparation missed the launch beat. No Play was sent.')
+        play_cutoff = issued_at + (RELEASE_DEADLINE_BEATS - offset) * seconds_per_beat
+        with bound(play_cutoff):
+            if time.monotonic() >= play_cutoff:
+                raise BridgeError('The outgoing beat reply was too old for the loop launch. No Play was sent.')
+            self.dispatched = True
+            self.execute(client, Action('start_synced', incoming))
+
     def finish_short_fade(self, client, guard):
         stage = self.short_fade
         if not stage or stage['phase'] != 'overlap':
@@ -310,7 +341,7 @@ class NativeHandoff(PlaybackAutomation):
             self.incoming_progress['reason'] = 'The incoming pause does not match the verified loop anchor.'
             return
         master = float(self.read_field(client, 'beat_position', outgoing))
-        if not math.isfinite(master) or not -.2 <= master - start_master <= .65:
+        if not -LOOP_LAUNCH_EARLY_BEATS <= master - start_master <= RELEASE_DEADLINE_BEATS:
             self.incoming_progress['reason'] = 'Loop checks missed the launch beat.'
             return
         outgoing_track_id = self.read_field(client, 'recording_id', outgoing)

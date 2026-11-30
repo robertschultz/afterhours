@@ -251,8 +251,9 @@ class Handler(RuntimeStaticHandler):
             except ValueError as exc:return self.reply({'error':str(exc)},400)
         if path.path == '/api/control-state':
             # Cached readbacks only: an HTTP poll never sends an OSC command.
-            result=DJ_SESSION.control_state()
-            view = parse_qs(path.query).get('program', ['1'])[0]
+            query = parse_qs(path.query)
+            result=DJ_SESSION.control_state(include_scope=query.get('scope')==['1'])
+            view = query.get('program', ['1'])[0]
             if view != '0':
                 program = DJ_SESSION.program(summary=True) if view == 'summary' else DJ_SESSION.program()
                 result['program'] = TRACK_ARTWORK.decorate(program) if program else None
@@ -279,7 +280,7 @@ class Handler(RuntimeStaticHandler):
                 return self.reply({"error":"Missing local session token"},403)
             return self.virtualdj({"action":read_actions[path.path]})
         if path.path == "/api/config":
-            return self.reply({"token":TOKEN,"version":"0.1.0","backend":"VirtualDJ","service":"hyphy-engine-music","guardedResume":True})
+            return self.reply({"token":TOKEN,"version":"0.1.0","backend":"VirtualDJ","service":"hyphy-engine-music","guardedResume":True,"scopedSetStartStop":True})
         if path.path == "/api/state":
             with LOCK:
                 state = dict(STATE, connected=time.time()-OWNER["seen"] < 5)
@@ -442,6 +443,10 @@ class Handler(RuntimeStaticHandler):
                     options={'rolling_queue':True} if data.get('rollingQueue') is True else {}
                     if 'entryCadence' in data:
                         options['entry_cadence'] = data['entryCadence']
+                    if 'startRequestId' in data or 'expected' in data:
+                        if not isinstance(data.get('startRequestId'),str) or not isinstance(data.get('expected'),dict):
+                            raise ValueError('Guarded Start needs a request ID and the exact prepared plan.')
+                        options.update(request_id=data['startRequestId'],expected=data['expected'])
                     if data.get('loopHandoffs') is True:
                         options['loop_handoffs'] = True
                     if 'loopStrategy' in data:
@@ -490,7 +495,8 @@ class Handler(RuntimeStaticHandler):
                     guard = {'held_recording': data['heldRecording']} if 'heldRecording' in data else {}
                     result = DJ_AGENT.copilot_action(data.get('command'), data.get('commandId'), data.get('expected'), **guard)
                 elif action in {'stop','takeover'}:
-                    result = DJ_SESSION.stop(pause=action=='stop')
+                    guard = {'expected':data['expected']} if 'expected' in data else {}
+                    result = DJ_SESSION.stop(pause=action=='stop',**guard)
                 else:
                     raise ValueError('Unknown set-session action')
                 return self.reply(result,202 if result['active'] else 200)

@@ -46,6 +46,9 @@ from hyphy_engine.recording_availability import RecordingAvailability, ProviderP
 from hyphy_engine.queue_eligibility import automatic_end_marker_miss, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message
 
 
+_UNSCOPED_STOP = object()
+
+
 class TimedRefillRevoked(BridgeError):
     """A provisional automatic continuation lost its selection authority."""
 
@@ -418,15 +421,17 @@ class DJSession:
         rows = self.crate.search(text, limit=limit)
         return self.hydrate_records([t['id'] for t in rows if not self.availability.blocked(t['id'])])
 
-    def control_state(self):
+    def control_state(self, *, include_scope=False):
         """Copy only cached physical readings for the high-frequency UI lane.
 
         The program/library/analysis has its own slower endpoint. Never rebuild
         that payload or acquire the OSC owner merely to read a fader.
         """
         with self.lock:
-            return {'sessionId': self.state['id'],
-                    'telemetry': copy.deepcopy(self.state.get('telemetry'))}
+            result = {'sessionId': self.state['id'], 'telemetry': copy.deepcopy(self.state.get('telemetry'))}
+            if include_scope:
+                result.update(startedAt=self.state.get('startedAt'),startRequestId=self.state.get('startRequestId'))
+            return result
 
     def require_available(self, ids):
         for track_id in ids:
@@ -1315,7 +1320,11 @@ class DJSession:
                                 telemetry['crossfader']=stopped_crossfader
                             if self.handoff is None or stopped_crossfader is not None:
                                 telemetry['sampledAt']=time.time()
-                        if paused:self.state.update(activeHandoff=None,transitionControl=None)
+                        if paused:
+                            self.state.update(activeHandoff=None,transitionControl=None)
+                            scoped = self.state.get('scopedStop')
+                            if scoped is not None and scoped.get('status')=='pending':
+                                scoped.update(status='paused',confirmedAt=time.time(),decks=list(self.decks))
                 except (BridgeError, OSError):
                     self.update(message=f'Stop could not be confirmed. Pause the decks in {self.backend_name}.')
             terminal=self.snapshot()
@@ -1344,8 +1353,28 @@ class DJSession:
             self.tempo_ramp = None
             self.control_lock.release()
 
-    def stop(self, pause=True):
+    def stop(self, pause=True, *, expected=_UNSCOPED_STOP):
         with self.lock:
+            if expected is not _UNSCOPED_STOP:
+                state = self.state
+                if (not pause or not isinstance(expected, dict) or set(expected) not in (
+                        {'sessionId','startedAt'}, {'sessionId','startedAt','startRequestId'})):
+                    raise ValueError('Stop needs the exact active rehearsal owner. No control was sent.')
+                started, request_id = expected['startedAt'], expected.get('startRequestId')
+                exact_started = (type(started) in (int, float) and math.isfinite(started) and started > 0
+                                 and started == state.get('startedAt') and state['phase'] in ('playing','mixing'))
+                exact_request = (isinstance(request_id, str) and re.fullmatch(r'[0-9a-f]{32}', request_id)
+                                 and request_id == state.get('startRequestId'))
+                pending_start = (started is None and state.get('startedAt') is None
+                                 and state['phase'] == 'loading' and exact_request)
+                if (not state['active'] or expected['sessionId'] != state['id']
+                        or state['phase'] not in ('loading','playing','mixing')
+                        or ('startRequestId' in expected and not exact_request)
+                        or not (exact_started or pending_start)):
+                    raise ValueError('The rehearsal owner changed before Stop. No control was sent.')
+                state['scopedStop'] = {**expected,'status':'pending'}
+            else:
+                self.state.pop('scopedStop',None)
             self.state['copilot']['held'] = False
             if not pause:
                 if self.state['copilot']['mode']!='off':
@@ -3316,10 +3345,65 @@ class DJSession:
         except (ValueError, KeyError):
             return None
 
+    def confirm_scoped_opening(self, client, track, entry_beat, owner):
+        """Recover on the original worker if an exact scoped Play is unconfirmed."""
+        def authorize():
+            self.check()
+            state = self.state
+            if (not state['active'] or state['phase'] != 'loading' or state['startedAt'] is not None
+                    or (state['id'],state.get('startRequestId')) != (owner['sessionId'],owner['startRequestId'])
+                    or not state['order'] or state['order'][0]['id'] != track['id']):
+                raise BridgeError('The scoped opening owner changed.')
+
+        dispatched = False
+        try:
+            with self.preparation_authority(authorize):
+                self.execute(client, Action('start', 1))
+            dispatched = True
+            return confirm_started(self, client, 1, track['id'], entry_beat)
+        except (BridgeError, OSError, ValueError):
+            self.check()
+            receipt = {**owner, 'recordingId':track['id'], 'deck':1, 'status':'manual-attention'}
+
+            if dispatched:
+                try:
+                    with self.connect(timeout=.4, budget_seconds=3) as recovery:
+                        if self.playback is None:
+                            native_count = number(self.read(recovery, 'deck_count'), 2, 4)
+                            if native_count not in (2, 4):
+                                raise BridgeError('The native deck layout could not be confirmed.')
+                            decks = range(1, int(native_count) + 1)
+                        else:
+                            decks = self.decks
+                        if (any(as_bool(self.read(recovery, 'playing', deck)) for deck in decks if deck != 1)
+                                or not self.matches_recording(recovery, track, 1)):
+                            raise BridgeError('The exact opening no longer owns native playback.')
+                        if as_bool(self.read(recovery, 'playing', 1)):
+                            if not self.matches_recording(recovery, track, 1):
+                                raise BridgeError('The opening recording changed before Pause.')
+                            with self.preparation_authority(authorize):
+                                self.execute(recovery, Action('pause', 1))
+                        if (as_bool(self.read(recovery, 'playing', 1))
+                                or not self.matches_recording(recovery, track, 1)):
+                            raise BridgeError('Pause of the exact opening was not confirmed.')
+                    receipt.update(status='paused', confirmedAt=time.time())
+                except (BridgeError, OSError, ValueError):
+                    pass
+            with self.lock:
+                authorize()
+                self.state['scopedStartCleanup'] = receipt
+            raise
+
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
-              held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None):
+              held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
+              request_id=None, expected=None):
         from hyphy_engine.rolling_queue import RollingQueue
 
+        if ((request_id is not None or expected is not None)
+                and (not isinstance(request_id, str) or not re.fullmatch(r'[0-9a-f]{32}', request_id)
+                     or not isinstance(expected, dict) or set(expected) != {'sessionId','planId','trackIds'}
+                     or resume or immediate)):
+            raise ValueError('Guarded Start needs one exact prepared plan and a request ID. No control was sent.')
         snapshot = self.snapshot()
         for track in snapshot['order']:
             self.require_recording_identity(track)
@@ -3530,10 +3614,18 @@ class DJSession:
                 copilot_commands.playing_pair({**snapshot,'telemetry':t})
             if not resume and not immediate:
                 self.availability.require_track(order[0])
-                self.execute(client, Action('start', 1))
-                t=confirm_started(self,client,1,order[0]['id'],t['decks'][0]['beatPosition'])
-            self.update(phase='playing', startedAt=self.snapshot().get('startedAt') if immediate or resume else time.time(), endedAt=None, message=f"Playing {order[index]['title']}")
+                entry = t['decks'][0]['beatPosition']
+                if request_id is None:
+                    self.execute(client, Action('start', 1))
+                    t=confirm_started(self,client,1,order[0]['id'],entry)
+                else:
+                    owner = {'sessionId':snapshot['id'], 'startRequestId':request_id, 'startedAt':None}
+                    t=self.confirm_scoped_opening(client,order[0],entry,owner)
             with self.lock:
+                if request_id is not None:
+                    self.check()
+                self.update(phase='playing', startedAt=self.state.get('startedAt') if immediate or resume else time.time(),
+                            endedAt=None, message=f"Playing {order[index]['title']}")
                 self.state['copilot'].update(mode='mix' if self.state['copilot']['mode']=='mix' else 'leading', held=False)
             self.event(f"Set {'resumed' if resume else 'started'} · {order[index]['title']}", 'playing')
             resumed_index = index if resume else None
@@ -4106,7 +4198,25 @@ class DJSession:
                 if index+2 < len(order):
                     entries[nxt(active)] = round(t['decks'][nxt(active)-1]['beatPosition'])
                 index+=1
-        self._launch(work, 'loading')
+        with self.lock:
+            if request_id is not None:
+                current = self.state
+                plan = current.get('executionPlan') or {}
+                context = {'sessionId':current['id'], 'planId':plan.get('id'),
+                           'trackIds':[row['id'] for row in current['order']]}
+                if (current['active'] or current['phase'] != 'ready' or not plan.get('applied')
+                        or context != expected or request_id == current.get('startRequestId')
+                        or snapshot['id'] != context['sessionId'] or (planned or {}).get('id') != context['planId']
+                        or [row['id'] for row in order] != context['trackIds']):
+                    raise ValueError('The prepared set changed before Start. No control was sent.')
+            self._launch(work, 'loading')
+            self.state.pop('scopedStop',None)
+            self.state.pop('scopedStartCleanup',None)
+            # The worker cannot update or execute while admission owns this lock.
+            if request_id is not None:
+                self.state.update(startRequestId=request_id, startedAt=None, endedAt=None)
+            else:
+                self.state.pop('startRequestId',None)
         return self.snapshot()
 
     def console_control(self, data):

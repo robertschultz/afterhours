@@ -389,9 +389,9 @@ class NativeHandoff(PlaybackAutomation):
                 if time.monotonic() >= cutoff:
                     raise BridgeError('Loop activation missed the launch window. No Play was sent.')
                 self.loop = {'kind': 'incoming', 'deck': incoming, 'recording': recording, 'beats': plan.beats,
-                             'startMs': None, 'endMs': None,
-                             'plannedMarkers': {'startMs': plan.start_ms, 'endMs': plan.end_ms}}
+                             'startMs': None, 'endMs': None}
                 self.execute(client, Action('enter_continuous_loop_if_paused', incoming, (plan.beats,)))
+                self.loop['plannedMarkers'] = {'startMs': plan.start_ms, 'endMs': plan.end_ms}
                 if not as_bool(self.read_field(client, 'loop_active', incoming)):
                     self.loop = None
                     raise BridgeError('Incoming loop activation was not confirmed. No Play was sent.')
@@ -532,15 +532,18 @@ class NativeHandoff(PlaybackAutomation):
             # new paused-deck proof, including both native marker readbacks.
             if timed or as_bool(read_playback(client, Reading('playing', deck))):
                 raise BridgeError('Pause the incoming deck before checking its retained loop.')
+            if not self.continuous_mode(client, deck):
+                self.loop = None
+                return 'ownership-changed'
+            if as_bool(read_playback(client, Reading('playing', deck))):
+                raise BridgeError('Pause the incoming deck before checking its retained loop.')
             markers = self.loop_markers(client, deck)
-            if (not self.continuous_mode(client, deck) or markers['beats'] != loop['beats']
+            if (markers['beats'] != loop['beats']
                     or abs(markers['startMs'] - planned['startMs']) > 35
                     or abs(markers['endMs'] - planned['endMs']) > 45
                     or read_playback(client, Reading('selection_id', deck)) != loop['recording']):
                 self.loop = None
                 return 'ownership-changed'
-            if as_bool(read_playback(client, Reading('playing', deck))):
-                raise BridgeError('Pause the incoming deck before checking its retained loop.')
         elif loop['startMs'] is None:
             raise BridgeError('Outgoing loop ownership is unconfirmed. Inspect the deck.')
         elif (float(read_playback(client, Reading('loop_beats', deck))) != loop['beats']

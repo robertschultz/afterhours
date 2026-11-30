@@ -358,6 +358,49 @@ class IncomingLoopTests(unittest.TestCase):
                     self.assertEqual(cleanup.release_loop(decks), 'released' if status == 'owned' else 'ownership-changed')
                 self.assertEqual(decks.kinds(), ['exit_loop'] if status == 'owned' else [])
 
+    def test_unconfirmed_arm_cannot_claim_a_loop_when_no_command_was_sent(self):
+        class ExpiredArm(LoopDecks):
+            def execute(self, *actions):
+                if any(action.kind == 'enter_continuous_loop_if_paused' for action in actions):
+                    self.looping = True  # A separate operator action, with identical anchors.
+                    raise BridgeDeadlineReached('Arm command expired before dispatch.')
+                super().execute(*actions)
+
+        decks = ExpiredArm()
+        handoff = NativeHandoff(None, None, lambda _: None)
+        plan = schedule_loop(ShortIntro(2, 1000, 500, 8), 100, 16)
+        with self.assertRaisesRegex(PlaybackError, 'activation was not verified'):
+            handoff.dispatch(decks, 1, 2, 16, incoming_loop=plan,
+                             incoming_recording=RECORDING, incoming_track_id=TRACK)
+        cleanup = NativeHandoff(None, None, lambda _: None)
+        cleanup.loop = loop_cleanup_descriptor(handoff.loop)
+        with self.assertRaisesRegex(PlaybackError, 'ownership is unconfirmed'):
+            cleanup.release_loop(decks)
+        self.assertEqual(decks.kinds(), ['set_master_deck'])
+        self.assertTrue(decks.looping)
+
+    def test_unconfirmed_arm_cleanup_ignores_loop_replaced_during_paused_read(self):
+        class ReplacedLoop(LoopDecks):
+            pause_reads = 0
+
+            def read(self, reading):
+                if reading.field == 'playing' and reading.deck == 2:
+                    self.pause_reads += 1
+                    if self.pause_reads == 2:
+                        self.loop_start, self.loop_end = 1500, 3500
+                if reading.field == 'selection_id' and self.pause_reads >= 2:
+                    return 'c' * 64
+                return super().read(reading)
+
+        decks = ReplacedLoop()
+        decks.looping = True
+        cleanup = NativeHandoff(None, None, lambda _: None)
+        cleanup.loop = loop_cleanup_descriptor({'kind': 'incoming', 'deck': 2, 'recording': RECORDING,
+            'beats': 4, 'startMs': None, 'endMs': None, 'plannedMarkers': {'startMs': 1000, 'endMs': 3000}})
+        self.assertEqual(cleanup.release_loop(decks), 'ownership-changed')
+        self.assertEqual(decks.kinds(), [])
+        self.assertTrue(decks.looping)
+
     def test_existing_incoming_loop_is_left_for_the_operator(self):
         decks = LoopDecks()
         decks.looping = True

@@ -323,6 +323,38 @@ class SessionTests(unittest.TestCase):
         self.assertIsNone(started[0]['startedAt'])
         self.assertEqual(started[0]['startRequestId'],nonce)
 
+    def test_guarded_start_worker_passes_admitted_owner_to_native_opening(self):
+        peer = Mock()
+        peer.status.return_value = {'automix':False,'decks':[{'playing':False},{'playing':False}]}
+        session = DJSession(threading.Lock())
+        session.update(candidates=tracks()[:2])
+        session.plan(['a','b'],mix_style='quick')
+        plan = {'id':'plan','applied':True,'selections':[{},{}],'targetBpm':120}
+        session.update(executionPlan=plan,analysis={'cueVersion':'fixture'},aiReview={'selection':'fixture'})
+        expected = {'sessionId':session.state['id'],'planId':'plan','trackIds':['a','b']}
+        nonce = 'a'*32
+        telemetry = {'crossfader':0,'decks':[
+            {'deck':1,'id':'a','beatPosition':8},{'deck':2,'id':'b','beatPosition':0},
+        ]}
+        work = []
+
+        def admit(operation, phase):
+            session.update(active=True,phase=phase)
+            work.append(operation)
+
+        with (patch.object(session,'_launch',side_effect=admit),
+              patch.object(session,'choose_rotation',return_value=(1,2)),
+              patch.object(session,'prepare_deck'),
+              patch.object(session,'telemetry',return_value=telemetry),
+              patch.object(session,'verify_analysis_receipts'),
+              patch('hyphy_engine.cue_planner.compile_plan',return_value=plan),
+              patch.object(session,'confirm_scoped_opening',side_effect=BridgeError('Native checkpoint')) as opening):
+            session.start(request_id=nonce,expected=expected)
+            with self.assertRaisesRegex(BridgeError,'Native checkpoint'):
+                work[0](peer)
+        opening.assert_called_once_with(peer,session.snapshot()['order'][0],8,
+            {'sessionId':expected['sessionId'],'startRequestId':nonce,'startedAt':None})
+
     def test_idle_stop_waits_for_telemetry_owner_then_pauses_once(self):
         commands=[]
         class Peer:

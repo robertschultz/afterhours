@@ -3522,7 +3522,7 @@ class DJSession:
                     self.execute(client, Action('start', 1))
                     t=confirm_started(self,client,1,order[0]['id'],entry)
                 else:
-                    owner = {'sessionId':expected['sessionId'], 'startRequestId':request_id, 'startedAt':None}
+                    owner = {'sessionId':snapshot['id'], 'startRequestId':request_id, 'startedAt':None}
                     t=self.confirm_scoped_opening(client,order[0],entry,owner)
             with self.lock:
                 if request_id is not None:

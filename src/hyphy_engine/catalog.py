@@ -92,6 +92,11 @@ class RecordingLoader(Protocol):
     Adapters may advertise `supports_scoped_load = True` and accept `dispatch`
     on both load methods. Use it for the final Load operation after
     `before_dispatch`. Keep confirmation waits and private cleanup separate.
+
+    Adapters may also advertise `supports_exact_automatic_preparation = True`.
+    Their `automatic_preparation_handle(track)` performs a bounded in-memory
+    lookup for a verified restoration handle before any spare deck is claimed.
+    An absent handle defers the automatic candidate without a browser Load.
     """
 
     namespace: str

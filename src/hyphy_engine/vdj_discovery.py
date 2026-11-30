@@ -97,7 +97,7 @@ class CatalogSearch:
             return True
         artists, title, version, exact_credits, linked = self.rolling_identity
         catalog = track.get('catalog') or {}
-        if linked and catalog.get('provider') == linked[0] and catalog.get('track_id') != linked[1]:
+        if linked and (catalog.get('provider'),catalog.get('track_id')) != linked:
             return False
         actual_artists = credit(track.get('artist'))
         artist_matches = actual_artists == artists if exact_credits else bool(actual_artists & artists)

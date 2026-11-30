@@ -8,11 +8,11 @@ import math
 import time
 
 from hyphy_engine.catalog import LoadCleanupUnconfirmed as ExactRestoreCleanupUnconfirmed
-from hyphy_engine.catalog import locator_digest as identity
+from hyphy_engine.catalog import locator_digest as identity, recording_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.track_metadata import vdj_track
 from hyphy_engine.native_recording import ExactRecording, RECORDINGS
-from hyphy_engine.native_sources import catalog_reference, linked_apple_recording
+from hyphy_engine.native_sources import SOURCES, catalog_reference, linked_apple_recording
 
 
 def text_value(value):
@@ -122,6 +122,7 @@ def selection(client, include_details=False):
     if include_details:
         track["metadata"] = vdj_track(track)
         track.pop("duration_ms", None)
+        RECORDINGS.remember_observed(locator)
     # Only a digest is returned; provider locators can contain private data.
     return track
 
@@ -195,13 +196,21 @@ def load_selected(client, deck, expected_id=None, expected_folder=None, execute=
     return _confirm_loaded(client, deck, expected_id, address, selected, wait)
 
 
-def paused_load_target(client, deck):
+class AutomaticSpareOccupied(BridgeError):
+    """The native gate proved that it did not touch the now-occupied spare."""
+
+
+def paused_load_target(client, deck, *, require_empty=False):
     """Bind an exact restoration to the unchanged, paused target deck."""
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('Choose a native deck from 1 to 4.')
     if as_bool(client.query(f'deck {deck} play', 'bool')):
+        if require_empty:
+            raise AutomaticSpareOccupied('The automatic preparation deck is playing; no Load was sent.')
         raise BridgeError('The target deck started manually; no load was sent.')
     loaded = as_bool(client.query(f'deck {deck} loaded', 'bool'))
+    if loaded and require_empty:
+        raise AutomaticSpareOccupied('The automatic preparation deck is no longer empty; no Load was sent.')
     locator = text_value(client.query(f'deck {deck} get_filepath', 'text')) if loaded else ''
     if loaded and not locator:
         raise BridgeError('The target deck identity is unconfirmed; no load was sent.')
@@ -223,7 +232,37 @@ def _cleared_native_text(value):
     return type(value) in (int, float) and value == 0 or value in ('0', '0.0')
 
 
-def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, target, before_dispatch=None, *, dispatch=None):
+def dispatch_empty_spare(client, deck, action, *, dispatch, on_skip=None):
+    """Guard one automatic mutation and prove which native branch ran."""
+    marker = f'$hyphy_engine_spare_gate_{deck}'
+    query = f"get_var '{marker}'"
+
+    def receipt():
+        value = client.query(query,'text')
+        try:
+            return float(value) if type(value) in (int,float,str) else None
+        except ValueError:
+            return None
+
+    previous = receipt()
+    if previous not in (0,2,3,4,5):
+        raise BridgeError(f'The automatic preparation receipt on deck {deck} is unconfirmed.')
+    applied = 4 if previous in (2,3) else 2
+    skipped = applied+1
+    reject = f"set_var '{marker}' {skipped}"
+    if on_skip:
+        reject = f'{on_skip} & {reject}'
+    command = (f"deck {deck} play ? ( {reject} ) : deck {deck} loaded ? ( {reject} ) : "
+               f"( {action} & set_var '{marker}' {applied} )")
+    address = dispatch(command)
+    observed = receipt()
+    if observed not in (applied,skipped):
+        raise BridgeError(f'The automatic preparation command on deck {deck} remains unconfirmed.')
+    return address, observed==applied
+
+
+def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, target, before_dispatch=None, *,
+                        dispatch=None, require_empty=False):
     """One identity-bound load; the caller owns confirmation and deck cleanup."""
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('Choose a native deck from 1 to 4.')
@@ -246,7 +285,7 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
             raise BridgeError('The catalog folder changed before exact restoration; no load was sent.')
         if as_bool(client.query('automix', 'bool')):
             raise BridgeError('Disable Automix before loading a deck manually')
-        current = paused_load_target(client, deck)
+        current = paused_load_target(client, deck, require_empty=require_empty)
         if (not isinstance(target, dict) or target.keys() != current.keys() or
                 any(abs(current[k] - target[k]) > .0001 if k in ('volume', 'pitch') else current[k] != target[k]
                     for k in current)):
@@ -256,16 +295,25 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
         # Ownership is latched only after staging and all host checks. The
         # native Play guard remains atomic with Load. Both native branches
         # clear private data after its value was consumed, never before Load.
-        if before_dispatch:
-            before_dispatch()
         # Contain the implicit text parameter so it cannot flow into cleanup.
         # Unlike get_text interpolation, this feeds a string to Load itself.
-        script = (f"deck {deck} play ? {clear} : "
-                  f"( {read} & param_cast 'text' & deck {deck} load ) & {clear}")
-        address = (dispatch or client.send)(script)
+        native_send = dispatch or client.send
+        def send(script):
+            if before_dispatch:
+                before_dispatch()
+            return native_send(script)
+
+        literal_load = f"( {read} & param_cast 'text' & deck {deck} load ) & {clear}"
+        if require_empty:
+            address, sent = dispatch_empty_spare(client,deck,literal_load,dispatch=send,on_skip=clear)
+        else:
+            address = send(f"deck {deck} play ? {clear} : {literal_load}")
+            sent = True
         cleared = _cleared_native_text(client.query(read, 'text'))
         if not cleared:
             raise BridgeError('Exact restoration dispatch remains unconfirmed. No repeat Load or Play was sent.')
+        if not sent:
+            raise AutomaticSpareOccupied('The automatic preparation deck became occupied; no Load was sent.')
         return address
     finally:
         if not cleared:
@@ -372,6 +420,7 @@ class VirtualDJRecordingLoader:
 
     namespace = "virtualdj"
     supports_scoped_load = True
+    supports_exact_automatic_preparation = True
 
     def __init__(self, recordings=None):
         self.recordings = recordings if recordings is not None else RECORDINGS
@@ -379,8 +428,24 @@ class VirtualDJRecordingLoader:
     def find(self, digest):
         return self.recordings.find(digest)
 
-    def paused_target(self, connection, deck):
-        return paused_load_target(connection, deck)
+    def automatic_preparation_handle(self, track):
+        """Return only an exact supported handle, without native or disk reads."""
+        engine = track.get('engine') or {}
+        selection_id = engine.get('selection_id')
+        if not selection_id or selection_id != recording_digest(track.get('id'), namespace=self.namespace):
+            return None
+        reference = track.get('catalog') or {}
+        source = next((item for item in SOURCES.values() if item.id==reference.get('provider')),None)
+        track_id = reference.get('track_id')
+        if source and isinstance(track_id,str):
+            locator = f'netsearch://{source.prefix}{track_id}'
+            if catalog_reference(locator) == (source,track_id) and identity(locator)==selection_id:
+                return ExactRecording(selection_id,locator)
+            return None
+        return self.recordings.observed_exact(selection_id)
+
+    def paused_target(self, connection, deck, *, require_empty=False):
+        return paused_load_target(connection, deck, require_empty=require_empty)
 
     def load_selected(self, connection, deck, digest, scope, *, wait, before_dispatch, dispatch=None):
         return load_selected(connection, deck, digest, scope, True, wait=wait, before_dispatch=before_dispatch, dispatch=dispatch)
@@ -395,6 +460,7 @@ class VirtualDJRecordingLoader:
             before_dispatch()
         return (dispatch or connection.send)(f"deck {deck} play ? nothing : deck {deck} load")
 
-    def dispatch_restored(self, connection, deck, handle, digest, scope, target, *, before_dispatch, dispatch=None):
+    def dispatch_restored(self, connection, deck, handle, digest, scope, target, *, before_dispatch,
+                          dispatch=None, require_empty=False):
         return dispatch_exact_load(connection, deck, handle, digest, scope, target,
-                                   before_dispatch=before_dispatch, dispatch=dispatch)
+                                   before_dispatch=before_dispatch, dispatch=dispatch, require_empty=require_empty)

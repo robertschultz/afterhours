@@ -19,19 +19,20 @@ class DiscoveryTests(unittest.TestCase):
     def test_hyphy_curator_search_only_keeps_the_matching_native_recording(self):
         session = DJSession(threading.Lock())
         now = [0.0]
-        job = CatalogSearch(session, ['Artist Song'], '', '', 110, 130, clock=lambda: now[0])
-        job.set_rolling_seed('Artist', 'Song', version='Extended Mix', exact_credits=True,
+        job = CatalogSearch(session, ['Daft Punk Give Life Back to Music'], '', '', 110, 130, clock=lambda: now[0])
+        job.set_rolling_seed('Daft Punk', 'Give Life Back to Music', version='10th Anniversary', exact_credits=True,
                              linked_provider_reference=('apple-music', '20'),
                              public_reference=('itunes-store', '20'))
-        base = {'title': 'Song', 'artist': 'Artist', 'remix': 'Extended Mix', 'bpm': 122}
+        base = {'title': 'Give Life Back to Music', 'artist': 'Daft Punk', 'remix': '10th Anniversary', 'bpm': 122}
         variants = [
             {'catalog': {'provider': 'apple-music', 'track_id': '10'}},
-            {'catalog': {'provider': 'apple-music', 'track_id': '20'}, 'artist': 'Artist & Other'},
-            {'catalog': {'provider': 'apple-music', 'track_id': '20'}, 'remix': 'Radio Edit'},
-            {'catalog': {'provider': 'apple-music', 'track_id': '20'}},
+            {'catalog': {'provider': 'apple-music', 'track_id': '20'}, 'artist': 'Daft Punk & Other'},
+            {'catalog': {'provider': 'apple-music', 'track_id': '20'}, 'remix': 'Original Mix', 'duration':265.866},
+            {'catalog': {'provider': 'apple-music', 'track_id': '20'}, 'duration':275.386},
             {'catalog': {'provider': 'beatport', 'track_id': '20'}},
+            {'catalog': {'provider': None, 'track_id': None}, 'duration':275.386},
         ]
-        rows = [{'id': str(i), 'artist': variant.get('artist', 'Artist'),
+        rows = [{'id': str(i), 'artist': variant.get('artist', 'Daft Punk'),
                  'metadata': {**base, **variant, 'id': str(i)}} for i, variant in enumerate(variants)]
         with (patch('hyphy_engine.vdj_catalog.folder_state', return_value={'id': 'folder'}),
               patch('hyphy_engine.vdj_catalog.selection', side_effect=rows),
@@ -41,9 +42,11 @@ class DiscoveryTests(unittest.TestCase):
             job.step(None)
             for _ in rows:
                 job.step(None)
-        self.assertEqual(job.seen, {'3', '4'})
+        self.assertEqual(job.seen, {'3'})
         self.assertEqual(job.resolved_references, {'3': ('itunes-store', '20')})
         self.assertEqual(session.snapshot()['order'], [])
+        unlinked = CatalogSearch(session, ['Daft Punk'], 'Daft Punk', '', 110, 130)
+        self.assertTrue(all(unlinked.matches_rolling_seed(row['metadata']) for row in rows))
 
     def test_paused_search_refreshes_deck_observation_without_transport(self):
         s=DJSession(threading.Lock());s.update(order=[{'id':'keep'}],telemetry={'sampledAt':0})

@@ -19,11 +19,21 @@ class PreparationPool:
         self.analysis_miss=None
         self.end_marker_miss=None
         self.duration_miss=None
+        self.exact_load_miss=None
         self.authorize=None
         self.timed_scope_revoked=False
         self.opening_spare_fallback = None
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
+        draft = state.get('queuedUpdate') or {}
+        self.automatic_ids = frozenset()
+        loader = getattr(session,'loader',None)
+        if (getattr(loader,'supports_exact_automatic_preparation',False) is True
+                and state.get('rollingQueue') and draft.get('id')==revision):
+            selected = draft.get('rollingTrackIds') or [draft.get('rollingTrackId')]
+            sources = draft.get('sourceById') or {}
+            self.automatic_ids = frozenset(tid for tid in selected if sources.get(tid)=='planner')
+        self.exact_handles = None
         for track in self.tracks:
             try:session.availability.require_track(track)
             except BridgeError as exc:
@@ -85,6 +95,18 @@ class PreparationPool:
             for track in self.tracks:self.session.availability.require_track(track)
         except BridgeError as exc:
             self.error=str(exc);self.done=True;return
+        if self.exact_handles is None:
+            self.exact_handles = {}
+            for track in self.tracks:
+                if track['id'] not in self.automatic_ids:
+                    continue
+                handle = self.session.loader.automatic_preparation_handle(track)
+                if handle is None:
+                    self.exact_load_miss = track['id']
+                    self.error = f"Exact native loading is unconfirmed for {track['title']}. No preparation deck was claimed."
+                    self.done = True
+                    return
+                self.exact_handles[track['id']] = handle
         for job in list(self.jobs):
             if job.done and not getattr(job,'pool_closed',False):
                 self.cache.update(job.cache)
@@ -116,8 +138,10 @@ class PreparationPool:
                 if (as_bool(client.query(f'deck {deck} loaded','bool')) or
                         as_bool(client.query(f'deck {deck} play','bool')) or
                         as_bool(client.query(f'deck {deck} effect_active 1','bool'))):continue
-                job=BackgroundAnalysis(self.session,self.revision,[self.pending.pop(0)],self.cache,deck=deck)
+                track=self.pending.pop(0)
+                job=BackgroundAnalysis(self.session,self.revision,[track],self.cache,deck=deck)
                 job.authorize=self.authorize
+                job.exact_preparation=self.exact_handles.get(track['id'])
                 self.jobs.append(job);active.append(job);loading=job;break
             if not active:
                 self.error='Both preparation decks are in use. Current playback keeps priority.';self.done=True;return

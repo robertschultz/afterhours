@@ -50,7 +50,7 @@ class Peer:
         if self.lost and self.sent:
             raise BridgeError('Synthetic lost readback')
         if script.startswith('get_var '):
-            return self.variables[script.split("'")[1]]
+            return self.variables.get(script.split("'")[1],0)
         return self.values[script]
 
     def send(self, script):
@@ -62,17 +62,26 @@ class Peer:
         elif " & param_cast 'text' & " in script and ' load ) & ' in script:
             name = f'$hyphy_engine_restore_{self.deck}'
             clear = f"set_var '{name}' 0"
-            expected = (f"deck {self.deck} play ? {clear} : "
-                        f"( get_var '{name}' & param_cast 'text' & deck {self.deck} load ) & {clear}")
-            if script != expected:
+            literal = f"( get_var '{name}' & param_cast 'text' & deck {self.deck} load ) & {clear}"
+            marker = f'$hyphy_engine_spare_gate_{self.deck}'
+            applied = 4 if float(self.variables.get(marker,0)) in (2,3) else 2
+            rejected = f"{clear} & set_var '{marker}' {applied+1}"
+            exact_spare = (f"deck {self.deck} play ? ( {rejected} ) : deck {self.deck} loaded ? ( {rejected} ) : "
+                           f"( {literal} & set_var '{marker}' {applied} )")
+            automatic = script == exact_spare
+            expected = f"deck {self.deck} play ? {clear} : {literal}"
+            if script != expected and not automatic:
                 raise AssertionError('Unexpected load expression')
             value = self.variables[name]
             self.sent.append((script, value))
             if self.after_guards:
                 self.after_guards()
-            if not self.values[f'deck {self.deck} play']:
+            occupied = self.values[f'deck {self.deck} play'] or (automatic and self.values[f'deck {self.deck} loaded'])
+            if not occupied:
                 self.values[f'deck {self.deck} loaded'] = True
                 self.values[f'deck {self.deck} get_filepath'] = 'netsearch://bpDifferent' if self.wrong else value
+            if automatic:
+                self.variables[marker] = applied+int(occupied)
             if not self.clear_failure:
                 self.variables[name] = '0.0'
             if self.after_send:
@@ -243,6 +252,98 @@ class ExactRestoreTests(unittest.TestCase):
         self.assertFalse(peer.values['deck 3 pfl'])
         self.assertEqual(job.loaded,track['engine']['selection_id'])
         self.assertEqual(peer.variables['$hyphy_engine_restore_3'],'0.0')
+
+    def test_automatic_spare_load_uses_the_exact_apple_edition_without_browser_fallback(self):
+        apple = 'netsearch://ap9020'
+        session = self.session('netsearch://ap9010')
+        track = {**TRACK,'id':'virtualdj:'+identity(apple),'title':'Give Life Back to Music',
+                 'engine':{'selection_id':identity(apple),'folder_id':session.folder['id']},
+                 'catalog':{'provider':'apple-music','track_id':'9020'}}
+        for scenario in ('empty','occupied','occupied-at-dispatch'):
+            with self.subTest(scenario=scenario):
+                peer,job,helper = self.background(session,native_lookup=True,track=track)
+                job.exact_preparation = session.loader.automatic_preparation_handle(track)
+                self.assertIsNotNone(job.exact_preparation)
+                def operator_load():
+                    peer.values.update({'deck 3 loaded':True,'deck 3 get_filepath':'netsearch://ap9010'})
+                if scenario=='occupied':
+                    operator_load()
+                elif scenario=='occupied-at-dispatch':
+                    peer.after_guards = operator_load
+                with (patch.object(session.loader,'find',side_effect=AssertionError('No timed database lookup')),
+                      patch.object(session,'select',side_effect=AssertionError('No browser fallback')),
+                      patch.object(session.loader,'dispatch_selected',side_effect=AssertionError('No implicit Load'))):
+                    if scenario!='empty':
+                        with self.assertRaisesRegex(BridgeError,'no longer empty|became occupied'):
+                            job.load(helper,peer,track,3)
+                        self.assertEqual(len(peer.sent),int(scenario=='occupied-at-dispatch'))
+                        self.assertEqual(job.load_dispatches,len(peer.sent))
+                        self.assertEqual(peer.values['deck 3 get_filepath'],'netsearch://ap9010')
+                        self.assertFalse(job.owned)
+                        self.assertIsNone(job.requested_load)
+                        self.assertEqual(job.cleanup_descriptors(),[])
+                        commands=list(peer.sent),list(peer.clears)
+                        job.close(peer)
+                        self.assertEqual((peer.sent,peer.clears),commands)
+                        if scenario=='occupied-at-dispatch':
+                            self.assertEqual(peer.variables['$hyphy_engine_restore_3'],'0.0')
+                    else:
+                        job.load(helper,peer,track,3)
+                        self.assertEqual([value for _,value in peer.sent],[apple])
+                        self.assertEqual(job.loaded,identity(apple))
+                        self.assertFalse(peer.values['deck 3 play'])
+                        self.assertEqual(peer.variables['$hyphy_engine_restore_3'],'0.0')
+
+    def test_private_automatic_local_handle_requires_a_stable_verified_catalog_row(self):
+        from test_vdj_catalog import CatalogPeer
+        from hyphy_engine.vdj_catalog import selection
+
+        session = self.session()
+        peer = CatalogPeer()
+        peer.locator = '/Fixture/Music/Daft Punk — Live.flac'
+        value = peer.query
+
+        def folder_moved(script, kind=None):
+            result = value(script,kind)
+            if script == 'get_browsed_artist':
+                peer.folder = 'a different catalog'
+            return result
+
+        with patch('hyphy_engine.vdj_catalog.RECORDINGS',session.recordings):
+            with patch.object(peer,'query',side_effect=folder_moved):
+                with self.assertRaisesRegex(BridgeError,'Browser selection changed'):
+                    selection(peer,True)
+            self.assertIsNone(session.recordings.observed_exact(identity(peer.locator)))
+            row = selection(peer,True)['metadata']
+            proof = session.loader.automatic_preparation_handle(row)
+            self.assertEqual(proof.value_for(row['engine']['selection_id']),peer.locator)
+            self.assertNotIn(peer.locator,str(row))
+            self.assertNotIn(peer.locator,repr(proof))
+        self.assertEqual(peer.sent,[])
+
+    def test_automatic_spare_load_requires_fresh_gate_receipts_and_never_replays_unknown_outcomes(self):
+        apple = 'netsearch://ap9020'
+        session = self.session()
+        sid = identity(apple)
+        track = {**TRACK,'id':'virtualdj:'+sid,'engine':{'selection_id':sid},
+                 'catalog':{'provider':'apple-music','track_id':'9020'}}
+        marker = '$hyphy_engine_spare_gate_3'
+        for scenario in ('unavailable-before','stale-after'):
+            with self.subTest(scenario=scenario):
+                peer,job,helper = self.background(session,native_lookup=True,track=track)
+                job.exact_preparation = session.loader.automatic_preparation_handle(track)
+                if scenario=='unavailable-before':
+                    peer.variables[marker] = 'invalid'
+                else:
+                    peer.variables[marker] = '2'
+                    peer.after_send = lambda:peer.variables.update({marker:'2'})
+                with self.assertRaisesRegex(BridgeError,'unconfirmed'):
+                    job.load(helper,peer,track,3)
+                self.assertEqual(len(peer.sent),int(scenario=='stale-after'))
+                self.assertEqual(job.load_dispatches,len(peer.sent))
+                self.assertEqual(job.requested_load,sid if scenario=='stale-after' else None)
+                self.assertTrue(job.owned)
+                self.assertEqual(peer.variables['$hyphy_engine_restore_3'],'0.0')
 
     def test_spare_does_not_replace_an_operator_load_during_database_lookup(self):
         session = self.session()

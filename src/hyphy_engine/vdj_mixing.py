@@ -175,8 +175,8 @@ class NativeHandoff(PlaybackAutomation):
         self.play_confirmed_at = None
         self.short_fade = None
 
-    def prepare_transport(self, client, outgoing, incoming, beats, decks=deck_rotation.TWO):
-        """Configure the sync reference without starting or seeking either deck."""
+    def prepare_transport(self, client, outgoing, incoming, beats, decks=deck_rotation.TWO, *, keep_master=False):
+        """Prepare the sync reference, or only verify it after a missed Play window."""
         if self.dispatched:
             raise BridgeError('This transition was already dispatched. No repeat was sent.')
         if (decks not in (deck_rotation.TWO,deck_rotation.FOUR) or not deck_rotation.pair(outgoing,incoming,decks)
@@ -196,7 +196,8 @@ class NativeHandoff(PlaybackAutomation):
             raise MixerControlChanged('Another deck is playing. No playback was started.')
         # play_sync uses the selected master as reference on four-deck skins.
         # Setting it does not seek or restart the outgoing recording.
-        self.execute(client, Action('set_master_deck', outgoing))
+        if not keep_master:
+            self.execute(client, Action('set_master_deck', outgoing))
         if not as_bool(self.read_field(client, 'master_deck', outgoing)):
             raise BridgeError('The outgoing sync reference was not confirmed. Playback was not started.')
         self.prepared_transport = ((outgoing,incoming,beats,decks),start)

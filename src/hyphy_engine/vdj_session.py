@@ -1444,6 +1444,14 @@ class DJSession:
         return (timed_catalog_scope(state,self.folder),index,(state.get('executionPlan') or {}).get('id'),
                 tuple(row['id'] for row in state['order'][index:index+2]),state.get('entryCadenceRevision'))
 
+    def timed_play_retry_scope(self):
+        state = self.state
+        command = state['copilot'].get('command') or {}
+        cadence = state.get('cadenceControl') or {}
+        return (self.timed_play_scope(), state['copilot']['mode'], command.get('id'), command.get('status'),
+                cadence.get('id'), cadence.get('status'), tuple(state.get('entryCadence') or ()),
+                state.get('entryCadenceAnchor'))
+
     def owns_timed_play_window(self, scope, pair):
         control = self.state['copilot']
         return (not self.cancel.is_set() and self.state['active'] and self.state['phase']=='playing'
@@ -3877,6 +3885,55 @@ class DJSession:
                 self.sleep(delay)
             beat = observed
 
+    def retry_timed_exit(self, client, expired, pair, authority, current, window, cue, interval, elapsed_loop):
+        """Find one new verified exit after a measured deadline with no Play sent."""
+        missed = expired.handoff
+        deadline = getattr(client, 'native_deadline', None)
+        if (not callable(deadline) or missed is None or missed.dispatched or missed.play_receipt is not None
+                or missed.loop or missed.ramps):
+            return None
+
+        def owns_retry():
+            return (self.owns_timed_play_window(expired.scope,pair) and not self.state.get('resumeBlocked')
+                    and (self.state.get('cadenceControl') or {}).get('status')!='pending'
+                    and self.timed_play_retry_scope()==authority)
+
+        with self.lock:
+            if not owns_retry():
+                return None
+        active,incoming = pair
+        goal = window['mixAtBeat']
+        cutoff = time.monotonic()+2
+        proof = NativeHandoff(self.q,self.send,self.sleep)
+        try:
+            with deadline(cutoff):
+                if self.native_analysis and self.read(client,'deck_count') != len(expired.decks):
+                    return None
+                checked = self.observe_timed_mixer_exit(client,active,incoming,current,expired.tracks[1]['id'],
+                                                       current['beatPosition'],proof,cue,expired.tracks,expired.decks)
+            if checked is None or time.monotonic()>=cutoff or checked[0] <= goal+1:
+                return None
+            observed,duration,reading,_ = checked
+            outgoing = {**reading['decks'][active-1], 'beatPosition':observed}
+            if abs(outgoing['bpm']-current['bpm'])>.15:
+                return None
+            with self.lock:
+                if not owns_retry():
+                    return None
+                replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
+                    entry_interval=interval,actual_entry=window,
+                    latest_beat=goal+min(16,outgoing['bpm']*8/60),elapsed_loop_seconds=elapsed_loop)
+                if time.monotonic()>=cutoff:
+                    return None
+                replacement['rescheduledFromBeat'] = goal
+                self.event('The Play window expired before dispatch. Waiting for a nearby measured handoff.',
+                           'timing', missedBeat=goal, observedBeat=observed, nextBeat=replacement['mixAtBeat'],
+                           readbackSeconds=duration)
+                reading['decks'][active-1] = outgoing
+                return reading,replacement
+        except (BridgeError,OSError,ValueError):
+            return None  # Keep the original release/hold path on ambiguous readback.
+
     def incoming_loop_intro(self, track, cue):
         """Find a candidate while there is runway to read verified analysis."""
         evidence = next((item for item in (self.snapshot().get('analysis') or {}).get('tracks', [])
@@ -4184,6 +4241,8 @@ class DJSession:
             return_to_verified_exit=False
             elapsed_loop_seconds = 0
             rolling_continuation = None
+            retimed_play_index = None
+            retimed_play_authority = None
 
             def prepare_rolling_continuation(reading, actual_entry):
                 with self.lock:
@@ -4386,7 +4445,8 @@ class DJSession:
                 intro = intro_cue = intro_recording = None
                 source_signal = getattr(client, 'supports_source_signal', False) is True
                 continuous_loops = getattr(client, 'supports_continuous_loops', False) is True
-                can_plan_loop = loop_strategy == 'incoming' and source_signal and continuous_loops and self.mixer
+                can_plan_loop = (loop_strategy == 'incoming' and source_signal and continuous_loops and self.mixer
+                                 and retimed_play_index != index)
                 already_armed = rolling_continuation is not None
                 tempo_row=planned['tempoSchedule'][index] if planned and planned.get('tempoSchedule') and index != resumed_index else None
                 if tempo_row:
@@ -4479,6 +4539,8 @@ class DJSession:
                 prepared_handoff = None
                 play_scope = None
                 play_deadline = None
+                launch_authority = None
+                retry_timed_play = False
                 physical_decks = self.decks
                 loop_window = None
                 loop_plan = loop_swap = None
@@ -4501,8 +4563,29 @@ class DJSession:
                 def expired_window():
                     return TimedHandoffWindowExpired(play_scope,prepared_handoff,recipe,(track,expected),physical_decks)
 
+                def reserve_timed_retry(expired):
+                    nonlocal t, rolling_continuation, retimed_play_index, retimed_play_authority, retry_timed_play
+                    if retimed_play_index == index or retried_mixer_window:
+                        return False
+                    interval = cue_planner.cadence_interval(entry_cadence,index,cadence_anchor)
+                    recovered = self.retry_timed_exit(client,expired,(active,incoming),launch_authority,current,
+                        window,planned['selections'][index+1],interval,elapsed_loop_seconds)
+                    if recovered is None:
+                        return False
+                    t,new_window = recovered
+                    # The mixer retains this recipe by reference. Arrangement
+                    # evidence is derived again for the replacement exit.
+                    recipe.pop('bassSwap',None)
+                    recipe.pop('bassSwapInitialProof',None)
+                    rolling_continuation = recipe,new_window
+                    retimed_play_index,retimed_play_authority = index,launch_authority
+                    retry_timed_play = True
+                    return True
+
                 def require_launch_scope(scope, phase):
                     self.check()
+                    if retimed_play_index == index and self.timed_play_retry_scope()!=retimed_play_authority:
+                        raise MixerControlChanged('Control changed before the rescheduled handoff. No Play was sent.')
                     if play_deadline is not None and time.monotonic()>=play_deadline:
                         raise expired_window()
                     control = self.state['copilot']
@@ -4535,6 +4618,10 @@ class DJSession:
                     else:
                         t = self.telemetry(client)
                     self.check()
+                    if retimed_play_index == index:
+                        with self.lock:
+                            if self.timed_play_retry_scope()!=retimed_play_authority:
+                                raise MixerControlChanged('Control changed before the rescheduled handoff. No Play was sent.')
                     current = t['decks'][active-1]
                     if current['id'] != track['id'] or not current['playing']:
                         raise BridgeError('A deck changed or was paused. Scheduling stopped for manual control.')
@@ -4668,6 +4755,7 @@ class DJSession:
                         if guard_plain_play:
                             with self.lock:
                                 play_scope = self.timed_play_scope()
+                                launch_authority = self.timed_play_retry_scope()
                             play_deadline = observed_at+(goal+1-current['beatPosition'])*60/max(40,current['bpm'])
                             if self.native_analysis:
                                 count = number(self.read(client,'deck_count'),2,4)
@@ -4679,9 +4767,18 @@ class DJSession:
                             budget = native_deadline(play_deadline) if callable(native_deadline) else nullcontext()
                             try:
                                 with budget, self.preparation_authority(lambda:require_launch_scope(play_scope,'playing')):
-                                    prepared_handoff.prepare_transport(client,active,incoming,window['fadeBeats'],self.decks)
+                                    if retimed_play_index == index:
+                                        prepared_handoff.prepare_transport(client,active,incoming,window['fadeBeats'],
+                                                                           self.decks,keep_master=True)
+                                    else:
+                                        prepared_handoff.prepare_transport(client,active,incoming,window['fadeBeats'],self.decks)
+                            except TimedHandoffWindowExpired as exc:
+                                if not reserve_timed_retry(exc):
+                                    raise
                             except BridgeDeadlineReached as exc:
-                                raise expired_window() from exc
+                                missed = expired_window()
+                                if not reserve_timed_retry(missed):
+                                    raise missed from exc
                             break
                         checked = self.observe_timed_mixer_exit(client,active,incoming,current,expected['id'],goal)
                         if checked is None or checked[0] < goal:
@@ -4731,6 +4828,11 @@ class DJSession:
                                     continue  # adopt an insertion received as the last window ended
                                 self.state['phase']='stopping'
                         break
+                    if retimed_play_index == index:
+                        # This single recovery owns the next measured bar.
+                        # Do not spend its short runway on spare or catalog work.
+                        self.sleep(.12)
+                        continue
                     lookahead_slack = 0
                     if can_budget_catalog and not final:
                         cued = t['decks'][incoming-1]
@@ -4802,7 +4904,7 @@ class DJSession:
                                 self.sleep(min(.012, remaining))
                     else:
                         self.sleep(.12)
-                if revised_final:continue
+                if revised_final or retry_timed_play:continue
                 if final:
                     self.execute(client, Action('pause', active))
                     self.sleep(.15)
@@ -5048,8 +5150,13 @@ class DJSession:
                 try:
                     loop_state = self.handoff.dispatch(client,active,incoming,fade_beats,**handoff_options)
                 except (BridgeError,OSError,ValueError) as exc:
+                    if isinstance(exc,TimedHandoffWindowExpired) and reserve_timed_retry(exc):
+                        continue
                     if isinstance(exc,BridgeDeadlineReached) and prepared_handoff is not None and not prepared_handoff.dispatched:
-                        raise expired_window() from exc
+                        missed = expired_window()
+                        if reserve_timed_retry(missed):
+                            continue
+                        raise missed from exc
                     if staged_eq and self.handoff.play_receipt is not None:
                         record_short_hold(exc)
                     raise

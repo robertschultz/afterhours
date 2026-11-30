@@ -46,7 +46,7 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         allow_finish.set()
         refill.relation_worker.join(1)
         self.assertEqual(refill.related_artists(anchors),(
-            RelatedArtist('Related Band','peer','https://example.test/public-artist'),))
+            RelatedArtist('Related Band','peer','https://example.test/public-artist','Original Artist'),))
 
     def test_current_flag_takes_precedence_over_previous_setting(self):
         for flags, expected in [
@@ -74,6 +74,23 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         leads = propose(order, "house", ("Neighbor",), memory=SearchMemory(search=OfflineCatalog()), excluded=())
         self.assertEqual([row["public_reference"] for row in leads], [("fixture", "night")])
         self.assertEqual(leads[0]["title"], "Open Skies")
+
+    @unittest.skipUnless(find_spec("hyphy_curator"), "optional Hyphy Curator is not installed")
+    def test_sourced_seed_neighbors_reach_curator_with_original_identity_and_observation(self):
+        from datetime import datetime, timezone
+        from hyphy_curator.rolling import RollingCurator
+        now = datetime.now(timezone.utc)
+        seed_id = '11111111-1111-1111-1111-111111111111'
+        source = 'https://api.listenbrainz.org/1/lb-radio/artist/'+seed_id
+        peer = RelatedArtist('Neighbor','22222222-2222-2222-2222-222222222222',source,'Seed',now)
+        other = RelatedArtist('Other peer','33333333-3333-3333-3333-333333333333',source,'Tail',now)
+        order = [{'id':'first','artist':'Seed','title':'Opening','bpm':124,'genre':'house'}]
+        with patch('hyphy_curator.rolling.RollingCurator', wraps=RollingCurator) as curator:
+            propose(order,'house',(peer,other),memory=SearchMemory(search=Mock(search_artist=lambda *a,**k:(),
+                    search_genre=None)),excluded=())
+        radio = curator.call_args.args[1]
+        self.assertEqual((radio.artist_id,radio.artist,radio.source_url,radio.observed_at),(seed_id,'Seed',source,now))
+        self.assertEqual(radio.related_artists,((peer.artist_id,'Neighbor'),))
 
     def test_exact_feedback_uses_only_known_active_catalog_and_verified_aliases(self):
         opener = exact_track('a', 'Opener', 'apple-music', '100')

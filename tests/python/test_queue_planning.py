@@ -1,6 +1,7 @@
 """Fresh starts, insertion and planning deadlines against disposable sessions."""
 
 from contextlib import contextmanager, nullcontext
+from datetime import datetime, timezone
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -612,6 +613,49 @@ class QueuePlanningTests(unittest.TestCase):
         session.background_job=Mock(revision=pending['id'])
         session.background_job.navigation_idle.return_value=True
         return roller,native,pending
+
+    def test_low_buffer_related_artist_precedes_weak_lead_and_requires_native_evidence(self):
+        for provenance in ('sourced','unverified','already-searched','late'):
+            with self.subTest(provenance=provenance):
+                roller,native,pending = self.related_fixture()
+                session = self.session
+                session.update(order=pending['tracks'],queuedUpdate=None,index=1)
+                session.background_job = None
+                session.catalog_job = None
+                discovery = roller.hyphy_curator
+                source = 'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001'
+                neighbor = RelatedArtist('for KING & COUNTRY','00000000-0000-0000-0000-000000000002',
+                                         source if provenance != 'unverified' else '',
+                                         'Forrest Frank', datetime.now(timezone.utc))
+                discovery.related_artists.return_value = (neighbor,)
+                discovery.hints.return_value = ({'artist':'Tag Artist','title':'Tag Song'},)
+                if provenance == 'already-searched':
+                    roller.searched.add(dj_discovery.normalized(neighbor.name))
+                runway = 24 if provenance == 'late' else 35
+                roller.tick(session,35,lookahead_seconds=runway)
+                job = session.catalog_job
+                expected_neighbors = () if provenance == 'unverified' else (neighbor,)
+                self.assertEqual(discovery.hints.call_args.args[3],expected_neighbors)
+                if provenance != 'sourced':
+                    self.assertEqual(job.terms,['Tag Artist Tag Song'])
+                    self.assertFalse(job.related_prefetch)
+                    continue
+                self.assertEqual(job.terms,[neighbor.name])
+                self.assertEqual((job.quota,job.max_rows),(2,8))
+                job.phase='read'
+                wrong= native['x']
+                right= native['e']
+                client=Mock(catalog_step_budget=lambda _:nullcontext())
+                with (patch.object(session.catalog,'folder',return_value=session.folder),
+                      patch.object(session.catalog,'selected',side_effect=[
+                          {'id':row['id'],'artist':row['artist'],'metadata':row} for row in (wrong,right)]),
+                      patch.object(session,'send')):
+                    for _ in range(2):
+                        session.service_catalog(client,35,lookahead_seconds=35)
+                self.assertEqual(set(job.related_witnesses),{right['id']})
+                job.done=True
+                roller.tick(session,35,lookahead_seconds=35)
+                self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],right['id'])
 
     def test_related_prefetch_broadens_exact_timed_supply_and_keeps_measured_fallback(self):
         for reject_new_route in (False,True):

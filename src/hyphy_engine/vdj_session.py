@@ -1698,7 +1698,7 @@ class DJSession:
                 job.finish(str(error));return
             margin = seconds_available-RELATED_PREFETCH_YIELD_SECONDS
             if (not callable(limit) or not math.isfinite(margin) or margin <= 0
-                    or not self.background_job.navigation_idle() or job.clock()>=job.deadline):
+                    or (self.background_job is not None and not self.background_job.navigation_idle()) or job.clock()>=job.deadline):
                 job.finish('Related-artist search yielded to the next measured handoff.')
                 return
             job.related_prefetch_running=True

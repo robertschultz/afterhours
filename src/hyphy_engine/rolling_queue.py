@@ -4,6 +4,7 @@ import re
 from hyphy_engine import dj_settings
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
+from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, normalized, rank_candidates, set_slot, style_for
 from hyphy_engine.queue_eligibility import automatic_end_marker_miss
@@ -214,7 +215,7 @@ class RollingQueue:
                             and self.search_related(session,state,staged,style,related_artists,pending['id'])):
                         return
                     if len(available) < 2:
-                        self.search(session, state, staged, style, timed_set, lookahead=True)
+                        self.search(session, state, staged, style, timed_set, lookahead=True, relations=related_artists)
                 return
 
             # Two spare decks still prepare at most two recordings at once.
@@ -346,7 +347,10 @@ class RollingQueue:
                 return
             if slack < (9 if quick else TIMED_CATALOG_RESERVE_SECONDS):
                 return
-            if not self.search(session, state, order, style, timed_set) and state['rollingQueue'].get('status') != 'held':
+            prioritize_neighbor = timed_set and upcoming <= 2 and lookahead_seconds > RELATED_PREFETCH_START_SECONDS
+            searching = self.search(session,state,order,style,timed_set,relations=related_artists,
+                                    direct_neighbor=prioritize_neighbor)
+            if not searching and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
 
@@ -357,18 +361,21 @@ class RollingQueue:
             return False
         previous = credit(staged[-1].get('artist'))
         relation = next((row for row in relations if normalized(row.name) not in self.related_searched
+                         and normalized(row.name) not in self.searched
                          and not previous & credit(row.name) and not artist_matches(staged[-1],row.name)),None)
         if relation is None:
             return False
         job_owner = session.background_job
-        staged_ids = {row['id'] for row in staged}
+        expected_order = tuple(row['id'] for row in staged)
+        staged_ids = set(expected_order)
 
         def authorize():
             current = session.state
             pending = current.get('queuedUpdate') or {}
             if (not timed_refill_allowed(current) or current['phase']!='playing' or current.get('resumeBlocked')
                     or (*timed_catalog_scope(current,session.folder),current['index']) != attempt
-                    or pending.get('id')!=revision or pending.get('status')!='analyzing'
+                    or (revision is not None and (pending.get('id')!=revision or pending.get('status')!='analyzing'))
+                    or (revision is None and (pending or tuple(row['id'] for row in current['order'])!=expected_order))
                     or session.background_job is not job_owner):
                 raise BridgeError('The related-artist search lost its current playback window.')
 
@@ -390,18 +397,24 @@ class RollingQueue:
                 and timed_catalog_recording(row,scope[2],style,session.loader.namespace))
         self.related_attempt = attempt
         self.related_searched.add(normalized(relation.name))
+        self.searched.add(normalized(relation.name))
         session.event(f'Checking the native catalog for related artist {relation.name}.', 'hyphy-curator-discovery',
-                      stage='related-artist-prefetch', artistId=relation.artist_id, sourceUrl=relation.source_url)
+                      stage='related-artist-prefetch' if revision is not None else 'related-artist-refill',
+                      artistId=relation.artist_id, sourceUrl=relation.source_url)
         return True
 
-    def search(self, session, state, order, style, timed_set, *, lookahead=False):
+    def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False):
         tail = order[-1]
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         if timed_set and (not style or not scope[1] or not scope[2]):
             return False
         terms = [str(track.get('artist') or '').strip() for track in reversed(order[-3:])]
-        leads = self.hyphy_curator.hints(state, order, style if timed_set else discovery_style(state, order), (),
+        sourced = tuple(row for row in relations if isinstance(row, RelatedArtist) and row.public_seed_id()
+                        and any(artist_matches(anchor,row.anchor) for anchor in (order[0],order[-1])))
+        leads = self.hyphy_curator.hints(state, order, style if timed_set else discovery_style(state, order), sourced,
                                      activity=session.event, searched=self.searched)
+        if direct_neighbor and sourced and self.search_related(session,state,order,style,sourced,None):
+            return True
         identified = {f"{lead['artist']} {lead['title']}": lead for lead in leads}
         if timed_set:
             suggestions = DISCOVERY.hints(style, order, searched=self.searched) if style in HOUSE_STYLES else []

@@ -53,9 +53,10 @@ def recovery_state(session):
         current_order = state.get('order', [])
         pending = _operator_draft(session, state, current_order)
         order = pending.get('tracks') or current_order
-        long_queue = len(order) > MAX_REMAINING
+        index = state.get('index', -1)
+        compact_queue = len(order) > MAX_REMAINING or (bool(state.get('recoveryHistory')) and index > 0)
         fields = [key for key in FIELDS if key in state and key not in ('order', 'candidates')]
-        if long_queue:
+        if compact_queue:
             fields = [key for key in fields if key not in ('analysis', 'aiReview')]
         saved = {key: copy.deepcopy(state[key]) for key in fields}
         saved['catalogFolder'] = copy.deepcopy(session.folder)
@@ -67,8 +68,8 @@ def recovery_state(session):
         selected = set(ids)
         saved['setlist']['sourceById'] = {key: value for key, value in saved['setlist']['sourceById'].items()
                                           if key in selected}
-        if long_queue:
-            _compact_window(saved, order, ids, current_order, state.get('index', -1), catalog, session.loader.namespace)
+        if compact_queue:
+            _compact_window(saved, order, ids, current_order, index, catalog, session.loader.namespace)
         else:
             saved.update(order=copy.deepcopy(order), candidates=copy.deepcopy(catalog))
     saved['recordingAvailability'] = session.availability.snapshot()

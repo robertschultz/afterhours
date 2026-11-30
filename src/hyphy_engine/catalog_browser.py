@@ -155,7 +155,8 @@ class CatalogBrowser:
                     session.state.update(order=[copy.deepcopy(track)], phase='catalog-ready', analysis=None,
                                          aiReview=None, executionPlan=None, queuedUpdate=None)
                 else:
-                    session.revise_queue(wanted, reason=f"Operator picked {track['title']} from Catalog.", preserve_prefix=protected)
+                    session.revise_queue(wanted, reason=f"Operator picked {track['title']} from Catalog.",
+                                         preserve_prefix=protected, source='operator')
                 session.state['setlist']['sourceById'][track_id] = 'operator'
             after = session.snapshot()
             staged = (after.get('queuedUpdate') or {}).get('tracks') or []

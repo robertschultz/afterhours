@@ -2,7 +2,9 @@
 import copy,json,stat,tempfile,threading,unittest
 from pathlib import Path
 from unittest.mock import patch
+from hyphy_engine.catalog_browser import CatalogBrowser, context
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.library_actions import library_action
 from hyphy_engine.session_recovery import AUDIT_HISTORY_ROWS, MAX_BYTES, VERSION, SessionRecovery, recovery_state
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession
@@ -276,6 +278,49 @@ class RecoveryTests(unittest.TestCase):
         # Even an otherwise feasible draft cannot outlive its admission.
         source.state['queuedUpdate']['protectedIds'][-1] = original[254]['id']
         self.assertEqual(recovery_state(source)['order'], original[255:])
+
+    def test_checkpoint_keeps_operator_picks_from_catalog_and_library(self):
+        for surface in ('catalog', 'library'):
+            with self.subTest(surface=surface), tempfile.TemporaryDirectory() as directory:
+                source = session()
+                playing, cued, queued, pick = source.state['candidates']
+                source.update(active=True, phase='playing', index=0, order=[playing, cued, queued],
+                              executionPlan={'applied': True}, telemetry={'decks':[
+                                  {'id': playing['id'], 'playing': True}, {'id': cued['id'], 'playing': False},
+                              ]})
+                if surface == 'catalog':
+                    source.program = lambda: {'current': playing['id']}
+                    CatalogBrowser(lambda: 100).play_next(source, pick['id'], 'test-operator-pick',
+                                                          context(source.snapshot(), playing['id']))
+                    expected = [playing, cued, pick, queued]
+                else:
+                    library_action(source, {'action': 'queue', 'trackId': pick['id']})
+                    expected = [playing, cued, queued, pick]
+                store = SessionRecovery(Path(directory)/'queue.json')
+                store.save(source)
+                restored = session()
+                self.assertFalse(store.restore(restored)['autoplay'])
+                self.assertEqual(restored.state['order'], expected)
+                self.assertEqual(restored.state['setlist']['sourceById'][pick['id']], 'operator')
+
+    def test_second_interruption_after_compact_resume_keeps_the_new_heard_boundary(self):
+        source = self.long_session(257, 261)
+        order = source.state['order']
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionRecovery(Path(directory)/'queue.json')
+            store.save(source)
+            resumed = session()
+            self.assertEqual(store.restore(resumed)['playedHistoryCount'], 257)
+            self.assertEqual(resumed.state['order'], order[257:])
+            resumed.update(active=True, phase='playing', index=1)
+            store.save(resumed)
+            restored = session()
+            receipt = store.restore(restored)
+            self.assertEqual(receipt['playedHistoryCount'], 258)
+            self.assertFalse(receipt['autoplay'])
+            self.assertEqual(restored.state['order'], order[258:])
+            self.assertEqual([row['id'] for row in restored.state['recoveryHistory']],
+                             [row['id'] for row in order[:258]])
 
     def test_audit_budget_keeps_most_recent_identities_and_reports_omission(self):
         count = AUDIT_HISTORY_ROWS+2

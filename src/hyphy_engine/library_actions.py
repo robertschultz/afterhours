@@ -20,7 +20,7 @@ def library_action(session,data):
                                      message='Opening track selected. Queue another recording or give the DJ a direction.')
                 session.state['setlist']['sourceById'][track['id']]='operator'
             else:
-                session.revise_queue(ids,reason=f"Operator queued {track['title']} from Library.")
+                session.revise_queue(ids,reason=f"Operator queued {track['title']} from Library.",source='operator')
                 session.state['setlist']['sourceById'][track['id']]='operator'
             session.event(f"Queued {track['title']} from Library. Playback is unchanged.",'library')
             return session.snapshot()

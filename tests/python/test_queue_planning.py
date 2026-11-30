@@ -35,6 +35,31 @@ class QueuePlanningTests(unittest.TestCase):
             self.session.service_background(client,30)
         self.assertEqual(client.mock_calls,[])
 
+    def test_ordinary_runway_collects_scoped_evidence_without_copying_history(self):
+        from hyphy_engine.curation_feedback import playback_feedback_scope
+
+        session = self.session
+        roller = RollingQueue()
+        session.folder = {'id': 'current-folder'}
+        session.update(active=True, phase='playing', index=0, startedAt=1,
+                       rollingQueue={'status':'ready'}, setPins=['a'],
+                       executionPlan={'id':'plan','applied':True,'targetBpm':125})
+        job = Mock(feedback_scope=playback_feedback_scope(session.snapshot()),
+                   resolved_references={'a':'public-recording-a'})
+        session.catalog_job = job
+        with patch.object(session, 'snapshot', side_effect=AssertionError('Unneeded history')):
+            roller.tick(session, 30)
+            self.assertEqual(roller.verified_references, {'a':'public-recording-a'})
+            session.folder = {'id': 'different-folder'}
+            roller.tick(session, 30)
+            self.assertFalse(roller.verified_references)
+        self.assertEqual(session.state['setPins'], ['a'])
+        self.assertIsNone(session.state['queuedUpdate'])
+        session.catalog_job = None
+        session.update(index=1)
+        roller.tick(session, 30)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'], 'x')
+
     def setUp(self):
         self.session = DJSession(threading.Lock(), client_factory=Mock(side_effect=AssertionError('No native connection')))
         self.tracks = [track('a'), track('b', '4A'), track('c'), track('d'), track('x')]

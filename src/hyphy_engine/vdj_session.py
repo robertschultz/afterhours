@@ -38,9 +38,13 @@ from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
 from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
 from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
-from hyphy_engine.vdj_discovery import CatalogSearch
+from hyphy_engine.vdj_discovery import CatalogSearch, TIMED_CATALOG_RESERVE_SECONDS, timed_refill_allowed, timed_scope_matches
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import automatic_end_marker_miss, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message
+
+
+class TimedRefillRevoked(BridgeError):
+    """A provisional automatic continuation lost its selection authority."""
 
 
 class Cancelled(Exception):
@@ -1433,10 +1437,23 @@ class DJSession:
         # well before the beat-critical handoff. It resumes after that handoff.
         if not job or job.done:return
         rolling=getattr(job,'rolling',False)
+        if isinstance(getattr(job,'timed_scope',None),tuple):
+            try:job.authorize()
+            except BridgeError as exc:
+                job.finish(str(exc));return
+            if job.deadline is not None and job.clock()>=job.deadline:
+                job.finish('Search window ended. Keeping the recordings already found.');return
+            with self.lock:
+                pending = self.state.get('queuedUpdate') or {}
+                if (pending.get('status')=='needs-analysis' or seconds_available<TIMED_CATALOG_RESERVE_SECONDS):
+                    if pending.get('status')=='needs-analysis':job.resume_search()
+                    return
         if self.background_job:
-            if not (rolling and self.state.get('entryCadence') and seconds_available>=18
-                    and self.background_job.navigation_idle()):
-                return
+            if not (rolling and self.state.get('entryCadence') and seconds_available>=18):return
+            navigation_idle = self.background_job.navigation_idle()
+            if isinstance(getattr(job,'timed_scope',None),tuple) and not navigation_idle:
+                job.resume_search()
+            if not navigation_idle:return
         elif seconds_available<(9 if rolling else 16):
             return
         try:job.step(client)
@@ -1515,7 +1532,7 @@ class DJSession:
             state = self.snapshot()
             queued = state.get('queuedUpdate') or {}
             if (queued.get('id') != job.revision or queued.get('status') != 'analyzing'
-                    or len(queued.get('rollingTrackIds', [])) < 2):
+                    or len(queued.get('rollingTrackIds', [])) < 2 or not self.timed_revision_authorized(queued)):
                 return
             measured = {t['id']: t for t in job.result}
             order = state['order']
@@ -1538,18 +1555,52 @@ class DJSession:
             self.state['queuedUpdate'].update(status='ready', partialTracks=selected, partialPrepared=prepared)
             self.event('The immediate next track is verified. Preparing the rest of the queue continues.', 'queue-ready')
 
+    def timed_revision_authorized(self, pending):
+        stamp = pending.get('timedScope')
+        return stamp is None or (timed_scope_matches(stamp,self.state,self.folder) and timed_refill_allowed(self.state))
+
+    def require_timed_revision(self, revision):
+        with self.lock:
+            self.check()
+            pending = self.state.get('queuedUpdate') or {}
+            if pending.get('id') != revision or not self.timed_revision_authorized(pending):
+                raise TimedRefillRevoked('The automatic queue request changed. Current playback and prepared cues were kept.')
+
+    def retire_stale_timed_revision(self):
+        with self.lock:
+            pending = self.state.get('queuedUpdate') or {}
+            if timed_scope_matches(pending.get('timedScope'),self.state,self.folder):
+                return
+            # This draft contains only uncommitted automatic additions. The
+            # already adopted prefix, exact pins, and operator revisions live
+            # independently. The existing worker still owns any spare cleanup.
+            message = 'The timed queue direction or catalog changed. The playing queue was kept.'
+            self.update(queuedUpdate=None,rollingQueue={'status':'ready'},
+                        backgroundAnalysis={'revision':pending['id'],'status':'cancelled','message':message})
+            self.event(message,'queue')
+
     def service_background(self,client,seconds_available):
         """One bounded analysis slice between clock reads, never during a mix."""
+        self.retire_stale_timed_revision()
         q=self.snapshot().get('queuedUpdate');job=self.background_job
-        if job and (not q or job.revision!=q['id']):
+        revoked = job and getattr(job,'timed_scope_revoked',False) is True
+        if job and (revoked or not q or job.revision!=q['id']):
             if seconds_available<12:return
             self.analysis_cache.update(job.cache)
             try:job.close(client)
             except (BridgeError,OSError,ValueError):
                 self.remember_cleanup_failure('background',job)
                 raise
-            self.background_job=None;job=None
+            self.background_job=None
+            if revoked and q and q['id']==job.revision:
+                with self.lock:
+                    current = self.state.get('queuedUpdate') or {}
+                    if current.get('id')==job.revision and current['status']=='analyzing':
+                        current['status']=q['status']='needs-analysis'
+            job=None
         if not q or q.get('quick') or q['status'] not in ('needs-analysis','analyzing','ready'):return
+        with self.lock:
+            if (self.state.get('queuedUpdate') or {}).get('id') != q['id'] or not self.timed_revision_authorized(q):return
         restriction=preview_failure(self.availability,q['tracks'])
         if (restriction and job and job.error
                 and preview_failure(self.availability,q['tracks'],job.error) is None):
@@ -1571,7 +1622,7 @@ class DJSession:
                 with self.lock:
                     self.check()
                     s=self.snapshot();latest=s.get('queuedUpdate')
-                    if not latest or latest['id']!=q['id']:return
+                    if not latest or latest['id']!=q['id'] or not self.timed_revision_authorized(latest):return
                     # A continuation belongs to the explicit running set.
                     # Stopped/manual/off states cannot acquire this authority.
                     if (not s.get('active') or s.get('phase')!='playing' or s.get('resumeBlocked')
@@ -1589,6 +1640,11 @@ class DJSession:
                         skipped=copy.deepcopy(q.get('skipped',[]))+copy.deepcopy(omission['skipped']),
                         standingStyle=copy.deepcopy(q.get('standingStyle',getattr(self,'standing_style',None))))
                     if q.get('startId'):revised['startId']=q['startId']
+                    if q.get('timedScope'):
+                        revised['timedScope']=q['timedScope']
+                        retained=[tid for tid in q.get('rollingTrackIds', [q.get('rollingTrackId')])
+                                  if tid in omission['retainedIds']]
+                        if retained:revised.update(rollingTrackId=retained[0],rollingTrackIds=retained)
                     receipt={'id':uuid.uuid4().hex,'queueRevision':revised['id'],'previousRevision':q['id'],
                         'requestedIds':[t['id'] for t in q['tracks']],'retainedIds':omission['retainedIds'],
                         'skipped':copy.deepcopy(omission['skipped']),'at':time.time(),'basis':'known-provider-preview-only'}
@@ -1621,12 +1677,33 @@ class DJSession:
             self.verify_preparation_quarantine(client)
             s=self.snapshot();existing={t['id'] for t in (s.get('analysis') or {}).get('tracks',[])}
             todo=[t for t in q['tracks'] if t['id'] not in existing]
-            self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
-            with self.lock:self.state['queuedUpdate']['status']='analyzing'
+            with self.lock:
+                if (self.state.get('queuedUpdate') or {}).get('id') != q['id'] or not self.timed_revision_authorized(q):return
+                self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
+                if q.get('timedScope'):
+                    def authorize():
+                        try:self.require_timed_revision(job.revision)
+                        except TimedRefillRevoked:
+                            job.timed_scope_revoked=True
+                            raise
+                    job.authorize=authorize
+                self.state['queuedUpdate']['status']='analyzing'
             self.event(f'Preparing {len(todo)} upcoming recordings on isolated decks C/D.','analysis')
         previous=(self.snapshot().get('backgroundAnalysis') or {}).get('message')
-        try:job.step(client,seconds_available)
+        try:
+            if q.get('timedScope'):self.require_timed_revision(job.revision)
+            catalog=self.catalog_job
+            if (catalog and isinstance(getattr(catalog,'timed_scope',None),tuple) and not catalog.done
+                    and not job.navigation_idle()):
+                catalog.resume_search()
+            job.step(client,seconds_available)
+            if q.get('timedScope'):self.require_timed_revision(job.revision)
+        except TimedRefillRevoked:
+            job.timed_scope_revoked=True
+            self.retire_stale_timed_revision()
+            return  # The next slice drains this exact owned spare job before new work.
         except (BridgeError,ValueError,OSError) as exc:job.error=str(exc);job.done=True
+        if getattr(job,'timed_scope_revoked',False) is True:return
         progress=job.snapshot();self.update(backgroundAnalysis=progress)
         if progress['message']!=previous:self.event(progress['message'],'analysis')
         if not job.done:
@@ -1651,7 +1728,7 @@ class DJSession:
             if job.error:raise BridgeError(job.error)
             with self.lock:
                 s=self.snapshot();q=s.get('queuedUpdate')
-                if not q or q['id']!=job.revision:return
+                if not q or q['id']!=job.revision or not self.timed_revision_authorized(q):return
                 protected=min(len(s['order']),max(len(q['protectedIds']),max(0,s['index'])+2))
                 fitting=True
                 checked_tracks, prepared = self.fit_background_tracks(s, q, q['tracks'], job.result, protected)
@@ -1670,7 +1747,8 @@ class DJSession:
         except (BridgeError,ValueError,OSError) as exc:
             quarantined = self.verify_preparation_quarantine(client) if cleanup_failed else ()
             with self.lock:
-                if self.state.get('queuedUpdate') and self.state['queuedUpdate']['id']==job.revision:
+                if (self.state.get('queuedUpdate') and self.state['queuedUpdate']['id']==job.revision
+                        and self.timed_revision_authorized(self.state['queuedUpdate'])):
                     failure=preview_failure(self.availability,self.state['queuedUpdate']['tracks'],str(exc))
                     self.state['queuedUpdate'].update(status='blocked',error=str(exc))
                     self.state['queuedUpdate'].pop('failure',None)
@@ -1719,7 +1797,7 @@ class DJSession:
         """Commit a ready revision at the worker's safe boundary."""
         with self.lock:
             q=self.state.get('queuedUpdate')
-            if not q or q['status']!='ready':return None
+            if not q or q['status']!='ready' or not self.timed_revision_authorized(q):return None
             if expected_revision is not None and q['id'] != expected_revision:
                 return None
             old=self.state['order'];order=q.get('partialTracks') or q['tracks'];protected=max(index+1,len(q['protectedIds']))
@@ -1778,7 +1856,8 @@ class DJSession:
             queued=self.state.get('queuedUpdate') or {}
             tracks=queued.get('tracks',[])
             staged=(queued.get('status') in ('needs-analysis','analyzing','ready')
-                    and len(tracks)>index+1 and tracks[index]['id']==track['id'])
+                    and len(tracks)>index+1 and tracks[index]['id']==track['id']
+                    and self.timed_revision_authorized(queued))
             rolling=(dj_settings.lead(self.state)=='all' and self.state['setlist']['allowReorder']
                      and (self.state.get('rollingQueue') or {}).get('status') in ('ready','preparing','searching'))
             quarantined = self.quarantined_preparation_decks()
@@ -3087,10 +3166,11 @@ class DJSession:
             rolling_continuation = None
 
             def prepare_rolling_continuation(reading, actual_entry):
-                pending = self.snapshot()
-                queued = pending.get('queuedUpdate') or {}
-                if queued.get('status') != 'ready':
-                    return None
+                with self.lock:
+                    pending = self.snapshot()
+                    queued = pending.get('queuedUpdate') or {}
+                    if queued.get('status') != 'ready' or not self.timed_revision_authorized(queued):
+                        return None
                 tracks = queued.get('partialTracks') or queued['tracks']
                 prepared = queued.get('partialPrepared') or queued['prepared']
                 protected = max(index+1, len(queued['protectedIds']))
@@ -3111,8 +3191,15 @@ class DJSession:
                 def revision_is_current():
                     self.check()
                     control = self.state['copilot']
-                    return ((self.state.get('queuedUpdate') or {}).get('id') == queued['id']
+                    current = self.state.get('queuedUpdate') or {}
+                    return (current.get('id') == queued['id'] and self.timed_revision_authorized(current)
                             and not control['held'] and (control.get('command') or {}).get('status') != 'pending')
+
+                def prepare_current(operation,*args,**kwargs):
+                    if not queued.get('timedScope'):
+                        return operation(*args,**kwargs)
+                    with self.preparation_authority(lambda: self.require_timed_revision(queued['id'])):
+                        return operation(*args,**kwargs)
 
                 try:
                     outgoing, _ = copilot_commands.playing_pair({**pending, 'telemetry': reading})
@@ -3122,7 +3209,7 @@ class DJSession:
                         if not revision_is_current():
                             return None
                     try:
-                        ready(client,next_track,incoming,target,index+1,override=candidate_plan)
+                        prepare_current(ready,client,next_track,incoming,target,index+1,override=candidate_plan)
                     except (CueGridOriginChanged, TrackMetadataChanged) as correction:
                         with self.lock:
                             if not revision_is_current():
@@ -3133,7 +3220,7 @@ class DJSession:
                         if isinstance(correction, CueGridOriginChanged):
                             analysis, review = prepared['analysis'], prepared['aiReview']
                             source = analysis['tracks'][index+1]
-                            source['cueCandidates'] = self.recheck_cue_grid(client,incoming,next_track,source,correction.offset)
+                            source['cueCandidates'] = prepare_current(self.recheck_cue_grid,client,incoming,next_track,source,correction.offset)
                             if not any(cue['id'] == candidate_plan['selections'][index+1]['id'] for cue in source['cueCandidates']):
                                 raise correction
                             analysis['fingerprint'] = cue_planner.fingerprint(analysis['tracks'])
@@ -3152,8 +3239,8 @@ class DJSession:
                         with self.lock:
                             if not revision_is_current():
                                 return None
-                        self.prepare_deck(client,next_track,incoming,rows[index+1]['fromBpm'] if rows else target,
-                            cue=candidate_plan['selections'][index+1],checked=correction.track)
+                        prepare_current(self.prepare_deck,client,next_track,incoming,rows[index+1]['fromBpm'] if rows else target,
+                                        cue=candidate_plan['selections'][index+1],checked=correction.track)
                         refined = True
                     fresh = self.telemetry(client, clock_only=True)
                     outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
@@ -3164,12 +3251,15 @@ class DJSession:
                     rows = candidate_plan.get('tempoSchedule')
                     incoming_target = rows[index]['toBpm'] if rows else outgoing['bpm']
                     if abs(cued['bpm']-incoming_target) > .15:
-                        self.match_tempo(client,next_track,incoming,incoming_target)
+                        prepare_current(self.match_tempo,client,next_track,incoming,incoming_target)
                     if self.mixer:
-                        self.mixer.arm(client,active,incoming,next_recipe)
+                        prepare_current(self.mixer.arm,client,active,incoming,next_recipe)
                     fresh = self.telemetry(client, clock_only=True)
                     outgoing, _ = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
                     next_window = choose_exit(outgoing)
+                except TimedRefillRevoked:
+                    self.retire_stale_timed_revision()
+                    return None
                 except NativeStreamRejected as exc:
                     attempted = queued.get('rollingTrackIds') or [queued.get('rollingTrackId')]
                     if next_track['id'] not in attempted:

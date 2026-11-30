@@ -120,6 +120,29 @@ class BackgroundTests(unittest.TestCase):
         self.assertIsNone(response.get_nowait())
         guard.assert_called_once_with(peer,identity('test'),'current-scope')
         self.assertIn('deck 3 play ? nothing : deck 3 load',peer.commands)
+
+    def test_scoped_spare_load_checks_authority_after_last_browser_read(self):
+        peer=Peer();job=self.job();job.acquire(peer);job.thread=Mock()
+        track={'engine':{'selection_id':identity('test')}}
+        response=queue.Queue();job.pending.put(('load','',{'track':track,'browserEpoch':0,'folderId':'current-source'},response))
+        changed=False
+
+        def authorize():
+            if changed:raise BridgeError('Timed direction changed.')
+
+        def selected(*_):
+            nonlocal changed
+            changed=True
+
+        job.authorize=authorize
+        peer.commands.clear()
+        with patch('hyphy_engine.vdj_catalog.require_selection',side_effect=selected):
+            job.step(peer,40)
+        self.assertIsInstance(response.get_nowait(),BridgeError)
+        self.assertEqual(peer.commands,[])
+        self.assertEqual(job.load_dispatches,0)
+        self.assertIsNone(job.requested_load)
+
     def test_rpc_scope_rejects_transport_live_decks_and_unscoped_audio(self):
         for script in ('deck 1 load','deck 2 pause','deck 3 play','play','crossfader 50%','deck 3 goto 50% & deck 1 play'):
             self.assertFalse(allowed(script,True),script)

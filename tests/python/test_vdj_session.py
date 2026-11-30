@@ -445,6 +445,9 @@ class SessionTests(unittest.TestCase):
     def test_rolling_set_never_commits_or_dispatches_when_preload_exhausts_the_verified_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='exhausted')
 
+    def test_revoked_timed_draft_cannot_write_to_the_incoming_deck_or_commit(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='revoked-scope')
+
     def test_ordinary_rolling_replaces_missing_end_marker_after_the_original_exit(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='missing-end')
 
@@ -501,6 +504,7 @@ class SessionTests(unittest.TestCase):
         now=[0.0];cross=[0.0];fade=[None];sent=[];reads=[];ramps={};revised=[False];steered=[];loads=[]
         insertions=[]
         failed_scan_beat=[]
+        revoked_draft=[]
         master=[selected_spare or 1];sync_sources=[]
         from hyphy_engine import deck_rotation
         numbers=deck_rotation.FOUR if four else deck_rotation.TWO
@@ -579,6 +583,9 @@ class SessionTests(unittest.TestCase):
                 s.revise_queue(ids,mix_transitions=[{'fromId':a,'toId':b,'technique':'short-handoff',
                     'blendBeats':blend,'reason':'Synthetic new selections.'} for a,b in zip(ids,ids[1:])])
                 self.assertEqual(s.state['queuedUpdate']['status'],'needs-analysis')
+                if rolling_rescue=='revoked-scope':
+                    from hyphy_engine.vdj_discovery import timed_catalog_scope
+                    s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
         def prepare(c,track,deck,target,cue=None,checked=None):
             if quick_insert and track['id']=='3' and checked is None:
@@ -588,6 +595,11 @@ class SessionTests(unittest.TestCase):
             if rescue_load:
                 self.assertEqual([row['id'] for row in s.state['order']], ['0','1'])
                 self.assertEqual(s.state['queuedUpdate']['status'], 'ready')
+            if rolling_rescue=='revoked-scope' and rescue_load:
+                from hyphy_engine.playback import Action
+                revoked_draft.append(s.state['queuedUpdate']['id'])
+                s.update(agentDirection='Switch to Tech House next')
+                s.execute(c,Action('set_control',deck,('eq_low_freq',.71)))
             if rolling_rescue=='grid' and rescue_load and checked is not None:
                 self.assertEqual((checked['id'], cue['entryBeat']), ('2', 72))
                 decks[deck-1].update(beatPosition=cue['entryBeat'])
@@ -677,7 +689,8 @@ class SessionTests(unittest.TestCase):
                 return [{**cue, **{key: cue[key]+offset for key in ('anchorBeat','entryBeat','exitBeat','endBeat')}}
                         for cue in source['cueCandidates']]
             self.enterContext(patch.object(s, 'recheck_cue_grid', side_effect=replay_on_adjusted_grid))
-        with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),patch.object(s,'send',side_effect=send),patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
+        wire = nullcontext() if rolling_rescue=='revoked-scope' else patch.object(s,'send',side_effect=send)
+        with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),wire,patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
             if control in ('handback','paused-handback'):
                 from hyphy_engine.dj_agent import DJAgent
                 telemetry(Peer());provider=Mock();agent=DJAgent(s,evaluator=provider)
@@ -694,6 +707,19 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(result['queuedUpdate']['status'], 'blocked')
                 self.assertEqual(sync_sources, [(2,1)])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')], ['deck 1 pause'])
+                self.assertTrue(decks[1]['playing'])
+                return
+            elif rolling_rescue=='revoked-scope':
+                from hyphy_engine.vdj_session import RollingContinuationHeld
+                with self.assertRaisesRegex(RollingContinuationHeld,'No verified handoff'):
+                    s.start(rolling_queue=True,entry_cadence=[30])
+                result = s.snapshot()
+                self.assertEqual(len(revoked_draft),1)
+                self.assertEqual([row['id'] for row in result['order']],['0','1'])
+                self.assertIsNone(result['queuedUpdate'])
+                self.assertIsNone(result['lastQueueApplication'])
+                self.assertFalse(any('71.0000%' in command for command,_,_ in sent))
+                self.assertEqual(sync_sources,[(2,1)])
                 self.assertTrue(decks[1]['playing'])
                 return
             else:s.start(resume=control=='resume', rolling_queue=bool(rolling_rescue))

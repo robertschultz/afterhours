@@ -1,9 +1,31 @@
 """Cooperative metadata-only crate discovery. Never loads, seeks or plays audio."""
 import copy
+from contextlib import nullcontext
 import re
 import time
+from hyphy_engine import dj_settings
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.dj_discovery import credit, normalized
+
+
+TIMED_CATALOG_RESERVE_SECONDS = 18
+
+
+def timed_catalog_scope(state, folder):
+    return (state['id'], state.get('startedAt'), (folder or {}).get('id'),
+            state.get('agentDirection'), dj_settings.selection_epoch(state))
+
+
+def timed_scope_matches(stamp, state, folder):
+    return stamp is None or tuple(stamp) == timed_catalog_scope(state, folder)
+
+
+def timed_refill_allowed(state):
+    control = state['copilot']
+    return (state.get('entryCadence') and state['active'] and state['phase'] in ('playing', 'mixing')
+            and dj_settings.lead(state) == 'all' and not control.get('held')
+            and (control.get('command') or {}).get('status') != 'pending'
+            and state['setlist']['allowReorder'])
 
 
 class CatalogSearch:
@@ -23,6 +45,8 @@ class CatalogSearch:
         self.last_id=None;self.repeated=0
         self.latest=None
         self.rolling_identity = None
+        self.timed_scope = None
+        self.rolling_accepts = None
         self.public_reference = None
         self.resolved_references = {}
         # A set opening can reuse its first matching records immediately.
@@ -82,6 +106,8 @@ class CatalogSearch:
         if self.deadline is None:self.deadline=now+self.seconds
         if now>=self.deadline:self.finish('Search window ended. Keeping the recordings already found.');return
         if self.phase=='settle' and now<self.ready_at:return
+        if self.timed_scope is not None and self.examined >= self.max_rows:
+            self.finish('Search row limit reached. Keeping the recordings already found.');return
         current_folder=s.catalog.folder(client)
         if self.folder is None:
             self.folder=current_folder
@@ -94,16 +120,24 @@ class CatalogSearch:
         elif current_folder['id']!=self.folder['id']:
             raise BridgeError('Catalog folder changed during discovery. The queue was kept.')
         term=self.terms[self.term_index]
+
+        def send(client, script):
+            with s.lock:
+                self.authorize()
+                return s.send(client, script)
+
+        browser_send = send if self.timed_scope is not None else s.send
         if self.phase=='begin':
             self.latest=None
-            s.catalog.search(client, term, send=s.send);self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
+            s.catalog.search(client, term, send=browser_send);self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
             self.publish('searching',f'Looking through {term}. Keeping the current queue.');return
         if self.phase=='settle':
-            s.catalog.reset(client, send=s.send);self.phase='read';return
+            s.catalog.reset(client, send=browser_send);self.phase='read';return
         try:selected=s.catalog.selected(client,True)
         except BridgeError:selected=None
         self.examined+=1
         if selected:
+            if self.timed_scope:self.authorize()
             self.repeated=self.repeated+1 if selected['id']==self.last_id else 0;self.last_id=selected['id']
             track=selected['metadata'];bpm=track.get('bpm')
             self.latest={key:str(track.get(key) or '')[:120] for key in ('title','artist')}
@@ -112,6 +146,7 @@ class CatalogSearch:
             matches = matches and self.matches_rolling_seed(track)
             matches=matches and (not self.genre or self.genre in re.sub(r'[^a-z0-9]','',str(track.get('genre') or '').casefold()))
             matches=matches and type(bpm) in (int,float) and self.bpm_min<=bpm<=self.bpm_max
+            matches=matches and (self.rolling_accepts is None or self.rolling_accepts(track))
             if matches and self.public_reference:
                 native = track.get('catalog') or {}
                 if (native.get('provider'), native.get('track_id')) == self.rolling_identity[-1]:
@@ -120,8 +155,10 @@ class CatalogSearch:
             if matches and track['id'] not in self.seen:
                 # Every considered recording survives in the archive even when
                 # its bounded planning pool already has 48 entries.
-                _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)
-                self.seen.add(track['id']);self.matched+=1
+                with s.lock if self.timed_scope is not None else nullcontext():
+                    if self.timed_scope is not None:self.authorize()
+                    _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)
+                    self.seen.add(track['id']);self.matched+=1
                 self.per_term+=int(inserted or self.reuse_matches)
                 self.added+=int(inserted)
         self.publish('searching',f'{self.added} new recordings found. Existing queue kept.')
@@ -131,7 +168,8 @@ class CatalogSearch:
             self.term_index+=1;self.position=0;self.per_term=0;self.repeated=0;self.last_id=None
             if self.term_index>=len(self.terms) or progress>=self.target:self.finish();return
             self.phase='begin'
-        else:s.catalog.advance(client, 1, send=s.send)
+        else:
+            s.catalog.advance(client, 1, send=browser_send)
 
 
 class CrateDig:

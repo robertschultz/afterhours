@@ -19,6 +19,7 @@ class PreparationPool:
         self.analysis_miss=None
         self.end_marker_miss=None
         self.authorize=None
+        self.timed_scope_revoked=False
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
         for track in self.tracks:

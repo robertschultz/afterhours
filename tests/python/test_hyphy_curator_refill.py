@@ -207,12 +207,12 @@ class HyphyCuratorRefillTests(unittest.TestCase):
             'public_reference':('itunes-store','123'),
             'source_url':'https://music.apple.com/us/song/123',
         },)
-        session = Mock()
+        session = Mock(folder={'id':'fixture-folder'})
         session.catalog = VirtualDJCatalog()
         order = [{'id':'opener', 'artist':'Artist One', 'title':'Opener', 'bpm':124, 'genre':'house'}]
         with patch('hyphy_engine.rolling_queue.DISCOVERY') as discovery:
             discovery.hints.return_value = []
-            self.assertTrue(queue.search(session, {}, order, 'house', True))
+            self.assertTrue(queue.search(session, {'id':'fixture','startedAt':1}, order, 'house', True))
         session.discover_more.assert_called_once_with('Artist Two New Track', bpm_min=124*.90, bpm_max=124*1.11)
         call = session.catalog_job.set_rolling_seed.call_args
         self.assertEqual(call.args, ('Artist Two','New Track'))

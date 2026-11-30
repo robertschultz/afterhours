@@ -142,6 +142,16 @@ class VoiceStopReceiptTests(unittest.TestCase):
         self.assertNotIn('voiceStop', self.finish(session, release))
         self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
 
+    def test_voice_respects_a_synchronous_override_waiting_for_the_worker(self):
+        session, peer, release, _ = self.active()
+        default_stop = session.stop
+        def synchronous_stop(pause):
+            default_stop(pause=pause)
+            return self.finish(session, release)
+        session.stop = synchronous_stop
+        self.assertEqual(session.stop_voice('turn')['voiceStop']['status'], 'paused')
+        self.assertEqual(peer.commands, ['deck 1 pause & deck 2 pause'])
+
     def test_uncertain_evidence_never_earns_receipt_or_prevents_pause(self):
         for case in ('already-paused', 'timeout', 'foreign', 'changed-track',
                      'unconfirmed-pause', 'unbounded-adapter', 'unsupported-deadline',

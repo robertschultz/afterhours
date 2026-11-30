@@ -265,6 +265,7 @@ class DJSession:
         self._preparation_authority = threading.local()
         self.stop_audio = False
         self._voice_stop = None
+        self._voice_stop_request = threading.local()
         self.worker = None
         self.mixer = None
         self.handoff = None
@@ -1814,24 +1815,18 @@ class DJSession:
         if not isinstance(message_id, str) or not 1 <= len(message_id) <= 100:
             raise ValueError('A message ID is required.')
         digest = sha256(message_id.encode('utf-8', errors='surrogatepass')).hexdigest()
-        with self.lock:
-            state = self.state
-            scope = self._voice_stop_scope()
-            index = state['index']
-            if (state['active'] and not self.cancel.is_set() and state['phase'] in ('playing', 'mixing')
-                    and state.get('endedAt') is None and state.get('startedAt') and scope['startupId'] and index >= 0):
-                self._voice_stop = {'scope': scope, 'requestedAt': time.time(), 'requestIdDigest': digest,
-                                    'recordings': {track['id'] for track in state['order'][index:index + 2]}}
-            try:
-                return self.stop(pause=True)
-            finally:
-                if not self.cancel.is_set():
-                    self._voice_stop = None
+        request = self._voice_stop_request
+        previous = getattr(request, 'digest', None)
+        request.digest = digest
+        try:
+            return self.stop(pause=True)
+        finally:
+            request.digest = previous
 
     def stop(self, pause=True, *, expected=_UNSCOPED_STOP):
         with self.lock:
+            state = self.state
             if expected is not _UNSCOPED_STOP:
-                state = self.state
                 if self._voice_stop is not None and self.cancel.is_set():
                     raise ValueError('A spoken Stop is already pending for this run.')
                 if (not pause or not isinstance(expected, dict) or set(expected) not in (
@@ -1852,6 +1847,15 @@ class DJSession:
                 state['scopedStop'] = {**expected,'status':'pending'}
             elif not pause or not self.state['active'] or not self.cancel.is_set():
                 self.state.pop('scopedStop',None)
+            digest = (getattr(self._voice_stop_request, 'digest', None)
+                      if pause and expected is _UNSCOPED_STOP else None)
+            if (digest and state['active'] and not self.cancel.is_set()
+                    and state['phase'] in ('playing', 'mixing') and state.get('endedAt') is None):
+                scope = self._voice_stop_scope()
+                index = state['index']
+                if scope['startedAt'] and scope['startupId'] and index >= 0:
+                    self._voice_stop = {'scope': scope, 'requestedAt': time.time(), 'requestIdDigest': digest,
+                                        'recordings': {track['id'] for track in state['order'][index:index + 2]}}
             self._finish_cadence('cancelled', 'Playback control changed before the cadence took effect.')
             self.state['copilot']['held'] = False
             if not pause:

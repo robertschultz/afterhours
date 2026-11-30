@@ -1179,6 +1179,25 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(queue_planning.quick_opening(candidates,'Hello (LOFI)',found),[lofi['id'],distinct['id']])
         self.assertEqual(queue_planning.quick_opening(candidates,'Hello',found),[original['id'],distinct['id']])
 
+    def test_quick_artist_opening_prefers_same_genre_distinct_credits(self):
+        opener = catalog_track('netsearch://bp100','Exact opener','Fixture Producer',bpm=125)
+        shared = catalog_track('netsearch://ap100','Same credit','Fixture Producer & Guest',bpm=125)
+        off_style = catalog_track('netsearch://bp101','Other genre','Another artist',bpm=125)
+        off_style['genre']='Techno'
+        distinct = catalog_track('netsearch://bp102','Same genre','Independent artist',bpm=127)
+        rows=[opener,shared,off_style,distinct]
+        view={'candidates':rows,'maxTempoShift':8,'secondsPerTrack':30,
+              'telemetry':{'decks':[{'deck':2,'id':distinct['id'],'loaded':True,'playing':False}]}}
+        found=[row['id'] for row in rows]
+        self.assertEqual(queue_planning.quick_opening(view,'Fixture Producer',found),[opener['id'],distinct['id']])
+        self.assertEqual(queue_planning.quick_opening(view,'Fixture Producer',found,prefer_distinct=False),
+                         [opener['id'],shared['id']])
+        cached={distinct['id']:{'id':distinct['id'],'cueCandidates':[{'replayVerified':True}],'preparationSeconds':30}}
+        self.assertEqual(queue_planning.quick_start_order(view,'Fixture Producer',found,{},prefer_distinct=True),
+                         [opener['id'],shared['id']])
+        self.assertEqual(queue_planning.quick_start_order(view,'Fixture Producer',found,cached,prefer_distinct=True),
+                         [opener['id'],shared['id'],distinct['id']])
+
     def test_automatic_work_repeat_checks_past_the_recent_queue_window(self):
         first = catalog_track('netsearch://bp100','Old Favorite (Radio Edit)','Fixture Producer')
         order = [first]+[catalog_track(f'netsearch://bp{i}',f'Work {i}','Another Fixture') for i in range(101,117)]
@@ -2829,6 +2848,9 @@ class QueuePlanningTests(unittest.TestCase):
                 self.session.start.reset_mock()
                 self.assertTrue(agent.advance_playback())
                 self.assertEqual(self.session.start.call_args.kwargs.get('rolling_queue',False),scope!='finite')
+        agent.playback_request={**request,'scope':'ongoing','intent':'Play only Daft Punk'}
+        self.assertTrue(agent.advance_playback())
+        self.assertFalse(self.session.start.call_args.kwargs['opening_variety'])
 
     def test_voice_title_by_artist_starts_that_recording_with_a_distinct_followup(self):
         self.session.start=Mock()

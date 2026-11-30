@@ -4173,7 +4173,7 @@ class DJSession:
 
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
               held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
-              request_id=None, expected=None, *, startup_id=None, trajectory=None):
+              request_id=None, expected=None, *, startup_id=None, trajectory=None, opening_variety=True):
         from hyphy_engine.rolling_queue import RollingQueue
 
         if ((request_id is not None or expected is not None)
@@ -4339,7 +4339,8 @@ class DJSession:
             paused_current = False
             if immediate:
                 from hyphy_engine.opening_playback import start_and_prepare
-                order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id)
+                order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id,
+                                                               opening_variety=opening_variety)
                 target=planned['targetBpm'];active,index=1,0
             elif resume:
                 if not planned or not copilot_commands.resumable(snapshot):

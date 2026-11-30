@@ -26,17 +26,27 @@ def genre_family(track):
     return 'christian and gospel' if value in GOSPEL_GENRES else value
 
 
+def explicit_rotation_limit(direction):
+    from hyphy_engine.rolling_queue import EXPLICIT_ROTATION_LIMIT
+
+    return bool(EXPLICIT_ROTATION_LIMIT.search(normalized(direction)))
+
+
+def automatic_successor(state, second):
+    policy = state['setlist']
+    return (bool(state.get('rollingQueue')) and not state.get('entryCadence') and not state.get('tempoTargets')
+            and state.get('mixStyle') == 'phrase' and dj_settings.lead(state) == 'all'
+            and policy['allowReorder'] and not policy['lockedIds'] and second['id'] not in state.get('setPins',())
+            and policy['sourceById'].get(second['id']) == 'planner')
+
+
 def provisional_direction(session, state, order):
     """Return the recovery genre and whether the proposed successor already conflicts."""
     from hyphy_engine.rolling_queue import ordinary_affinity, requested_genre, DIRECTED_GENRES, artist_matches
     from hyphy_engine.hyphy_curator_refill import RelatedArtist
 
     first, second = order[:2]
-    policy = state['setlist']
-    if (not state.get('rollingQueue') or state.get('entryCadence') or state.get('tempoTargets')
-            or state.get('mixStyle') != 'phrase' or dj_settings.lead(state) != 'all'
-            or not policy['allowReorder'] or policy['lockedIds'] or second['id'] in state.get('setPins',())
-            or policy['sourceById'].get(second['id']) != 'planner'):
+    if not automatic_successor(state, second):
         return None, False
     genre, redirect = requested_genre(state)
     requested = genre if redirect or genre in DIRECTED_GENRES else None
@@ -49,6 +59,43 @@ def provisional_direction(session, state, order):
     if ordinary_affinity(second,style,(first,),relations):
         return requested, False
     return style, True
+
+
+def prefer_distinct_successor(session, state, order, direction, target, ready_id):
+    """Find the already-loaded automatic pick if it separates shared opening credits."""
+    from hyphy_engine.rolling_queue import ordinary_affinity
+    from hyphy_engine.track_metadata import repeats_work, work_history
+
+    opener, next_track = order[:2]
+    if (not automatic_successor(state, next_track) or state.get('genreTrajectory')
+            or explicit_rotation_limit(state.get('agentDirection'))):
+        return None
+    names = credit(opener.get('artist'))
+    if not names & credit(next_track.get('artist')):
+        return None
+    family = genre_family({'genre': direction}) if direction else genre_family(opener)
+    if family in NON_SPECIFIC_GENRES:
+        return None
+    limit = state['maxTempoShift'] / 100
+    history = work_history([opener])
+    for candidate in order[2:]:
+        if not automatic_successor(state, candidate):
+            break  # The earlier manual or pinned pick keeps its place.
+        if candidate['id'] != ready_id:
+            continue
+        candidate_names = credit(candidate.get('artist'))
+        if (not candidate_names or candidate_names & names or genre_family(candidate) != family
+                or not ordinary_affinity(candidate, direction or opener.get('genre'), (opener,), ())
+                or repeats_work(candidate, history) or exceeds_scan_duration(candidate)
+                or session.availability.blocked(candidate['id'])
+                or not target / (1 + limit) <= candidate['bpm'] <= target / (1 - limit)):
+            continue
+        try:
+            session.require_recording_identity(candidate)
+        except BridgeError:
+            continue
+        return candidate
+    return None
 
 
 def require_authority(session, snapshot, startup, committed_ids, rejected_ids, successor_id=None, *, isolated_spare=None):

@@ -67,7 +67,8 @@ class OpeningArtistTests(unittest.TestCase):
         self.complete([*early,*expected])
         agent.tick(force=True)
         self.assertEqual([row['id'] for row in self.session.snapshot()['order']],[row['id'] for row in expected])
-        self.session.start.assert_called_once_with(initialize_mixer=True,immediate=True,rolling_queue=True)
+        self.session.start.assert_called_once_with(initialize_mixer=True,immediate=True,rolling_queue=True,
+                                                  startup_id=agent.playback_request['startupId'])
         agent.evaluator.assert_not_called()
         self.assertEqual(agent.state['messages'][0]['text'],'Play Forest Frank')
         self.assertEqual(self.session.state['agentDirection'],'Play Forrest Frank')

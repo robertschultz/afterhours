@@ -13,10 +13,14 @@ from test_dj_agent import decision,settled
 
 
 class PlaybackSession(ScenarioSession):
-    def start(self,initialize_mixer=False,immediate=False,rolling_queue=False):
+    def start(self,initialize_mixer=False,immediate=False,rolling_queue=False,*,startup_id=None):
         assert immediate is True
         assert initialize_mixer is True
         self.calls.append(('start',))
+        if startup_id:
+            ids=[track['id'] for track in self.state['order']]
+            self.update(startedAt=1234.0,startup={'id':startup_id,'status':'analyzing','requestedIds':ids,
+                                                'openingId':ids[0],'playingAt':1234.0})
         self.update(active=True,phase='playing',index=0,message='Playing House A',
                     telemetry={'decks':[{'playing':True,'id':self.state['order'][0]['id']}]})
     def stop(self,pause=True):
@@ -480,10 +484,106 @@ class PlaybackRequestTests(unittest.TestCase):
             a.message('start playing',message_id='start')
             s.update(order=[s.state['order'][0],s.state['order'][2]],active=True,phase='playing',
                      telemetry={'decks':[{'playing':True,'id':'a'}]})
-            if receipt:s.update(startup={'requestedIds':['a','b','c'],'status':'ready',
+            if receipt:s.update(startedAt=100.0,index=0,
+                startup={'id':a.playback_request['startupId'],'requestedIds':['a','b','c'],
+                'status':'ready','openingId':'a','playingAt':100.0,
                 'skipped':[{'trackId':'b','code':'limited-decoded-audio','reason':'Only 30 seconds.'}]})
             a.advance_playback()
             self.assertEqual(a.playback_request['status'],'playing' if receipt else 'failed')
+
+    def test_delayed_start_receipt_binds_to_exact_opening_and_adopted_append(self):
+        for alteration in (None, 'wrong-startup', 'wrong-open', 'wrong-request-order', 'stale-time',
+                           'unapplied', 'foreign-application', 'stale-application', 'reordered', 'wrong-deck', 'blocked'):
+            with self.subTest(alteration=alteration):
+                s,a,e=self.make()
+                s.start=Mock()
+                a.message('start playing',message_id='delayed')
+                s.start.assert_called_once()
+                self.assertEqual(a.playback_request['status'], 'starting')
+                launched=s.start.call_args.kwargs['startup_id']
+                self.assertEqual(a.playback_request['startupId'], launched)
+                startup={'id':launched,'requestedIds':['a','b','c'],'openingId':'a','status':'ready','playingAt':100.0}
+                pending={'id':'future','tracks':copy.deepcopy(s.records),'protectedIds':['a','b'],
+                         'status':'ready','prepared':{'analysis':{'tracks':[]},
+                                                      'executionPlan':{'id':'following-plan','transitions':[]}}}
+                s.update(startup=startup,startedAt=100.0,queuedUpdate=pending,active=True,phase='playing',
+                         index=1,telemetry={'decks':[{'playing':True,'id':'b'}]})
+                with patch.object(s, 'verify_analysis_receipts') as verify:
+                    self.assertIsNotNone(s.adopt_queue(1))
+                verify.assert_called_once()
+                after=s.state['lastQueueApplication']
+                self.assertEqual(after['startupId'], launched)
+                if alteration=='wrong-startup':s.state['startup']['id']=after['startupId']='someone-else'
+                if alteration=='wrong-open':s.state['startup']['openingId']='b'
+                if alteration=='wrong-request-order':s.state['startup']['requestedIds']=['a','c','b']
+                if alteration=='stale-time':s.state['startedAt']=101.0
+                if alteration=='unapplied':s.state['lastQueueApplication']=None
+                if alteration=='foreign-application':after['startupId']='someone-else'
+                if alteration=='stale-application':after['appliedAt']=99.0
+                if alteration=='reordered':
+                    s.state['order'][1:3]=reversed(s.state['order'][1:3])
+                    after['trackIds']=['a','c','b','d']
+                    s.state['telemetry']['decks'][0]['id']='c'
+                if alteration=='wrong-deck':s.state['telemetry']['decks'][0]['id']='d'
+                if alteration=='blocked':s.state['startup']['status']='blocked'
+                a.advance_playback()
+                self.assertEqual(a.playback_request['status'],'playing' if alteration is None else 'failed')
+                s.start.assert_called_once()
+                e.assert_not_called()
+
+    def test_same_order_cannot_credit_a_different_immediate_start(self):
+        for held in (False, True):
+            for owned in (False, True):
+                with self.subTest(held=held,owned=owned):
+                    s,a,e=self.make()
+                    s.start=Mock(side_effect=lambda **_:s.update(active=True,phase='loading'))
+                    a.message('start playing',message_id='pending')
+                    a.advance_playback()
+                    self.assertEqual(a.playback_request['status'],'starting')
+                    startup={'id':a.playback_request['startupId'] if owned else 'another-worker',
+                             'requestedIds':['a','b','c'],'openingId':'a',
+                             'status':'handoff-held' if held else 'analyzing','playingAt':100.0}
+                    s.update(startup=startup,startedAt=100.0,index=0,active=not held,
+                             phase='takeover' if held else 'playing',
+                             telemetry={'decks':[{'playing':True,'id':'a'}]})
+                    if held:a.settle_interrupted_start(s.snapshot())
+                    else:a.advance_playback()
+                    failed='cancelled' if held else 'failed'
+                    self.assertEqual(a.playback_request['status'],'playing' if owned else failed)
+                    s.start.assert_called_once()
+                    e.assert_not_called()
+
+    def test_replacing_an_existing_tail_does_not_stamp_an_append_receipt(self):
+        s,a,e=self.make()
+        s.start=Mock()
+        a.message('start playing',message_id='delayed')
+        startup_id=s.start.call_args.kwargs['startup_id']
+        replacement={**s.records[-1],'id':'e'}
+        pending={'id':'replacement','tracks':[*s.records[:3], replacement],'protectedIds':['a','b'],
+                 'status':'ready','prepared':{'analysis':{'tracks':[]},
+                                              'executionPlan':{'id':'following-plan','transitions':[]}}}
+        s.update(order=copy.deepcopy(s.records),startup={'id':startup_id,'requestedIds':['a','b','c'],
+            'openingId':'a','status':'ready','playingAt':100.0},startedAt=100.0,queuedUpdate=pending,
+            active=True,phase='playing',index=1,telemetry={'decks':[{'playing':True,'id':'b'}]})
+        with patch.object(s,'verify_analysis_receipts'):
+            self.assertIsNotNone(s.adopt_queue(1))
+        self.assertNotIn('startupId',s.state['lastQueueApplication'])
+        a.advance_playback()
+        self.assertEqual(a.playback_request['status'],'failed')
+        s.start.assert_called_once()
+        e.assert_not_called()
+
+    def test_owned_native_failure_keeps_the_decoder_reason_after_order_changes(self):
+        s,a,e=self.make()
+        s.start=Mock()
+        a.message('start playing',message_id='blocked')
+        error='The audio decoder did not return a fresh end marker.'
+        s.update(order=s.records[:2],startup={'id':a.playback_request['startupId'],
+                 'status':'blocked','requestedIds':['a','b','c']},phase='error',active=False,lastError=error)
+        a.advance_playback()
+        self.assertEqual((a.playback_request['status'], a.playback_request['message']),('failed',error))
+        s.start.assert_called_once()
+        e.assert_not_called()
 
     def test_voice_start_needs_no_paid_review_and_keeps_existing_allowance(self):
         s,a,e=self.make();a.enable(True,120,3)

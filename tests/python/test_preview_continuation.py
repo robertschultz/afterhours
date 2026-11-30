@@ -168,8 +168,12 @@ class PreviewContinuationTests(unittest.TestCase):
     def test_stopped_pending_queue_start_filters_only_known_preview_and_keeps_receipt(self):
         s,tracks=measured_session();ids=[t['id'] for t in tracks];restrict(s.availability,ids[3])
         s.update(active=False,phase='stopped',telemetry={'decks':[]})
-        s.start=Mock(side_effect=lambda **kw:s.update(active=True,phase='playing',
-            telemetry={'decks':[{'playing':True,'id':ids[0]}]}))
+        def start(*,startup_id,**_):
+            s.update(active=True,phase='playing',index=0,startedAt=100.0,
+                     startup={'id':startup_id,'status':'analyzing','requestedIds':ids[:3]+ids[4:],
+                              'openingId':ids[0],'playingAt':100.0},
+                     telemetry={'decks':[{'playing':True,'id':ids[0]}]})
+        s.start=Mock(side_effect=start)
         provider=Mock();agent=DJAgent(s,evaluator=provider)
         agent.message('Start the current queue.',message_id='start',approved=True,approve_preparation=True)
         agent.advance_playback()

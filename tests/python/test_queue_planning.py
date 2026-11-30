@@ -1170,7 +1170,8 @@ class QueuePlanningTests(unittest.TestCase):
         agent.tick(force=True)
         self.assertEqual([item['id'] for item in self.session.snapshot()['order']],['requested','next'])
         self.assertEqual(agent.playback_request['scope'],'finite')
-        self.session.start.assert_called_once_with(initialize_mixer=True,immediate=True)
+        self.session.start.assert_called_once_with(initialize_mixer=True,immediate=True,
+                                                  startup_id=agent.playback_request['startupId'])
         evaluator.assert_not_called()
 
     def test_next_track_prefers_a_verified_cue_between_key_matches(self):

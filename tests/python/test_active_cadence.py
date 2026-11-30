@@ -136,6 +136,27 @@ class ActiveCadenceTests(unittest.TestCase):
                 self.assertEqual(session.state['timing'], retained)
                 self.assertIsNone(session.service_cadence(deck_reading(1), retained, 0))
 
+    def test_new_plan_clears_active_cadence_and_preserves_terminal_receipt(self):
+        session = running()
+        self.request(session)
+        window = following(session)
+        session.service_cadence(deck_reading(1), window, 0)
+        receipt = session.cadence_receipt('new')
+        self.assertEqual(receipt['status'], 'confirmed')
+        self.assertEqual(session.state['entryCadenceAnchor'], 1)
+        tracks = [{**track, 'bpm':120} for track in session.state['order']]
+        session.state.update(active=False, phase='stopped', candidates=tracks)
+
+        with self.assertRaises(ValueError):
+            session.plan(['a'])
+        self.assertEqual(session.state['entryCadenceRevision'], 'new')
+
+        prepared = session.plan(['c', 'd'], source='operator')
+        self.assertIsNone(prepared['entryCadence'])
+        self.assertEqual(prepared['entryCadenceAnchor'], 0)
+        self.assertIsNone(prepared['entryCadenceRevision'])
+        self.assertEqual(session.cadence_receipt('new'), receipt)
+
     def test_following_pair_keeps_its_incompatible_tempo_reservation(self):
         session = running()
         self.request(session)

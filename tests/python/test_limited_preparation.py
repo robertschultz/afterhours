@@ -3,7 +3,7 @@ import threading
 import unittest
 from contextlib import ExitStack
 from unittest.mock import Mock,patch
-from hyphy_engine.cue_planner import LimitedAudio
+from hyphy_engine.cue_planner import LimitedAudio,cadence_interval
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.vdj_session import DJSession,NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged
 
@@ -16,6 +16,9 @@ class LimitedPreparationTests(unittest.TestCase):
         session = DJSession(threading.Lock())
         session.update(candidates=tracks)
         session.plan([t['id'] for t in tracks])
+        # Reprepare the stopped order directly after a previous active correction.
+        session.update(phase='stopped', index=1, entryCadence=[60,30],
+                       entryCadenceAnchor=1, entryCadenceRevision='prior-correction')
         client = Mock()
         client.status.return_value = {'automix': False, 'decks': [{'playing':False}]*2}
         changed = {**tracks[1], 'key':'C minor', 'camelot':'5A'}
@@ -37,9 +40,15 @@ class LimitedPreparationTests(unittest.TestCase):
             send = stack.enter_context(patch.object(session, 'send'))
             stack.enter_context(patch.object(session, 'telemetry'))
             stack.enter_context(patch.object(session, '_launch', side_effect=lambda fn, phase:fn(client)))
-            result = session.prepare_analysis(entry_cadence=[60,30])
+            interval = stack.enter_context(patch('hyphy_engine.cue_planner.cadence_interval', wraps=cadence_interval))
+            result = session.prepare_analysis(entry_cadence=[30,60])
         self.assertTrue(result['executionPlan']['applied'])
-        self.assertEqual(result['entryCadence'], [60,30])
+        self.assertEqual(result['entryCadence'], [30,60])
+        self.assertEqual(result['entryCadenceAnchor'], 0)
+        self.assertIsNone(result['entryCadenceRevision'])
+        observed = [(i, cadence_interval(pattern, i, anchor)) for pattern,i,anchor in
+                    (call.args for call in interval.call_args_list)]
+        self.assertEqual(observed[:2], [(0,30), (1,60)])
         self.assertEqual(result['executionPlan']['source'], 'Local measured timed-set preparation')
         self.assertTrue(all('cue' in call.kwargs for call in prepare.call_args_list))
         self.assertEqual(prepare.call_args.kwargs['checked'], changed)

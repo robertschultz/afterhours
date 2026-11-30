@@ -1812,7 +1812,9 @@ class DJSession:
             if source=='operator':
                 sources.update({track:'operator' for i,track in enumerate(ids) if i>=len(previous) or previous[i]!=track})
             if _archive_boundary:self.archive_call('boundary')
-            self.state.update(order=order, recoveryRemainder=[], secondsPerTrack=seconds, excerptBars=excerpt_bars,
+            self._finish_cadence('cancelled', 'The set was replanned before the cadence took effect.')
+            self.state.update(order=order, recoveryRemainder=[], secondsPerTrack=seconds, excerpt_bars=excerpt_bars,
+                              entryCadence=None, entryCadenceAnchor=0, entryCadenceRevision=None,
                               setlist={**policy,'sourceById':sources},
                               maxTempoShift=max_tempo_shift, mixStyle=mix_style, quickBlendSeconds=quick_blend_seconds, quickTargetBpm=None,
                               **MIX_STYLES[mix_style],
@@ -2599,7 +2601,8 @@ class DJSession:
             before=client.status()
             if before['automix'] or any(d['playing'] for d in before['decks']):
                 raise BridgeError('Pause both decks and turn Automix off before preparing analysis.')
-            self.update(analysis=None,aiReview=None,executionPlan=None,preparationSelection=None)
+            self.update(analysis=None, aiReview=None, executionPlan=None, preparationSelection=None,
+                        entryCadence=None, entryCadenceAnchor=0, entryCadenceRevision=None)
             checked=[];candidates={};skipped=[]
             def omit(track,exc,code):
                 if code!=PREVIEW_ONLY:self.availability.record(track['id'],code,str(exc))
@@ -2657,7 +2660,8 @@ class DJSession:
             prepared = {}
             if entry_cadence:
                 source = 'Local measured timed-set preparation'
-                seed = {**snapshot, 'entryCadence':entry_cadence, 'rollingQueue':True, 'analysis':report,
+                seed = {**snapshot, 'entryCadence':entry_cadence, 'entryCadenceAnchor':0,
+                        'entryCadenceRevision':None, 'rollingQueue':True, 'analysis':report,
                         'executionPlan':{'orderIds':[], 'targetBpm':report['targetBpm']},
                         'aiReview':{'decision':'propose', 'secondsBetweenEntries':snapshot['secondsPerTrack'],
                                     'selections':[], 'transitions':[]}}

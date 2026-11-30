@@ -256,7 +256,7 @@ class RollingQueue:
 
     def tick(self, session, slack, *, lookahead_seconds=0):
         with session.lock:
-            session.retire_stale_timed_revision()
+            session.retire_stale_queue_revision()
             state = session.snapshot()
             if (not state.get('rollingQueue') or not state['active'] or state['phase'] != 'playing' or dj_settings.lead(state) != 'all'
                     or not state['setlist']['allowReorder'] or state['copilot'].get('held')):

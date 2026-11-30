@@ -126,7 +126,7 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_timed_search_only_shares_a_spare_scan_after_exact_load(self):
         s = DJSession(threading.Lock())
-        s.update(active=True,phase='playing',entryCadence=[60,30])
+        s.update(active=True,phase='playing',entryCadence=[60,30],rollingQueue={'status':'searching'})
         s.catalog_job = Mock(done=False,rolling=True)
         s.background_job = Mock()
         s.background_job.navigation_idle.return_value = False
@@ -138,9 +138,55 @@ class DiscoveryTests(unittest.TestCase):
         s.catalog_job.step.assert_not_called()
         s.service_catalog(None,20)
         s.catalog_job.step.assert_called_once_with(None)
+        s.update(rollingQueue=None)
+        s.service_catalog(None,40)
+        s.catalog_job.step.assert_called_once()
+        s.catalog_job.finish.assert_called_once()
         s.catalog_job.rolling = False
         s.service_catalog(None,40)
         s.catalog_job.step.assert_called_once()
+
+    def test_ordinary_rolling_catalog_rechecks_lease_during_native_reads(self):
+        from hyphy_engine.dj_agent import DJAgent
+
+        for boundary in ('folder','row'):
+            with self.subTest(boundary=boundary):
+                session = DJSession(threading.Lock())
+                session.update(active=True,phase='playing',startedAt=10,rollingQueue={'status':'searching'})
+                job = CatalogSearch(session,['Artist'],'','',40,300,clock=lambda:2)
+                job.rolling = True
+                job.phase = 'read'
+                job.folder = {'id':'folder'}
+                session.catalog_job = job
+                agent = DJAgent(session,evaluator=Mock())
+                agent.playback_request={'status':'playing','sessionId':session.state['id'],'scope':'ongoing'}
+
+                def revoke():
+                    message = 'Play those two and end the set'
+                    agent.accept_session_scope({'sessionScope':{'mode':'finite','message':message},
+                                                'trackIds':['0','1'],'search':None},
+                                               agent.state['revision'],session.snapshot(),
+                                               {'reason':'operator message','operatorRequest':{'text':message,'source':'voice'}})
+                    self.assertIsNone(session.state['rollingQueue'])
+
+                def folder(_client):
+                    if boundary=='folder':revoke()
+                    return {'id':'folder'}
+
+                def selected(*_args):
+                    revoke()
+                    return {'id':'stale','artist':'Artist','metadata':{'id':'stale','title':'Stale','bpm':120}}
+
+                with (patch('hyphy_engine.vdj_catalog.folder_state',side_effect=folder),
+                      patch('hyphy_engine.vdj_catalog.selection',side_effect=selected) as select,
+                      patch.object(session,'send') as send):
+                    session.service_catalog(None,40)
+                self.assertEqual(select.call_count,1 if boundary=='row' else 0)
+                self.assertEqual(session.state['candidates'],[])
+                self.assertEqual(job.examined,0)
+                self.assertTrue(job.done)
+                self.assertEqual(session.state['catalogSearch']['status'],'complete')
+                send.assert_not_called()
 
 
 class QueueRevisionTests(unittest.TestCase):

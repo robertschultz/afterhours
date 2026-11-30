@@ -4356,7 +4356,10 @@ class DJSession:
                 # Telemetry reads these two in full and the others lightly.
                 self.active_deck=active;self.pair_decks=(active,incoming)
                 recipe = None
-                intro = intro_cue_id = None
+                intro = intro_cue = intro_recording = None
+                source_signal = getattr(client, 'supports_source_signal', False) is True
+                continuous_loops = getattr(client, 'supports_continuous_loops', False) is True
+                can_plan_loop = loop_strategy == 'incoming' and source_signal and continuous_loops and self.mixer
                 already_armed = rolling_continuation is not None
                 tempo_row=planned['tempoSchedule'][index] if planned and planned.get('tempoSchedule') and index != resumed_index else None
                 if tempo_row:
@@ -4366,10 +4369,10 @@ class DJSession:
                         self.tempo_ramp.arm(track,active,tempo_row,planned['selections'][index]['entryBeat'])
                 if not final:
                     expected = order[index+1]
-                    if loop_strategy == 'incoming' and planned:
-                        cue = planned['selections'][index+1]
-                        intro_cue_id = cue['id']
-                        intro = self.incoming_loop_intro(expected, cue)
+                    if can_plan_loop and planned:
+                        intro_cue = copy.deepcopy(planned['selections'][index+1])
+                        intro_recording = expected['id'], expected['bpm']
+                        intro = self.incoming_loop_intro(expected, intro_cue)
                     if already_armed:
                         recipe, resume_window = rolling_continuation
                         rolling_continuation = None
@@ -4450,6 +4453,23 @@ class DJSession:
                 play_scope = None
                 play_deadline = None
                 physical_decks = self.decks
+                loop_window = None
+                loop_plan = loop_swap = None
+
+                def assess_incoming_loop():
+                    nonlocal loop_window, loop_plan, loop_swap
+                    if (intro is None or not planned
+                            or (expected['id'], expected['bpm']) != intro_recording
+                            or planned['selections'][index+1] != intro_cue):
+                        loop_plan = loop_swap = loop_window = None
+                        return
+                    key = (planned['id'], window.get('candidateId'), goal, window['fadeBeats'], entries[incoming])
+                    if key == loop_window:
+                        return
+                    loop_window = key
+                    loop_plan = schedule_loop(intro, goal, window['fadeBeats'])
+                    loop_swap = (self._measured_loop_bass(planned, index, window, entries[incoming], loop_plan)
+                                 if loop_plan is not None else None)
 
                 def expired_window():
                     return TimedHandoffWindowExpired(play_scope,prepared_handoff,recipe,(track,expected),physical_decks)
@@ -4606,8 +4626,14 @@ class DJSession:
                     if not keep_rolling_tail and current['beatPosition']>=goal and runway>=16 and not waiting_for_continuation:
                         waiting_for_continuation=True
                         self.event('Keeping the current track playing while the upcoming handoff is verified.', 'queue')
-                    guard_plain_play = bool(planned and loop_strategy=='none')
-                    mixer_lead = max(8,current['bpm']*4/60) if guard_plain_play else max(4,current['bpm']*1.5/60)
+                    plain_lead = max(8,current['bpm']*4/60)
+                    if (can_plan_loop and not final and entry_cadence
+                            and current['beatPosition'] >= goal-plain_lead):
+                        # Use the same measured loop decision at preflight and
+                        # dispatch. A normal handoff needs time for sync checks.
+                        assess_incoming_loop()
+                    guard_plain_play = bool(planned and loop_strategy != 'outgoing' and loop_swap is None)
+                    mixer_lead = plain_lead if guard_plain_play else max(4,current['bpm']*1.5/60)
                     if self.mixer and not final and entry_cadence and (
                             current['beatPosition']>=goal or
                             ((not tempo_row or self.tempo_ramp.done)
@@ -4811,16 +4837,13 @@ class DJSession:
                 else:
                     self.update(phase='mixing', message=f"Mixing {track['title']} → {expected['title']}")
                     self.event(f"{fade_beats//4}-bar blend · {track['title']} → {expected['title']}", 'mix')
-                loop_plan = loop_swap = gate = None
-                source_signal = getattr(client, 'supports_source_signal', False) is True
+                gate = None
                 if loop_strategy == 'outgoing':
                     handoff_options['loop_recording'] = track['engine']['selection_id']
-                elif (loop_strategy == 'incoming' and planned
-                      and planned['selections'][index+1]['id'] == intro_cue_id):
-                    loop_plan = schedule_loop(intro, goal, fade_beats)
-                    if self.mixer and loop_plan is not None and source_signal:
-                        loop_swap = self._measured_loop_bass(planned, index, window, entries[incoming], loop_plan)
-                    if loop_swap:
+                elif loop_strategy == 'incoming':
+                    if not entry_cadence:
+                        assess_incoming_loop()
+                    if loop_swap is not None:
                         handoff_options.update(incoming_loop=loop_plan,
                                                incoming_recording=expected['engine']['selection_id'],
                                                incoming_track_id=expected['id'])
@@ -5030,6 +5053,7 @@ class DJSession:
                 if loop_strategy == 'incoming':
                     if loop_state is None:
                         reason = ('Measured incoming-signal verification is disabled or unavailable.' if not source_signal
+                                  else 'Playback adapter does not verify continuous loops.' if not continuous_loops
                                   else 'No measured loop and bass swap fit the transition.' if loop_plan
                                   else 'No measured short intro fits the transition.')
                         loop_state = {'kind': 'incoming', 'status': 'skipped', 'reason': reason}

@@ -138,6 +138,23 @@ def cleanup_analysis_deck(client, descriptor):
     def effect_is_restored():
         return (client.query(f'deck {deck} get_effect_name 1','text')==expected_effect and
                 not as_bool(client.query(f'deck {deck} effect_active 1','bool')))
+    if row.get('identityChanged'):
+        # A different recording revoked our authority to write to this deck.
+        # Verify an operator restoration without claiming the deck again.
+        def empty_and_stopped():
+            guard_deck(client, deck)
+            return (not as_bool(client.query(f'deck {deck} play', 'bool')) and
+                    not as_bool(client.query(f'deck {deck} loaded', 'bool')) and
+                    not as_bool(client.query(f'deck {deck} deck_has_error', 'bool')))
+        if (empty_and_stopped() and effect_is_restored() and
+                abs(float(client.query(f'deck {deck} volume')) - baseline['volume']) < .00001 and
+                as_bool(client.query(f'deck {deck} pfl', 'bool')) == baseline['pfl'] and
+                empty_and_stopped()):
+            return
+        raise SpareLoadIdentityChanged(
+            f'Analysis deck {deck} needs operator cleanup. Empty the deck, restore its original '
+            'volume, headphone cue and inactive effect, then retry Stop.')
+
     def isolated_identity(*, initial=False):
         # A failed owned Load can apply the host's automatic headphone cue
         # even though the deck never loaded audio. Recover only that empty,
@@ -163,6 +180,7 @@ def cleanup_analysis_deck(client, descriptor):
             if not row['selectionId'] or not isinstance(locator, str) or not locator.strip():
                 raise BridgeError(f'Analysis deck {deck} recording identity is unconfirmed; cleanup needs inspection.')
             if identity(locator) != row['selectionId']:
+                descriptor['identityChanged'] = True
                 raise SpareLoadIdentityChanged(f'Analysis deck {deck} recording changed; cleanup ownership needs inspection.')
         if loaded:
             row['loadPending']=False;descriptor['loadPending']=False
@@ -586,8 +604,6 @@ class BackgroundAnalysis:
             cleanup_analysis_deck(client,descriptor)
         except (BridgeError,OSError,ValueError) as exc:
             descriptor['error']=str(exc)[:300]
-            if isinstance(exc, SpareLoadIdentityChanged):
-                descriptor['identityChanged'] = True
             if self.opening_read_failure and isinstance(exc, SpareLoadIdentityUnconfirmed):
                 descriptor['identityUnconfirmed'] = True
             raise

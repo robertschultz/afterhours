@@ -1,15 +1,20 @@
 """Observed-run archive behavior. No native, network or provider operations."""
+from contextlib import closing
 import copy
 import json
 from pathlib import Path
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock,patch
 
 from hyphy_engine.audio_analysis import read_scan,validate_scan
-from hyphy_engine.run_archive import RunArchive,MAX_INTERVALS
+from hyphy_engine.catalog import locator_digest, recording_id
+from hyphy_engine.curation_feedback import playback_feedback_scope
+from hyphy_engine.rolling_queue import RollingQueue
+from hyphy_engine.run_archive import RunArchive,MAX_INTERVALS,observation
 from hyphy_engine.vdj_session import DJSession
 from test_recording_availability import records
 from test_audio_analysis import report,SID
@@ -29,12 +34,13 @@ def setup(clock,archive):
     return session,blocked
 
 
-def emit(session,clock,a=True,b=False,phase='playing',active=True,a_id=None,b_id=None,cross=0,position=None):
+def emit(session,clock,a=True,b=False,phase='playing',active=True,a_id=None,b_id=None,cross=0,position=None,started_at=1000):
     rows=records();decks=[]
     for number,playing,identifier in ((1,a,a_id or rows[0]['id']),(2,b,b_id or rows[1]['id'])):
         decks.append({'deck':number,'id':identifier,'loaded':True,'playing':playing,
-                      'bpm':126,'position':clock.mono if position is None else position,'sampledAt':clock.now})
-    session.update(phase=phase,active=active,startedAt=1000,
+                      'bpm':126,'position':clock.mono if position is None else position,
+                      'sampledAt':clock.now,'phaseClock':clock.mono})
+    session.update(phase=phase,active=active,startedAt=started_at,
                    telemetry={'sampledAt':clock.now,'crossfader':cross,'decks':decks})
 
 
@@ -86,6 +92,171 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(recap['status'],'completed');self.assertEqual(recap['endedAt'],1004)
         self.assertEqual(len(recap['landed']),1);self.assertEqual(recap['landed'][0]['track']['id'],records()[1]['id'])
         self.assertEqual(recap['played'][0]['end'],3);self.assertTrue(all(r['endConfirmed'] for r in recap['played']))
+
+    def test_same_session_restart_cannot_attach_the_previous_runs_exact_handoff(self):
+        c,a,s,n=self.make()
+        emit(s,c)
+        c.advance(1)
+        original_start = s.state['startedAt']
+        delayed = observation(s.snapshot(), c.now)
+        session_id = s.state['id']
+        emit(s,c,started_at=c.now)
+        c.advance(1)
+        emit(s,c,b=True,phase='mixing',cross=1,started_at=1001)
+        outgoing, incoming = records()[:2]
+        a.transition({'verified': True, 'from': outgoing['id'], 'to': incoming['id'], 'completedAt': c.now,
+                      'playbackEvidence': {'sessionId': session_id, 'startedAt': original_start, 'outgoingDeck': 1,
+                                           'incomingDeck': 2, 'catalog': {}}})
+        self.assertEqual(a.active['landed'], [])
+        a.observe(delayed)
+        self.assertEqual(a.active['startAt'], 1001)
+        c.advance(1)
+        emit(s,c,a=False,b=False,phase='stopped',active=False,started_at=1001)
+        self.assertEqual(self.finish(a)['landed'], [])
+        n.assert_not_called()
+
+    def test_old_endpoint_cannot_attach_to_the_same_record_reopened_on_the_same_deck(self):
+        for wall_step in (0, -.5, -2.5):
+            with self.subTest(wall_step=wall_step):
+                self._verify_reopened_interval(wall_step)
+
+    def _verify_reopened_interval(self, wall_step):
+        c,a,s,n=self.make()
+        emit(s,c)
+        c.advance(1)
+        emit(s,c,b=True,phase='mixing',cross=1)
+        before_pause = s.snapshot()['telemetry']
+        owner = s.state['id'], s.state['startedAt']
+        pair = records()[:2]
+        receipt = {'verified': True, 'from': pair[0]['id'], 'to': pair[1]['id'], 'completedAt': c.now}
+        original = a.active['played'][1]['intervalId']
+        c.advance(.2)
+        emit(s,c,b=False,phase='mixing',cross=1)
+        c.advance(.2)
+        c.now += wall_step
+        emit(s,c,b=True,phase='mixing',cross=1)
+        reopened = a.active['played'][2]['intervalId']
+        self.assertNotEqual(original, reopened)
+        s.archive_verified_transition(receipt, owner, before_pause, (1,2), pair, None)
+        self.assertEqual(a.active['landed'], [])
+
+        receipt['completedAt'] = c.now
+        s.archive_verified_transition(receipt, owner, before_pause, (1,2), pair, None)
+        self.assertEqual(a.active['landed'], [])
+        s.archive_verified_transition(receipt, owner, s.snapshot()['telemetry'], (1,2), pair, None)
+        self.assertEqual(len(a.active['landed']), 1)
+        self.assertEqual(a.active['landed'][0]['playbackEvidence']['incoming']['intervalId'], reopened)
+        c.advance(1)
+        emit(s,c,a=False,b=False,phase='stopped',active=False)
+        self.assertEqual(self.finish(a)['landed'][0]['playbackEvidence']['incoming']['intervalId'], reopened)
+        n.assert_not_called()
+
+    def test_handoff_interval_requires_both_cached_monotonic_samples(self):
+        c,a,s,n=self.make()
+        emit(s,c)
+        c.advance(1)
+        emit(s,c,b=True,phase='mixing',cross=1)
+        owner = s.state['id'], s.state['startedAt']
+        pair = records()[:2]
+        receipt = {'verified': True, 'from': pair[0]['id'], 'to': pair[1]['id'], 'completedAt': c.now}
+        for stamp in (None, True, float('nan'), c.mono+.25):
+            with self.subTest(stamp=stamp):
+                reading = s.snapshot()['telemetry']
+                reading['decks'][1]['phaseClock'] = stamp
+                s.archive_verified_transition(receipt, owner, reading, (1,2), pair, None)
+                self.assertEqual(a.active['landed'], [])
+        n.assert_not_called()
+
+    def test_wall_clock_collision_keeps_distinct_handoffs_and_deduplicates_the_same_intervals(self):
+        c,a,s,n=self.make()
+        emit(s,c)
+        c.advance(1)
+        emit(s,c,b=True,phase='mixing',cross=1)
+        owner = s.state['id'], s.state['startedAt']
+        pair = records()[:2]
+        completed = c.now
+
+        def mark():
+            receipt = {'verified': True, 'from': pair[0]['id'], 'to': pair[1]['id'], 'completedAt': c.now}
+            s.archive_verified_transition(receipt, owner, s.snapshot()['telemetry'], (1,2), pair, None)
+
+        mark()
+        c.advance(.25)
+        emit(s,c,a=False,b=False,phase='mixing',cross=1)
+        c.advance(.25)
+        emit(s,c,phase='mixing')
+        c.advance(.25)
+        c.now = completed
+        emit(s,c,b=True,phase='mixing',cross=1)
+        mark()
+        self.assertEqual(len(a.active['landed']), 2)
+
+        c.advance(.1)
+        emit(s,c,b=True,phase='mixing',cross=1)
+        mark()
+        c.advance(.1)
+        emit(s,c,a=False,b=False,phase='stopped',active=False)
+        landed = self.finish(a)['landed']
+        self.assertEqual(len(landed), 2)
+        receipts = [handoff['playbackEvidence'] for handoff in landed]
+        self.assertEqual([receipt['completedAt'] for receipt in receipts], [completed, completed])
+        self.assertEqual(len({receipt[role]['intervalId'] for receipt in receipts
+                              for role in ('outgoing','incoming')}), 4)
+        n.assert_not_called()
+
+    def test_verified_followup_persists_only_exact_catalog_and_public_references(self):
+        for condition in ('resolved', 'provider-collision', 'stale-scope', 'wrong-deck', 'unverified'):
+            with self.subTest(condition=condition), tempfile.TemporaryDirectory() as folder:
+                clock = Clock()
+                with closing(RunArchive(Path(folder), clock=clock.wall, monotonic=clock.monotonic)) as archive:
+                    session, blocked = setup(clock, archive)
+                    opener, incoming = records()[:2]
+                    digest = locator_digest('netsearch://ap42')
+                    incoming.update(id=recording_id('virtualdj', digest),
+                                    engine={**incoming['engine'], 'selection_id': digest},
+                                    catalog={'provider': 'beatport' if condition == 'provider-collision' else 'apple-music',
+                                             'track_id': '42'})
+                    session.update(candidates=[opener, incoming], order=[opener, incoming])
+                    session.folder = {'id': 'selected-folder'}
+                    emit(session, clock, b_id=incoming['id'])
+                    owner = session.state['id'], session.state['startedAt']
+                    clock.advance(1)
+                    emit(session, clock, b=True, b_id=incoming['id'], phase='mixing', cross=1)
+                    telemetry = session.snapshot()['telemetry']
+                    state = {**session.snapshot(), 'catalogFolder': session.folder}
+                    rolling = RollingQueue()
+                    job = SimpleNamespace(feedback_scope=playback_feedback_scope(state),
+                                          resolved_references={incoming['id']: ('itunes-store', '42')})
+                    rolling.refresh_verified_references(state, job)
+                    if condition == 'stale-scope':
+                        session.update(agentDirection='A newer catalog request')
+                    if condition == 'wrong-deck':
+                        telemetry['decks'][1]['id'] = records()[2]['id']
+                    receipt = {'verified': condition != 'unverified', 'from': opener['id'],
+                               'to': incoming['id'], 'completedAt': clock.now}
+                    session.archive_verified_transition(receipt, owner, telemetry, (1, 2), (opener, incoming), rolling)
+                    clock.advance(1)
+                    emit(session, clock, a=False, b=False, b_id=incoming['id'], phase='stopped', active=False)
+                    recap = self.finish(archive)
+                    self.assertEqual(recap['trackCount'], 2)
+                    blocked.assert_not_called()
+                    session.crate.close()
+                with closing(RunArchive(Path(folder))) as reopened:
+                    saved = reopened.get(recap['id'])
+                if condition in ('wrong-deck', 'unverified'):
+                    self.assertEqual(saved['landed'], [])
+                    continue
+                proof = saved['landed'][0]['playbackEvidence']
+                self.assertEqual(proof['completedAt'], 1001)
+                self.assertEqual(saved['playbackStartedAt'], owner[1])
+                self.assertEqual(proof['outgoing']['id'], opener['id'])
+                self.assertEqual(proof['incoming']['id'], incoming['id'])
+                self.assertEqual(proof['incoming']['intervalId'], saved['played'][1]['intervalId'])
+                self.assertNotIn('nativeReference', proof['outgoing'])
+                self.assertEqual(proof['incoming'].get('nativeReference'),
+                                 None if condition == 'provider-collision' else ['apple-music', '42'])
+                self.assertEqual(proof['incoming'].get('publicReference'),
+                                 ['itunes-store', '42'] if condition == 'resolved' else None)
 
     def test_fast_opening_that_later_fails_analysis_is_still_archived(self):
         c,a,s,n=self.make();emit(s,c,phase='preparing');self.assertIsNone(a.active)

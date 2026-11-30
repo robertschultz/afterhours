@@ -18,6 +18,7 @@ import time
 import uuid
 
 from hyphy_engine.catalog import is_recording_id, recording_digest
+from hyphy_engine.native_sources import exact_native_catalog_reference
 
 # A three-hour set with a new track every 30 seconds has 361 intervals.
 MAX_INTERVALS=384
@@ -30,6 +31,27 @@ ID=re.compile(r'[a-f0-9]{32}')
 
 
 def finite(value):return type(value) in (int,float) and math.isfinite(value)
+
+
+def catalog_reference_pair(value):
+    if (isinstance(value, (tuple, list)) and len(value) == 2
+            and all(isinstance(part, str) for part in value)
+            and re.fullmatch(r'[a-z][a-z0-9-]{0,31}', value[0])
+            and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,95}', value[1])):
+        return list(value)
+    return None
+
+
+def handoff_recording(interval, catalog):
+    row = {key: interval[key] for key in ('id', 'intervalId', 'deck')}
+    if not isinstance(catalog, dict):
+        return row
+    native = catalog_reference_pair(catalog.get('native'))
+    if native and exact_native_catalog_reference(row['id'], {'provider': native[0], 'track_id': native[1]}):
+        row['nativeReference'] = native
+        if public := catalog_reference_pair(catalog.get('public')):
+            row['publicReference'] = public
+    return row
 
 
 def metadata(row):
@@ -54,7 +76,7 @@ def observation(state,now):
     if rotation not in ((1,2),(1,2,3,4)):rotation=(1,2)
     for row in telemetry.get('decks',[])[:len(rotation)]:
         if row.get('deck') not in rotation:continue
-        deck={k:row.get(k) for k in ('deck','id','loaded','playing','position','beatPosition','bpm','sampledAt')}
+        deck={k:row.get(k) for k in ('deck','id','loaded','playing','position','beatPosition','bpm','sampledAt','phaseClock')}
         deck['metadata']=metadata({**known.get(row.get('id'),{}),**{k:v for k,v in row.items() if k in ('id','title','artist','bpm') and v is not None and v!=''}})
         decks.append(deck)
     proof={}
@@ -66,7 +88,8 @@ def observation(state,now):
                 proof[row['id']]={'duration':row['duration'],'digest':digest}
     return {'sessionId':state.get('id'),'phase':state.get('phase'),'active':state.get('active') is True,
         'startedAt':state.get('startedAt'),'sampledAt':telemetry.get('sampledAt'),
-        'crossfader':telemetry.get('crossfader'),'decks':decks,'proof':proof,'observedAt':now}
+        'crossfader':telemetry.get('crossfader'),'decks':decks,'proof':proof,'observedAt':now,
+        'observationTick':time.monotonic_ns()}
 
 
 class RunArchive:
@@ -76,7 +99,7 @@ class RunArchive:
         self.lock=threading.RLock();self.condition=threading.Condition(self.lock)
         self.active=None;self.pending=None;self.finalizing=[];self.busy=False;self.closed=False
         self.last_checkpoint=0;self.summary=None;self.cache={};self.error=None
-        self.sequence=0;self.last_ordinal=-1
+        self.sequence=0;self.last_ordinal=-1;self.last_observation_tick=-1
         if self.path:
             if self.path.is_symlink():raise ValueError('The recap directory must be a regular local directory.')
             self.path.mkdir(parents=True,exist_ok=True)
@@ -126,13 +149,22 @@ class RunArchive:
         finally:temporary.unlink(missing_ok=True)
 
     def _copy(self):
-        return copy.deepcopy({k:v for k,v in self.active.items() if k not in ('_mono','_open','_lastSeen')})
+        return copy.deepcopy({k:v for k,v in self.active.items() if not k.startswith('_')})
 
     def observe(self,view):
         now=self.clock();mono=self.monotonic()
         with self.condition:
             if self.closed:return
-            if self.active and self.active['sessionId']!=view.get('sessionId'):self._seal('interrupted',False)
+            tick = view.get('observationTick')
+            if type(tick) is int:
+                if tick < self.last_observation_tick:return
+                self.last_observation_tick = tick
+            started_at = view.get('startedAt')
+            if self.active:
+                prior_start = self.active.get('playbackStartedAt')
+                new_start = (view.get('active') is True and view.get('phase') in ('playing', 'mixing')
+                             and finite(prior_start) and finite(started_at) and started_at != prior_start)
+                if self.active['sessionId']!=view.get('sessionId') or new_start:self._seal('interrupted',False)
             sampled=view.get('sampledAt');global_fresh=finite(sampled) and -2<=now-sampled<3
             fresh=[]
             for deck in view.get('decks',[]):
@@ -146,10 +178,12 @@ class RunArchive:
                 first=min(d['_stamp'] for d in playing);age=max(0,now-first)
                 self.sequence+=1
                 self.active={'version':1,'id':uuid.uuid4().hex,'revision':1,'archiveOrdinal':self.sequence,'sessionId':view.get('sessionId'),
+                    'playbackStartedAt':started_at if finite(started_at) and started_at>0 else None,
                     'title':'Set · '+datetime.fromtimestamp(first).strftime('%b %d, %Y · %H:%M'),
                     'startAt':first,'observedUntil':first,'durationSeconds':0.0,'endedAt':None,
                     'played':[],'moments':[],'landed':[],'lessons':[],'proof':{},'anchors':[],
-                    'coverage':{'truncated':False,'unconfirmedGaps':0},'_mono':mono-age,'_open':{},'_lastSeen':{}}
+                    'coverage':{'truncated':False,'unconfirmedGaps':0},'_mono':mono-age,
+                    '_open':{},'_openPhaseClock':{},'_lastSeen':{}}
                 self.last_checkpoint=-1e9
                 self._moment(0,'Opening playback confirmed.','exact native A/B playing readback')
             run=self.active;changed=False
@@ -167,7 +201,9 @@ class RunArchive:
                         if not gap:
                             previous['end']=max(previous['end'],offset);previous['endConfirmed']=deck.get('playing') is False or different
                         else:run['coverage']['unconfirmedGaps']+=1
-                        run['_open'].pop(number,None);changed=True;index=None
+                        run['_open'].pop(number,None)
+                        run['_openPhaseClock'].pop(number,None)
+                        changed=True;index=None
                 if deck.get('playing') is True and deck.get('loaded') is True and deck.get('metadata'):
                     if index is None:
                         if len(run['played'])>=MAX_INTERVALS:
@@ -175,6 +211,7 @@ class RunArchive:
                         row={**deck['metadata'],'intervalId':run['id']+':'+str(len(run['played'])),'deck':number,
                             'start':offset,'end':offset,'endConfirmed':False}
                         run['played'].append(row);index=len(run['played'])-1;run['_open'][number]=index;changed=True
+                        run['_openPhaseClock'][number]=deck.get('phaseClock')
                         if index:self._moment(offset,'Playing '+row['title']+'.','exact native A/B playing readback')
                     run['played'][index]['end']=max(run['played'][index]['end'],offset)
                     run['_lastSeen'][number]=offset
@@ -219,15 +256,51 @@ class RunArchive:
         with self.condition:
             if not self.active:return
             run=self.active;tid=evidence.get('to')
-            track=next((r for r in reversed(run['played']) if r['id']==tid),None)
+            playback = None
+            if 'playbackEvidence' in evidence:
+                scope = evidence['playbackEvidence']
+                started, completed = run.get('playbackStartedAt'), evidence.get('completedAt')
+                if (not isinstance(scope, dict) or scope.get('sessionId') != run['sessionId']
+                        or not finite(started) or scope.get('startedAt') != started
+                        or not finite(completed)):
+                    return
+                pair = []
+                received_at = self.monotonic()
+                references = scope.get('catalog')
+                if not isinstance(references, dict):
+                    references = {}
+                for key, role in (('from', 'outgoing'), ('to', 'incoming')):
+                    deck = scope.get(role+'Deck')
+                    index = run['_open'].get(deck) if type(deck) is int else None
+                    if index is None or run['played'][index]['id'] != evidence.get(key):
+                        return
+                    opening_clock = run['_openPhaseClock'][deck]
+                    endpoint_clock = scope.get(role+'PhaseClock')
+                    # Wall time can jump while a deck pauses and resumes. The
+                    # native phase clock still identifies the open interval.
+                    if (not finite(opening_clock) or not finite(endpoint_clock)
+                            or not opening_clock <= endpoint_clock <= received_at):
+                        return
+                    pair.append(run['played'][index])
+                if pair[0]['deck'] == pair[1]['deck']:
+                    return
+                track = pair[1]
+                playback = {'completedAt': completed,
+                            'outgoing': handoff_recording(pair[0], references.get(pair[0]['id'])),
+                            'incoming': handoff_recording(track, references.get(track['id']))}
+            else:
+                track=next((r for r in reversed(run['played']) if r['id']==tid),None)
             if not track or len(run['landed'])>=MAX_INTERVALS:return
-            key=str(evidence.get('from'))+':'+str(tid)+':'+str(evidence.get('completedAt'))
+            if playback is not None:
+                key = 'interval:'+playback['outgoing']['intervalId']+':'+playback['incoming']['intervalId']
+            else:
+                key=str(evidence.get('from'))+':'+str(tid)+':'+str(evidence.get('completedAt'))
             identifier=hashlib.sha256(key.encode()).hexdigest()[:24]
             if any(row['id']==identifier for row in run['landed']):return
             at=run['durationSeconds']
             run['landed'].append({'id':identifier,'track':{k:track[k] for k in ('id','title','artist','artworkUrl') if k in track},
                 'start':track['start'],'end':max(track['start'],at),'why':'The incoming recording and crossfader endpoint were confirmed.',
-                'basis':'native handoff verification'})
+                'basis':'native handoff verification', **({'playbackEvidence': playback} if playback else {})})
             self._moment(at,'Handoff confirmed · '+track['title']+'.','native handoff verification')
             self.pending=self._copy();self.condition.notify_all()
 
@@ -336,6 +409,22 @@ class RunArchive:
                         or len(lesson['title'])>300 or not isinstance(lesson['detail'],str) or len(lesson['detail'])>800):raise ValueError()
             if record['trackCount']!=len({r['id'] for r in played}) or record['intervalCount']!=len(played):raise ValueError()
             if not isinstance(record['moments'],list) or len(record['moments'])>16 or not isinstance(record['landed'],list) or len(record['landed'])>MAX_INTERVALS:raise ValueError()
+            intervals = {row['intervalId']: row for row in played}
+            for landed in record['landed']:
+                if 'playbackEvidence' not in landed:
+                    continue
+                receipt = landed['playbackEvidence']
+                started = record.get('playbackStartedAt')
+                if not finite(started) or not finite(receipt.get('completedAt')):
+                    raise ValueError()
+                outgoing, incoming = receipt['outgoing'], receipt['incoming']
+                if outgoing['deck'] == incoming['deck'] or incoming['id'] != landed['track']['id']:
+                    raise ValueError()
+                for row in (outgoing, incoming):
+                    interval = intervals[row['intervalId']]
+                    if row != handoff_recording(interval, {'native': row.get('nativeReference'),
+                                                            'public': row.get('publicReference')}):
+                        raise ValueError()
             if record['room'] is not None or record['capabilities']!={'copyTracklist':True,'keepLesson':bool(lessons),'exportRecording':False,'previewMoment':False,'makeClips':False}:raise ValueError()
             if record['tracklist']['format']!='text/plain' or len(record['tracklist']['text'].encode('utf-8'))>MAX_TRACKLIST_BYTES:raise ValueError()
         except (KeyError,TypeError,ValueError,AttributeError):raise ValueError('The archived run is malformed or unsupported.') from None

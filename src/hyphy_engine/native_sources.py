@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import re
 from urllib.parse import parse_qs, urlsplit
 
+from hyphy_engine.catalog import locator_digest, recording_digest
+
 
 @dataclass(frozen=True)
 class NativeSource:
@@ -42,6 +44,20 @@ def catalog_reference(locator):
     if match and match[1] in SOURCES:
         return SOURCES[match[1]], match[2]
     return None, None
+
+
+def exact_native_catalog_reference(recording_id, reference):
+    """Corroborate cached provider metadata against the opaque native recording."""
+    if not isinstance(reference, dict):
+        return None
+    provider, track_id = reference.get('provider'), reference.get('track_id')
+    source = next((item for item in SOURCES.values() if item.id == provider), None)
+    if source and isinstance(track_id, str):
+        locator = f'netsearch://{source.prefix}{track_id}'
+        if (catalog_reference(locator) == (source, track_id)
+                and recording_digest(recording_id, namespace='virtualdj') == locator_digest(locator)):
+            return source.id, track_id
+    return None
 
 
 def linked_apple_recording(public_reference, source_url):

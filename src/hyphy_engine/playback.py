@@ -46,6 +46,11 @@ class Reading:
     before the channel is opened into the mix. Adapters that can read it
     while the crossfader is closed expose supports_source_signal=True.
 
+    pre_fader_signal_level is optional. Adapters exposing
+    supports_pre_fader_signal report normalized deck activity upstream of
+    channel level and crossfader attenuation. This reading does not establish
+    pre-EQ signal, audible master output, or a separate headphone route.
+
     selection_id is the opaque digest used by the recording loader;
     recording_id is the same digest with its adapter namespace. Neither
     carries a provider credential or location. control takes a mixer control

@@ -32,6 +32,7 @@ READ_FIELDS = {
     'bar_phase': ('get_beat_bar', None),
     'signal_level': ('get_vu_meter', None),
     'source_signal_level': ('get_level_peak', None),
+    'pre_fader_signal_level': ('get_level', None),
     'synced': ('is_sync', 'bool'),
     'master_deck': ('masterdeck', 'bool'),
     'linked_pitch': ('pitch_lock', 'bool'),
@@ -172,6 +173,7 @@ class VirtualDJConnection:
     supports_local_first_beat = True
     supports_stems = True
     supports_continuous_loops = True
+    supports_pre_fader_signal = True
 
     def __init__(self, client):
         self.client = client

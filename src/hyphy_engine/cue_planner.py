@@ -568,6 +568,18 @@ def verify_receipts(report, *, read_features=None):
         measured_rows(track, read_features=read_features) if read_features is not None else measured_rows(track)
 
 
+def verified_overlap_end(analysis, track_id, window, *, extra_beats):
+    end = window['endBeat']
+    track = next((row for row in analysis.get('tracks', ()) if row['id'] == track_id), {})
+    for cue in track.get('cueCandidates', ()):
+        if cue['id'] != window['candidateId'] or cue.get('replayVerified') is not True:
+            continue
+        if cue['exitBeat'] <= window['mixAtBeat']:
+            measured_end = min(cue['endBeat'], cue['exitBeat'] + cue['maxBlendBeats'])
+            return max(end, min(end + extra_beats, measured_end))
+    return end
+
+
 def execution_window(cue, current, fade_beats, final=False):
     goal=cue['exitBeat']
     if current > goal-4:

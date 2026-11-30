@@ -23,7 +23,8 @@ from hyphy_engine.playback import (
 from hyphy_engine.track_metadata import musical_key, remember_work, repeats_work, work_history
 from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest, search_terms as split_search_terms
 from hyphy_engine.vdj_mixing import (
-    NativeHandoff, TransitionMixer, MixerControlChanged, mixer_control_readback, transition_recipe,
+    NativeHandoff, TransitionMixer, MixerControlChanged, ShortEQInputUnverified,
+    SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, mixer_control_readback, transition_recipe,
 )
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.audio_analysis import exceeds_scan_duration, scan_track
@@ -1305,9 +1306,12 @@ class DJSession:
                 self.update(phase='error',message=message,lastError=message)
                 self.event(message,'error')
             else:
-                message=('Deck tempos changed. Automatic mixing is paused; the current track keeps playing.'
-                         if str(exc).startswith('Deck tempos moved') else
-                         'Mixer controls changed. You have control; the current track keeps playing.')
+                if isinstance(exc,ShortEQInputUnverified):
+                    message = str(exc)+' Automatic mixing is paused.'
+                elif str(exc).startswith('Deck tempos moved'):
+                    message = 'Deck tempos changed. Automatic mixing is paused; the current track keeps playing.'
+                else:
+                    message = 'Mixer controls changed. You have control; the current track keeps playing.'
                 with self.lock:
                     state=self.state['copilot']
                     state.update(mode='off',held=False,selectionEpoch=state.get('selectionEpoch',0)+1)
@@ -4305,7 +4309,7 @@ class DJSession:
                 else:
                     self.update(phase='mixing', message=f"Mixing {track['title']} → {expected['title']}")
                     self.event(f"{fade_beats//4}-bar blend · {track['title']} → {expected['title']}", 'mix')
-                loop_plan = loop_swap = None
+                loop_plan = loop_swap = gate = None
                 source_signal = getattr(client, 'supports_source_signal', False) is True
                 if loop_strategy == 'outgoing':
                     handoff_options['loop_recording'] = track['engine']['selection_id']
@@ -4324,19 +4328,196 @@ class DJSession:
                                                    loop_swap=loop_swap)
                     if gate is not None:
                         handoff_options['before_crossfade'] = gate
+                staged_eq = (prepared_handoff is not None and fade_beats == SHORT_EQ_FADE_BEATS
+                             and self.mixer.lead_mode == 'frequency-eq' and gate is None)
+                if staged_eq:
+                    first_cutoff = None
+                    final_clocks = None
+                    final_dispatch_clock = None
+                    incoming_overlap = planned['selections'][index+1]['maxBlendBeats']
+                    extra_beats = min(1,max(0,incoming_overlap-fade_beats))
+                    verified_fade_end = cue_planner.verified_overlap_end(
+                        self.state['analysis'], track['id'], window, extra_beats=extra_beats)
+                    early_meter = ('source_signal_level' if source_signal else 'pre_fader_signal_level'
+                                   if getattr(client,'supports_pre_fader_signal',False) is True else 'signal_level')
+                    def mix_scope():
+                        state = self.state
+                        return (state['id'],state.get('startedAt'),dj_settings.selection_epoch(state),
+                                state['index'],tuple(row['id'] for row in state['order'][index:index+2]))
+
+                    with self.lock:
+                        owned_mix = mix_scope()
+
+                    def require_short_mix():
+                        self.check()
+                        if not self.state['active'] or self.state['phase'] != 'mixing' or mix_scope()!=owned_mix:
+                            raise MixerControlChanged('Short EQ handoff lost its playback authority.')
+
+                    native_budget = getattr(client,'native_deadline',None)
+                    def short_budget(cutoff):
+                        return native_budget(cutoff) if callable(native_budget) else nullcontext()
+
+                    def prove_pair(fader, *, require_master=True):
+                        if ((self.native_analysis and self.read(client,'deck_count') != len(physical_decks))
+                                or not self.matches_recording(client,track,active)
+                                or not self.matches_recording(client,expected,incoming)
+                                or (require_master and not as_bool(self.read(client,'master_deck',active)))
+                                or not all(as_bool(self.read(client,'playing',deck)) for deck in (active,incoming))
+                                or any(as_bool(self.read(client,'playing',deck))
+                                       for deck in physical_decks if deck not in (active,incoming))
+                                or not all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck)))
+                                           for deck in (active,incoming))
+                                or abs(number(self.read(client,'crossfader'),0,1)-fader)>.005):
+                            raise MixerControlChanged('The playing pair or crossfader changed during the short EQ handoff.')
+
+                    def read_short_phase(deck):
+                        started = time.monotonic()
+                        phase = number(self.read(client,'bar_phase',deck),0,1)
+                        return (phase*4)%1,(started+time.monotonic())/2
+
+                    def prove_short_signal(previous, location):
+                        def sample(deck, previous):
+                            beat_at = time.monotonic()
+                            beat = number(self.read(client,'beat_position',deck),-10000,100000)
+                            phase,phase_at = read_short_phase(deck)
+                            bpm = number(self.read(client,'bpm',deck),40,300)
+                            advanced = beat-previous['beatPosition']
+                            expected_advance = (beat_at-previous['phaseClock'])*previous['bpm']/60
+                            if (advanced<-.05 or abs(advanced-expected_advance)>.30
+                                    or abs(bpm-previous['bpm'])>.15):
+                                raise MixerControlChanged(f'The playhead or tempo moved {location}.')
+                            return {**previous,'beatPosition':beat,'bpm':bpm,'phase':phase,
+                                    'phaseClock':phase_at}
+
+                        out_now = sample(active,previous[0])
+                        in_now = sample(incoming,previous[1])
+                        level_field = 'source_signal_level' if source_signal else 'signal_level'
+                        in_now['level'] = number(self.read(client,level_field,incoming),0,1)
+                        proof = self.mixer.signal_proof(in_now,out_now)
+                        if proof is None:
+                            raise MixerControlChanged(f'Incoming signal or phase changed {location}.')
+                        return {**proof,'meter':level_field}, (out_now,in_now)
+
+                    @contextmanager
+                    def short_fade_guard(fader, duration, leg):
+                        nonlocal first_cutoff, final_clocks, final_dispatch_clock
+                        # The last native beat read bounds the full requested leg.
+                        # The first leg must end with enough room for the EQ gates.
+                        end_beat = goal+4 if leg=='first' else verified_fade_end
+                        last_start = end_beat-duration
+                        group_cutoff = time.monotonic()+.25
+                        beat_seconds = 60/current['bpm']
+                        if leg=='final':
+                            group_cutoff = min(read_started+.25,read_started+(last_start-outgoing_reading['beatPosition'])*beat_seconds)
+                            if time.monotonic()>=group_cutoff:
+                                raise BridgeError('The final short fade no longer fits the verified overlap. No final fade was sent.')
+                        with short_budget(group_cutoff):
+                            if leg=='final':
+                                self.mixer.verify_short_fade_controls(client)
+                            prove_pair(fader)
+                            if leg=='final':
+                                signal_proof, clocks = prove_short_signal((outgoing_reading,incoming_reading),
+                                                                         'before the final short crossfade')
+                                if (not self.matches_recording(client,expected,incoming)
+                                        or abs(number(self.read(client,'crossfader'),0,1)-fader)>.005):
+                                    raise MixerControlChanged('The incoming recording or crossfader moved before the final short crossfade.')
+                            beat_at = time.monotonic()
+                            beat = number(self.read(client,'beat_position',active),-10000,100000)
+                            cutoff = min(group_cutoff,beat_at+(last_start-beat)*beat_seconds)
+                            with self.lock, short_budget(cutoff):
+                                require_short_mix()
+                                if beat<goal or time.monotonic()>=cutoff:
+                                    raise BridgeError('The short EQ crossfade window expired. No late fade was sent.')
+                                yield beat
+                                if leg=='first':
+                                    first_cutoff = cutoff
+                                else:
+                                    self.handoff.short_fade['incomingSignalProof'] = signal_proof
+                                    self.handoff.short_fade['plannedEndBeat'] = window['endBeat']
+                                    self.handoff.short_fade['verifiedEndBeat'] = verified_fade_end
+                                    final_clocks = clocks
+                                    final_dispatch_clock = time.monotonic()
+
+                    def await_short_endpoint():
+                        """Observe the issued tail without replaying or changing any control."""
+                        stage = self.handoff.short_fade
+                        endpoint = stage['end']
+                        arrival = final_dispatch_clock+SHORT_EQ_FINAL_BEATS*60/final_clocks[0]['bpm']
+                        settle_by = min(deadline,arrival+.20)
+                        finish_by = min(deadline,settle_by+.5)
+                        stage['endpointReadRetries'] = 0
+                        while time.monotonic()<finish_by:
+                            with self.lock:
+                                require_short_mix()
+                            cutoff = min(finish_by,time.monotonic()+.25)
+                            try:
+                                with short_budget(cutoff):
+                                    at_endpoint = abs(number(self.read(client,'crossfader'),0,1)-endpoint)<=.001
+                                    if at_endpoint:
+                                        beat = number(self.read(client,'beat_position',active),-10000,100000)
+                                        if beat<stage['finalStartBeat']+SHORT_EQ_FINAL_BEATS-.25:
+                                            raise MixerControlChanged('Crossfader reached the endpoint before the verified short fade finished.')
+                                        self.mixer.verify_handoff(client)
+                                        prove_pair(endpoint,require_master=False)
+                                        proof, _ = prove_short_signal(final_clocks,'at the short crossfade endpoint')
+                                        if (not self.matches_recording(client,expected,incoming)
+                                                or not as_bool(self.read(client,'playing',incoming))
+                                                or abs(number(self.read(client,'crossfader'),0,1)-endpoint)>.001):
+                                            raise MixerControlChanged('The incoming recording or crossfader moved at the short crossfade endpoint.')
+                                if time.monotonic()>=cutoff:
+                                    raise BridgeDeadlineReached('Short crossfade endpoint read deadline reached.')
+                            except (PlaybackReadTimeout,BridgeDeadlineReached):
+                                if stage['endpointReadRetries'] or time.monotonic()>=finish_by:
+                                    break
+                                stage['endpointReadRetries'] = 1
+                                continue  # Restart the complete read-only proof on fresh clocks.
+                            if at_endpoint:
+                                return proof, cutoff
+                            remaining = settle_by-time.monotonic()
+                            if remaining<=0:
+                                raise MixerControlChanged('The short crossfade did not reach its verified endpoint. No outgoing Pause was sent.')
+                            self.sleep(min(.08,remaining))
+                        raise BridgeError('Short crossfade endpoint readback timed out during playback. No outgoing Pause was sent.')
+
+                    def record_short_hold(exc, samples=()):
+                        previous = samples[-1] if samples else {}
+                        latest = {'from':track['id'],'to':expected['id'],'timing':dict(window),
+                                  'observedStartBeat':self.handoff.play_receipt['beat'],
+                                  'incomingCueBeat':entries[incoming], 'status':'held',
+                                  'shortFade':dict(self.handoff.short_fade or {}), 'failedAt':time.time(),
+                                  'reason':str(exc), 'lastEQBeat':previous.get('beat'),
+                                  'lastEQReadCompletedAt':previous.get('readCompletedAt'),
+                                  'steps':sorted(self.mixer.done)}
+                        if isinstance(exc,ShortEQInputUnverified):
+                            latest['shortFade']['inputProof'] = dict(exc.proof)
+                        self.update(activeHandoff=latest)
+
+                    handoff_options['short_fade_guard'] = short_fade_guard
                 try:
                     loop_state = self.handoff.dispatch(client,active,incoming,fade_beats,**handoff_options)
-                except BridgeDeadlineReached as exc:
-                    if prepared_handoff is not None and not prepared_handoff.dispatched:
+                except (BridgeError,OSError,ValueError) as exc:
+                    if isinstance(exc,BridgeDeadlineReached) and prepared_handoff is not None and not prepared_handoff.dispatched:
                         raise expired_window() from exc
+                    if staged_eq and self.handoff.play_receipt is not None:
+                        record_short_hold(exc)
                     raise
+                if staged_eq:
+                    try:
+                        with self.lock,short_budget(first_cutoff):
+                            require_short_mix()
+                            if time.monotonic()>=first_cutoff:
+                                raise BridgeError('The short EQ crossfade window expired. No late level ramp was sent.')
+                            self.mixer.begin(client)
+                    except (BridgeError,OSError,ValueError) as exc:
+                        record_short_hold(exc)
+                        raise
                 if self.handoff.play_receipt is not None:
                     dispatch_at = self.handoff.play_receipt['at']
                     observed_start_beat = self.handoff.play_receipt['beat']
                     self.update(phase='mixing', message=f"Mixing {track['title']} → {expected['title']}")
                     self.event(f"{fade_beats//4}-bar blend · {track['title']} → {expected['title']}", 'mix',
                                playDispatchedAt=dispatch_at, observedStartBeat=observed_start_beat)
-                if self.mixer:
+                if self.mixer and not staged_eq:
                     self.mixer.begin(client)
                 deadline = time.monotonic() + fade_beats*60/target + 8
                 evidence = {'from': track['id'], 'to': expected['id'], 'at': dispatch_at, 'samples': [],
@@ -4357,26 +4538,106 @@ class DJSession:
                     evidence['loop'] = {'deck': active, 'beats': self.handoff.loop['beats'],
                                         'startMs': self.handoff.loop['startMs'], 'wraps': 0}
                 last_outgoing_beat = None
+                short_eq_progress = 0
                 if tempo_row:evidence.update(tempoPlan=copy.deepcopy(tempo_row),tempoSamples=copy.deepcopy(self.tempo_ramp.samples))
                 self.update(activeHandoff={k:evidence[k] for k in ('from','to','observedStartBeat','incomingCueBeat','timing')})
                 while time.monotonic() < deadline:
+                    if staged_eq and self.handoff.short_fade['phase']=='finishing':
+                        break  # The tail has all EQ actions. Only bounded endpoint observations remain.
                     incoming_loop = self.handoff.incoming_plan
-                    self.sleep(.035 if incoming_loop else .16)
-                    t = self.telemetry(client, clock_only=True) if incoming_loop else self.telemetry(client)
-                    incoming_reading, outgoing_reading = t['decks'][incoming-1], t['decks'][active-1]
-                    loop_readback = self.handoff.advance_incoming_loop(client, outgoing_reading, incoming_reading)
-                    progress = incoming_reading['beatPosition'] - entries[incoming]
-                    if incoming_loop:
-                        progress = outgoing_reading['beatPosition'] - goal
-                        incoming_reading = {**incoming_reading, 'loopLanded': loop_readback['status'] == 'landed'}
-                    if self.mixer:
-                        if self.mixer.signal_pair and self.mixer.recipe.get('bassSwap'):
-                            incoming_reading = {**incoming_reading,
-                                                'level': self.read(client, 'source_signal_level', incoming)}
-                        controls = self.mixer.tick(client, progress, incoming_state=incoming_reading,
-                                                   outgoing_state=outgoing_reading)
-                        self.update(transitionControl=controls)
-                        evidence['mixerSamples'].append(controls)
+                    interval = .035 if incoming_loop else .16
+                    if staged_eq and short_eq_progress>=4.5:
+                        interval = .045
+                    self.sleep(interval)
+                    read_started = time.monotonic()
+                    try:
+                        t = self.telemetry(client, clock_only=True) if incoming_loop or staged_eq else self.telemetry(client)
+                        incoming_reading, outgoing_reading = t['decks'][incoming-1], t['decks'][active-1]
+                        loop_readback = self.handoff.advance_incoming_loop(client, outgoing_reading, incoming_reading)
+                        progress = incoming_reading['beatPosition'] - entries[incoming]
+                        if incoming_loop:
+                            progress = outgoing_reading['beatPosition'] - goal
+                            incoming_reading = {**incoming_reading, 'loopLanded': loop_readback['status'] == 'landed'}
+                        if staged_eq:
+                            short_eq_progress = outgoing_reading['beatPosition']-goal
+                            short_fade = self.handoff.short_fade
+                            if ((outgoing_reading.get('id'),incoming_reading.get('id')) != (track['id'],expected['id'])
+                                    or not all(deck.get('playing') for deck in (outgoing_reading,incoming_reading))
+                                    or (short_fade['phase']=='overlap' and
+                                        (t['crossfader']-short_fade['hold'])*(short_fade['end']-short_fade['hold'])>.015)):
+                                raise MixerControlChanged('The playing pair or crossfader changed during the short EQ handoff.')
+
+                            @contextmanager
+                            def step_guard(name, last_beat):
+                                cutoff = read_started+(last_beat-progress)*60/incoming_reading['bpm']
+                                if time.monotonic()>=cutoff:
+                                    raise BridgeError(f'The short EQ step {name} missed its timing window. No late EQ was sent.')
+                                # Low and mid are deliberately cut during the bass
+                                # and lead transfer. A routed meter can underread
+                                # here without disproving deck playback.
+                                meter = early_meter if name in ('out_low','out_lead','in_low','in_lead') else 'signal_level'
+                                level = incoming_reading.get('level')
+                                clock_basis = 'telemetry'
+                                in_clock,out_clock = incoming_reading,outgoing_reading
+                                with short_budget(cutoff):
+                                    if meter!='signal_level':
+                                        try:
+                                            level = number(self.read(client,meter,incoming),0,1)
+                                        except (BridgeError,OSError,ValueError):
+                                            level = None
+                                    if level is not None or meter=='signal_level':
+                                        if (not self.matches_recording(client,track,active)
+                                                or not self.matches_recording(client,expected,incoming)):
+                                            raise MixerControlChanged('The playing pair changed before the short EQ step.')
+                                    if meter!='signal_level' and level is not None:
+                                        # A new source read cannot authorize an EQ move using
+                                        # beat phases that predate that potentially slow call.
+                                        try:
+                                            out_bpm = number(self.read(client,'bpm',active),40,300)
+                                            in_bpm = number(self.read(client,'bpm',incoming),40,300)
+                                            out_playing = as_bool(self.read(client,'playing',active))
+                                            in_playing = as_bool(self.read(client,'playing',incoming))
+                                            out_phase,out_at = read_short_phase(active)
+                                            in_phase,in_at = read_short_phase(incoming)
+                                            out_clock = {'bpm':out_bpm,'playing':out_playing,'phase':out_phase,'phaseClock':out_at}
+                                            in_clock = {'bpm':in_bpm,'playing':in_playing,'phase':in_phase,'phaseClock':in_at}
+                                            clock_basis = 'native-after-meter'
+                                        except (BridgeError,OSError,ValueError):
+                                            in_clock,out_clock = {},{}
+                                            clock_basis = 'unavailable'
+                                input_proof = self.mixer.signal_observation({**in_clock,'level':level},out_clock)
+                                receipt = {**input_proof,'meter':meter,'clockBasis':clock_basis,'step':name,
+                                           'beat':progress,'routedLevel':incoming_reading.get('level')}
+                                with self.lock,short_budget(cutoff):
+                                    require_short_mix()
+                                    if input_proof['status']!='verified':
+                                        raise ShortEQInputUnverified(receipt)
+                                    if time.monotonic()>=cutoff:
+                                        raise BridgeError(f'The short EQ step {name} missed its timing window. No late EQ was sent.')
+                                    yield
+                                    if name=='out_low':
+                                        short_fade['earlyInputProof'] = receipt
+
+                        if self.mixer:
+                            if self.mixer.signal_pair and self.mixer.recipe.get('bassSwap'):
+                                incoming_reading = {**incoming_reading,
+                                                    'level': self.read(client, 'source_signal_level', incoming)}
+                            options = {'step_guard': step_guard} if staged_eq else {}
+                            controls = self.mixer.tick(client, progress, incoming_state=incoming_reading,
+                                                       outgoing_state=outgoing_reading, **options)
+                            self.update(transitionControl=controls)
+                            evidence['mixerSamples'].append(controls)
+                            if staged_eq and short_fade['phase']=='overlap':
+                                release_by = verified_fade_end-SHORT_EQ_FINAL_BEATS
+                                if (self.mixer.short_fade_ready(controls)
+                                        and self.mixer.signal_proof(incoming_reading,outgoing_reading) is not None):
+                                    self.handoff.finish_short_fade(client,short_fade_guard)
+                                elif outgoing_reading['beatPosition']>=release_by:
+                                    raise BridgeError('The short EQ and incoming signal were not confirmed in time. No final fade was sent.')
+                    except (BridgeError,OSError,ValueError) as exc:
+                        if staged_eq:
+                            record_short_hold(exc, evidence['mixerSamples'])
+                        raise
                     # The pair in deck order, so A/B samples read as before.
                     a,b = (t['decks'][deck-1] for deck in sorted((active,incoming)))
                     if a.get('playing') and b.get('playing'):
@@ -4394,23 +4655,76 @@ class DJSession:
                         last_outgoing_beat = outgoing_beat
                     self.update(segmentProgress=max(0, min(1, (goal-start_beat+max(0, progress))/(window['endBeat']-start_beat))))
                     endpoint = abs(t['crossfader']-deck_rotation.crossfader_end(incoming)) <= .001
-                    if endpoint and incoming_reading['playing'] and (
-                            not incoming_loop or loop_readback['status'] == 'landed'):
+                    if staged_eq and endpoint:
+                        exc = MixerControlChanged('Crossfader reached the endpoint before the verified short fade finished.')
+                        record_short_hold(exc,evidence['mixerSamples'])
+                        raise exc
+                    if endpoint and incoming_reading['playing'] and (not incoming_loop or loop_readback['status'] == 'landed'):
                         break
                 else:
-                    raise BridgeError('Transition completion was not confirmed. Scheduling stopped; no repeat mix was sent.')
-                evidence['verified'] = True
-                if self.mixer:
-                    self.mixer.verify_handoff(client)
-                evidence['completedAt'] = time.time()
-                evidence['syncObserved'] = any(s['syncA'] or s['syncB'] for s in evidence['samples'])
-                self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])
-                self.execute(client, Action('pause', active))
+                    exc = BridgeError('Transition completion was not confirmed. Scheduling stopped; no repeat mix was sent.')
+                    if staged_eq:
+                        record_short_hold(exc,evidence['mixerSamples'])
+                    raise exc
+                try:
+                    if staged_eq:
+                        signal_proof, cutoff = await_short_endpoint()
+                        evidence['completedAt'] = time.time()
+                        # Pause is outside the read-only retry. Uncertain sends are never replayed.
+                        try:
+                            with self.lock,short_budget(cutoff):
+                                require_short_mix()
+                                if not self.matches_recording(client,track,active):
+                                    raise MixerControlChanged('The outgoing recording changed. No Pause was sent.')
+                                if time.monotonic()>=cutoff:
+                                    raise BridgeError('The short crossfade endpoint proof expired. No outgoing Pause was sent.')
+                                self.execute(client, Action('pause', active))
+                        except (PlaybackReadTimeout,BridgeDeadlineReached,OSError) as exc:
+                            raise BridgeError('Outgoing Pause could not be confirmed during playback. No repeat Pause was sent.') from exc
+                        evidence['shortFade'] = {**self.handoff.short_fade,'endpointSignalProof':signal_proof}
+                    else:
+                        if self.mixer:
+                            self.mixer.verify_handoff(client)
+                        evidence['completedAt'] = time.time()
+                        self.execute(client, Action('pause', active))
+                except (BridgeError,OSError,ValueError) as exc:
+                    if staged_eq:
+                        record_short_hold(exc,evidence['mixerSamples'])
+                    raise
                 self.sleep(.15)
-                if as_bool(self.read(client, 'playing', active)):
-                    raise BridgeError('Outgoing deck did not pause. Scheduling stopped.')
-                self.handoff.cancel_ramps(client)
-                loop_release = self.handoff.release_loop(client)
+                try:
+                    if staged_eq:
+                        pause_read_cutoff = time.monotonic()+.25
+                        with short_budget(pause_read_cutoff):
+                            outgoing_still_playing = as_bool(self.read(client, 'playing', active))
+                            if not self.matches_recording(client,track,active):
+                                raise MixerControlChanged('The outgoing recording changed before Pause readback.')
+                            if time.monotonic()>=pause_read_cutoff:
+                                raise BridgeDeadlineReached('The outgoing Pause readback expired.')
+                    else:
+                        outgoing_still_playing = as_bool(self.read(client, 'playing', active))
+                except (PlaybackReadTimeout,BridgeDeadlineReached) as exc:
+                    if not staged_eq:
+                        raise
+                    failure = BridgeError('Outgoing Pause readback timed out during playback. No repeat Pause was sent.')
+                    record_short_hold(failure,evidence['mixerSamples'])
+                    raise failure from exc
+                except MixerControlChanged as exc:
+                    if staged_eq:
+                        record_short_hold(exc,evidence['mixerSamples'])
+                    raise
+                if outgoing_still_playing:
+                    failure = BridgeError('Outgoing deck did not pause. Scheduling stopped.')
+                    if staged_eq:
+                        record_short_hold(failure,evidence['mixerSamples'])
+                    raise failure
+                if staged_eq:
+                    evidence['shortFade']['outgoingPauseConfirmedAt'] = time.time()
+                evidence['verified'] = True
+                evidence['syncObserved'] = any(s['syncA'] or s['syncB'] for s in evidence['samples'])
+                if not staged_eq:
+                    self.handoff.cancel_ramps(client)
+                    loop_release = self.handoff.release_loop(client)
                 elapsed_loop_seconds = 0
                 if loop_strategy == 'incoming' and loop_state['status'] == 'landed':
                     loop_bpm = number(t['decks'][incoming-1]['bpm'],40,300)
@@ -4420,11 +4734,30 @@ class DJSession:
                     evidence['loop']['releaseStatus'] = loop_release
                     evidence['loop']['released'] = loop_release == 'released'
                 with self.lock:
+                    if staged_eq:
+                        require_short_mix()
+                        if time.monotonic()>=pause_read_cutoff:
+                            failure = BridgeError('Outgoing Pause readback expired before handoff confirmation.')
+                            record_short_hold(failure,evidence['mixerSamples'])
+                            raise failure
                     self.state['transitions'].append(evidence)
+                self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])
                 self.archive_call('transition',evidence)
+                if staged_eq:
+                    self.handoff.cancel_ramps(client)
                 if self.mixer:
                     self.mixer.cancel_ramps(client)
-                    self.mixer.reset_paused(client,active)
+                    if staged_eq:
+                        reset_cutoff = time.monotonic()+.25
+                        with self.lock, short_budget(reset_cutoff):
+                            require_short_mix()
+                            if not self.matches_recording(client,track,active):
+                                raise MixerControlChanged('The outgoing recording changed. No paused mixer reset was sent.')
+                            if time.monotonic()>=reset_cutoff:
+                                raise BridgeDeadlineReached('Paused mixer reset proof expired. No reset was sent.')
+                            self.mixer.reset_paused(client,active)
+                    else:
+                        self.mixer.reset_paused(client,active)
                 if len(self.decks)>2:
                     # Its record is finished. Empty, the deck can prepare an
                     # upcoming one until its own turn comes round again.

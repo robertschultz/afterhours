@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from threading import Lock
 import time
 import unittest
+from unittest.mock import Mock, patch
 
 from hyphy_engine.playback import Action, PlaybackError, Reading
 from hyphy_engine.vdj_mixing import NativeHandoff
@@ -70,6 +71,18 @@ class TestPlaybackBackend:
 
 
 class PlaybackAdapterTests(unittest.TestCase):
+    def test_virtualdj_pre_fader_read_is_independent_of_measured_transitions(self):
+        from hyphy_engine.virtualdj_playback import VirtualDJConnection
+
+        native = Mock()
+        native.query.return_value = .2
+        with patch('hyphy_engine.virtualdj_playback.setting',return_value='0'):
+            connection = VirtualDJConnection(native)
+        self.assertTrue(connection.supports_pre_fader_signal)
+        self.assertFalse(connection.supports_source_signal)
+        self.assertEqual(connection.read(Reading('pre_fader_signal_level',2)),.2)
+        native.query.assert_called_once_with('deck 2 get_level',None)
+
     def test_custom_software_supplies_observed_identity_and_manual_control(self):
         playback = TestPlaybackBackend()
         session = DJSession(Lock(), playback=playback)

@@ -269,6 +269,8 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
             window['elapsedLoopSeconds'] = elapsed_loop_seconds
     elif continuation:
         window['basis'] = 'measured-continuation-exit'
+    elif allow_bar_shift and minimum_exit_beat is not None:
+        window['tempoRampReservedExitBeat'] = minimum_exit_beat
     return window
 
 

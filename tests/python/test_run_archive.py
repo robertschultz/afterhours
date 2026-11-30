@@ -150,6 +150,56 @@ class ArchiveTests(unittest.TestCase):
         self.assertLessEqual(len(recap['moments']),16);self.assertLessEqual(len(recap['tracklist']['text'].encode()),65536)
         with self.assertRaises(ValueError):a.get('../active')
 
+    def test_three_hour_fast_set_retains_every_handoff_and_track_in_the_reopened_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            c, archive, _, _ = self.make(Path(directory))
+            recordings = [
+                {'id': f'virtualdj:{number:064x}', 'artist': '🎵'*300,
+                 'title': f'Track {number:03d} ' + '🎧'*290,
+                 'artworkUrl': 'https://example.test/' + 'a'*2000}
+                for number in range(361)
+            ]
+
+            def observe(*playing, phase='playing'):
+                decks = []
+                for index, recording in enumerate(playing, 1):
+                    metadata = recordings[recording] if recording is not None else None
+                    decks.append({'deck': index, 'playing': metadata is not None,
+                                  'loaded': metadata is not None, 'id': metadata and metadata['id'],
+                                  'metadata': metadata, 'sampledAt': c.now})
+                archive.observe({'sessionId': 'fast-set', 'startedAt': 1000, 'active': phase == 'playing',
+                                 'phase': phase, 'sampledAt': c.now, 'decks': decks})
+
+            playing = [0, None]
+            observe(*playing)
+            for index in range(1, len(recordings)):
+                for _ in range(12):
+                    c.advance(2.5)
+                    observe(*playing)
+                incoming = index % 2
+                playing[incoming] = index
+                observe(*playing)
+                archive.transition({'verified': True, 'from': recordings[index-1]['id'],
+                                    'to': recordings[index]['id'], 'completedAt': c.now})
+                playing[1-incoming] = None
+                observe(*playing)
+            observe(None, None, phase='stopped')
+            recap = self.finish(archive)
+            self.assertEqual(recap['durationSeconds'], 3*3600)
+            self.assertFalse(recap['coverage']['truncated'])
+            self.assertEqual([row['id'] for row in recap['played']], [row['id'] for row in recordings])
+            self.assertEqual([row['track']['id'] for row in recap['landed']],
+                             [row['id'] for row in recordings[1:]])
+            self.assertGreater((Path(directory)/(recap['id']+'.json')).stat().st_size, 2_000_000)
+            archive.close()
+            reopened = RunArchive(directory)
+            self.addCleanup(reopened.close)
+            recovered = reopened.get(recap['id'])
+            self.assertEqual(reopened.latest()['trackCount'], len(recordings))
+            self.assertEqual(recovered['digest'], recap['digest'])
+            self.assertEqual(len(recovered['tracklist']['text'].splitlines()), len(recordings)+2)
+            self.assertTrue(recovered['tracklist']['text'].endswith(recordings[-1]['title']))
+
     def test_failed_restore_leaves_current_observed_run_and_its_metadata_intact(self):
         c,a,s,n=self.make();emit(s,c);s.state['active']=False
         saved=s.snapshot();saved['analysis']={'tracks':[]}

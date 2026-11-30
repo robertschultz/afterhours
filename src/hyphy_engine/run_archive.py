@@ -19,8 +19,12 @@ import uuid
 
 from hyphy_engine.catalog import is_recording_id, recording_digest
 
-MAX_INTERVALS=128
-MAX_BYTES=2_000_000
+# A three-hour set with a new track every 30 seconds has 361 intervals.
+MAX_INTERVALS=384
+# Allow both copies of bounded metadata, worst-case JSON escaping, and the
+# full UTF-8 tracklist. The file remains a single bounded private artifact.
+MAX_BYTES=16*1024*1024
+MAX_TRACKLIST_BYTES=1_200_000
 MAX_ANCHORS=2048
 ID=re.compile(r'[a-f0-9]{32}')
 
@@ -291,8 +295,7 @@ class RunArchive:
         for row in record['played']:
             def stamp(t):return f'{int(t)//60:02d}:{int(t)%60:02d}'
             lines.append(f"{stamp(row['start'])}–{stamp(row['end'])}{'' if row['endConfirmed'] else ' (last observed)'}  {row['artist']} — {row['title']}")
-        text='\n'.join(lines).encode('utf-8')[:65536].decode('utf-8',errors='ignore')
-        record['tracklist']={'format':'text/plain','text':text}
+        record['tracklist']={'format':'text/plain','text':'\n'.join(lines)}
         record.pop('anchors',None);record.pop('proof',None)
         for lesson in record['lessons']:lesson['ruleId']='lesson:'+record['id']+':'+lesson['id']
         record['digest']=hashlib.sha256(json.dumps(record,sort_keys=True,separators=(',',':')).encode()).hexdigest()
@@ -334,7 +337,7 @@ class RunArchive:
             if record['trackCount']!=len({r['id'] for r in played}) or record['intervalCount']!=len(played):raise ValueError()
             if not isinstance(record['moments'],list) or len(record['moments'])>16 or not isinstance(record['landed'],list) or len(record['landed'])>MAX_INTERVALS:raise ValueError()
             if record['room'] is not None or record['capabilities']!={'copyTracklist':True,'keepLesson':bool(lessons),'exportRecording':False,'previewMoment':False,'makeClips':False}:raise ValueError()
-            if record['tracklist']['format']!='text/plain' or len(record['tracklist']['text'].encode('utf-8'))>65536:raise ValueError()
+            if record['tracklist']['format']!='text/plain' or len(record['tracklist']['text'].encode('utf-8'))>MAX_TRACKLIST_BYTES:raise ValueError()
         except (KeyError,TypeError,ValueError,AttributeError):raise ValueError('The archived run is malformed or unsupported.') from None
 
     def _writer(self):

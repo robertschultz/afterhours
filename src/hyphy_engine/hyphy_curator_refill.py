@@ -2,9 +2,10 @@
 
 from concurrent.futures import Future
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import os
+import re
 from hyphy_engine.paths import setting
 from threading import Thread
 from time import monotonic
@@ -31,6 +32,19 @@ class RelatedArtist:
     name: str
     artist_id: str
     source_url: str
+    anchor: str = ''
+    observed_at: datetime | None = None
+
+    def public_seed_id(self):
+        # Public artist radio binds the seed MBID in the URL. Opaque caller
+        # hints and recording/release tag URLs cannot assert this edge.
+        mbid = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+        if (not self.anchor or not self.name or len(self.name) > 95 or ';' in self.name
+                or not isinstance(self.observed_at, datetime) or self.observed_at.utcoffset() is None
+                or not timedelta(0) <= datetime.now(timezone.utc)-self.observed_at < timedelta(days=7)):
+            return None
+        match = re.fullmatch(r"https://api[.]listenbrainz[.]org/1/lb-radio/artist/("+mbid+r")(?:[?][^#]*)?",self.source_url or '')
+        return match[1] if match and self.artist_id != match[1] and re.fullmatch(mbid,self.artist_id or '') else None
 
 
 def artist_relation_cache():
@@ -116,7 +130,10 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
     seed_names = credited_names(order[0].get('artist'))
     if not seed_names or not style:
         return ()
-    seed = next(iter(seed_names.values()))
+    verified = [row for row in neighbors if isinstance(row,RelatedArtist) and row.public_seed_id()]
+    full_credit = order[0]['artist'].strip()
+    seed = (full_credit if any(normalized(row.anchor) == normalized(full_credit) for row in verified)
+            else next(iter(seed_names.values())))
     family = 'christian' if style in GENRE_FAMILIES['christian'] else style
     genres = GENRE_FAMILIES.get(family, (style,))
     brief = SetBrief(seed, (len(order) + 4) * 150, genres=genres)
@@ -130,7 +147,13 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
         selections.append(Selection(track, index * 150, 150, ()))
     direction = SetDirection('requested', genres, brief.target_bpm)
     prefix = SetProposal(brief, tuple(selections), 4 * 150, direction)
-    radio = ArtistRadio('', seed, now, '', (), tuple((name, name) for name in neighbors))
+    sourced = [row for row in verified if normalized(row.anchor) == normalized(seed)]
+    if sourced:
+        first = sourced[0]
+        radio = ArtistRadio(first.public_seed_id(), seed, first.observed_at, first.source_url, (),
+                            tuple((row.artist_id,row.name) for row in sourced if row.source_url == first.source_url))
+    else:
+        radio = ArtistRadio('', seed, now, '', (), tuple((name,name) for name in neighbors if isinstance(name,str)))
     if memory.search is None:
         memory.search = public_catalog_search()
     plan, attempts = RollingCurator(brief, radio, memory.search, catalog=memory.catalog,
@@ -198,12 +221,13 @@ class HyphyCuratorRefill:
                 self.relation_worker = Thread(target=refresh,name='hyphy-curator-artist-relations',daemon=True)
                 self.relation_worker.start()
         results = {}
-        for _, view in views:
+        for anchor, view in views:
             if view.status=='ready' and view.radio is not None:
                 for artist_id, name in view.radio.related_artists:
                     key = normalized(name)
                     if key and key not in names and 0 < len(name) <= 95 and ';' not in name:
-                        results.setdefault(key, RelatedArtist(name,artist_id,view.radio.source_url))
+                        edge = RelatedArtist(name,artist_id,view.radio.source_url,anchor,getattr(view.radio,'observed_at',None))
+                        results.setdefault(key,edge)
         return tuple(results.values())[:12]
 
     def suggest_opening_artist(self, name):
@@ -226,12 +250,13 @@ class HyphyCuratorRefill:
         scope = hint_scope(state, style)
         constraints = exact_playback_constraints(state, order)
         key = scope + (tuple(row['id'] for row in order), constraints)
+        neighbors = tuple(neighbors)
         excluded = frozenset(searched)
         now = self.clock()
         if self.future is not None:
             if not self.future.done():
                 return ()
-            if self.key == key:
+            if self.key == (key,neighbors):
                 self.pending_key = None
                 lookup_due = self.memory.scheduled_lookup_due(self.wall_clock())
                 try:
@@ -259,7 +284,7 @@ class HyphyCuratorRefill:
                         return fresh
         if self.scope != scope:
             self.scope, self.memory = scope, SearchMemory()
-        self.key = key
+        self.key = (key,neighbors)
         self.pending_key = key
         self.requested_at = now
         self.search_position = self.memory.position()

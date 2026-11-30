@@ -19,6 +19,7 @@ class TransitionBenchmarkTests(unittest.TestCase):
             saved = json.loads((output / 'comparison.json').read_text())
             self.assertEqual(report['listening'], 'unscored')
             result = saved['fixtures'][0]
+            self.assertNotIn('levelStaging', result)
             self.assertEqual(tuple(result['arms']), ARMS)
             for arm in result['arms'].values():
                 with wave.open(str(output / arm['audio']), 'rb') as handle:
@@ -46,6 +47,41 @@ class TransitionBenchmarkTests(unittest.TestCase):
             self.assertEqual(len(crossfades), 2)
             self.assertEqual(crossfades[1]['beat'], incoming['timing']['observedLandingBeat'])
             self.assertLess(crossfades[1]['beat'], fixture.fade_beats)
+
+    def test_level_staging_compares_the_same_pcm_sources_with_one_master_gain(self):
+        with TemporaryDirectory() as temp:
+            output = Path(temp) / 'comparison'
+            run(output, arms=(), include_level_staging=True)
+            report = json.loads((output / 'comparison.json').read_text())
+            for fixture in report['fixtures']:
+                with self.subTest(fixture=fixture['fixture']['name']):
+                    result = fixture['levelStaging']
+                    baseline, prepared = (result['arms'][name] for name in ('baseline', 'prepared'))
+                    windows = result['measurementWindows']
+                    outgoing = windows['outgoing']
+                    self.assertEqual(baseline['incomingPreCueTrimDb'], 0.)
+                    self.assertEqual(prepared['incomingPreCueTrimDb'], -6.)
+                    self.assertAlmostEqual(baseline['incomingMinusOutgoingMedianRmsDb'], 6.33, delta=.02)
+                    self.assertAlmostEqual(prepared['incomingMinusOutgoingMedianRmsDb'], .33, delta=.02)
+                    self.assertGreater(baseline['levels']['entireRender']['prePcmRailSamples'], 0)
+                    self.assertEqual(prepared['levels']['entireRender']['prePcmRailSamples'], 0)
+                    self.assertLess(prepared['levels']['overlap']['peakDbfs'], baseline['levels']['overlap']['peakDbfs'])
+
+                    pcm = []
+                    for arm in (baseline, prepared):
+                        self.assertEqual(arm['levels']['entireRender']['quiet100msWindowsBelowMinus65Dbfs'], 0)
+                        with wave.open(str(output / arm['audio']), 'rb') as handle:
+                            self.assertEqual((handle.getframerate(), handle.getnchannels()), (RATE, 2))
+                            samples = np.frombuffer(handle.readframes(handle.getnframes()), dtype='<i2').reshape(-1, 2)
+                        pcm.append(samples)
+                        for phase, window in windows.items():
+                            signal = samples[window['startSample']:window['endSample']].astype(float) / 32767
+                            size = RATE // 10
+                            chunks = signal[:len(signal) // size * size].reshape(-1, size, 2)
+                            measured = np.median(10 * np.log10(np.mean(chunks ** 2, axis=(1, 2))))
+                            self.assertAlmostEqual(arm['levels'][phase]['medianRmsDbfs'], measured, delta=.03)
+                    self.assertEqual(pcm[0].shape, pcm[1].shape)
+                    np.testing.assert_array_equal(pcm[0][:outgoing['endSample']], pcm[1][:outgoing['endSample']])
 
     def test_cue_preview_has_a_delayed_comparison(self):
         fixture = FIXTURES[1]

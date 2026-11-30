@@ -27,6 +27,8 @@ Run from the checkout with Hyphy Engine installed in a virtual environment.
 
 Choose a new output directory for each run. The benchmark replays Hyphy Engine mixer commands into simulated decks and renders original house and short-intro audio. The report includes the action trace, fixture cue timing, signal gaps, low-end continuity, and estimated alignment. The WAVs are matched by integrated RMS. The cue preview plays four labeled sections in order. It gives the outgoing reference, incoming cue, aligned overlap, and the same overlap with the incoming cue delayed by one-eighth beat.
 
+Add `--level-staging` to also render a baseline and a prepared mix with the same master gain. The incoming source is 6.33 dB louder. The prepared render measures both decoded sources before the cue and lowers the incoming deck by up to 6 dB. The report gives the solo level step, overlap levels, quiet windows, and samples that reach the digital rail before WAV conversion. Both renders use the same simulated handoff.
+
 Use the rendered files to compare how the techniques sound at similar levels. The simulated clock measures the timing logic with known source grids. A live rehearsal also needs native clock, routing, and listening checks. The benchmark uses original audio fixtures and does not route or analyze a live headphone feed.
 
 ## Try the incoming loop

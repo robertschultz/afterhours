@@ -17,7 +17,7 @@ import time
 import uuid
 
 from hyphy_engine.playback import (
-    Action, PlaybackError as BridgeError, Reading, as_bool,
+    Action, PlaybackError as BridgeError, PlaybackReadTimeout, Reading, as_bool,
     console_control, console_controls, execute_playback, read_playback, refresh_console_controls,
 )
 from hyphy_engine.track_metadata import musical_key
@@ -2459,21 +2459,63 @@ class DJSession:
         # at a previous playback position elsewhere in a variable-tempo song.
         self.execute(client, Action('seek_first_beat', deck))
         self.sleep(.15)
-        deadline=clock()+15
-        previous=None;stable=0
-        while clock()<deadline:
-            bpm=number(self.read(client,'original_bpm', deck),40,300)
-            key,camelot=musical_key(self.read(client,'key', deck))
-            # This is a grid anchor, not an audio seek. Native analysis may
-            # place it just before sample zero (Free Your Mind: -2.494 ms).
-            # Keep it bounded to one bar before zero at the minimum 40 BPM.
-            first=number(self.read(client,'first_beat_ms', deck),-6000,3_600_000)
-            reading=(round(bpm,3),camelot,round(first))
-            stable=stable+1 if reading==previous else 0;previous=reading
-            if stable>=3:break
-            self.wait_observed(client, .6)
-        else:raise NativeAnalysisUnsettled('Track analysis did not settle. No playback was started.')
+        deadline = clock() + 15
+        previous = None
+        stable = 0
+        read_timeout = None
+
+        def require_same_paused_recording():
+            playing = as_bool(self.read(client, 'playing', deck))
+            if not playing and clock() >= deadline:
+                return
+            if playing or not self.matches_recording(client, track, deck):
+                raise BridgeError('The paused deck or recording changed while analysis metadata was unavailable.')
+
+        def unsettled_metadata():
+            self.check()
+            if read_timeout is not None:
+                raise PlaybackReadTimeout(
+                    f'Deck {deck} did not return stable BPM, key, and first-beat metadata within 15 seconds.'
+                ) from read_timeout
+            raise NativeAnalysisUnsettled('Track analysis did not settle. No playback was started.')
+
+        while clock() < deadline:
+            try:
+                if read_timeout is not None and previous is None:
+                    require_same_paused_recording()
+                    if clock() >= deadline:
+                        continue
+                bpm = number(self.read(client, 'original_bpm', deck), 40, 300)
+                if clock() >= deadline:
+                    continue
+                key, camelot = musical_key(self.read(client, 'key', deck))
+                if clock() >= deadline:
+                    continue
+                # This native grid anchor can be slightly before sample zero.
+                first = number(self.read(client, 'first_beat_ms', deck), -6000, 3_600_000)
+                if clock() >= deadline:
+                    continue
+                reading = (round(bpm, 3), camelot, round(first))
+                stable = stable + 1 if reading == previous else 0
+                previous = reading
+                if stable >= 3:
+                    if read_timeout is not None:
+                        require_same_paused_recording()
+                    self.check()
+                    if clock() < deadline:
+                        break
+            except PlaybackReadTimeout as exc:
+                read_timeout = exc
+                previous = None
+                stable = 0
+            remaining = deadline - clock()
+            if remaining > 0:
+                self.wait_observed(client, min(.6, remaining))
+        else:
+            unsettled_metadata()
         if 150<=track['bpm']<=190 and 75<=bpm<=95 and abs(bpm*2/track['bpm']-1)<=.08:
+            if clock() >= deadline:
+                unsettled_metadata()
             # Correct a half-time grid, not the audio playback speed. This is a
             # reversible native analysis edit; the original media is untouched.
             original=bpm
@@ -2481,6 +2523,7 @@ class DJSession:
             self.sleep(.2)
             bpm=number(self.read(client,'original_bpm', deck),40,300)
             if abs(bpm-original*2)>.05:raise BridgeError('Half-time grid correction was not confirmed.')
+            self.check()
             self.event(f'{track["title"]}: half-time grid normalized from {original:.2f} to {bpm:.2f} BPM.','analysis')
         updated={**track,'bpm':bpm,'key':key,'camelot':camelot,'engineChecked':True}
         self.remember_record(updated,source='analysis',analysis='analyzed')

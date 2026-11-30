@@ -321,7 +321,14 @@ class QueuePlanningTests(unittest.TestCase):
     def test_ordinary_tail_keeps_a_pinned_recording_after_confirmed_missing_end_marker(self):
         self.check_missing_end_marker_after_cleanup(pinned=True)
 
-    def check_missing_end_marker_after_cleanup(self, *, pinned):
+    def test_verified_duration_miss_replaces_only_the_owned_automatic_tail(self):
+        for pinned in (False,True):
+            with self.subTest(pinned=pinned):
+                self.setUp()
+                self.check_missing_end_marker_after_cleanup(pinned=pinned,duration_miss=True)
+
+    def check_missing_end_marker_after_cleanup(self, *, pinned, duration_miss=False):
+        from hyphy_engine.audio_analysis import DecodedDurationMismatch
         from hyphy_engine import copilot_commands
         from hyphy_engine.background_analysis import BackgroundAnalysis
         from hyphy_engine.preparation_pool import PreparationPool
@@ -353,11 +360,20 @@ class QueuePlanningTests(unittest.TestCase):
         child.acquire(peer)
         child.loaded = rejected['engine']['selection_id']
         peer.values.update({'deck 3 loaded': True, 'deck 3 get_filepath': 'tropical'})
-        with patch.object(DJSession, 'analyze_deck', return_value=rejected), \
-                patch('hyphy_engine.background_analysis.track_analysis', return_value={'tracks': [{'points': []}]}):
+        first_read={'tracks':[{'points':[]}]}
+        if duration_miss:
+            reads=[first_read,DecodedDurationMismatch(rejected['engine']['selection_id'])]
+            scan=patch('hyphy_engine.background_analysis.scan_track',return_value={})
+        else:
+            reads=[first_read]
+            from contextlib import nullcontext
+            scan=nullcontext()
+        with (patch.object(DJSession,'analyze_deck',return_value=rejected),
+              patch('hyphy_engine.background_analysis.track_analysis',side_effect=reads),scan):
             child.run()
-        self.assertEqual(child.end_marker_miss, rejected_id)
-        self.assertIn('A native end-of-sound marker is required', child.error)
+        field='durationMissId' if duration_miss else 'endMarkerMissId'
+        self.assertEqual(child.duration_miss if duration_miss else child.end_marker_miss,rejected_id)
+        self.assertIn('saved recording duration' if duration_miss else 'A native end-of-sound marker is required',child.error)
         pool.jobs = [child]
         pool.pending.clear()
         session.background_job = pool
@@ -370,7 +386,7 @@ class QueuePlanningTests(unittest.TestCase):
         session.service_background(peer, physical)
         self.assertIsNone(session.background_job)
         self.assertFalse(child.owned)
-        self.assertEqual(session.state['queuedUpdate']['endMarkerMissId'], rejected_id)
+        self.assertEqual(session.state['queuedUpdate'][field], rejected_id)
         recovery_runway = session.final_preparation_runway(current, 1, native)
         roller = RollingQueue()
         roller.tick(session, min(physical, verified))
@@ -414,6 +430,24 @@ class QueuePlanningTests(unittest.TestCase):
                 roller.tick(session, 0 if case == 'no-exit-runway' else 30)
                 self.assertEqual(session.state['queuedUpdate']['id'], pending['id'])
                 self.assertFalse(roller.missed)
+
+    def test_duration_miss_cannot_replace_a_protected_or_operator_controlled_recording(self):
+        from hyphy_engine.queue_eligibility import automatic_scan_miss
+        for cadence in ([],[30,60]):
+            for guard in ('automatic','operator','protected','pin','locked','committed','pending command','held','off'):
+                with self.subTest(cadence=cadence,guard=guard):
+                    state={'entryCadence':cadence,'copilot':{'mode':'leading'},'order':[{'id':'playing'}],
+                           'setlist':{},'queuedUpdate':{'status':'blocked','durationMissId':'next',
+                           'rollingTrackIds':['next'],'sourceById':{'next':'planner'},'tracks':[{'id':'next'}]}}
+                    if guard=='operator':state['queuedUpdate']['sourceById']['next']='operator'
+                    if guard=='protected':state['queuedUpdate']['protectedIds']=['next']
+                    if guard=='pin':state['setPins']=['next']
+                    if guard=='locked':state['setlist']['lockedIds']=['next']
+                    if guard=='committed':state['order'].append({'id':'next'})
+                    if guard=='pending command':state['copilot']['command']={'status':'pending'}
+                    if guard=='held':state['copilot']['held']=True
+                    if guard=='off':state['copilot']['mode']='off'
+                    self.assertEqual(automatic_scan_miss(state),'next' if guard=='automatic' else None)
 
     def test_missing_end_marker_does_not_authorize_replacement_after_an_uncertain_retry(self):
         session = self.session

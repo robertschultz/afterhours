@@ -7,7 +7,7 @@ from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, normalized, rank_candidates, set_slot, style_for
-from hyphy_engine.queue_eligibility import automatic_end_marker_miss
+from hyphy_engine.queue_eligibility import automatic_scan_miss
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         related_catalog_witness, timed_catalog_scope, timed_refill_allowed)
@@ -206,12 +206,11 @@ class RollingQueue:
                 if self.measured_fit_scope != scope:
                     self.measured_fit_scope = scope
                     self.measured_fit_misses.clear()
-            miss = pending.get('catalogMissId')
+            miss = pending.get('catalogMissId') or automatic_scan_miss(state)
             if timed_set:
                 miss = miss or pending.get('analysisMissId') or fit_miss
             elif not miss:
-                miss = automatic_end_marker_miss(state)
-                if not miss and pending.get('sourceById', {}).get(fit_miss) == 'planner':
+                if pending.get('sourceById', {}).get(fit_miss) == 'planner':
                     miss = fit_miss
             quarantined = session.quarantined_preparation_decks() if state.get('resumeBlocked') else ()
             if quarantined:

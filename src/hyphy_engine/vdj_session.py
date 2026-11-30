@@ -45,7 +45,7 @@ from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.vdj_discovery import (CatalogSearch, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         timed_catalog_scope, timed_refill_allowed, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
-from hyphy_engine.queue_eligibility import automatic_end_marker_miss, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message
+from hyphy_engine.queue_eligibility import automatic_scan_miss, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message
 
 
 _UNSCOPED_STOP = object()
@@ -2097,6 +2097,7 @@ class DJSession:
                     end_marker_miss=getattr(job,'end_marker_miss',None)
                     pending = self.state['queuedUpdate']
                     pending.pop('endMarkerMissId', None)
+                    pending.pop('durationMissId', None)
                     staged_ids = pending.get('rollingTrackIds') or [pending.get('rollingTrackId')]
                     if not cleanup_failed and miss and miss in staged_ids:
                         pending['catalogMissId']=miss
@@ -2113,6 +2114,10 @@ class DJSession:
                     elif (not cleanup_failed and isinstance(end_marker_miss,str) and end_marker_miss in staged_ids
                             and pending.get('sourceById', {}).get(end_marker_miss)=='planner'):
                         pending['endMarkerMissId']=end_marker_miss
+                    duration_miss = getattr(job,'duration_miss',None)
+                    if (not cleanup_failed and isinstance(duration_miss,str) and duration_miss in staged_ids
+                            and pending.get('sourceById',{}).get(duration_miss)=='planner'):
+                        pending['durationMissId']=duration_miss
                     if fitting and not cleanup_failed and isinstance(exc, ValueError) and len(staged_ids) == 1 and staged_ids[0]:
                         pending['measuredFitMissId'] = staged_ids[0]
                     if failure:self.state['queuedUpdate']['failure']=failure
@@ -2131,6 +2136,7 @@ class DJSession:
                 raise ValueError('There is no blocked background job in the running set. Use Prepare set while paused.')
             q.update(id=uuid.uuid4().hex,status='needs-analysis');q.pop('error',None);q.pop('failure',None)
             q.pop('endMarkerMissId', None)
+            q.pop('durationMissId', None)
             self.event('Background analysis retry requested. Playback keeps priority.','analysis')
             return self.snapshot()
 
@@ -2208,7 +2214,7 @@ class DJSession:
             quarantined = self.quarantined_preparation_decks()
             if self.state.get('resumeBlocked') and not quarantined:
                 return 0
-            replaceable = queued.get('catalogMissId') or automatic_end_marker_miss(self.state) or (self.state.get('entryCadence') and
+            replaceable = queued.get('catalogMissId') or automatic_scan_miss(self.state) or (self.state.get('entryCadence') and
                 (queued.get('measuredFitMissId') or queued.get('analysisMissId')))
             if quarantined:
                 replaceable = len(quarantined) == 1 and (replaceable or queued.get('analysisMissId'))

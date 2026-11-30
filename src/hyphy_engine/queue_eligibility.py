@@ -15,14 +15,14 @@ class QueueEligibilityHeld(BridgeError):
         super().__init__(failure['reason'])
 
 
-def automatic_end_marker_miss(state):
+def automatic_scan_miss(state):
     """Return the exact uncommitted automatic recording with a confirmed scan miss."""
     queued = state.get('queuedUpdate') or {}
-    miss = queued.get('endMarkerMissId')
+    miss = queued.get('durationMissId') or (not state.get('entryCadence') and queued.get('endMarkerMissId'))
     copilot = state.get('copilot') or {}
-    if (not miss or queued.get('status') != 'blocked' or state.get('entryCadence')
+    if (not miss or queued.get('status') != 'blocked'
             or state.get('resumeBlocked') or miss not in (queued.get('rollingTrackIds') or [queued.get('rollingTrackId')])
-            or copilot.get('mode') == 'off' or (copilot.get('command') or {}).get('status') == 'pending'
+            or copilot.get('held') or copilot.get('mode') == 'off' or (copilot.get('command') or {}).get('status') == 'pending'
             or queued.get('sourceById', {}).get(miss) != 'planner'
             or miss in queued.get('protectedIds', [])
             or miss in state.get('setPins', [])

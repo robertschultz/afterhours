@@ -29,7 +29,7 @@ def finite(value, low=0, high=86400):
         return None
 
 
-def track_analysis(tracks, database=DATABASE):
+def track_analysis(tracks, database=DATABASE, *, require_duration_match=False):
     """Match exact engine identities; filenames/provider locators never leave here."""
     wanted={t['engine']['selection_id']:t for t in tracks}
     found={}
@@ -52,7 +52,7 @@ def track_analysis(tracks, database=DATABASE):
                 point_id=hashlib.sha256(f'{sid}:{kind}:{label}:{seconds:.6f}'.encode()).hexdigest()[:16]
                 points.append({'id':point_id,'type':kind,'label':label,'seconds':round(seconds,6),
                                'source':'VirtualDJ saved analysis'})
-            energy = verified_energy(sid, duration)
+            energy = verified_energy(sid, duration, require_duration_match=require_duration_match)
             found[sid]={'id':track['id'],'title':track['title'],'artist':track.get('artist',''),
                         'bpm':track['bpm'],'camelot':track.get('camelot'),'genre':track.get('genre',''),
                         'duration':duration,'points':points,'variableTempo':bool(scan is not None and scan.get('BeatGrid')),

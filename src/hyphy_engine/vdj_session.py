@@ -925,24 +925,30 @@ class DJSession:
 
     def service_telemetry(self, client, *, refresh=False):
         """The active worker refreshes the display while holding the OSC lock."""
-        s = self.snapshot()
-        if s['phase'] != 'playing' or s['index'] < 0:
-            return
-        t = s.get('telemetry')
-        if not refresh and t and time.time() - t['sampledAt'] < .4:
+        with self.lock:
+            if self.state['phase'] != 'playing' or self.state['index'] < 0:
+                return
+            telemetry = self.state.get('telemetry')
+            if not refresh and telemetry and time.time() - telemetry['sampledAt'] < .4:
+                return
+        ramp = self.tempo_ramp
+        loop_seconds = (getattr(self._preparation_authority, 'timed_preload_loop_seconds', None)
+                        if ramp and ramp.row and not (ramp.running or ramp.done) else None)
+        # A new timed ramp needs the playback authority from before native
+        # reads. Ordinary telemetry and an existing ramp do not need a set copy.
+        scope = self.snapshot() if loop_seconds is not None else None
+        if scope is not None and (scope['phase'] != 'playing' or scope['index'] < 0):
             return
         try:
             reading=self.telemetry(client, preloading=True)
         except (BridgeError, OSError):
             return  # Real read failures still expire; never invent a live clock.
-        ramp=self.tempo_ramp
-        if ramp and ramp.row:
+        if ramp and ramp is self.tempo_ramp and ramp.row:
             active=ramp.deck
             current=reading['decks'][active-1]
             incoming=reading['decks'][deck_rotation.following(active,self.decks)-1]
-            loop_seconds=getattr(self._preparation_authority,'timed_preload_loop_seconds',None)
-            if loop_seconds is not None and not (ramp.running or ramp.done):
-                self.start_timed_ramp(client,s,reading,ramp,current,incoming,loop_seconds)
+            if scope is not None:
+                self.start_timed_ramp(client,scope,reading,ramp,current,incoming,loop_seconds)
             else:
                 self.update(tempoControl=ramp.tick(client,current,incoming))
         return reading
@@ -1080,7 +1086,9 @@ class DJSession:
         return number(observe('beat_position',active),-10000,100000)
 
     def wait_observed(self, client, seconds):
-        if self.snapshot()['phase'] != 'playing':
+        with self.lock:
+            playing = self.state['phase'] == 'playing'
+        if not playing:
             return self.sleep(seconds)
         deadline = time.monotonic() + seconds
         while True:

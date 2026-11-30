@@ -299,6 +299,32 @@ class NativeRamp(unittest.TestCase):
             self.assertTrue(self.ramp.running)
             self.assertEqual(len(self.sent),1)
 
+    def test_timed_observer_keeps_pre_read_authority_and_skips_the_copy_for_a_running_ramp(self):
+        session,current,_=self.preload_session(76.2)
+        reading=session.telemetry.return_value
+
+        def replace_plan(*args,**kwargs):
+            session.update(executionPlan={**session.state['executionPlan'],'id':'changed-during-read'})
+            return reading
+
+        session.telemetry.side_effect=replace_plan
+        session._preparation_authority.timed_preload_loop_seconds=0
+        with patch.object(session,'snapshot',wraps=session.snapshot) as state_copy:
+            self.assertIs(session.service_telemetry(self.client,refresh=True),reading)
+            state_copy.assert_called_once_with()
+        self.assertFalse(self.ramp.running)
+        self.assertFalse(self.sent)
+
+        session.telemetry.side_effect=None
+        session.service_telemetry(self.client,refresh=True)
+        self.assertTrue(self.ramp.running)
+        self.assertEqual(len(self.sent),1)
+        current.update(beatPosition=110.,bpm=126)
+        with patch.object(session,'snapshot',side_effect=AssertionError('Running ramp does not copy the set')):
+            self.assertIs(session.service_telemetry(self.client,refresh=True),reading)
+        self.assertTrue(self.ramp.done)
+        self.assertEqual(len(self.sent),2)
+
     def native_zero_slack_session(self):
         session,current,following=self.preload_session(53.)
         first,second=session.state['order']

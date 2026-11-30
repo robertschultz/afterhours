@@ -46,7 +46,7 @@ class SetPlanHTTPTests(unittest.TestCase):
                 self.assertEqual(agent.settings.state['plan']['peakAt'],9800)
                 before_order=copy.deepcopy(session.snapshot()['order'])
                 for source in ('typed','voice'):
-                    voice=Mock();voice.status.return_value={'status':'idle'}
+                    voice=Mock(lock=threading.RLock());voice.status.return_value={'status':'idle'}
                     with patch.object(server,'LIVE_VOICE',voice):
                         status,result=call({'action':'message','source':source,'sessionId':'isolated-voice',
                             'messageId':'peak-'+source,'text':'peak later','surface':'set'})

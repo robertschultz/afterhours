@@ -37,7 +37,7 @@ from hyphy_engine import ai_mix
 from hyphy_engine import tempo_planner
 from hyphy_engine import copilot_commands
 from hyphy_engine import dj_settings
-from hyphy_engine import genre_redirect
+from hyphy_engine import genre_redirect, genre_trajectory
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
@@ -59,8 +59,11 @@ CUE_DURATION_MATCH_SECONDS = .05
 MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
 
 
+GENRE_DRAFT_SCOPES = ('genreRedirectScope','genreTrajectoryScope')
+
+
 def automatic_queue_revision(pending):
-    return any(pending.get(field) for field in ('timedScope','rollingTrackId','rollingTrackIds','genreRedirectScope'))
+    return any(pending.get(field) for field in ('timedScope','rollingTrackId','rollingTrackIds',*GENRE_DRAFT_SCOPES))
 
 
 class TimedRefillRevoked(BridgeError):
@@ -370,7 +373,7 @@ class DJSession:
         """Detach the inputs to refill selection, including exact earlier recordings."""
         fields = ('id', 'startedAt', 'index', 'active', 'phase', 'order', 'candidates', 'entryCadence',
                   'agentDirection', 'genreRedirect', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
-                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm')
+                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'genreTrajectory', 'genreTrajectoryDiscover')
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
             selected['catalogFolder'] = self.folder
@@ -1997,7 +2000,9 @@ class DJSession:
             return
         early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
         genre_search = isinstance(getattr(job,'genre_redirect',None),str)
-        if early_native or genre_search or isinstance(getattr(job,'related_prefetch',None),RelatedArtist):
+        trajectory_search = (getattr(job,'trajectory_probe',False) is True
+                                 or isinstance(getattr(job,'genre_page',None),tuple))
+        if early_native or genre_search or trajectory_search or isinstance(getattr(job,'related_prefetch',None),RelatedArtist):
             if early_native and (self.state.get('queuedUpdate') or {}).get('status') == 'needs-analysis':
                 job.finish('Preparation takes priority over the early catalog search.')
                 return
@@ -2041,13 +2046,16 @@ class DJSession:
             except BridgeError as error:
                 job.finish(str(error));return
             genre_search = isinstance(getattr(job,'genre_redirect',None),str)
-            reserve = genre_redirect.CATALOG_RESERVE_SECONDS if genre_search else RELATED_PREFETCH_YIELD_SECONDS
+            trajectory_search = (getattr(job,'trajectory_probe',False) is True
+                                 or isinstance(getattr(job,'genre_page',None),tuple))
+            reserve = (TIMED_CATALOG_RESERVE_SECONDS if trajectory_search else
+                       genre_redirect.CATALOG_RESERVE_SECONDS if genre_search else RELATED_PREFETCH_YIELD_SECONDS)
             margin = seconds_available - reserve
             remaining = job.deadline - job.clock()
             if (not callable(limit) or not math.isfinite(margin) or margin <= 0
                     or (self.background_job is not None and not self.background_job.navigation_idle()) or remaining <= 0):
                 early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
-                purpose = 'Genre' if genre_search else 'Early catalog' if early_native else 'Related-artist'
+                purpose = 'Genre trajectory' if trajectory_search else 'Genre' if genre_search else 'Early catalog' if early_native else 'Related-artist'
                 job.finish(f'{purpose} search yielded to the next measured handoff.')
                 return
             job.related_prefetch_running=True
@@ -2118,9 +2126,8 @@ class DJSession:
                     remember_work(history, row)
             prepared=cue_planner.revise_prepared_queue(s,order,mix_transitions,reason,protected,tempo_targets,cue_choices=cue_choices) if mix_transitions and not quick else None
             previous_draft = s.get('queuedUpdate') or {}
-            redirect_scope = previous_draft.get('genreRedirectScope')
-            if redirect_scope and (redirect_scope['trackId'] not in ids or redirect_scope['trackId'] in committed_ids):
-                redirect_scope = None
+            genre_scopes = {field:scope for field in GENRE_DRAFT_SCOPES if (scope:=previous_draft.get(field))
+                            and scope['trackId'] in ids and scope['trackId'] not in committed_ids}
             provenance = {}
             if source:
                 inherited = {}
@@ -2130,14 +2137,13 @@ class DJSession:
                     previous_tail = previous_draft.get('tracks', ())[len(previous_draft.get('protectedIds', ())):]
                     inherited = {row['id']: previous_sources.get(row['id'], 'planner')
                                  for row in previous_tail}
-                if redirect_scope:
-                    inherited[redirect_scope['trackId']] = 'planner'
+                inherited.update({scope['trackId']:'planner' for scope in genre_scopes.values()})
                 provenance = {'source': source,
                               'sourceById': {tid: inherited.get(tid, source) for tid in ids if tid not in committed_ids}}
             self.state['queuedUpdate']={'id':uuid.uuid4().hex,'tracks':order,'protectedIds':old[:protected],
                 'status':'ready' if prepared or quick else 'needs-analysis','reason':reason,'prepared':prepared,
                 **({'quick':True} if quick else {}),
-                **({'genreRedirectScope':redirect_scope} if redirect_scope else {}),
+                **genre_scopes,
                 **provenance,
                 'mixTransitions':copy.deepcopy(mix_transitions),'tempoTargets':copy.deepcopy(tempo_targets),
                 'cueChoices':copy.deepcopy(cue_choices) if cue_choices else None,
@@ -2205,6 +2211,9 @@ class DJSession:
         redirect = pending.get('genreRedirectScope')
         if redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder):
             return False
+        phase_scope = pending.get('genreTrajectoryScope')
+        if phase_scope and not genre_trajectory.draft_authorized(phase_scope,self.state,self.folder):
+            return False
         stamp = pending.get('timedScope')
         return stamp is None or (timed_scope_matches(stamp,self.state,self.folder) and timed_refill_allowed(self.state))
 
@@ -2223,7 +2232,9 @@ class DJSession:
                 return
             redirect = pending.get('genreRedirectScope')
             stale_redirect = redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder)
-            if rolling and not stale_redirect and timed_scope_matches(pending.get('timedScope'),self.state,self.folder):
+            phase_scope = pending.get('genreTrajectoryScope')
+            phase_current = not phase_scope or genre_trajectory.draft_authorized(phase_scope,self.state,self.folder)
+            if rolling and phase_current and not stale_redirect and timed_scope_matches(pending.get('timedScope'),self.state,self.folder):
                 recheck = pending.get('metadataRecheckId')
                 if recheck and not unprotected_automatic_choice(self.state, pending, recheck, keep_siblings=True):
                     job = self.background_job
@@ -2237,35 +2248,48 @@ class DJSession:
             # This draft contains only uncommitted automatic additions. The
             # already adopted prefix, exact pins, and operator revisions live
             # independently. The existing worker still owns any spare cleanup.
-            message = ('The timed queue direction or catalog changed. The playing queue was kept.' if rolling else
-                       'Automatic queueing ended. The playing queue was kept.')
             replacement = None
             if stale_redirect:
                 message = 'The genre direction changed before its draft was verified. The playing queue was kept.'
-                replacement = self.remove_redirect_choice(pending, redirect, message)
+                receipt = self.state.get('genreRedirect') or {}
+                committed = {row['id'] for row in self.state['order']}
+                if (receipt.get('status')=='preparing' and receipt.get('requestId')==redirect['requestId']
+                        and redirect['trackId'] not in committed):
+                    self.state['genreRedirect'] = {**receipt, 'status':'cancelled'}
+                replacement = self.remove_stale_genre_choice(pending,'genreRedirectScope',message)
+            elif not phase_current:
+                message = ('The genre choices lost their current playback authority. The playing and cued recordings were kept.'
+                           if rolling else 'Automatic queueing ended. The playing queue was kept.')
+                replacement = self.remove_stale_genre_choice(pending,'genreTrajectoryScope',message)
+            elif not rolling:
+                message = 'Automatic queueing ended. The playing queue was kept.'
+            else:
+                message = 'The timed queue direction or catalog changed. The playing queue was kept.'
             self.update(queuedUpdate=replacement,rollingQueue={'status':'ready'} if rolling else None,
                         backgroundAnalysis={'revision':pending['id'],'status':'cancelled','message':message})
             self.event(message,'queue')
 
-    def remove_redirect_choice(self, pending, stamp, message):
+    def remove_stale_genre_choice(self, pending, field, message):
         # An operator can edit a queue that already contains a planner draft.
         # Refit the surviving picks from the committed route without that row.
         state = self.state
-        target = stamp['trackId']
+        target = pending[field]['trackId']
         committed = [row['id'] for row in state['order']]
-        receipt = state.get('genreRedirect') or {}
-        if (receipt.get('status') == 'preparing' and receipt.get('requestId') == stamp['requestId']
-                and target not in committed):
-            state['genreRedirect'] = {**receipt, 'status': 'cancelled'}
         pinned = target in state.get('setPins', ()) or target in state['setlist'].get('lockedIds', ())
         if pending.get('source') != 'operator' and not pinned:
             return None
-        tracks = [row for row in pending['tracks'] if row['id'] != target or target in committed or pinned]
-        sources = {tid: source for tid, source in pending.get('sourceById', {}).items() if tid != target}
-        if pinned and target not in committed:
-            sources[target] = 'operator'
-        protected = [row['id'] for row in state['order'][:state['index']+2]]
+        prefix_count = max(len(pending['protectedIds']),state['index']+2)
+        prefix = state['order'][:prefix_count]
+        protected = [row['id'] for row in prefix]
+        fixed_ids = set(protected) | set(pending['protectedIds'])
+        tracks = [*prefix, *(row for row in pending['tracks'] if row['id'] not in fixed_ids
+                  and (row['id'] != target or target in committed or pinned))]
         ids = [row['id'] for row in tracks]
+        tail_ids = set(ids[len(prefix):])
+        sources = {tid: source for tid, source in pending.get('sourceById', {}).items()
+                   if tid in tail_ids and tid != target}
+        if pinned and target in tail_ids and target not in committed:
+            sources[target] = 'operator'
         tempo_targets = [row for row in pending.get('tempoTargets') or () if row['trackId'] in ids] or None
         cue_choices = [row for row in pending.get('cueChoices') or () if row['trackId'] in ids] or None
         if ids == committed:
@@ -2280,9 +2304,9 @@ class DJSession:
             if not state['active']:
                 raise ValueError('The current run ended before the edited queue could be checked.')
             self.revise_queue(ids, pending['reason'], tempo_targets=tempo_targets, cue_choices=cue_choices,
-                              source='operator')
+                              preserve_prefix=len(prefix), source='operator')
             replacement = self.state['queuedUpdate']
-            replacement.pop('genreRedirectScope', None)
+            replacement.pop(field, None)
         except (BridgeError, ValueError):
             replacement = {'id':uuid.uuid4().hex, 'tracks':tracks, 'protectedIds':protected,
                            'status':'blocked', 'prepared':None, 'reason':pending['reason'], 'error':message,
@@ -2411,7 +2435,9 @@ class DJSession:
         try:
             if automatic_queue_revision(q):self.require_queue_revision(job.revision)
             catalog=self.catalog_job
-            if (catalog and isinstance(getattr(catalog,'timed_scope',None),tuple) and not catalog.done
+            if (catalog and not catalog.done
+                    and (isinstance(getattr(catalog,'timed_scope',None),tuple)
+                         or isinstance(getattr(catalog,'trajectory_scope',None),tuple))
                     and not job.navigation_idle()):
                 catalog.resume_search()
             job.step(client,seconds_available)
@@ -2579,9 +2605,10 @@ class DJSession:
                     remaining['rollingTrackId'] = outstanding[0]
                     if len(outstanding) > 1:
                         remaining['rollingTrackIds'] = outstanding
-                redirect = remaining.get('genreRedirectScope')
-                if redirect and redirect['trackId'] in committed_ids:
-                    remaining.pop('genreRedirectScope', None)
+                for field in GENRE_DRAFT_SCOPES:
+                    scope = remaining.get(field)
+                    if scope and scope['trackId'] in committed_ids:
+                        remaining.pop(field,None)
                 if remaining.get('metadataRecheckId') not in outstanding:
                     remaining.pop('metadataRecheckId',None)
             # Which of the planner's window choices were used is a receipt, not set state.
@@ -4100,7 +4127,7 @@ class DJSession:
 
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
               held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
-              request_id=None, expected=None, *, startup_id=None):
+              request_id=None, expected=None, *, startup_id=None, trajectory=None):
         from hyphy_engine.rolling_queue import RollingQueue
 
         if ((request_id is not None or expected is not None)
@@ -4116,6 +4143,10 @@ class DJSession:
             self.require_recording_identity(track)
         self.dig_restart()
         entry_cadence = validate_entry_cadence(entry_cadence)
+        if trajectory is not None:
+            trajectory = genre_trajectory.validate(trajectory)
+            if resume or not rolling_queue or entry_cadence or snapshot['mixStyle']!='phrase':
+                raise ValueError('A new genre trajectory needs an ordinary rolling phrase set.')
         cadence_anchor = 0
         if loop_strategy is None:
             loop_strategy = 'outgoing' if loop_handoffs else snapshot.get('loopStrategy', 'none') if resume else 'none'
@@ -4237,6 +4268,7 @@ class DJSession:
             nonlocal order,planned,entry_cadence,cadence_anchor
             self.update(rollingQueue={'status': 'ready'} if rolling else None,
                         entryCadence=entry_cadence, entryCadenceAnchor=0, entryCadenceRevision=None,
+                        genreTrajectory=snapshot.get('genreTrajectory') if resume else genre_trajectory.begin(trajectory) if trajectory else None,
                         loopHandoffs=loop_strategy == 'outgoing',
                         loopStrategy=loop_strategy, timedContinuation=[])
             if not immediate and not resume:self.update(startup=None)
@@ -4343,6 +4375,8 @@ class DJSession:
                     self.check()
                 self.update(phase='playing', startedAt=self.state.get('startedAt') if immediate or resume else time.time(),
                             endedAt=None, message=f"Playing {order[index]['title']}")
+                if not resume:
+                    self.observe_trajectory_entry(index,order[index])
                 self.state['copilot'].update(mode='mix' if self.state['copilot']['mode']=='mix' else 'leading', held=False)
             self.event(f"Set {'resumed' if resume else 'started'} · {order[index]['title']}", 'playing')
             resumed_index = index if resume else None
@@ -5532,7 +5566,10 @@ class DJSession:
                     self.execute(client, Action('unload_if_paused', active))
                 active = incoming
                 self.active_deck=active;self.pair_decks=(active,nxt(active))
-                self.update(phase='playing', index=index+1, transitionControl=None, activeHandoff=None, copilotTargets=None, message=f"Playing {expected['title']}")
+                with self.lock:
+                    self.update(phase='playing', index=index+1, transitionControl=None, activeHandoff=None, copilotTargets=None,
+                                message=f"Playing {expected['title']}")
+                    self.observe_trajectory_entry(index+1,expected)
                 revised=self.adopt_queue(index+1)
                 if revised:order,planned=revised
                 if planned and planned.get('tempoSchedule'):
@@ -5568,6 +5605,17 @@ class DJSession:
             else:
                 self.state.pop('startRequestId',None)
         return self.snapshot()
+
+    def observe_trajectory_entry(self, index, track):
+        before = self.state.get('genreTrajectory')
+        after = genre_trajectory.observe(before,self.state.get('startedAt'),index,track)
+        if after is before:
+            return
+        self.update(genreTrajectory=after)
+        if after['phaseStarts']!=before['phaseStarts']:
+            phase = after['phases'][after['phaseIndex']]
+            self.event(f"{track['title']} confirmed the next genre phase.",'genre-phase',
+                       phaseIndex=after['phaseIndex'],trackId=track['id'],genres=phase['genres'],basis=phase['basis'])
 
     def console_control(self, data):
         from hyphy_engine.vdj_controls import validate_control

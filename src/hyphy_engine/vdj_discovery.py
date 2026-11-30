@@ -71,6 +71,10 @@ class CatalogSearch:
         self.rolling_identity = None
         self.timed_scope = None
         self.rolling_accepts = None
+        self.genre_page = None
+        self.genre_page_next = 0
+        self.genre_page_exhausted = False
+        self.genre_page_credits = set()
         self.related_prefetch = None
         self.related_prefetch_running = False
         self.related_witnesses = {}
@@ -135,7 +139,9 @@ class CatalogSearch:
     def resume_search(self):
         # Preloading may use a different browser search on the same engine.
         # Re-enter this term before reading more rows; retain every found track.
-        if not self.done:self.phase='begin';self.position=0;self.last_id=None;self.repeated=0
+        if not self.done:
+            self.phase='begin';self.position=self.genre_page_next if self.genre_page else 0
+            self.last_id=None;self.repeated=0
 
     def retry_catalog(self):
         """Back off only for an adapter-confirmed metadata outage."""
@@ -201,7 +207,7 @@ class CatalogSearch:
             if self.retry_at is not None:
                 if now<self.retry_at:return
                 self.retry_at=None
-            if (self.timed_scope is not None or self.opening_ready) and self.examined >= self.max_rows:
+            if (self.timed_scope is not None or self.opening_ready or self.genre_page) and self.examined >= self.max_rows:
                 self.finish('Search row limit reached. Keeping the recordings already found.');return
         if self.phase=='settle' and now<self.ready_at:return
         current_folder=s.catalog.folder(client)
@@ -237,16 +243,23 @@ class CatalogSearch:
                 self.publish('searching',f'Looking through {term}. Keeping the current queue.')
             return
         if self.phase=='settle':
-            s.catalog.reset(client, send=browser_send);self.phase='read';return
+            s.catalog.reset(client,send=browser_send)
+            self.phase='seek' if self.genre_page and self.position else 'read'
+            return
+        if self.phase=='seek':
+            s.catalog.advance(client,self.position,send=browser_send);self.phase='read';return
         with guard:
             if scoped:authorize()
         try:selected=s.catalog.selected(client,True)
         except CatalogTemporarilyUnavailable:raise
         except BridgeDeadlineReached:
-            if self.related_prefetch:
+            if self.related_prefetch or self.genre_page:
                 raise
             selected=None
-        except BridgeError:selected=None
+        except BridgeError:
+            if self.genre_page:
+                raise
+            selected=None
         matches=False
         if selected:
             track=selected['metadata'];bpm=track.get('bpm')
@@ -260,6 +273,9 @@ class CatalogSearch:
             matches=matches and type(bpm) in (int,float) and self.bpm_min<=bpm<=self.bpm_max
             matches=matches and (self.rolling_accepts is None or self.rolling_accepts(track))
             matches=matches and not s.availability.blocked(track['id'])
+            if self.genre_page:
+                names=credit(track.get('artist'))
+                matches=matches and bool(names) and self.genre_page_credits.isdisjoint(names)
         with guard:
             if scoped:authorize()
             if self.related_prefetch:
@@ -270,6 +286,14 @@ class CatalogSearch:
                 self.finish('Search window ended. Keeping the recordings already found.')
                 return
             self.examined+=1
+            repeated_page_row = False
+            if self.genre_page:
+                if selected is None or (self.last_id==selected['id'] and self.repeated>=1):
+                    self.genre_page_exhausted=True
+                    self.finish()
+                    return
+                repeated_page_row = self.last_id==selected['id']
+                if not repeated_page_row:self.genre_page_next=self.position+1
             if selected:
                 self.repeated=self.repeated+1 if selected['id']==self.last_id else 0;self.last_id=selected['id']
                 self.latest={key:str(track.get(key) or '')[:120] for key in ('title','artist')}
@@ -279,7 +303,7 @@ class CatalogSearch:
                         self.resolved_references[track['id']] = self.public_reference
                 if matches and track['id'] not in self.seen:
                     usable = True
-                    if self.related_prefetch or getattr(self, 'genre_redirect', None):
+                    if self.related_prefetch or getattr(self,'genre_redirect',None) or self.genre_page:
                         # The speculative window has no spare budget for
                         # SQLite contention. Normal analysis archives accepted rows.
                         witness = related_catalog_witness(track)
@@ -295,12 +319,13 @@ class CatalogSearch:
                         _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)
                     self.seen.add(track['id'])
                     if usable:
+                        if self.genre_page:self.genre_page_credits.update(names)
                         self.matched+=1
                         if self.opening_ready:self.opening_found.append(track['id'])
                         self.per_term+=int(inserted or self.reuse_matches)
                         self.added+=int(inserted)
             self.publish('searching',f'{self.added} new recordings found. Existing queue kept.')
-            self.position+=1
+            if not repeated_page_row:self.position+=1
             progress=self.matched if self.reuse_matches else self.added
             if self.opening_ready:
                 if matches and self.opening_ready(tuple(self.opening_found)):
@@ -312,7 +337,8 @@ class CatalogSearch:
                 target_met=False
             else:
                 target_met=progress>=self.target
-            term_done=self.repeated>=2 or self.position>=self.max_rows or (not self.opening_ready and self.per_term>=self.quota)
+            scan_done=self.examined>=self.max_rows if self.genre_page else self.position>=self.max_rows
+            term_done=self.repeated>=2 or scan_done or (not self.opening_ready and self.per_term>=self.quota)
             if term_done or target_met:
                 self.term_index+=1;self.position=0;self.per_term=0;self.repeated=0;self.last_id=None
                 if self.term_index>=len(self.terms) or target_met:self.finish();return

@@ -18,6 +18,11 @@ from hyphy_engine.vdj_mixing import transition_recipe
 VERSION = 'afterhours.cues.v1'
 
 
+def cadence_interval(pattern, index, anchor=0):
+    """Start a cadence at the first outgoing index it governs."""
+    return pattern[(index - anchor) % len(pattern)] if pattern else None
+
+
 class LimitedAudio(ValueError):
     """Verified decoded sound is only a short part of the advertised recording."""
 
@@ -427,6 +432,7 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
         retained.update(track_id for track_id, source in sources.items() if source == 'operator')
     sources = {**committed_sources, **staged_sources}
     cadence = snapshot.get('entryCadence')
+    cadence_anchor = snapshot.get('entryCadenceAnchor', 0)
     protected_cues = max(protected, snapshot.get('index',-1)+2) if snapshot.get('active') else protected
     committed_cues = {row['trackId']:row['id'] for row in old.get('selections',())} if fit_provisional_tail else {}
     last_index = len(order)-1
@@ -454,7 +460,7 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                         + c['entry']['levelVariationDb'] + c['entry']['silentFraction']*100)
             if cadence:
                 bpm = report['targetBpm']
-                target = cadence[i % len(cadence)] * bpm / 60
+                target = cadence_interval(cadence, i, cadence_anchor) * bpm / 60
                 exits = [c['exitBeat'] for c in candidates if c['maxBlendBeats'] >= 8]
                 if exits and snapshot.get('rollingQueue'):
                     # The first eligible exit targets the cadence. Keep a
@@ -547,7 +553,7 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
         def error(candidate_plan, index):
             try:
                 exits = evidence[ids[index]]['cueCandidates']
-                interval = cadence[index % len(cadence)]
+                interval = cadence_interval(cadence, index, cadence_anchor)
                 if index == last_index:
                     return max((_verified_cadence_error(candidate_plan,index,exits,interval,fade_beats=fade)
                                 for fade in provisional_fades), default=math.inf)

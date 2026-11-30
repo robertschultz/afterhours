@@ -76,6 +76,12 @@ def context(snapshot):
             'trackIds': [t['id'] for t in snapshot.get('order', [])[max(0, index):max(0, index)+2]]}
 
 
+def cadence_context(snapshot):
+    """The operator must address the active pair and its current cadence."""
+    return {**context(snapshot), 'selectionEpoch': (snapshot.get('copilot') or {}).get('selectionEpoch', 0),
+            'cadenceRevision': snapshot.get('entryCadenceRevision')}
+
+
 def check_context(snapshot, expected):
     if not isinstance(expected, dict) or expected != context(snapshot):
         raise ValueError('The set changed before this command arrived. No control was sent.')

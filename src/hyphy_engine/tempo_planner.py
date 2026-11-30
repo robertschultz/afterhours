@@ -14,6 +14,7 @@ MAX_CHANGE = 4.0
 SETTLE_BEATS = 8
 LATE_START_TOLERANCE_BEATS = 2
 MAX_LATE_START_BEATS = 8
+MAX_LATE_EXIT_SHIFT_BEATS = 8
 
 class TempoRouteError(ValueError):
     def __init__(self, track, message):
@@ -21,15 +22,26 @@ class TempoRouteError(ValueError):
         super().__init__(message)
 
 
-def delayed_ramp_start(row, start, beat, handoff_beat):
-    """Check a full late ramp against a verified handoff and return its next bar."""
+class RampWindowMissed(BridgeError):
+    def __init__(self):
+        super().__init__('The tempo ramp window was missed. No compressed ramp was sent.')
+
+
+def ramp_start_bar(start, beat):
     delay = beat - start
+    if delay > MAX_LATE_START_BEATS:
+        raise RampWindowMissed()
     if delay <= LATE_START_TOLERANCE_BEATS:
         return start
-    next_bar = start + 4 * math.ceil((delay - LATE_START_TOLERANCE_BEATS) / 4)
-    if (handoff_beat is None or delay > MAX_LATE_START_BEATS or
-            max(beat, next_bar) + row['durationBeats'] + row['settleBeats'] + LATE_START_TOLERANCE_BEATS > handoff_beat):
-        raise BridgeError('The tempo ramp window was missed. No compressed ramp was sent.')
+    return start + 4 * math.ceil((delay - LATE_START_TOLERANCE_BEATS) / 4)
+
+
+def delayed_ramp_start(row, start, beat, handoff_beat):
+    """Check a full late ramp against a verified handoff and return its next bar."""
+    next_bar = ramp_start_bar(start, beat)
+    if (next_bar != start and (handoff_beat is None or
+            max(beat, next_bar) + row['durationBeats'] + row['settleBeats'] + LATE_START_TOLERANCE_BEATS > handoff_beat)):
+        raise RampWindowMissed()
     return next_bar
 
 def finite(value, low, high):
@@ -122,10 +134,11 @@ class TempoRamp(PlaybackAutomation):
     NAME='hyphy_engine_tempo'
     def __init__(self,q,send,event=lambda *a,**k:None):
         self.q=q;self.send=send;self.event=event;self.running=False;self.done=False
-        self.row=None;self.samples=[]
+        self.row=None;self.samples=[];self.reserved_exit=None;self.reserved_owner=None
     def arm(self,track,deck,row,entry):
         self.track=track;self.deck=deck;self.row=dict(row);self.entry=entry
         self.running=False;self.done=not row['durationBeats'];self.samples=[]
+        self.reserved_exit=None;self.reserved_owner=None
     def tick(self,client,current,incoming,*,handoff_beat=None):
         if not self.row:return None
         row=self.row;beat=current['beatPosition'];start=self.entry+row['startOffsetBeats']

@@ -26,7 +26,7 @@ from hyphy_engine.vdj_mixing import NativeHandoff, TransitionMixer, MixerControl
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.audio_analysis import exceeds_scan_duration, scan_track
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
-from hyphy_engine.opening_playback import OpeningHandoffHeld, confirm_started
+from hyphy_engine.opening_playback import OpeningHandoffHeld, confirm_started, timed_opening_window
 from hyphy_engine.bass_swap import loop_swap_for_cues, swap_for_cues
 from hyphy_engine import cue_planner
 from hyphy_engine import ai_mix
@@ -3362,14 +3362,28 @@ class DJSession:
                     resume_window['basis']='measured-continuation-exit'
                     self.event('Upcoming tracks are ready. Using the next verified exit on the playing recording.', 'timing')
                 if entry_cadence and planned and not final and not resume and not already_armed:
-                    try:
-                        resume_window = copilot_commands.retime(self.snapshot(), current, recipe['fadeBeats'],
-                            entry_interval=entry_cadence[index % len(entry_cadence)],
-                            actual_entry=resume_window if immediate and index == 0 else None,
-                            elapsed_loop_seconds=elapsed_loop_seconds)
-                    except ValueError as exc:
-                        if resume_window is None:
-                            raise BridgeError(str(exc)) from exc
+                    if immediate and index == 0:
+                        # The playing clock advances during the paused-deck
+                        # load, readbacks, tempo checks and mixer arming.
+                        # An earlier opening window cannot authorize this pair.
+                        t=self.telemetry(client,clock_only=True)
+                        opening=self.snapshot()
+                        current,cued=copilot_commands.playing_pair({**opening,'telemetry':t})
+                        if abs(current['bpm']-target)>.15 or abs(cued['bpm']-target)>.15:
+                            raise MixerControlChanged('Deck tempos moved after alignment. No transition was sent.')
+                        try:
+                            resume_window=timed_opening_window(opening,current,resume_window,entry_cadence[0],recipe['fadeBeats'])
+                        except OpeningHandoffHeld:
+                            self.update(startup={**opening['startup'],'status':'handoff-held'})
+                            raise
+                    else:
+                        try:
+                            resume_window = copilot_commands.retime(self.snapshot(), current, recipe['fadeBeats'],
+                                entry_interval=entry_cadence[index % len(entry_cadence)],
+                                elapsed_loop_seconds=elapsed_loop_seconds)
+                        except ValueError as exc:
+                            if resume_window is None:
+                                raise BridgeError(str(exc)) from exc
                 return_to_verified_exit=False
                 window = resume_window or (cue_planner.execution_window(planned['selections'][index],current['beatPosition'],0 if final else recipe['fadeBeats'],final)
                           if planned else segment_window(entries[active], t['decks'][active-1]['beatPosition'],

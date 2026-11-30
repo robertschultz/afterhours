@@ -12,7 +12,7 @@ from hyphy_engine.playback import Action, PlaybackError as BridgeError, as_bool
 from hyphy_engine.vdj_mixing import TransitionMixer
 from hyphy_engine.background_analysis import SpareLoadIdentityUnconfirmed
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
-from hyphy_engine import cue_planner, opening_recovery, tempo_planner
+from hyphy_engine import copilot_commands, cue_planner, opening_recovery, tempo_planner
 from hyphy_engine.deck_rotation import TWO
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
@@ -28,23 +28,25 @@ def measured_plan(snapshot, order, measured, current, lead_seconds=28):
     """Fit a future verified exit while leaving the already playing audio alone."""
     evidence={row['id']:copy.deepcopy(row) for row in measured}
     first=evidence[order[0]['id']]
-    earliest=current['beatPosition']+lead_seconds*current['bpm']/60
-    first['cueCandidates']=[c for c in first['cueCandidates'] if c.get('replayVerified') and c['exitBeat']>=earliest]
-    if not first['cueCandidates']:
-        raise ValueError('The opening track is playing, but no verified exit remains with enough time to prepare the next deck.')
-    # The first deck has been playing since its first beat. Its candidate
-    # supplies the exit only, so a tighter entrance six minutes in has no
-    # value. Prefer the earliest verified exit with a supported blend.
-    usable=[c for c in first['cueCandidates'] if c['maxBlendBeats']>=8]
-    if not usable:
-        raise ValueError('The opening track is playing, but no verified exit supports a handoff.')
     cadence = snapshot.get('entryCadence')
     entry = snapshot.get('startup') or {}
     if cadence and 'entryBeat' in entry:
+        # Keep the measured windows in the plan. Their final feasibility is
+        # established after the incoming deck and mixer are actually ready.
+        first['cueCandidates'] = [cue for cue in first['cueCandidates'] if cue.get('replayVerified') is True]
         target = entry['entryBeat'] + cadence[0] * current['bpm'] / 60
-        opening = min(usable, key=lambda c: (abs(c['exitBeat']-target), c['exitBeat']))
-        reason = 'Verified exit closest to the requested first entry interval, with time to prepare the incoming deck.'
+        opening = copilot_commands.verified_outro(first['cueCandidates'],
+            current['beatPosition']+copilot_commands.HANDOFF_LEAD_BEATS, target, 8, allow_bar_shift=True)
+        reason = 'Measured exit near the requested first entry interval, pending the incoming deck and mixer readback.'
     else:
+        earliest=current['beatPosition']+lead_seconds*current['bpm']/60
+        first['cueCandidates']=[c for c in first['cueCandidates'] if c.get('replayVerified') and c['exitBeat']>=earliest]
+        if not first['cueCandidates']:
+            raise ValueError('The opening track is playing, but no verified exit remains with enough time to prepare the next deck.')
+        usable=[c for c in first['cueCandidates'] if c['maxBlendBeats']>=8]
+        if not usable:
+            raise ValueError('The opening track is playing, but no verified exit supports a handoff.')
+        # This candidate supplies the exit only. The playing entry is fixed.
         opening = min(usable,key=lambda c:c['exitBeat'])
         reason = 'Earliest verified exit with time to prepare the incoming deck.'
     tracks=[evidence[t['id']] for t in order]
@@ -69,6 +71,15 @@ def measured_plan(snapshot, order, measured, current, lead_seconds=28):
     prepared['executionPlan']=cue_planner.compile_plan(prepared['aiReview'],prepared['analysis'],order,
                                                        snapshot['secondsPerTrack'],snapshot['mixStyle'])
     return prepared
+
+
+def timed_opening_window(prepared, current, actual_entry, interval, fade_beats):
+    """Retiming never seeks the opening or shortens the verified fade."""
+    try:
+        return copilot_commands.retime({**prepared,'index':0},current,fade_beats,
+                                       entry_interval=interval,actual_entry=actual_entry)
+    except copilot_commands.NoVerifiedHandoff as exc:
+        raise OpeningHandoffHeld(str(exc)) from exc
 
 
 def confirm_started(session, client, deck, track_id, entry_beat):
@@ -252,6 +263,8 @@ def start_and_prepare(session,client,requested):
                 subset={**snapshot,'tempoTargets':[r for r in targets if r['trackId'] in {t['id'] for t in pair}] if targets else targets}
                 try:
                     prepared=measured_plan({**subset,'startup':startup},pair,job.result,current)
+                except copilot_commands.NoVerifiedHandoff as exc:
+                    raise OpeningHandoffHeld(str(exc)) from exc
                 except tempo_planner.TempoRouteError as exc:
                     failed=pair[1]
                     if (len(rejected)>=2 or exc.track.get('id')!=failed['id']
@@ -311,10 +324,14 @@ def start_and_prepare(session,client,requested):
                 or t['decks'][1].get('id')!=pair[1]['id'] or t['decks'][1].get('playing')):
             raise BridgeError('Opening pair was not confirmed; no handoff was started.')
         if recovered:require_paused_spares()
-        window=cue_planner.execution_window(plan['selections'][0],t['decks'][0]['beatPosition'],plan['transitions'][0]['fadeBeats'])
-        window.update(entryBeat=startup['entryBeat'],entrySeconds=startup['entrySeconds'],
-                      segmentBeats=window['endBeat']-startup['entryBeat'])
-        plan['applied']=True;startup.update(status='ready',preparedAt=time.time(),skipped=copy.deepcopy(skipped))
+        plan['applied']=True
+        if cadence:=snapshot.get('entryCadence'):
+            window=timed_opening_window(prepared,t['decks'][0],startup,cadence[0],plan['transitions'][0]['fadeBeats'])
+        else:
+            window=cue_planner.execution_window(plan['selections'][0],t['decks'][0]['beatPosition'],plan['transitions'][0]['fadeBeats'])
+            window.update(entryBeat=startup['entryBeat'],entrySeconds=startup['entrySeconds'],
+                          segmentBeats=window['endBeat']-startup['entryBeat'])
+        startup.update(status='ready',preparedAt=time.time(),skipped=copy.deepcopy(skipped))
         if rejected:
             startup['measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
             policy={**policy,'sourceById':{**policy['sourceById'],pair[1]['id']:policy['sourceById'].get(pair[1]['id'],'planner')}}

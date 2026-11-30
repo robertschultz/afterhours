@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import copy
 import queue
 import threading
+import time
 import unittest
 from unittest.mock import Mock,patch
 from hyphy_engine import ai_mix, copilot_commands, dj_agent
@@ -339,6 +340,72 @@ class OpeningTests(unittest.TestCase):
                 if discover:
                     self.assertLess(trace.index('measure:Oceans'),trace.index('search:Forrest Frank'))
                     self.assertLess(trace.index('search:Forrest Frank'),trace.index('measure:UP!'))
+
+    def test_cold_timed_opening_uses_actual_mixer_ready_clock_and_preserves_full_fade(self):
+        for arm_at, later_exit, expected in ((16,True,60),(32,True,188),(32,False,None)):
+            with self.subTest(arm_at=arm_at,later_exit=later_exit):
+                s,report,trace,loaded,analysis,_arm,_ready=self.forrest_opening()
+                first,next_track=(report['tracks'][i] for i in (0,2))
+                s.plan([first['id'],next_track['id']],source='planner',max_tempo_shift=2)
+                if not later_exit:first['cueCandidates']=first['cueCandidates'][:1]
+                elapsed=[.5]
+                timing_ready=threading.Event()
+                base_telemetry,base_update,base_prepare=s.telemetry,s.update,s.prepare_deck
+                after_arm=[]
+
+                def telemetry(client, **kwargs):
+                    state=base_telemetry(client)
+                    state['sampledAt']=time.time()
+                    deck=state['decks'][0]
+                    if deck['playing']:
+                        deck.update(position=elapsed[0],beatPosition=elapsed[0]*deck['bpm']/60)
+                        base_update(telemetry=state)
+                    if kwargs.get('clock_only'):after_arm.append(elapsed[0])
+                    return state
+
+                def prepare(*args,**kwargs):
+                    base_prepare(*args,**kwargs)
+                    elapsed[0]=14
+
+                def analyze(*args):
+                    elapsed[0]=10
+                    return analysis(*args)
+
+                def arm(_client,_outgoing,_incoming,recipe):
+                    recipe['leadControlNote']='Fixture mixer verified.'
+                    elapsed[0]=arm_at
+
+                def update(**values):
+                    base_update(**values)
+                    if (values.get('timing') or {}).get('basis')=='cadence-measured-exit':timing_ready.set()
+
+                s.telemetry,s.update,s.prepare_deck=telemetry,update,prepare
+                with (patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+                      patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analyze),
+                      patch('hyphy_engine.cue_planner.verify_receipts'),patch('hyphy_engine.tempo_planner.TempoRamp') as ramp):
+                    mixer.return_value.baselines={}
+                    mixer.return_value.arm.side_effect=arm
+                    mixer.return_value.targets.return_value={}
+                    ramp.return_value.tick.return_value={}
+                    s.start(initialize_mixer=True,immediate=True,rolling_queue=True,entry_cadence=[30])
+                    if expected is None:
+                        s.worker.join(3)
+                        self.assertEqual(s.snapshot()['startup']['status'],'handoff-held')
+                        self.assertEqual(s.snapshot()['phase'],'takeover')
+                        self.assertFalse(timing_ready.is_set())
+                    else:
+                        self.assertTrue(timing_ready.wait(3),s.snapshot()['message'])
+                        state=s.snapshot();timing=state['timing']
+                        self.assertEqual(timing['mixAtBeat'],expected)
+                        self.assertEqual([cue['exitBeat'] for cue in state['analysis']['tracks'][0]['cueCandidates']],[60,188])
+                        self.assertEqual(timing['endBeat']-timing['mixAtBeat'],state['executionPlan']['transitions'][0]['fadeBeats'])
+                        self.assertAlmostEqual(timing['plannedEntryInterval'],expected*60/first['bpm'],places=5)
+                    self.assertEqual(after_arm[0],arm_at)
+                    self.assertEqual(loaded,[next_track['id']])
+                    self.assertEqual(trace.count('deck 1 play'),1)
+                    self.assertNotIn('deck 2 play',trace)
+                    self.assertTrue(s.snapshot()['telemetry']['decks'][0]['playing'])
+                    s.stop();s.worker.join(3)
 
     def test_forrest_opening_never_replaces_a_pinned_or_operator_successor(self):
         for protected in ('pin','late-pin','operator','spare-playing','late-spare-playing'):

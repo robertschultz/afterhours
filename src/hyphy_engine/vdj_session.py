@@ -3383,6 +3383,63 @@ class DJSession:
 
         return before_crossfade
 
+    def observe_timed_mixer_exit(self, client, active, incoming, current, expected_id, goal,
+                                 prepared_handoff=None, cue=None, tracks=(), physical_decks=()):
+        """Finish a fresh mixer readback on the bar instead of starting it there."""
+        beat = current['beatPosition']
+        beat_seconds = 60/max(40,current['bpm'])
+        for attempt in range(3):
+            self.check()
+            with self.lock:
+                control = self.state['copilot']
+                if control['held'] or (control.get('command') or {}).get('status') == 'pending':
+                    return None
+            began = time.monotonic()
+            reading = self.telemetry(client, clock_only=True)
+            outgoing, cued = reading['decks'][active-1], reading['decks'][incoming-1]
+            if (outgoing['id'] != current['id'] or outgoing['playing'] is not True
+                    or cued.get('id') != expected_id or cued['playing'] is not False
+                    or abs(reading['crossfader']-deck_rotation.crossfader_end(active))>.02):
+                raise MixerControlChanged('The playing pair changed before the handoff. No transition was sent.')
+            self.mixer.validate_armed(client)
+            if prepared_handoff is not None:
+                def read_launch(field, deck=None, argument=None):
+                    return prepared_handoff.read_field(client,field,deck,argument)
+
+                position = cued.get('position')
+                native_tempo = number(read_launch('bpm',active),40,300)
+                cued_tempo = number(read_launch('bpm',incoming),40,300)
+                if (not self.matches_recording(client,tracks[0],active)
+                        or not self.matches_recording(client,tracks[1],incoming)
+                        or abs(number(read_launch('beat_position',incoming),-10000,100000)-cue['entryBeat'])>.2
+                        or (position is not None and abs(position-cue['entrySeconds'])>.2)
+                        or abs(native_tempo-cued_tempo)>.15
+                        or not as_bool(read_launch('master_deck',active))
+                        or not as_bool(read_launch('playing',active))
+                        or any(as_bool(read_launch('playing',deck)) for deck in physical_decks if deck!=active)
+                        or not all(as_bool(read_launch('crossfader_side',deck,deck_rotation.side(deck)))
+                                   for deck in (active,incoming))
+                        or abs(number(read_launch('crossfader'),0,1)-deck_rotation.crossfader_end(active))>.02):
+                    raise MixerControlChanged('The cue, tempo or sync reference changed before the handoff. No Play was sent.')
+                reading = {**reading,'decks':list(reading['decks'])}
+                reading['decks'][active-1] = {**outgoing,'bpm':native_tempo}
+                reading['decks'][incoming-1] = {**cued,'bpm':cued_tempo}
+                beat_seconds = 60/native_tempo
+            sampled_at = time.monotonic()
+            observed = number(prepared_handoff.read_field(client,'beat_position',active) if prepared_handoff is not None
+                              else self.read(client,'beat_position',active),-10000,100000)
+            duration = time.monotonic()-began
+            if observed < beat-.2:
+                raise MixerControlChanged('The outgoing beat clock moved before the handoff. No transition was sent.')
+            if observed >= goal or attempt == 2:
+                return observed, duration, reading, sampled_at
+            # Aim just inside the one-beat window using the cost of this
+            # connection's last read group. The next group is fully re-read.
+            delay = (goal-observed+.125)*beat_seconds-duration
+            if delay > 0:
+                self.sleep(delay)
+            beat = observed
+
     def incoming_loop_intro(self, track, cue):
         """Find a candidate while there is runway to read verified analysis."""
         evidence = next((item for item in (self.snapshot().get('analysis') or {}).get('tracks', [])
@@ -3918,6 +3975,28 @@ class DJSession:
                 waiting_for_continuation=False
                 stems_check_at=0
                 retried_mixer_window=False
+                prepared_handoff = None
+                play_scope = None
+                play_deadline = None
+                physical_decks = self.decks
+
+                def launch_scope():
+                    state = self.state
+                    active_index = state['index']
+                    return (timed_catalog_scope(state,self.folder),active_index,
+                            (state.get('executionPlan') or {}).get('id'),
+                            tuple(row['id'] for row in state['order'][active_index:active_index+2]))
+
+                def require_launch_scope(scope, phase):
+                    self.check()
+                    if play_deadline is not None and time.monotonic()>=play_deadline:
+                        raise RollingContinuationHeld('The verified Play window ended. The current track keeps playing.')
+                    control = self.state['copilot']
+                    if (not self.state['active'] or self.state['phase'] != phase or launch_scope() != scope
+                            or control['mode']=='off' or control['held']
+                            or (control.get('command') or {}).get('status')=='pending'):
+                        raise MixerControlChanged('The handoff lost its playback authority. No Play was sent.')
+
                 can_prefetch_while_playing=bool(entry_cadence and planned and not final
                                                and callable(getattr(client,'catalog_step_budget',None)))
                 while True:
@@ -4010,30 +4089,53 @@ class DJSession:
                     if current['beatPosition']>=goal and runway>=16 and not waiting_for_continuation:
                         waiting_for_continuation=True
                         self.event('Keeping the current track playing while the upcoming handoff is verified.', 'queue')
+                    guard_plain_play = bool(planned and loop_strategy=='none')
+                    mixer_lead = max(8,current['bpm']*4/60) if guard_plain_play else max(4,current['bpm']*1.5/60)
+                    if self.mixer and not final and entry_cadence and (
+                            current['beatPosition']>=goal or
+                            ((not tempo_row or self.tempo_ramp.done)
+                             and current['beatPosition']>=goal-mixer_lead)):
+                        if guard_plain_play:
+                            with self.lock:
+                                play_scope = launch_scope()
+                            play_deadline = observed_at+(goal+1-current['beatPosition'])*60/max(40,current['bpm'])
+                            if self.native_analysis:
+                                count = number(self.read(client,'deck_count'),2,4)
+                                if count not in (2,4) or max(self.decks)>count:
+                                    raise MixerControlChanged('The native deck layout changed. No Play was sent.')
+                                physical_decks = tuple(range(1,int(count)+1))
+                            prepared_handoff = NativeHandoff(self.q,self.send,self.sleep)
+                            native_deadline = getattr(client,'native_deadline',None)
+                            budget = native_deadline(play_deadline) if callable(native_deadline) else nullcontext()
+                            with budget, self.preparation_authority(lambda:require_launch_scope(play_scope,'playing')):
+                                prepared_handoff.prepare_transport(client,active,incoming,window['fadeBeats'],self.decks)
+                            break
+                        checked = self.observe_timed_mixer_exit(client,active,incoming,current,expected['id'],goal)
+                        if checked is None or checked[0] < goal:
+                            self.sleep(.04)
+                            continue
+                        observed, duration, t, sampled_at = checked
+                        current={**t['decks'][active-1],'beatPosition':observed}
+                        if tempo_row and self.tempo_ramp.done and abs(current['bpm']-tempo_row['toBpm'])>.2:
+                            raise MixerControlChanged('Deck tempos moved after alignment. No transition was sent.')
+                        if observed-goal>1:
+                            if retried_mixer_window:
+                                raise BridgeError('Mixer checks missed the transition window. No late transition was started.')
+                            missed_goal = goal
+                            try:
+                                window=copilot_commands.retime(self.snapshot(),current,recipe['fadeBeats'],
+                                    entry_interval=entry_cadence[index % len(entry_cadence)],actual_entry=window,
+                                    latest_beat=goal+min(16,current['bpm']*8/60),
+                                    elapsed_loop_seconds=elapsed_loop_seconds)
+                            except ValueError as exc:
+                                raise BridgeError('Mixer checks missed the transition window. '+str(exc)) from exc
+                            retried_mixer_window=True
+                            start_beat,goal=window['entryBeat'],window['mixAtBeat']
+                            self.update(targetBeat=goal,timing=dict(window),segmentBeats=window['segmentBeats'])
+                            self.event('Mixer readback arrived late. Waiting for a nearby verified bar.', 'timing',
+                                missedBeat=missed_goal, observedBeat=observed, readbackSeconds=duration)
+                            continue
                     if current['beatPosition'] >= goal and runway<16:
-                        if self.mixer and not final and entry_cadence:
-                            # Assess mixer state before committing to the
-                            # handoff. A delayed reply can consume this bar.
-                            self.mixer.validate_armed(client)
-                            observed=number(self.read(client,'beat_position', active),-10000,100000)
-                            if observed<goal:
-                                raise MixerControlChanged('The outgoing beat clock moved before the handoff. No transition was sent.')
-                            current={**current,'beatPosition':observed}
-                            if observed-goal>1:
-                                if retried_mixer_window:
-                                    raise BridgeError('Mixer checks missed the transition window. No late transition was started.')
-                                try:
-                                    window=copilot_commands.retime(self.snapshot(),current,recipe['fadeBeats'],
-                                        entry_interval=entry_cadence[index % len(entry_cadence)],actual_entry=window,
-                                        latest_beat=goal+min(16,current['bpm']*8/60),
-                                        elapsed_loop_seconds=elapsed_loop_seconds)
-                                except ValueError as exc:
-                                    raise BridgeError('Mixer checks missed the transition window. '+str(exc)) from exc
-                                retried_mixer_window=True
-                                start_beat,goal=window['entryBeat'],window['mixAtBeat']
-                                self.update(targetBeat=goal,timing=dict(window),segmentBeats=window['segmentBeats'])
-                                self.event('Mixer readback arrived late. Waiting for a nearby verified bar.', 'timing')
-                                continue
                         if current['beatPosition'] - goal > 1 and not waiting_for_continuation:
                             if planned:
                                 raise BridgeError('The analyzed transition window was missed. Scheduling stopped; no substitute cue was used.')
@@ -4121,11 +4223,43 @@ class DJSession:
                         raise BridgeError('Mixer checks missed the transition window. No late transition was started.')
                     current={**current,'beatPosition':observed}
                 self.availability.require_track(expected)
-                self.update(phase='mixing', message=f"Mixing {track['title']} → {expected['title']}")
-                self.event(f"{fade_beats//4}-bar blend · {track['title']} → {expected['title']}", 'mix')
                 dispatch_at = time.time()
-                self.handoff=NativeHandoff(self.q,self.send,self.sleep)
+                observed_start_beat = current['beatPosition']
+                self.handoff=prepared_handoff or NativeHandoff(self.q,self.send,self.sleep)
                 handoff_options = {'decks': self.decks} if len(self.decks)>2 else {}
+                if prepared_handoff is not None:
+                    @contextmanager
+                    def play_guard():
+                        native_deadline = getattr(client,'native_deadline',None)
+                        if play_deadline is None or time.monotonic()>=play_deadline:
+                            raise RollingContinuationHeld('The verified Play window ended. The current track keeps playing.')
+                        budget = native_deadline(play_deadline) if callable(native_deadline) else nullcontext()
+                        with budget:
+                            checked = self.observe_timed_mixer_exit(client,active,incoming,current,expected['id'],goal,
+                                                                   prepared_handoff,planned['selections'][index+1],
+                                                                   (track,expected),physical_decks)
+                            if checked is None:
+                                raise MixerControlChanged('The handoff lost its playback authority. No Play was sent.')
+                            last, _, reading, sampled_at = checked
+                            outgoing = reading['decks'][active-1]
+                            if tempo_row and abs(outgoing['bpm']-tempo_row['toBpm'])>.2:
+                                raise MixerControlChanged('Deck tempos moved after alignment. No transition was sent.')
+                            deadline = min(play_deadline,sampled_at+(goal+1-last)*60/max(40,outgoing['bpm']))
+                            if not goal<=last<=goal+1 or time.monotonic()>=deadline:
+                                raise RollingContinuationHeld('The verified Play window ended. The current track keeps playing.')
+                            final_budget = native_deadline(deadline) if callable(native_deadline) else nullcontext()
+                            with self.lock, self.availability.lock, final_budget:
+                                require_launch_scope(play_scope,'playing')
+                                self.availability.require_track(expected)
+                                if time.monotonic()>=deadline:
+                                    raise RollingContinuationHeld('The verified Play window ended. The current track keeps playing.')
+                                self.state['phase']='mixing'
+                                yield {'at':time.time(), 'beat':last}
+
+                    handoff_options['play_guard'] = play_guard
+                else:
+                    self.update(phase='mixing', message=f"Mixing {track['title']} → {expected['title']}")
+                    self.event(f"{fade_beats//4}-bar blend · {track['title']} → {expected['title']}", 'mix')
                 loop_plan = loop_swap = None
                 source_signal = getattr(client, 'supports_source_signal', False) is True
                 if loop_strategy == 'outgoing':
@@ -4146,12 +4280,20 @@ class DJSession:
                     if gate is not None:
                         handoff_options['before_crossfade'] = gate
                 loop_state = self.handoff.dispatch(client,active,incoming,fade_beats,**handoff_options)
+                if self.handoff.play_receipt is not None:
+                    dispatch_at = self.handoff.play_receipt['at']
+                    observed_start_beat = self.handoff.play_receipt['beat']
+                    self.update(phase='mixing', message=f"Mixing {track['title']} → {expected['title']}")
+                    self.event(f"{fade_beats//4}-bar blend · {track['title']} → {expected['title']}", 'mix',
+                               playDispatchedAt=dispatch_at, observedStartBeat=observed_start_beat)
                 if self.mixer:
                     self.mixer.begin(client)
                 deadline = time.monotonic() + fade_beats*60/target + 8
                 evidence = {'from': track['id'], 'to': expected['id'], 'at': dispatch_at, 'samples': [],
-                            'timing': copy.deepcopy(window), 'observedStartBeat':current['beatPosition'],
+                            'timing': copy.deepcopy(window), 'observedStartBeat':observed_start_beat,
                             'incomingCueBeat':entries[incoming], 'recipe':recipe, 'mixerSamples':[]}
+                if self.handoff.play_receipt is not None:
+                    evidence['playConfirmedAt'] = self.handoff.play_confirmed_at
                 if loop_strategy == 'incoming':
                     if loop_state is None:
                         reason = ('Measured incoming-signal verification is disabled or unavailable.' if not source_signal

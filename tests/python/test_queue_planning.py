@@ -466,6 +466,175 @@ class QueuePlanningTests(unittest.TestCase):
                     self.assertIsNone(session.adopt_queue(0))
                     execute.assert_not_called()
 
+    def test_ordinary_exact_curator_peer_uses_the_measured_runway_or_yields(self):
+        from functools import partial
+
+        for condition in ('compatible','different-style','different-key','held','new-folder','short-runway','manual-search',
+                          'stale-reading','invalid-admission','outgoing-stopped','physical-cue','physical-fader','dispatch-race'):
+            with self.subTest(condition=condition):
+                session,tail,_,_,_=self.ordinary_curator_tail(index=0)
+                first,cued = session.state['order']
+                repeat = catalog_track('repeat-take','Cached repeat','Fixture Artist')
+                peer = catalog_track('distinct-take','Exact peer','Different Artist')
+                for row in (repeat,peer):
+                    row['engine']['folder_id'] = session.folder['id']
+                if condition=='different-style':peer['genre']='Country'
+                if condition=='different-key':peer['camelot']='2B'
+                session.update(candidates=[first,cued,repeat])
+                reading = session.state['telemetry']
+                if condition=='invalid-admission':reading['crossfader'] = .35
+                now = [100.]
+                if condition=='manual-search':
+                    prior = CatalogSearch(session,['Explicit operator search'],'','',40,300,clock=lambda:now[0])
+                    session.catalog_job = prior
+                curator = Mock(enabled=True)
+                curator.related_artists.return_value = ()
+                curator.hints.return_value = ({'artist':peer['artist'],'title':peer['title']},)
+                roller = RollingQueue(curator)
+                lookahead = 18 if condition=='short-runway' else 19.75
+                client = Mock(catalog_step_budget=lambda seconds:nullcontext())
+                read = {'metadata':peer,'id':peer['engine']['selection_id'],'artist':peer['artist']}
+
+                def folder(*args):
+                    if condition=='dispatch-race':reading['decks'][1]['id'] = 'operator-borrowed-deck'
+                    return session.folder
+
+                with (patch('hyphy_engine.vdj_session.CatalogSearch',partial(CatalogSearch,clock=lambda:now[0])),
+                      patch.object(session.catalog,'folder',side_effect=folder),
+                      patch.object(session.catalog,'selected',return_value=read) as selected,
+                      patch.object(session,'send') as send, patch.object(session,'execute') as execute):
+                    roller.tick(session,lookahead,lookahead_seconds=lookahead)
+                    if condition in ('short-runway','manual-search','invalid-admission'):
+                        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],repeat['id'])
+                        if condition=='manual-search':self.assertIs(session.catalog_job,prior)
+                        else:self.assertIsNone(session.catalog_job)
+                        send.assert_not_called()
+                        execute.assert_not_called()
+                        continue
+                    self.assertIsNone(session.state['queuedUpdate'])
+                    job = session.catalog_job
+                    self.assertEqual(job.terms,['Different Artist Exact peer'])
+                    self.assertEqual(job.deadline,101.75)
+                    if condition=='held':
+                        session.state['copilot']['held'] = True
+                    if condition=='new-folder':
+                        session.folder = {'id':locator_digest('another source')}
+                    if condition=='physical-cue':reading['decks'][1]['id'] = 'operator-borrowed-deck'
+                    if condition=='physical-fader':reading['crossfader'] = .35
+                    if condition=='outgoing-stopped':reading['decks'][0]['playing'] = False
+                    if condition=='stale-reading':reading['sampledAt'] -= 4
+                    session.service_catalog(client,19.75,lookahead_seconds=19.75)
+                    if condition in ('held','new-folder','stale-reading','outgoing-stopped','physical-cue',
+                                     'physical-fader','dispatch-race'):
+                        self.assertTrue(job.done)
+                        selected.assert_not_called()
+                        send.assert_not_called()
+                        execute.assert_not_called()
+                        self.assertIsNone(session.state['queuedUpdate'])
+                        continue
+                    now[0] += session.catalog.settle_seconds
+                    for _ in range(2):session.service_catalog(client,19.25,lookahead_seconds=19.25)
+                    self.assertEqual(job.seen,{peer['id']} if condition=='compatible' else set())
+                    if not job.done:
+                        session.service_catalog(client,18,lookahead_seconds=18)
+                        self.assertTrue(job.done)
+                    roller.tick(session,17,lookahead_seconds=17)
+                    self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],
+                                     (peer if condition=='compatible' else repeat)['id'])
+                    self.assertEqual(session.state['queuedUpdate']['protectedIds'],[first['id'],cued['id']])
+                    self.assertEqual(session.state['order'],[first,cued])
+                    execute.assert_not_called()
+
+    def test_ordinary_pending_curator_peer_cannot_restart_the_measured_window(self):
+        from functools import partial
+
+        for condition in ('ready-before-bounds','late-result','changed-folder'):
+            with self.subTest(condition=condition):
+                session,tail,source,roller,clock = self.ordinary_curator_tail(index=0)
+                pair = session.state['order']
+                repeat = catalog_track('early-repeat','Another recording',tail['artist'])
+                repeat['engine']['folder_id'] = session.folder['id']
+                session.update(candidates=[*pair,repeat])
+                source.related_artists = Mock(return_value=())
+                with (patch('hyphy_engine.hyphy_curator_refill.Thread'),
+                      patch('hyphy_engine.vdj_session.CatalogSearch',partial(CatalogSearch,clock=lambda:clock[0]))):
+                    roller.tick(session,19.75,lookahead_seconds=19.75)
+                    self.assertIsNone(session.state['queuedUpdate'])
+                    self.assertIsNone(session.catalog_job)
+                    future = source.future
+                    clock[0] += 2 if condition=='late-result' else .75
+                    if condition=='changed-folder':
+                        session.folder = {'id':locator_digest('new folder')}
+                    future.set_result(({'artist':'Different artist','title':'Exact peer'},))
+                    roller.tick(session,19.75,lookahead_seconds=19.75)
+                    if condition=='ready-before-bounds':
+                        self.assertIsNone(session.state['queuedUpdate'])
+                        self.assertEqual(session.catalog_job.deadline,11.75)
+                        self.assertEqual(session.catalog_job.terms,['Different artist Exact peer'])
+                    else:
+                        self.assertIsNone(session.catalog_job)
+                        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],repeat['id'])
+                    self.assertEqual(session.state['order'],pair)
+
+    def test_ready_generic_reservation_keeps_its_existing_deadline_when_a_repeat_appears(self):
+        from functools import partial
+
+        session,tail,source,roller,clock = self.ordinary_curator_tail(index=0)
+        pair = session.state['order']
+        repeat = catalog_track('late-repeat','Another recording',tail['artist'])
+        repeat['engine']['folder_id'] = session.folder['id']
+        source.related_artists = Mock(return_value=())
+        with (patch('hyphy_engine.hyphy_curator_refill.Thread') as launch,
+              patch('hyphy_engine.vdj_session.CatalogSearch',partial(CatalogSearch,clock=lambda:clock[0]))):
+            roller.tick(session,25,lookahead_seconds=25)
+            self.assertEqual(session.state['rollingQueue']['reason'],'curator-pending')
+            future = source.future
+            clock[0] += PENDING_LOOKUP_SECONDS-.25
+            future.set_result(({'artist':'Different artist','title':'Exact peer'},))
+            session.update(candidates=[*pair,repeat])
+            roller.tick(session,19.75,lookahead_seconds=19.75)
+            job = session.catalog_job
+            self.assertEqual(job.terms,['Different artist Exact peer'])
+            self.assertEqual(job.deadline,10+PENDING_LOOKUP_SECONDS)
+            self.assertEqual(session.state['rollingQueue']['status'],'searching')
+            self.assertIsNone(session.state['queuedUpdate'])
+            self.assertEqual(launch.call_count,1)
+            self.assertIs(source.future,future)
+            clock[0] += .3
+            with patch.object(session,'send') as send:
+                session.service_catalog(Mock(),19.75,lookahead_seconds=19.75)
+                send.assert_not_called()
+            self.assertTrue(job.done)
+            roller.tick(session,17,lookahead_seconds=17)
+            self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],repeat['id'])
+            self.assertEqual(session.state['order'],pair)
+
+    def test_terminal_curator_reservation_uses_one_compatible_repeat_without_a_new_lookup(self):
+        for result in ('failure','empty','same-artist'):
+            with self.subTest(result=result):
+                session,tail,source,roller,_ = self.ordinary_curator_tail(index=0)
+                pair = session.state['order']
+                repeat = catalog_track('compatible-repeat','Another recording',tail['artist'])
+                repeat['engine']['folder_id']=session.folder['id']
+                source.related_artists=Mock(return_value=())
+                with patch('hyphy_engine.hyphy_curator_refill.Thread') as launch:
+                    roller.tick(session,25,lookahead_seconds=25)
+                    self.assertEqual(session.state['rollingQueue']['reason'],'curator-pending')
+                    if result=='failure':
+                        source.future.set_exception(RuntimeError('Fixture catalog unavailable'))
+                    elif result=='empty':
+                        source.future.set_result(())
+                    else:
+                        source.future.set_result(({'artist':tail['artist'],'title':'Same artist exact lead'},))
+                    session.update(candidates=[*pair,repeat])
+                    roller.tick(session,23,lookahead_seconds=23)
+                    draft=session.state['queuedUpdate']
+                    self.assertEqual(draft['rollingTrackId'],repeat['id'])
+                    self.assertEqual(draft['protectedIds'],[row['id'] for row in pair])
+                    self.assertEqual(session.state['order'],pair)
+                    self.assertIsNone(session.catalog_job)
+                    self.assertEqual(launch.call_count,1)
+
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')
         self.assertEqual(result['ids'], ['a', 'b', 'c', 'x', 'd'])
@@ -1152,6 +1321,10 @@ class QueuePlanningTests(unittest.TestCase):
                        rollingQueue={'status':'ready'},executionPlan={'id':'plan','applied':True,'targetBpm':125},
                        analysis={'tracks':[{**tail, 'duration':240,
                            'cueCandidates':[{'exitBeat':256, 'endBeat':272, 'maxBlendBeats':16, 'replayVerified':True}]}]})
+        if index==0:
+            session.update(telemetry={'sampledAt':time.time(),'crossfader':0,'decks':[
+                {'deck':number,'id':row['id'],'loaded':True,'playing':number==1}
+                for number,row in enumerate(order,1)]})
         clock = [10]
         relation_cache = Mock()
         relation_cache.get.return_value.status = 'unavailable'

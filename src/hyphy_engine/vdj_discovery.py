@@ -179,6 +179,7 @@ class CatalogSearch:
         """One bounded browser operation; the music worker chooses a safe gap."""
         s=self.session;now=self.clock();s.check()
         if self.done:return
+        exact_peer = getattr(self,'ordinary_curator_peer',False) is True
         scoped = self.rolling or self.timed_scope is not None or self.provisional_opening
         guard = s.lock if scoped else nullcontext()
 
@@ -207,7 +208,7 @@ class CatalogSearch:
             if self.retry_at is not None:
                 if now<self.retry_at:return
                 self.retry_at=None
-            if (self.timed_scope is not None or self.opening_ready or self.genre_page) and self.examined >= self.max_rows:
+            if (self.timed_scope is not None or self.opening_ready or self.genre_page or exact_peer) and self.examined >= self.max_rows:
                 self.finish('Search row limit reached. Keeping the recordings already found.');return
         if self.phase=='settle' and now<self.ready_at:return
         current_folder=s.catalog.folder(client)
@@ -253,11 +254,11 @@ class CatalogSearch:
         try:selected=s.catalog.selected(client,True)
         except CatalogTemporarilyUnavailable:raise
         except BridgeDeadlineReached:
-            if self.related_prefetch or self.genre_page:
+            if self.related_prefetch or self.genre_page or exact_peer:
                 raise
             selected=None
         except BridgeError:
-            if self.genre_page:
+            if self.genre_page or exact_peer:
                 raise
             selected=None
         matches=False
@@ -278,10 +279,11 @@ class CatalogSearch:
                 matches=matches and bool(names) and self.genre_page_credits.isdisjoint(names)
         with guard:
             if scoped:authorize()
-            if self.related_prefetch:
+            if self.related_prefetch or exact_peer:
                 client.check_budget()
                 if self.clock()>=self.deadline:
-                    self.finish('The related-artist search window ended.');return
+                    self.finish('The exact recording search window ended.' if exact_peer else
+                                'The related-artist search window ended.');return
             if self.opening_ready and self.clock()>=self.deadline:
                 self.finish('Search window ended. Keeping the recordings already found.')
                 return
@@ -303,7 +305,7 @@ class CatalogSearch:
                         self.resolved_references[track['id']] = self.public_reference
                 if matches and track['id'] not in self.seen:
                     usable = True
-                    if self.related_prefetch or getattr(self,'genre_redirect',None) or self.genre_page:
+                    if self.related_prefetch or exact_peer or getattr(self,'genre_redirect',None) or self.genre_page:
                         # The speculative window has no spare budget for
                         # SQLite contention. Normal analysis archives accepted rows.
                         witness = related_catalog_witness(track)

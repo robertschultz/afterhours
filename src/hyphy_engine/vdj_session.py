@@ -21,7 +21,8 @@ from hyphy_engine.playback import (
     console_control, console_controls, execute_playback, read_playback, refresh_console_controls,
 )
 from hyphy_engine.track_metadata import musical_key, remember_work, repeats_work, work_history
-from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest, search_terms as split_search_terms
+from hyphy_engine.catalog import (CatalogTemporarilyUnavailable, is_digest, locator_digest as identity,
+                                  recording_digest, search_terms as split_search_terms)
 from hyphy_engine.vdj_mixing import (
     NativeHandoff, TransitionMixer, MixerControlChanged, ShortEQInputUnverified,
     SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, mixer_control_readback, transition_recipe,
@@ -2018,6 +2019,11 @@ class DJSession:
             return
         try:job.step(client)
         except RollingCatalogRevoked as exc:job.finish(str(exc))
+        except CatalogTemporarilyUnavailable:
+            if rolling:
+                job.retry_catalog()
+            else:
+                job.catalog_unavailable()
         except (BridgeError,ValueError,OSError) as exc:
             job.done=True;job.publish('error',str(exc));self.event(str(exc),'catalog')
 
@@ -2043,8 +2049,14 @@ class DJSession:
             with limit(min(1, margin, remaining)):
                 job.step(client)
         except (BridgeError,ValueError,OSError) as error:
-            message = ('The related-artist catalog step reached its timing limit.'
-                       if isinstance(error,BridgeDeadlineReached) else str(error))
+            if isinstance(error,CatalogTemporarilyUnavailable):
+                # A speculative lookup yields its short window to the
+                # prepared handoff, even during a confirmed metadata outage.
+                message = 'The catalog is temporarily unavailable. Keeping the prepared queue.'
+            elif isinstance(error,BridgeDeadlineReached):
+                message = 'The related-artist catalog step reached its timing limit.'
+            else:
+                message = str(error)
             with self.lock:
                 if self.catalog_job is job and not job.done:
                     job.finish(message)
@@ -3166,7 +3178,7 @@ class DJSession:
             raise
         return (None, target) if prefer_restored else None
 
-    def load(self, client, track, deck, *, reuse_selected=False):
+    def load(self, client, track, deck, *, reuse_selected=False, measured_rearm=False):
         self.availability.require_track(track)
         authorize = getattr(self._preparation_authority, 'authorize', None)
         dispatch = {}
@@ -3174,11 +3186,28 @@ class DJSession:
             if getattr(self.loader, 'supports_scoped_load', False) is not True:
                 raise OpeningHandoffHeld('The recording loader cannot fence that provisional handoff.')
             dispatch['dispatch'] = lambda script: self.send(client, script)
-        restored = self.locate_for_load(client, track, deck, reuse_selected=reuse_selected)
+        restored = None
+        folder = self.folder['id']
+        if measured_rearm:
+            self.check()
+            self.require_recording_identity(track)
+            # A retained, measured route can use its existing exact locator.
+            # VirtualDJ verifies both the provider edition and the digest here
+            # without asking its live catalog or parsing the native library.
+            if getattr(self.loader,'supports_exact_automatic_preparation',False) is True:
+                retained = self.loader.automatic_preparation_handle(track)
+            else:
+                retained = self.loader.find(track['engine']['selection_id'])
+            if retained is not None:
+                restored = (retained,self.loader.paused_target(client,deck))
+        if restored is None:
+            restored = self.locate_for_load(client, track, deck, reuse_selected=reuse_selected)
         # Both paths keep their one-dispatch confirmation contract. A private
         # locator never falls back to a second Load after a lost/wrong readback.
         def before_dispatch():
             self.check()
+            if measured_rearm and (self.folder or {}).get('id')!=folder:
+                raise BridgeError('The catalog folder changed before rearming the measured recording.')
             if authorize is not None:
                 authorize()
             self.availability.require_track(track)
@@ -3186,10 +3215,10 @@ class DJSession:
         if restored:
             recording, target = restored
             result = self.loader.load_restored(client, deck, recording, track['engine']['selection_id'],
-                                          self.folder['id'], target, before_dispatch=before_dispatch,
+                                          folder, target, before_dispatch=before_dispatch,
                                           wait=lambda seconds: self.wait_observed(client, seconds), **dispatch)
         else:
-            result = self.loader.load_selected(client, deck, track['engine']['selection_id'], self.folder['id'],
+            result = self.loader.load_selected(client, deck, track['engine']['selection_id'], folder,
                                    before_dispatch=before_dispatch, wait=lambda seconds: self.wait_observed(client, seconds), **dispatch)
         if result.get('verified'):
             return
@@ -3321,7 +3350,7 @@ class DJSession:
         self.update(telemetry=result)
         return result
 
-    def analyze_deck(self, client, track, deck, clock=None):
+    def analyze_deck(self, client, track, deck, clock=None, *, measured_rearm=False):
         self.require_recording_identity(track)
         self.availability.require_track(track)
         self.crate.upsert(track,source='analysis',analysis='attempted')
@@ -3329,7 +3358,8 @@ class DJSession:
         already_loaded = as_bool(self.read(client,'loaded', deck))
         same = already_loaded and self.matches_recording(client, track, deck)
         if not same:
-            self.load(client, track, deck)
+            options = {'measured_rearm':True} if measured_rearm else {}
+            self.load(client, track, deck, **options)
         self.execute(client, Action('key_lock', deck))
         # New streaming loads can initially expose catalog values before native
         # analysis replaces them. Require a bounded stable window, not one read.
@@ -3480,13 +3510,14 @@ class DJSession:
         with self.lock:
             return self.state.get('maxTempoShift', 8) / 100
 
-    def prepare_deck(self, client, track, deck, target_bpm, cue=None, checked=None):
+    def prepare_deck(self, client, track, deck, target_bpm, cue=None, checked=None, *, measured_rearm=False):
         self.require_recording_identity(track)
         self.availability.require_track(track)
         if checked is not None:
             if as_bool(self.read(client,'playing', deck)) or not self.matches_recording(client, track, deck):
                 raise BridgeError('The checked incoming recording changed. No playback was started.')
-        actual=checked if checked is not None else self.analyze_deck(client,track,deck)
+        options = {'measured_rearm':True} if measured_rearm else {}
+        actual=checked if checked is not None else self.analyze_deck(client,track,deck,**options)
         # A variable beat grid can refine the reported tempo as its playhead
         # moves. Small refinements do not invalidate the musical selection;
         # changed key, large revisions and the pitch bound still require a plan.
@@ -4120,15 +4151,19 @@ class DJSession:
             if checked_plan['id']!=planned['id']:
                 raise ValueError('The analyzed mix plan changed. Apply it again before starting.')
             self.verify_analysis_receipts(snapshot['analysis'])
-        def ready(client,track,deck,target,index,override=None):
+        def ready(client,track,deck,target,index,override=None,*,measured_rearm=False):
             nonlocal order,planned
-            if self.catalog_job and getattr(self.catalog_job,'rolling',False):
+            # A measured rearm can leave the browser untouched. If its exact
+            # locator is absent, select() resets an active search before browsing.
+            if not measured_rearm and self.catalog_job and getattr(self.catalog_job,'rolling',False):
                 self.catalog_job.resume_search()
             selected = override or planned
             if len(self.decks)>2:self.release_preparation(client,deck)
             if selected and selected.get('tempoSchedule'):target=selected['tempoSchedule'][index]['fromBpm']
             try:
-                if selected:self.prepare_deck(client,track,deck,target,cue=selected['selections'][index])
+                if selected:
+                    options = {'measured_rearm':True} if measured_rearm else {}
+                    self.prepare_deck(client,track,deck,target,cue=selected['selections'][index],**options)
                 else:self.prepare_deck(client,track,deck,target)
             except CueGridOriginChanged as exc:
                 if override or not selected:
@@ -4176,8 +4211,10 @@ class DJSession:
                 self.event(f"{track['title']}: native key refined; upcoming handoff recalculated locally.",'analysis')
         def preload_following(client,deck,target,index):
             nonlocal order,planned
+            prefer_exact = (rolling is not None and bool(planned and planned.get('applied'))
+                            and recording_digest(order[index]['id'],namespace=self.loader.namespace) is not None)
             try:
-                ready(client,order[index],deck,target,index)
+                ready(client,order[index],deck,target,index,measured_rearm=prefer_exact)
             except NativeStreamRejected:
                 order,planned = self.substitute_rejected_preload(index)
             except TrackMetadataChanged as exc:
@@ -4189,7 +4226,7 @@ class DJSession:
             else:
                 return
             if index < len(order):
-                ready(client,order[index],deck,target,index)
+                ready(client,order[index],deck,target,index,measured_rearm=prefer_exact)
         def work(client):
             nonlocal order,planned,entry_cadence,cadence_anchor
             self.update(rollingQueue={'status': 'ready'} if rolling else None,

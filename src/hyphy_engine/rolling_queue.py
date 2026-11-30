@@ -256,6 +256,7 @@ class RollingQueue:
         self.trajectory_scope = None
         self.trajectory_probe_index = None
         self.trajectory_pages = {}
+        self.ordinary_peer_attempt = None
 
     def refresh_verified_references(self, state, catalog):
         scope = playback_feedback_scope(state)
@@ -556,6 +557,7 @@ class RollingQueue:
             redirect = genre_redirect.active(state)
             crate_only_redirect = genre_redirect.crate_only(state)
             discovery_allowed = not crate_only_redirect and (not trajectory or trajectory['canDiscover'])
+            curator_leads = ()
             if (discovery_allowed and not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
                     and len(order) - state['index'] - 1 <= 2):
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
@@ -567,8 +569,8 @@ class RollingQueue:
                 # Search will consume a reserved result only when it can
                 # resolve it inside an authorized native catalog window.
                 if not ordinary_reservation:
-                    self.hyphy_curator.hints(state, order, style, related_artists,
-                                             activity=session.event, searched=self.searched)
+                    curator_leads = self.hyphy_curator.hints(state,order,style,related_artists,
+                                                            activity=session.event,searched=self.searched)
             if timed_set:
                 eligible_ids = live_matches | deferred_ids
                 candidates = [track for track in candidates if track['id'] in operator_deferred or (
@@ -643,7 +645,9 @@ class RollingQueue:
                         redirect = None
                     if (not crate_only_redirect and not timed_set and not trajectory and not quick and not operator and not redirect
                             and tail_credit & credit(track.get('artist'))
-                            and self.prefetch_distinct(session, state, order, style, related_artists, lookahead_seconds)):
+                            and (self.prefetch_distinct(session,state,order,style,related_artists,lookahead_seconds)
+                                 or not operator_deferred and self.prefetch_curator_peer(
+                                     session,state,order,style,curator_leads,lookahead_seconds))):
                         return
                     try:
                         session.revise_queue(ids + [t['id'] for t in picked] + [track['id']],
@@ -833,6 +837,84 @@ class RollingQueue:
         job.rolling_accepts = lambda row: (available(row)
                 and self.matches_redirect(row,redirect,session.loader.namespace))
 
+    def prefetch_curator_peer(self, session, state, order, style, leads, seconds):
+        """Give a ready exact Curator lead one measured window before a repeat."""
+        job = session.catalog_job
+        if job and not job.done and getattr(job,'ordinary_curator_peer',False) is True:
+            try:
+                job.authorize()
+                if seconds>TIMED_CATALOG_RESERVE_SECONDS and job.clock()<job.deadline:
+                    return True
+                job.finish('The exact peer search yielded to the next measured handoff.')
+            except BridgeError as error:
+                job.finish(str(error))
+            return False
+        if (not leads or not finite(seconds) or seconds<=TIMED_CATALOG_RESERVE_SECONDS or not timed_genre(style)
+                or not ordinary_curator_allowed(state) or session.background_job
+                or EXPLICIT_ROTATION_LIMIT.search(normalized(state.get('agentDirection')))):
+            return False
+        authority = genre_redirect.context(state)
+        if not authority:
+            return False
+        attempt = (*timed_catalog_scope(state,session.folder),state['index'])
+        if self.ordinary_peer_attempt==attempt:
+            return False
+        tail = order[-1]
+        displaced = job if job and not job.done else None
+        if displaced and not self.displaceable_artist_search(displaced,state,tail):
+            return False
+        previous = credit(tail.get('artist'))
+        for lead in leads:
+            names = credit(lead['artist'])
+            term = f"{lead['artist']} {lead['title']}"
+            key = normalized(term)
+            if names and names.isdisjoint(previous) and key and key not in self.searched and len(term)<=95 and ';' not in term:
+                break
+        else:
+            return False
+        if displaced:
+            displaced.finish('The automatic same-artist lookup yielded to an exact Curator lead.')
+        try:
+            session.discover_more(term,bpm_min=max(40,tail['bpm']*.90),bpm_max=min(300,tail['bpm']*1.11))
+        except (ValueError,BridgeError):
+            return False
+        job = session.catalog_job
+        job.rolling = job.reuse_matches = True
+        job.ordinary_curator_peer = True
+        job.target = job.quota = 1
+        job.max_rows = ORDINARY_RELATED_MAX_ROWS
+        job.seconds = min(ORDINARY_RELATED_SEARCH_SECONDS,seconds-TIMED_CATALOG_RESERVE_SECONDS)
+        linked = session.catalog.linked_reference(lead)
+        job.feedback_scope = playback_feedback_scope(state)
+        job.set_rolling_seed(lead['artist'],lead['title'],version=lead.get('version'),
+                             exact_credits=True,linked_provider_reference=linked,
+                             public_reference=lead.get('public_reference'))
+        fresh = self.ordinary_peer_supply(order,style,authority['folderId'],session.loader.namespace)
+        job.rolling_accepts = lambda row: bool(credit(row.get('artist')) and previous.isdisjoint(credit(row.get('artist')))
+                                              and fresh(row))
+        self.authorize_reserved_catalog(session,job,state,order,style)
+        reserved = job.authorize
+
+        def authorize():
+            with session.lock:
+                reserved()
+                if genre_redirect.context(session.state,folder=session.folder)!=authority or session.state.get('queuedUpdate'):
+                    raise RollingCatalogRevoked()
+
+        job.authorize = authorize
+        self.searched.add(key)
+        self.ordinary_peer_attempt = attempt
+        session.event('Checking an exact recording by a different artist before the next handoff.',
+                      'hyphy-curator-discovery',stage='ordinary-curator-peer')
+        return True
+
+    @staticmethod
+    def displaceable_artist_search(job, state, tail):
+        return (job.rolling and not (job.related_prefetch or job.timed_scope or job.rolling_identity
+                or job.provisional_opening or job.recheck_missing) and job.external_request_id is None
+                and len(job.terms)==1 and job.rolling_owner==(state['id'],state['startedAt'])
+                and artist_matches(tail,job.terms[0]))
+
     def prefetch_distinct(self, session, state, order, style, relations, seconds):
         """Give one exact peer a chance before using the same-credit fallback."""
         job = session.catalog_job
@@ -854,13 +936,25 @@ class RollingQueue:
                 or len(order) <= state['index'] + 1):
             return False
         displaced = job if job and not job.done else None
-        if displaced and (not displaced.rolling or displaced.related_prefetch or displaced.timed_scope
-                           or displaced.rolling_identity or displaced.provisional_opening or displaced.recheck_missing
-                           or displaced.external_request_id is not None or len(displaced.terms) != 1
-                           or displaced.rolling_owner != (state['id'], state['startedAt'])
-                           or not artist_matches(order[-1], displaced.terms[0])):
+        if displaced and not self.displaceable_artist_search(displaced,state,order[-1]):
             return False
         return self.search_related(session, state, order, style, relations, None, ordinary=True, displaced=displaced)
+
+    def ordinary_peer_supply(self, order, style, folder, namespace):
+        genre = timed_genre(style)
+        families = ordinary_families(style)
+        tail_key = order[-1].get('camelot')
+        history = work_history(order)
+        used = {row['id'] for row in order} | self.missed | self.measured_fit_misses
+        used_titles = {song_identity(row)[0] for row in order} | self.missed_titles
+
+        def fresh(row):
+            return (row['id'] not in used and song_identity(row)[0] not in used_titles
+                    and timed_catalog_identity(row,folder,namespace)
+                    and (timed_genre(row.get('genre'))==genre or bool(families & ordinary_families(row.get('genre'))))
+                    and camelot_compatible(tail_key,row.get('camelot')) and not repeats_work(row,history))
+
+        return fresh
 
     def search_related(self, session, state, staged, style, relations, revision, *, ordinary=False, displaced=None):
         scope = timed_catalog_scope(state, session.folder) if ordinary else self.timed_scope
@@ -925,19 +1019,7 @@ class RollingQueue:
         job.deadline = job.clock() + (ORDINARY_RELATED_SEARCH_SECONDS if ordinary else 12)
         fresh = self.fresh_native_supply(state,staged,style,scope[2],session.loader.namespace) if final_tail else None
         if ordinary:
-            genre = timed_genre(style)
-            families = ordinary_families(style)
-            tail_key = staged[-1].get('camelot')
-            history = work_history(staged)
-            used_titles = {song_identity(row)[0] for row in staged} | self.missed_titles
-            excluded_ids = self.missed | self.measured_fit_misses
-
-            def fresh(row):
-                return (row['id'] not in excluded_ids and song_identity(row)[0] not in used_titles
-                        and timed_catalog_identity(row, scope[2], session.loader.namespace)
-                        and (timed_genre(row.get('genre')) == genre or bool(families & ordinary_families(row.get('genre'))))
-                        and camelot_compatible(tail_key, row.get('camelot'))
-                        and not repeats_work(row, history))
+            fresh = self.ordinary_peer_supply(staged,style,scope[2],session.loader.namespace)
 
         job.rolling_accepts = lambda row: (row['id'] not in staged_ids and artist_matches(row,relation.name)
                 and not previous & credit(row.get('artist'))

@@ -466,6 +466,72 @@ class QueuePlanningTests(unittest.TestCase):
                     self.assertIsNone(session.adopt_queue(0))
                     execute.assert_not_called()
 
+    def test_ordinary_exact_curator_peer_uses_the_measured_runway_or_yields(self):
+        from functools import partial
+
+        for condition in ('compatible','different-style','different-key','held','new-folder','short-runway','manual-search'):
+            with self.subTest(condition=condition):
+                session,tail,_,_,_=self.ordinary_curator_tail(index=0)
+                first,cued = session.state['order']
+                repeat = catalog_track('repeat-take','Cached repeat','Fixture Artist')
+                peer = catalog_track('distinct-take','Exact peer','Different Artist')
+                for row in (repeat,peer):
+                    row['engine']['folder_id'] = session.folder['id']
+                if condition=='different-style':peer['genre']='Country'
+                if condition=='different-key':peer['camelot']='2B'
+                session.update(candidates=[first,cued,repeat])
+                now = [100.]
+                if condition=='manual-search':
+                    prior = CatalogSearch(session,['Explicit operator search'],'','',40,300,clock=lambda:now[0])
+                    session.catalog_job = prior
+                curator = Mock(enabled=True)
+                curator.related_artists.return_value = ()
+                curator.hints.return_value = ({'artist':peer['artist'],'title':peer['title']},)
+                roller = RollingQueue(curator)
+                lookahead = 18 if condition=='short-runway' else 19.75
+                client = Mock(catalog_step_budget=lambda seconds:nullcontext())
+                read = {'metadata':peer,'id':peer['engine']['selection_id'],'artist':peer['artist']}
+                with (patch('hyphy_engine.vdj_session.CatalogSearch',partial(CatalogSearch,clock=lambda:now[0])),
+                      patch.object(session.catalog,'folder',return_value=session.folder),
+                      patch.object(session.catalog,'selected',return_value=read) as selected,
+                      patch.object(session,'send') as send, patch.object(session,'execute') as execute):
+                    roller.tick(session,lookahead,lookahead_seconds=lookahead)
+                    if condition in ('short-runway','manual-search'):
+                        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],repeat['id'])
+                        if condition=='manual-search':self.assertIs(session.catalog_job,prior)
+                        else:self.assertIsNone(session.catalog_job)
+                        send.assert_not_called()
+                        execute.assert_not_called()
+                        continue
+                    self.assertIsNone(session.state['queuedUpdate'])
+                    job = session.catalog_job
+                    self.assertEqual(job.terms,['Different Artist Exact peer'])
+                    self.assertEqual(job.deadline,101.75)
+                    if condition=='held':
+                        session.state['copilot']['held'] = True
+                    if condition=='new-folder':
+                        session.folder = {'id':locator_digest('another source')}
+                    session.service_catalog(client,19.75,lookahead_seconds=19.75)
+                    if condition in ('held','new-folder'):
+                        self.assertTrue(job.done)
+                        selected.assert_not_called()
+                        send.assert_not_called()
+                        execute.assert_not_called()
+                        self.assertIsNone(session.state['queuedUpdate'])
+                        continue
+                    now[0] += session.catalog.settle_seconds
+                    for _ in range(2):session.service_catalog(client,19.25,lookahead_seconds=19.25)
+                    self.assertEqual(job.seen,{peer['id']} if condition=='compatible' else set())
+                    if not job.done:
+                        session.service_catalog(client,18,lookahead_seconds=18)
+                        self.assertTrue(job.done)
+                    roller.tick(session,17,lookahead_seconds=17)
+                    self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],
+                                     (peer if condition=='compatible' else repeat)['id'])
+                    self.assertEqual(session.state['queuedUpdate']['protectedIds'],[first['id'],cued['id']])
+                    self.assertEqual(session.state['order'],[first,cued])
+                    execute.assert_not_called()
+
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')
         self.assertEqual(result['ids'], ['a', 'b', 'c', 'x', 'd'])

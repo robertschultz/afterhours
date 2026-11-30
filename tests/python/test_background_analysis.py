@@ -295,6 +295,25 @@ class BackgroundTests(unittest.TestCase):
                 self.assertIsNone(job.analysis_miss)
                 self.assertIsNone(job.catalog_miss)
 
+    def test_metadata_recheck_failure_does_not_change_provider_availability(self):
+        from hyphy_engine.cue_planner import LimitedAudio
+        from hyphy_engine.vdj_session import RecordingUnavailable
+
+        sid = identity('test')
+        track = {'id':'virtualdj:'+sid,'title':'Test','engine':{'selection_id':sid}}
+        for error in (RecordingUnavailable('Exact lookup failed.'),LimitedAudio('Decoded audio limited.')):
+            for owned in (True,False):
+                with self.subTest(error=type(error),owned=owned):
+                    session = DJSession(threading.Lock())
+                    session.update(queuedUpdate={'id':'revision','metadataRecheckId':track['id']})
+                    job = BackgroundAnalysis(session,'revision',[track])
+                    job.owned,job.loaded = owned,sid
+                    with patch.object(DJSession,'analyze_deck',side_effect=error):
+                        job.run()
+                    self.assertIsNone(session.availability.blocked(track['id']))
+                    self.assertEqual(job.analysis_miss,track['id'] if owned and isinstance(error,LimitedAudio) else None)
+                    self.assertEqual(job.catalog_miss,track['id'] if isinstance(error,RecordingUnavailable) else None)
+
     def test_empty_work_list_reuses_evidence_without_reserving_deck(self):
         peer=Peer();job=BackgroundAnalysis(DJSession(threading.Lock()),'rev',[]);job.step(peer,40)
         self.assertTrue(job.done);self.assertFalse(peer.commands);self.assertFalse(peer.queries)

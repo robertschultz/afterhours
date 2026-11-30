@@ -46,7 +46,9 @@ from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         timed_catalog_scope, timed_refill_allowed, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
-from hyphy_engine.queue_eligibility import automatic_scan_miss, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message
+from hyphy_engine.queue_eligibility import (
+    automatic_scan_miss, unprotected_automatic_choice, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message,
+)
 
 
 _UNSCOPED_STOP = object()
@@ -1911,6 +1913,9 @@ class DJSession:
     def queue_revision_authorized(self, pending):
         if automatic_queue_revision(pending) and not self.state.get('rollingQueue'):
             return False
+        recheck = pending.get('metadataRecheckId')
+        if recheck and not unprotected_automatic_choice(self.state, pending, recheck, keep_siblings=True):
+            return False
         stamp = pending.get('timedScope')
         return stamp is None or (timed_scope_matches(stamp,self.state,self.folder) and timed_refill_allowed(self.state))
 
@@ -1925,8 +1930,18 @@ class DJSession:
         with self.lock:
             pending = self.state.get('queuedUpdate') or {}
             rolling = self.state.get('rollingQueue')
-            if (not automatic_queue_revision(pending)
-                    or rolling and timed_scope_matches(pending.get('timedScope'),self.state,self.folder)):
+            if not automatic_queue_revision(pending):
+                return
+            if rolling and timed_scope_matches(pending.get('timedScope'),self.state,self.folder):
+                recheck = pending.get('metadataRecheckId')
+                if recheck and not unprotected_automatic_choice(self.state, pending, recheck, keep_siblings=True):
+                    job = self.background_job
+                    if job and job.revision == pending['id']:
+                        job.timed_scope_revoked = True
+                    if pending['status'] != 'blocked':
+                        message = 'An operator choice changed during cue remeasurement. The queued choices were kept.'
+                        pending.update(status='blocked',error=message)
+                        self.event(message,'analysis',trackId=recheck)
                 return
             # This draft contains only uncommitted automatic additions. The
             # already adopted prefix, exact pins, and operator revisions live
@@ -2005,6 +2020,8 @@ class DJSession:
                     retained=[tid for tid in q.get('rollingTrackIds', [q.get('rollingTrackId')])
                               if tid in omission['retainedIds']]
                     if retained:revised.update(rollingTrackId=retained[0],rollingTrackIds=retained)
+                    if q.get('metadataRecheckId') in retained:
+                        revised['metadataRecheckId'] = q['metadataRecheckId']
                     receipt={'id':uuid.uuid4().hex,'queueRevision':revised['id'],'previousRevision':q['id'],
                         'requestedIds':[t['id'] for t in q['tracks']],'retainedIds':omission['retainedIds'],
                         'skipped':copy.deepcopy(omission['skipped']),'at':time.time(),'basis':'known-provider-preview-only'}
@@ -2115,31 +2132,39 @@ class DJSession:
                     miss=getattr(job,'catalog_miss',None)
                     scan_miss=getattr(job,'analysis_miss',None)
                     end_marker_miss=getattr(job,'end_marker_miss',None)
+                    duration_miss=getattr(job,'duration_miss',None)
                     pending = self.state['queuedUpdate']
                     pending.pop('endMarkerMissId', None)
                     pending.pop('durationMissId', None)
                     staged_ids = pending.get('rollingTrackIds') or [pending.get('rollingTrackId')]
-                    if not cleanup_failed and miss and miss in staged_ids:
-                        pending['catalogMissId']=miss
-                    if quarantined:
-                        parked = {row.get('selectionId') for row in self.state['cleanupPending']['analysis']
-                                  if row.get('identityChanged')}
-                        rejected = [track['id'] for track in pending['tracks']
-                                    if track['id'] in staged_ids
-                                    and (track.get('engine') or {}).get('selection_id') in parked]
-                        if len(rejected) == 1:
-                            pending['analysisMissId'] = rejected[0]
-                    elif not cleanup_failed and scan_miss and scan_miss in staged_ids:
-                        pending['analysisMissId']=scan_miss
-                    elif (not cleanup_failed and isinstance(end_marker_miss,str) and end_marker_miss in staged_ids
-                            and pending.get('sourceById', {}).get(end_marker_miss)=='planner'):
-                        pending['endMarkerMissId']=end_marker_miss
-                    duration_miss = getattr(job,'duration_miss',None)
-                    if (not cleanup_failed and isinstance(duration_miss,str) and duration_miss in staged_ids
-                            and pending.get('sourceById',{}).get(duration_miss)=='planner'):
-                        pending['durationMissId']=duration_miss
-                    if fitting and not cleanup_failed and isinstance(exc, ValueError) and len(staged_ids) == 1 and staged_ids[0]:
-                        pending['measuredFitMissId'] = staged_ids[0]
+                    fit_miss = staged_ids[0] if fitting and isinstance(exc,ValueError) and len(staged_ids)==1 else None
+                    recheck = pending.get('metadataRecheckId')
+                    if recheck:
+                        for field in ('catalogMissId','analysisMissId','measuredFitMissId','metadataMissId'):
+                            pending.pop(field,None)
+                        if not cleanup_failed and recheck in (miss,scan_miss,end_marker_miss,duration_miss,fit_miss):
+                            pending['metadataMissId'] = recheck
+                    else:
+                        if not cleanup_failed and miss and miss in staged_ids:
+                            pending['catalogMissId']=miss
+                        if quarantined:
+                            parked = {row.get('selectionId') for row in self.state['cleanupPending']['analysis']
+                                      if row.get('identityChanged')}
+                            rejected = [track['id'] for track in pending['tracks']
+                                        if track['id'] in staged_ids
+                                        and (track.get('engine') or {}).get('selection_id') in parked]
+                            if len(rejected) == 1:
+                                pending['analysisMissId'] = rejected[0]
+                        elif not cleanup_failed and scan_miss and scan_miss in staged_ids:
+                            pending['analysisMissId']=scan_miss
+                        elif (not cleanup_failed and isinstance(end_marker_miss,str) and end_marker_miss in staged_ids
+                                and pending.get('sourceById', {}).get(end_marker_miss)=='planner'):
+                            pending['endMarkerMissId']=end_marker_miss
+                        if (not cleanup_failed and isinstance(duration_miss,str) and duration_miss in staged_ids
+                                and pending.get('sourceById',{}).get(duration_miss)=='planner'):
+                            pending['durationMissId']=duration_miss
+                        if not cleanup_failed and fit_miss:
+                            pending['measuredFitMissId'] = fit_miss
                     if failure:self.state['queuedUpdate']['failure']=failure
             self.update(backgroundAnalysis={**progress,'status':'blocked','message':str(exc)})
             self.event('Background preparation held: '+str(exc),'analysis')
@@ -2157,6 +2182,7 @@ class DJSession:
             q.update(id=uuid.uuid4().hex,status='needs-analysis');q.pop('error',None);q.pop('failure',None)
             q.pop('endMarkerMissId', None)
             q.pop('durationMissId', None)
+            q.pop('metadataMissId', None)
             self.event('Background analysis retry requested. Playback keeps priority.','analysis')
             return self.snapshot()
 
@@ -2207,6 +2233,8 @@ class DJSession:
                     remaining['rollingTrackId'] = outstanding[0]
                     if len(outstanding) > 1:
                         remaining['rollingTrackIds'] = outstanding
+                if remaining.get('metadataRecheckId') not in outstanding:
+                    remaining.pop('metadataRecheckId',None)
             # Which of the planner's window choices were used is a receipt, not set state.
             windows=prepared.pop('cueChoices',None)
             plan=prepared['executionPlan'];plan['applied']=True
@@ -2236,7 +2264,9 @@ class DJSession:
                 return 0
             replaceable = queued.get('catalogMissId') or automatic_scan_miss(self.state) or (self.state.get('entryCadence') and
                 (queued.get('measuredFitMissId') or queued.get('analysisMissId')))
-            if quarantined:
+            if recheck := queued.get('metadataRecheckId'):
+                replaceable = recheck == queued.get('metadataMissId') == automatic_scan_miss(self.state)
+            elif quarantined:
                 replaceable = len(quarantined) == 1 and (replaceable or queued.get('analysisMissId'))
             if not staged and not (rolling and (not queued or replaceable)):
                 return 0
@@ -3997,10 +4027,60 @@ class DJSession:
                         raise
                     with self.lock:
                         if revision_is_current():
-                            self.availability.record(next_track['id'], 'native-stream-rejected', str(exc))
-                            self.state['queuedUpdate'].update(status='blocked', catalogMissId=next_track['id'], error=str(exc))
+                            live = self.state['queuedUpdate']
+                            if live.get('metadataRecheckId') == next_track['id']:
+                                live.update(status='blocked', metadataMissId=next_track['id'], error=str(exc))
+                            else:
+                                self.availability.record(next_track['id'], 'native-stream-rejected', str(exc))
+                                live.update(status='blocked', catalogMissId=next_track['id'], error=str(exc))
                     return None
-                except (copilot_commands.NoVerifiedHandoff, CueGridOriginChanged, TrackMetadataChanged) as exc:
+                except TrackMetadataChanged as exc:
+                    with self.lock:
+                        if not revision_is_current():
+                            return None
+                    observed = self.telemetry(client, clock_only=True)
+                    try:
+                        outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': observed})
+                    except ValueError as error:
+                        raise MixerControlChanged('The playing or incoming deck changed during metadata verification.') from error
+                    with self.lock:
+                        if not revision_is_current():
+                            return None
+                        live = self.state['queuedUpdate']
+                        failed = {**live, 'status':'blocked', 'metadataMissId':next_track['id'], 'error':str(exc)}
+                        checked = exc.track
+                        checked_id = (checked.get('engine') or {}).get('selection_id')
+                        eligible = (live.get('timedScope') and self.background_job is None
+                                    and automatic_scan_miss({**self.state, 'queuedUpdate':failed}) == next_track['id']
+                                    and checked.get('engineChecked') is True and checked.get('id') == next_track['id']
+                                    and checked_id and checked_id == (next_track.get('engine') or {}).get('selection_id')
+                                    and cued['deck'] == incoming and outgoing['deck'] == active
+                                    and copilot_commands.continuation_runway(self.state['analysis'],outgoing) >= 16)
+                        if not eligible:
+                            live.update(status='blocked', error=str(exc))
+                            raise RollingContinuationHeld(str(exc)) from exc
+                        limit = self.state.get('maxTempoShift',8)/100
+                        rates = sorted((checked['bpm'], outgoing['bpm']))
+                        disjoint = rates[0]*(1+limit) < rates[1]*(1-limit)
+                        if disjoint or live.get('metadataRecheckId') == next_track['id']:
+                            reason = ('no longer fits the verified tempo range' if disjoint else
+                                      'changed again after remeasurement')
+                            message = f"{next_track['title']} {reason}. Looking for another verified handoff."
+                            live.update(status='blocked', metadataMissId=next_track['id'], error=message)
+                        else:
+                            self.availability.require_track(checked)
+                            self.analysis_cache.pop(next_track['id'],None)
+                            message = f"{next_track['title']} changed on the paused incoming deck. Verifying its cues again."
+                            live.update(id=uuid.uuid4().hex, status='needs-analysis', prepared=None,
+                                        metadataRecheckId=next_track['id'],
+                                        tracks=[checked if row['id']==next_track['id'] else row for row in live['tracks']])
+                            for key in ('partialTracks','partialPrepared','error','failure'):
+                                live.pop(key,None)
+                        self.event(message,'analysis',trackId=next_track['id'],basis='native-metadata-changed',
+                                   previousBpm=next_track['bpm'],checkedBpm=checked['bpm'],
+                                   previousKey=next_track.get('camelot'),checkedKey=checked.get('camelot'))
+                    return None
+                except (copilot_commands.NoVerifiedHandoff, CueGridOriginChanged) as exc:
                     with self.lock:
                         if not revision_is_current():
                             return None
@@ -4362,6 +4442,8 @@ class DJSession:
                                 lookahead_slack = min(runway,exit_runway,copilot_commands.continuation_lookup_margin(
                                     self.state,current,window,entry_cadence[index % len(entry_cadence)],elapsed_loop_seconds))
                     slack=max(slack,runway)
+                    if final_rolling and (self.state.get('queuedUpdate') or {}).get('metadataRecheckId'):
+                        slack=min(slack,exit_runway)
                     self.service_background(client,slack)
                     if timed_rolling:
                         verified = ready_timed_continuation()

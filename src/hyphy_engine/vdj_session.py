@@ -38,7 +38,10 @@ from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
 from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
 from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
-from hyphy_engine.vdj_discovery import CatalogSearch, TIMED_CATALOG_RESERVE_SECONDS, timed_refill_allowed, timed_scope_matches
+from hyphy_engine.dj_bridge import BridgeDeadlineReached
+from hyphy_engine.hyphy_curator_refill import RelatedArtist
+from hyphy_engine.vdj_discovery import (CatalogSearch, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
+                                        timed_refill_allowed, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import automatic_end_marker_miss, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message
 
@@ -51,7 +54,7 @@ class TimedRefillRevoked(BridgeError):
 
 
 class TimedRampStartDeferred(BridgeError):
-    """A timed preload clock or operator change blocked the unsent ramp."""
+    """A timed clock or operator change blocked the unsent ramp."""
 
 
 class Cancelled(Exception):
@@ -342,16 +345,22 @@ class DJSession:
         """Persist first, then keep a bounded selection in the working set."""
         archived, inserted = self.crate.upsert(track, source=source, query=query, position=position, analysis=analysis)
         record = {k: v for k, v in archived.items() if k not in ('crate', 'crateSlot')}
+        self.keep_catalog_candidate(record, query, position, replace=True)
+        return record, inserted
+
+    def keep_catalog_candidate(self, record, query, position, *, replace=False):
+        """Keep a native candidate and its browser locator in the working set."""
         with self.lock:
             known = {t['id'] for t in self.state['candidates']}
-            if record['id'] in known:
-                self.state['candidates'] = [copy.deepcopy(record) if t['id'] == record['id'] else t for t in self.state['candidates']]
-            else:
+            inserted = record['id'] not in known
+            if inserted:
                 self.state['candidates'].append(copy.deepcopy(record))
+            elif replace:
+                self.state['candidates'] = [copy.deepcopy(record) if t['id'] == record['id'] else t for t in self.state['candidates']]
             if query:
                 self.positions[record['id']] = {'position': position or 0, 'query': query}
             self._trim_candidates()
-        return record, inserted
+            return inserted
 
     def hydrate_records(self, ids, keep=()):
         """Recall exact archived metadata; this never loads or plays audio.
@@ -495,7 +504,9 @@ class DJSession:
                 if not (s.get('executionPlan') or {}).get('applied') and not quick_go:
                     raise ValueError('This control needs an applied measured mix plan.')
                 if action == 'hold' and not state['held']:
-                    copilot_commands.retime(s, current, s.get('fadeBeats', 0))
+                    reserved_exit=self.reserved_tempo_exit(s,current)
+                    copilot_commands.retime(s,current,s.get('fadeBeats',0),minimum_exit_beat=reserved_exit,
+                                             allow_bar_shift=reserved_exit is not None)
                 if action == 'skip':
                     copilot_commands.skip_plan(s)  # reject before any transport
                 if resuming:
@@ -559,6 +570,23 @@ class DJSession:
             self.state['updated'] = time.time()
             self.event(message, 'copilot-control', status=status)
 
+    def reserved_tempo_exit(self, snapshot, current):
+        """The current timed deck can use the later exit confirmed at ramp dispatch."""
+        ramp=self.tempo_ramp
+        if (ramp is None or ramp.reserved_exit is None or not snapshot.get('entryCadence')
+                or not snapshot['active'] or snapshot['phase']!='playing' or current.get('playing') is not True
+                or ramp.reserved_owner!=(snapshot['id'],snapshot['startedAt'])
+                or (ramp.deck,ramp.track['id'])!=(current.get('deck'),current.get('id'))):
+            return None
+        plan=snapshot.get('executionPlan') or {}
+        rows=plan.get('tempoSchedule') or []
+        index=snapshot['index']
+        if plan.get('applied') and 0<=index<len(rows) and rows[index]==ramp.row:
+            cue=plan['selections'][index]
+            if (cue['trackId'],cue['entryBeat'])==(ramp.track['id'],ramp.entry):
+                return ramp.reserved_exit
+        return None
+
     def service_copilot(self, client, current, incoming, ready, target, window):
         """Called only by the existing playback worker between timing reads."""
         with self.lock:
@@ -572,6 +600,8 @@ class DJSession:
             active, cued = copilot_commands.playing_pair(s)
             if active['deck'] != current['deck'] or cued['deck'] != incoming:
                 raise ValueError('The playing pair changed before the control could run.')
+            reserved_exit=self.reserved_tempo_exit(s,active)
+            timing_options={'minimum_exit_beat':reserved_exit,'allow_bar_shift':reserved_exit is not None}
             if command['action'] in ('go','resume'):
                 if s.get('mixStyle')=='quick' and window.get('basis')=='native-beat-grid':
                     block=window['phraseBeats']
@@ -582,18 +612,24 @@ class DJSession:
                     message='The next recording enters at the next available grid bar.'
                 else:
                     self.verify_analysis_receipts(s['analysis'])
-                    changed=copilot_commands.retime(s, active, window['fadeBeats'])
+                    changed=copilot_commands.retime(s,active,window['fadeBeats'],**timing_options)
                     message='The next recording enters at the next verified cue.'
                 with self.lock:
-                    self.state['copilot']['held'] = False
                     self.check()
+                    if reserved_exit is not None:
+                        copilot_commands.check_context(self.state,command['context'])
+                        if self.reserved_tempo_exit(self.state,active)!=reserved_exit:
+                            raise ValueError('The timed ramp reservation changed. No handoff was started.')
+                    self.state['copilot']['held'] = False
                     self._copilot_result('confirmed',message,command['id'])
                 return {'window': changed}
             order, prepared = copilot_commands.skip_plan(s)
             plan = prepared['executionPlan']
             plan['applied'] = True
             revised = {**s, **prepared, 'order': order}
-            changed = copilot_commands.retime(revised, active, plan['transitions'][s['index']]['fadeBeats'])
+            if reserved_exit is not None and self.reserved_tempo_exit(revised,active)!=reserved_exit:
+                raise ValueError('The replacement would change the active tempo route.')
+            changed = copilot_commands.retime(revised,active,plan['transitions'][s['index']]['fadeBeats'],**timing_options)
             self.verify_analysis_receipts(prepared['analysis'])
         except ValueError as exc:
             self._copilot_result('failed', str(exc), command['id'])
@@ -609,9 +645,13 @@ class DJSession:
             if reading['decks'][incoming-1]['id'] != order[s['index']+1]['id'] or reading['decks'][incoming-1]['playing']:
                 raise BridgeError('The replacement pick was not confirmed. No handoff was started.')
             observed, _ = copilot_commands.playing_pair({**revised, 'telemetry': reading})
-            changed = copilot_commands.retime(revised, observed, changed['fadeBeats'])
+            changed = copilot_commands.retime(revised,observed,changed['fadeBeats'],**timing_options)
             with self.lock:
                 self.check()
+                if reserved_exit is not None:
+                    copilot_commands.check_context(self.state,command['context'])
+                    if self.reserved_tempo_exit(self.state,observed)!=reserved_exit:
+                        raise ValueError('The timed ramp reservation changed. No handoff was started.')
                 self.state.update(order=order, **prepared)
                 self._copilot_result('confirmed', f"{order[s['index']+1]['title']} is the next prepared pick.", command['id'])
             return {'window': changed, 'order': order, 'plan': plan, 'telemetry': reading}
@@ -871,7 +911,7 @@ class DJSession:
             incoming=reading['decks'][deck_rotation.following(active,self.decks)-1]
             loop_seconds=getattr(self._preparation_authority,'timed_preload_loop_seconds',None)
             if loop_seconds is not None and not (ramp.running or ramp.done):
-                self.start_timed_ramp_during_preload(client,s,reading,ramp,current,incoming,loop_seconds)
+                self.start_timed_ramp(client,s,reading,ramp,current,incoming,loop_seconds)
             else:
                 self.update(tempoControl=ramp.tick(client,current,incoming))
         return reading
@@ -899,7 +939,7 @@ class DJSession:
         finally:
             scope.timed_preload_loop_seconds=previous
 
-    def start_timed_ramp_during_preload(self, client, snapshot, reading, ramp, current, incoming, elapsed_loop_seconds):
+    def start_timed_ramp(self, client, snapshot, reading, ramp, current, incoming, elapsed_loop_seconds, window=None):
         index=snapshot['index']
         plan=snapshot.get('executionPlan') or {}
         cadence=snapshot.get('entryCadence')
@@ -917,8 +957,22 @@ class DJSession:
             return
         epoch=dj_settings.selection_epoch(snapshot)
         expected_ids=[row['id'] for row in expected]
+        fade_beats=plan['transitions'][index]['fadeBeats']
+        options={'entry_interval':cadence[index % len(cadence)], 'elapsed_loop_seconds':elapsed_loop_seconds}
+        selected_window=None
+
+        def fit_exit(beat):
+            bar=tempo_planner.ramp_start_bar(start,beat)
+            finish=max(beat,bar)+ramp.row['durationBeats']+ramp.row['settleBeats']
+            if bar!=start:
+                finish+=tempo_planner.LATE_START_TOLERANCE_BEATS
+            if finish<=window['mixAtBeat']:
+                return window
+            return copilot_commands.retime(snapshot,{**current,'beatPosition':beat},fade_beats,actual_entry=window,
+                minimum_exit_beat=finish,latest_beat=window['mixAtBeat']+tempo_planner.MAX_LATE_EXIT_SHIFT_BEATS,**options)
 
         def authorize():
+            nonlocal selected_window
             try:
                 self.check()
             except Cancelled:
@@ -939,10 +993,10 @@ class DJSession:
                 # after them and before committing the ramp to the engine.
                 try:
                     beat=self.timed_ramp_solo_beat(client,ramp)
-                    if (beat<ramp.start or beat<tempo_planner.delayed_ramp_start(ramp.row,start,beat,goal)
-                            or beat+ramp.row['durationBeats']+ramp.row['settleBeats']>goal):
+                    selected_window=fit_exit(beat)
+                    if beat<ramp.start or beat<tempo_planner.ramp_start_bar(start,beat):
                         raise TimedRampStartDeferred('Tempo ramp deferred because the native clock moved.')
-                except (BridgeError,OSError,Cancelled):
+                except (BridgeError,OSError,ValueError,Cancelled):
                     ramp.running=False
                     raise
                 ramp.start=beat
@@ -950,18 +1004,25 @@ class DJSession:
         try:
             with self.lock:
                 authorize()
-            try:
-                window=copilot_commands.retime(snapshot,current,plan['transitions'][index]['fadeBeats'],
-                    entry_interval=cadence[index%len(cadence)],elapsed_loop_seconds=elapsed_loop_seconds)
-            except copilot_commands.NoVerifiedHandoff as exc:
-                raise BridgeError(str(exc)) from exc
-            goal=window['mixAtBeat']
+            window=window or copilot_commands.retime(snapshot,current,fade_beats,**options)
+            selected_window=fit_exit(current['beatPosition'])
             with self.preparation_authority(authorize):
-                self.update(tempoControl=ramp.tick(client,current,incoming,handoff_beat=goal))
+                self.update(tempoControl=ramp.tick(client,current,incoming,handoff_beat=selected_window['mixAtBeat']))
+            if ramp.running and selected_window['mixAtBeat']>window['mixAtBeat']:
+                with self.lock:
+                    ramp.reserved_owner=(snapshot['id'],snapshot['startedAt'])
+                    ramp.reserved_exit=selected_window['mixAtBeat']
+                self.event('Reserved a later verified exit to fit the full tempo ramp and settle window.', 'tempo',
+                           trackId=current['id'], rampStartBeat=ramp.start, reservedExitBeat=ramp.reserved_exit)
+                return selected_window
         except TimedRampStartDeferred:
             # An authorization failure happens before the write; only an
             # uncertain transport error keeps ownership for native cleanup.
             ramp.running=False
+        except tempo_planner.RampWindowMissed as exc:
+            raise RollingContinuationHeld(f'{exc} The current track keeps playing.') from exc
+        except copilot_commands.NoVerifiedHandoff as exc:
+            raise RollingContinuationHeld(str(exc)) from exc
 
     def timed_ramp_solo_beat(self, client, ramp):
         """One bounded fresh read group at the actual ramp dispatch boundary."""
@@ -1466,6 +1527,10 @@ class DJSession:
         if any(type(v) not in (int,float) or not math.isfinite(v) for v in (bpm_min,bpm_max)) or not 40<=bpm_min<=bpm_max<=300:
             raise ValueError('Choose a tempo range from 40 to 300 BPM.')
         with self.lock:
+            job = self.catalog_job
+            if (isinstance(getattr(job,'related_prefetch',None),RelatedArtist) and not job.done
+                    and not job.related_prefetch_running):
+                job.finish('Related-artist search yielded the catalog.')
             if self.catalog_job and not self.catalog_job.done:raise ValueError('A crate search is already in progress.')
             job=CatalogSearch(self,terms,artist,genre,bpm_min,bpm_max,recheck_missing=recheck_missing,
                               external_request_id=external_request_id,authorize=authorize,finish=finish,
@@ -1591,11 +1656,14 @@ class DJSession:
         """A new playing loop: the browser may show anything, so the dig searches its name again."""
         self._dig_resume=True
 
-    def service_catalog(self,client,seconds_available):
+    def service_catalog(self,client,seconds_available,*,lookahead_seconds=0):
         job=self.catalog_job
         # Audio timing has priority. Metadata work never loads a deck and stops
         # well before the beat-critical handoff. It resumes after that handoff.
         if not job or job.done:return
+        if isinstance(getattr(job,'related_prefetch',None),RelatedArtist):
+            self.service_related_artist(client,job,lookahead_seconds)
+            return
         rolling=getattr(job,'rolling',False)
         if isinstance(getattr(job,'timed_scope',None),tuple):
             try:job.authorize()
@@ -1619,6 +1687,33 @@ class DJSession:
         try:job.step(client)
         except (BridgeError,ValueError,OSError) as exc:
             job.done=True;job.publish('error',str(exc));self.event(str(exc),'catalog')
+
+    def service_related_artist(self, client, job, seconds_available):
+        limit = getattr(client,'catalog_step_budget',None)
+        with self.lock:
+            if self.catalog_job is not job or job.done:
+                return
+            try:job.authorize()
+            except BridgeError as error:
+                job.finish(str(error));return
+            margin = seconds_available-RELATED_PREFETCH_YIELD_SECONDS
+            if (not callable(limit) or not math.isfinite(margin) or margin <= 0
+                    or not self.background_job.navigation_idle() or job.clock()>=job.deadline):
+                job.finish('Related-artist search yielded to the next measured handoff.')
+                return
+            job.related_prefetch_running=True
+        try:
+            with limit(min(1,margin)):
+                job.step(client)
+        except (BridgeError,ValueError,OSError) as error:
+            message = ('The related-artist catalog step reached its timing limit.'
+                       if isinstance(error,BridgeDeadlineReached) else str(error))
+            with self.lock:
+                if self.catalog_job is job and not job.done:
+                    job.finish(message)
+        finally:
+            with self.lock:
+                job.related_prefetch_running=False
 
     def revise_queue(self,ids,reason='',mix_transitions=None,tempo_targets=None,preserve_prefix=0,cue_choices=None, *, source=None):
         """Stage a future revision without touching the playing/cued prefix."""
@@ -1751,7 +1846,9 @@ class DJSession:
     def service_background(self,client,seconds_available):
         """One bounded analysis slice between clock reads, never during a mix."""
         self.retire_stale_timed_revision()
-        q=self.snapshot().get('queuedUpdate');job=self.background_job
+        with self.lock:
+            q=copy.deepcopy(self.state.get('queuedUpdate'))
+        job=self.background_job
         revoked = job and getattr(job,'timed_scope_revoked',False) is True
         if job and (revoked or not q or job.revision!=q['id']):
             if seconds_available<12:return
@@ -3566,7 +3663,8 @@ class DJSession:
                 def choose_exit(outgoing):
                     return copilot_commands.retime(candidate, outgoing, next_recipe['fadeBeats'],
                         entry_interval=entry_cadence[index % len(entry_cadence)] if entry_cadence else None,
-                        actual_entry=actual_entry, elapsed_loop_seconds=elapsed_loop_seconds, continuation=True)
+                        actual_entry=actual_entry, elapsed_loop_seconds=elapsed_loop_seconds, continuation=True,
+                        minimum_exit_beat=self.tempo_ramp.reserved_exit if self.tempo_ramp else None)
 
                 def revision_is_current():
                     self.check()
@@ -3748,11 +3846,15 @@ class DJSession:
                             self.update(startup={**opening['startup'],'status':'handoff-held'})
                             raise
                     else:
+                        reserved_exit=self.tempo_ramp.reserved_exit if tempo_row else None
                         try:
                             resume_window = copilot_commands.retime(self.snapshot(), current, recipe['fadeBeats'],
                                 entry_interval=entry_cadence[index % len(entry_cadence)],
-                                elapsed_loop_seconds=elapsed_loop_seconds)
+                                elapsed_loop_seconds=elapsed_loop_seconds,
+                                minimum_exit_beat=reserved_exit,latest_beat=reserved_exit)
                         except ValueError as exc:
+                            if reserved_exit is not None and isinstance(exc,copilot_commands.NoVerifiedHandoff):
+                                raise RollingContinuationHeld(str(exc)) from exc
                             if resume_window is None:
                                 raise BridgeError(str(exc)) from exc
                 return_to_verified_exit=False
@@ -3769,7 +3871,10 @@ class DJSession:
                 waiting_for_continuation=False
                 stems_check_at=0
                 retried_mixer_window=False
+                can_prefetch_while_playing=bool(entry_cadence and planned and not final
+                                               and callable(getattr(client,'catalog_step_budget',None)))
                 while True:
+                    observed_at = time.monotonic()
                     # A near-boundary sample still reads identity, transport,
                     # tempo, meter and phase. Defer only console UI readbacks.
                     if not final and current['beatPosition'] >= goal-12:
@@ -3780,9 +3885,19 @@ class DJSession:
                     if current['id'] != track['id'] or not current['playing']:
                         raise BridgeError('A deck changed or was paused. Scheduling stopped for manual control.')
                     if tempo_row:
-                        control=self.tempo_ramp.tick(client,current,t['decks'][incoming-1],
-                            handoff_beat=goal if entry_cadence and not final else None)
-                        self.update(tempoControl=control)
+                        ramp=self.tempo_ramp
+                        next_deck=t['decks'][incoming-1]
+                        if (entry_cadence and not final and not (ramp.running or ramp.done)
+                                and current['beatPosition']>=ramp.entry+tempo_row['startOffsetBeats']):
+                            adjusted=self.start_timed_ramp(client,self.snapshot(),t,ramp,current,next_deck,
+                                elapsed_loop_seconds,window)
+                            if adjusted:
+                                window=adjusted
+                                start_beat,goal=window['entryBeat'],window['mixAtBeat']
+                                self.update(targetBeat=goal,timing=dict(window),segmentBeats=window['segmentBeats'])
+                        else:
+                            self.update(tempoControl=ramp.tick(client,current,next_deck,
+                                handoff_beat=goal if entry_cadence and not final else None))
                     change = self.service_copilot(client, current, incoming, ready, target, window)
                     if change:
                         window = change['window']
@@ -3805,7 +3920,9 @@ class DJSession:
                                 ready(client,order[index+1],incoming,target,index+1)
                                 t=self.telemetry(client);entries[incoming]=round(t['decks'][incoming-1]['beatPosition'])
                                 revised_final=True;break
-                    if self.snapshot()['copilot']['held']:
+                    with self.lock:
+                        held=self.state['copilot']['held']
+                    if held:
                         # Current music continues. Do not invent a loop, seek,
                         # substitute cue, or implicit handoff when Hold expires.
                         self.sleep(.12)
@@ -3891,9 +4008,12 @@ class DJSession:
                                     continue  # adopt an insertion received as the last window ended
                                 self.state['phase']='stopping'
                         break
+                    measured_slack=slack if can_prefetch_while_playing else 0
                     slack=max(slack,runway)
                     self.service_background(client,slack)
-                    if not final_rolling and slack>=16 and (self.snapshot().get('queuedUpdate') or {}).get('status')=='ready':
+                    with self.lock:
+                        ready_to_adopt=(self.state.get('queuedUpdate') or {}).get('status')=='ready'
+                    if not final_rolling and slack>=16 and ready_to_adopt:
                         revised=self.adopt_queue(index)
                         if revised:
                             order,planned=revised
@@ -3905,8 +4025,10 @@ class DJSession:
                                 return_to_verified_exit=bool(planned)
                                 revised_final=True;break
                     discovery_slack = min(slack, exit_runway) if final_rolling else slack
-                    if rolling:rolling.tick(self,discovery_slack)
-                    self.service_catalog(client,discovery_slack)
+                    if rolling:
+                        rolling.tick(self,discovery_slack,lookahead_seconds=measured_slack-(time.monotonic()-observed_at))
+                    self.service_catalog(client,discovery_slack,
+                                         lookahead_seconds=measured_slack-(time.monotonic()-observed_at))
                     self.service_dig(client,discovery_slack)
                     job = self.background_job
                     if entry_cadence and job and not job.done and slack >= 14:

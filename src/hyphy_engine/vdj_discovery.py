@@ -4,12 +4,14 @@ from contextlib import nullcontext
 import re
 import time
 from hyphy_engine import dj_settings
-from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
 
 
 TIMED_CATALOG_RESERVE_SECONDS = 18
+RELATED_PREFETCH_START_SECONDS = 24
+RELATED_PREFETCH_YIELD_SECONDS = 20
 
 
 def timed_catalog_scope(state, folder):
@@ -27,6 +29,12 @@ def timed_refill_allowed(state):
             and dj_settings.lead(state) == 'all' and not control.get('held')
             and (control.get('command') or {}).get('status') != 'pending'
             and state['setlist']['allowReorder'])
+
+
+def related_catalog_witness(track):
+    engine = track.get('engine') or {}
+    return (engine.get('selection_id'),engine.get('folder_id'),
+            *(normalized(track.get(field)) for field in ('artist','genre','title','remix')))
 
 
 class CatalogSearch:
@@ -52,6 +60,9 @@ class CatalogSearch:
         self.rolling_identity = None
         self.timed_scope = None
         self.rolling_accepts = None
+        self.related_prefetch = None
+        self.related_prefetch_running = False
+        self.related_witnesses = {}
         self.public_reference = None
         self.resolved_references = {}
         # A set opening can reuse its first matching records immediately.
@@ -83,12 +94,14 @@ class CatalogSearch:
                 and (not version or normalized(track.get('remix')) == version))
 
     def publish(self,status,message):
+        found = self.related_witnesses if self.related_prefetch else self.seen
         self.session.update(catalogSearch={'status':status,'query':'; '.join(self.terms),
             **({'externalRequestId':self.external_request_id} if self.external_request_id else {}),
             **({'openingNonce':self.opening_nonce,'folder':self.folder['id'] if self.folder else None} if self.opening_nonce else {}),
+            **({'relatedConflicts':len(self.seen)-len(found)} if self.related_prefetch else {}),
             'term':self.terms[min(self.term_index,len(self.terms)-1)],'filters':copy.deepcopy(self.filters),
             'examined':self.examined,'added':self.added,'matched':self.matched,'latest':self.latest,
-            'foundIds':list(self.opening_found) if self.opening_ready else sorted(self.seen)[:32],
+            'foundIds':list(self.opening_found) if self.opening_ready else sorted(found)[:32],
             'message':message,'updated':time.time()})
         if self.external_finish and status in ('complete','error'):
             self.external_finish('confirmed' if status=='complete' else 'blocked',
@@ -97,6 +110,8 @@ class CatalogSearch:
 
     def finish(self,message=None):
         self.done=True
+        if self.related_prefetch and message is None:
+            message = f'Related-artist search verified {self.matched} exact catalog matches.'
         self.publish('complete',message or f'{self.added} new recordings added to the crate.')
         self.session.event(message or f'Crate search finished: {self.added} new recordings. Existing queue kept.','catalog')
 
@@ -152,6 +167,10 @@ class CatalogSearch:
         if self.phase=='settle':
             s.catalog.reset(client, send=browser_send);self.phase='read';return
         try:selected=s.catalog.selected(client,True)
+        except BridgeDeadlineReached:
+            if self.related_prefetch:
+                raise
+            selected=None
         except BridgeError:selected=None
         matches=False
         if selected:
@@ -165,6 +184,10 @@ class CatalogSearch:
             matches=matches and not s.availability.blocked(track['id'])
         with guard:
             if scoped:self.authorize()
+            if self.related_prefetch:
+                client.check_budget()
+                if self.clock()>=self.deadline:
+                    self.finish('The related-artist search window ended.');return
             if self.opening_ready and self.clock()>=self.deadline:
                 self.finish('Search window ended. Keeping the recordings already found.')
                 return
@@ -177,12 +200,26 @@ class CatalogSearch:
                     if (native.get('provider'), native.get('track_id')) == self.rolling_identity[-1]:
                         self.resolved_references[track['id']] = self.public_reference
                 if matches and track['id'] not in self.seen:
-                    # Keep the archive record even if the working pool is full.
-                    _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)
-                    self.seen.add(track['id']);self.matched+=1
-                    if self.opening_ready:self.opening_found.append(track['id'])
-                    self.per_term+=int(inserted or self.reuse_matches)
-                    self.added+=int(inserted)
+                    usable = True
+                    if self.related_prefetch:
+                        # The speculative window has no spare budget for
+                        # SQLite contention. Normal analysis archives accepted rows.
+                        witness = related_catalog_witness(track)
+                        current = next((row for row in s.state['candidates'] if row['id']==track['id']),None)
+                        usable = current is None or related_catalog_witness(current)==witness
+                        inserted = False
+                        if usable:
+                            inserted=s.keep_catalog_candidate(track,term,self.position)
+                            self.related_witnesses[track['id']] = witness
+                    else:
+                        # Keep the archive record even if the working pool is full.
+                        _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)
+                    self.seen.add(track['id'])
+                    if usable:
+                        self.matched+=1
+                        if self.opening_ready:self.opening_found.append(track['id'])
+                        self.per_term+=int(inserted or self.reuse_matches)
+                        self.added+=int(inserted)
             self.publish('searching',f'{self.added} new recordings found. Existing queue kept.')
             self.position+=1
             progress=self.matched if self.reuse_matches else self.added

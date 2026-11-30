@@ -75,13 +75,13 @@ class SessionCurationTests(unittest.TestCase):
         self.assertIsNone(night_end({'startAt':90000.,'endAt':97200.},1000.))
         self.assertIsNone(night_end({'startAt':1.,'endAt':900.},1000.))
 
-    def make(self, mode='ongoing', source='typed', **approval):
+    def make(self, mode='ongoing', source='typed', *, text='Start a set based on house', **approval):
         s=RunSession();clock=[1000.]
         e=Mock(return_value=(scoped(mode,[t['id'] for t in s.state['order']],start_id='start'),{}))
         a=DJAgent(s,evaluator=e,clock=lambda:clock[0])
         if source=='voice':a.enable(True,1800,60)
         flags={'approved':True,'approve_preparation':True,'approve_session_curation':True,**approval}
-        a.message('Start a set based on house',source=source,message_id='start',**flags);settled(a)
+        a.message(text,source=source,message_id='start',**flags);settled(a)
         return s,a,e,clock
     def playing(self,a):
         for _ in range(2):a.tick(force=True);settled(a)
@@ -96,13 +96,96 @@ class SessionCurationTests(unittest.TestCase):
         grant=a.snapshot()['curation'];self.assertEqual(grant['remaining'],59)
         self.assertEqual(grant['preparedUpcoming'],3);self.assertEqual(grant['costCeilingUSD'],2.90)
         self.assertEqual(a.remaining,0);self.assertFalse(any(c[0]=='review' for c in s.calls))
-    def test_finite_model_scope_does_not_admit_or_refill_for_typed_or_voice(self):
-        for source in ('typed','voice'):
-            with self.subTest(source=source):
-                s,a,e,c=self.make('finite',source);self.playing(a)
-                calls=e.call_count
-                for i in range(3):a.tick(force=True);settled(a)
-                self.assertIsNone(a.snapshot()['curation']);self.assertEqual(e.call_count,calls)
+    def test_typed_finite_scope_does_not_admit_or_refill(self):
+        s,a,e,c=self.make('finite','typed',text='Start a set based on house for 15 minutes')
+        self.playing(a)
+        self.assertEqual(a.playback_request['scope'],'finite')
+        calls=e.call_count
+        for _ in range(3):a.tick(force=True);settled(a)
+        self.assertIsNone(a.snapshot()['curation'])
+        self.assertEqual(e.call_count,calls)
+
+    def test_unsupported_voice_bounds_hold_without_planning_or_starting(self):
+        for text in ('Start a set based on house for 10 minutes', 'Play only one track',
+                     'Play three Daft Punk tracks', 'Play only Daft Punk', 'Play Daft Punk only', 'Play the whole album',
+                     'Start a set based on house with fifteen tracks', 'Play Discovery from start to finish',
+                     'Play some house and then stop'):
+            with self.subTest(text=text):
+                s,a,e,_=self.make('ongoing','voice',text=text)
+                self.assertEqual(a.playback_request['status'],'failed')
+                self.assertIn('open-ended set',a.playback_request['message'])
+                self.assertEqual(a.remaining,60)
+                e.assert_not_called()
+                self.assertFalse(any(call[0]=='start' for call in s.calls))
+
+    def test_unenforceable_spoken_steer_keeps_current_run_and_still_accepts_stop(self):
+        s,a,e,_=self.make('ongoing','voice')
+        self.playing(a)
+        order=s.snapshot()['order']
+        allowed=a.remaining
+        a.message('Keep it to Daft Punk',source='voice',message_id='limit',approved=True)
+        self.assertEqual(s.snapshot()['order'],order)
+        self.assertEqual(a.playback_request['scope'],'ongoing')
+        self.assertEqual(a.remaining,allowed)
+        self.assertIn('open-ended set',a.snapshot()['messages'][-1]['text'])
+        e.assert_called_once()
+        a.message('Stop the track',source='voice',message_id='stop')
+        self.assertIn(('stop',),s.calls)
+
+    def test_unknown_or_title_spoken_selection_does_not_override_planner_scope(self):
+        for intent in ('Play a mystery name', 'Play a verified name', 'Play some house with reverberant bass'):
+            with self.subTest(intent=intent):
+                s=RunSession();a=DJAgent(s,evaluator=Mock());snapshot=s.snapshot()
+                snapshot['candidates'][0]['title']='A verified name'
+                revision=a.state['revision']
+                a.playback_request={'status':'choosing','id':'unproven','source':'voice','sessionId':snapshot['id'],
+                                    'revision':revision,'expiresAt':a.clock()+60,'intent':intent}
+                proposal=scoped('finite',['t01','t02'])
+                a.accept_session_scope(proposal,revision,snapshot,{'reason':'operator message'})
+                self.assertEqual(proposal['trackIds'],['t01','t02'])
+                self.assertEqual(a.playback_request['scope'],'finite')
+                self.assertFalse(s.calls)
+
+    def test_clipped_artist_scope_cannot_hide_an_alternate_available_artist(self):
+        s=RunSession();a=DJAgent(s,evaluator=Mock());snapshot=s.snapshot()
+        snapshot['candidates'][0]['artist']=snapshot['candidates'][1]['artist']='Forrest Frank'
+        snapshot['candidates'][2]['artist']='Forrest Franklin'
+        revision=a.state['revision']
+        a.playback_request={'status':'choosing','id':'uncertain-artist','source':'voice','sessionId':snapshot['id'],
+                            'revision':revision,'expiresAt':a.clock()+60,'intent':'Play Forest Fran—'}
+        proposal=scoped('finite',['t00','t01'])
+        a.accept_session_scope(proposal,revision,snapshot,{'reason':'operator message'})
+        self.assertEqual(a.playback_request['scope'],'finite')
+
+    def test_broad_spoken_scope_does_not_bypass_disabled_discovery(self):
+        s=RunSession()
+        ids=[t['id'] for t in s.state['order']]
+        e=Mock(return_value=(scoped('finite',ids,start_id='no-dig'),{}))
+        a=DJAgent(s,evaluator=e)
+        a.settings.state['discover']=False
+        a.enable(True,120,4)
+        a.message('Start a set based on house',source='voice',message_id='no-dig',approved=True)
+        settled(a)
+        with patch.object(s,'start',wraps=s.start) as start:
+            self.playing(a)
+        start.assert_called_once_with(initialize_mixer=True,immediate=True)
+        self.assertEqual(a.playback_request['scope'],'ongoing')
+        self.assertIsNone(a.snapshot()['curation'])
+
+    def test_unsupported_voice_clarification_cannot_start_planner_tracks(self):
+        s=RunSession()
+        e=Mock(return_value=(scoped('clarify',start_id='clarifying-start'),{}))
+        a=DJAgent(s,evaluator=e)
+        a.enable(True,120,6)
+        a.message('Start a set based on house',source='voice',message_id='clarifying-start',approved=True)
+        settled(a)
+        self.assertEqual(a.playback_request['status'],'clarifying')
+        a.message('Just a few',source='voice',message_id='bound-answer',approved=True)
+        settled(a)
+        self.assertEqual(a.playback_request['status'],'failed')
+        e.assert_called_once()
+        self.assertFalse(any(call[0]=='start' for call in s.calls))
+
     def test_old_clients_missing_approval_questions_and_voice_never_get_new_grant(self):
         for flags in ({'approve_session_curation':False},{'approve_session_curation':'true'},
                       {'approve_preparation':False},{'approved':False}):

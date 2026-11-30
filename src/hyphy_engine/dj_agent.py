@@ -1198,6 +1198,15 @@ class DJAgent:
         self.cadence_request=None
         if request and request.get('submitted'):
             self.session.cancel_cadence(request['id'])
+            receipt=self.session.cadence_receipt(request['id'])
+            if receipt and (self.state.get('copilotControl') or {}).get('id')==request['id']:
+                self.refresh_control_reply(receipt)
+
+    def refresh_control_reply(self, receipt):
+        self.state['copilotControl']=copy.deepcopy(receipt)
+        reply=next((entry for entry in self.state['messages'] if entry['id']==receipt['id']+'-reply'),None)
+        if reply:reply['text']=receipt['message']
+        self.state['message']=receipt['message']
 
     def apply_cadence_change(self, raw, packet, round_id, revision, generation, evaluation_receipt):
         with self.lock:
@@ -1424,14 +1433,10 @@ class DJAgent:
             self.stamp_status()
             control = self.state.get('copilotControl')
             if control:
-                live=self.session.snapshot()
-                receipt=(live.get('cadenceControl') if control.get('action')=='cadence' else
-                         (live.get('copilot') or {}).get('command')) or {}
+                receipt=(self.session.cadence_receipt(control['id']) if control.get('action')=='cadence' else
+                         (self.session.snapshot().get('copilot') or {}).get('command')) or {}
                 if receipt.get('id') == control['id'] and receipt.get('status') != control.get('status'):
-                    self.state['copilotControl'] = copy.deepcopy(receipt)
-                    reply = next((m for m in self.state['messages'] if m['id'] == control['id']+'-reply'), None)
-                    if reply:reply['text'] = receipt['message']
-                    self.state['message'] = receipt['message']
+                    self.refresh_control_reply(receipt)
             command=self.state.get('performanceCommand')
             if command and command.get('status')=='pending' and self.clock()>command.get('expiresAt',0):
                 command.update(status='expired',message='Video direction expired. Ask again in the active session.')

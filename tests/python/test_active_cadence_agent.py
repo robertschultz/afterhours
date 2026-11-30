@@ -19,11 +19,16 @@ class CadenceSession(Session):
                     executionPlan={'id':'measured','applied':True,
                                    'selections':[{'id':'cue-'+row['id']} for row in self.state['order']]},
                     copilot={'mode':'leading','held':False})
+        self.prior_cadences={}
 
     def request_cadence(self, intervals, request_id, expected):
         if expected != copilot_commands.cadence_context(self.state):
             raise ValueError('The exact playing pair changed.')
         self.calls.append(('cadence', intervals, request_id, expected))
+        preceding=self.state.get('cadenceControl')
+        if preceding:
+            self.prior_cadences[preceding['id']]={**preceding,'status':'superseded',
+                                                 'message':'A newer timing request replaced this one.'}
         receipt={'id':request_id,'action':'cadence','status':'pending',
                  'message':'Waiting for the first handoff after this pair.','effectiveIndex':1}
         self.update(cadenceControl=receipt)
@@ -32,6 +37,10 @@ class CadenceSession(Session):
     def cancel_cadence(self, request_id):
         if self.state.get('cadenceControl',{}).get('id')==request_id:
             self.state['cadenceControl'].update(status='cancelled',message='The pending cadence change was cancelled.')
+
+    def cadence_receipt(self, request_id):
+        latest=self.state.get('cadenceControl',{})
+        return latest if latest.get('id')==request_id else self.prior_cadences.get(request_id)
 
 
 def cadence_decision(packet, *, request_id=None):
@@ -108,6 +117,17 @@ class ActiveCadenceAgentTests(unittest.TestCase):
         agent.disable(preserve_playback=True)
         self.assertEqual(agent.snapshot()['copilotControl']['status'],'cancelled')
         self.assertTrue(session.state['active'])
+
+    def test_native_supersession_reports_the_exact_older_talk_receipt(self):
+        session=CadenceSession()
+        agent=DJAgent(session,evaluator=cadence_decision)
+        agent.message(CORRECTION,source='voice',message_id='cadence-voice',approved=True)
+        self.assertEqual(settled(agent)['copilotControl']['status'],'pending')
+        session.request_cadence([30],'direct-change',copilot_commands.cadence_context(session.snapshot()))
+        previous=agent.snapshot()['copilotControl']
+        self.assertEqual(previous['id'],'cadence-voice')
+        self.assertEqual(previous['status'],'superseded')
+        self.assertEqual(session.state['cadenceControl']['id'],'direct-change')
 
     def test_model_schema_only_exposes_cadence_to_an_exact_operator_turn(self):
         packet={'reason':'operator message','operatorRequest':{'role':'user','id':'my-cadence','text':CORRECTION},

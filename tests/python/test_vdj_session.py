@@ -1065,6 +1065,14 @@ class SessionTests(unittest.TestCase):
     def test_missed_timed_play_omits_stale_mixer_diagnostic_when_hardware_changed(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-expired-arm-changed')
 
+    def test_second_timed_miss_checks_mixer_after_transport_and_preserves_operator_edits_on_stop(self):
+        for change in ('none', 'fader-read', 'recording-during-eq', 'fader-during-eq', 'play-during-eq',
+                       'slow-eq', 'stop'):
+            with self.subTest(change=change):
+                self.doCleanups()
+                self.simulate_run(30,8,128,bpms=[120]*4,control=f'slow-mixer-retry-second-arm-{change}',
+                                  loop_fallback=True)
+
     def test_expired_transport_preparation_reports_the_paused_arm_without_a_second_command(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-expired-arm-preparation')
 
@@ -1154,6 +1162,9 @@ class SessionTests(unittest.TestCase):
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
         timed_retry = control.removeprefix('slow-mixer-retry-') if control and control.startswith('slow-mixer-retry-') else None
+        second_arm_change = timed_retry.removeprefix('second-arm-') if timed_retry and timed_retry.startswith('second-arm-') else None
+        if second_arm_change:
+            timed_retry = 'second'
         arm_expiry = bool(control and control.startswith('slow-mixer-expired-arm'))
         uncertain_play = control=='slow-mixer-uncertain-arm'
         close_prefix = 'slow-mixer-expired-arm-close-'
@@ -1603,7 +1614,7 @@ class SessionTests(unittest.TestCase):
         from hyphy_engine.background_analysis import BackgroundAnalysis
         def launch(fn,phase):
             s.update(active=True)
-            if arm_expiry or uncertain_play or tail or rolling_rescue not in (None,'exhausted','revoked-scope'):
+            if second_arm_change or arm_expiry or uncertain_play or tail or rolling_rescue not in (None,'exhausted','revoked-scope'):
                 s.control_lock.acquire()
                 with patch.object(s,'connect',return_value=nullcontext(Peer())):
                     s._work(fn)
@@ -1728,6 +1739,44 @@ class SessionTests(unittest.TestCase):
                         s.state['copilot']['command']={'id':'new-operator-turn','action':'go','status':'confirmed'}
                     return event(message,kind,**fields)
                 self.enterContext(patch.object(s,'event',side_effect=change_control_after_reserve))
+            if second_arm_change not in (None, 'none'):
+                observe = s.observe_expired_mixer_arm
+                read = s.read
+
+                def edit_during_fader_read(client, field, deck=None, argument=None):
+                    if field == 'crossfader':
+                        controls[2]['eq_low_freq'] = .71
+                    return read(client,field,deck,argument)
+
+                def observe_terminal_arm(client, expired):
+                    if second_arm_change == 'fader-read':
+                        with patch.object(s,'read',side_effect=edit_during_fader_read):
+                            return observe(client,expired)
+                    if second_arm_change == 'stop':
+                        receipt = observe(client,expired)
+                        self.assertIsNotNone(receipt)
+                        decks[1]['id'] = '3'
+                        controls[2]['eq_low_freq'] = .71
+                        s.stop()
+                        return receipt
+
+                    read_controls = s.mixer.read
+
+                    def edit_during_eq_read(peer, deck):
+                        if second_arm_change == 'recording-during-eq':
+                            decks[1]['id'] = '3'
+                        elif second_arm_change == 'fader-during-eq':
+                            cross[0] = .25
+                        elif second_arm_change == 'play-during-eq':
+                            decks[1]['playing'] = True
+                        elif second_arm_change == 'slow-eq':
+                            sleep(2.1)
+                        return read_controls(peer,deck)
+
+                    with patch.object(s.mixer,'read',side_effect=edit_during_eq_read):
+                        return observe(client,expired)
+
+                self.enterContext(patch.object(s,'observe_expired_mixer_arm',side_effect=observe_terminal_arm))
             if close_action:
                 observe = s.observe_expired_mixer_arm
 
@@ -1969,6 +2018,34 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue(decks[0]['playing'])
                 self.assertFalse(decks[1]['playing'])
                 self.assertFalse(any('hyphy_engine_crossfade' in cmd for cmd,_,_ in sent))
+                return
+            elif second_arm_change:
+                s.start(**timed_options)
+                state = s.snapshot()
+                receipts = [row['mixerArm'] for row in state['events'] if row.get('mixerArm')]
+                self.assertEqual(len([row for row in state['events'] if row.get('nextBeat')]),1)
+                self.assertEqual(missed,[missed[0]]*2)
+                self.assertEqual(state['transitions'],[])
+                self.assertEqual(sync_sources,[])
+                self.assertEqual(cross[0],.25 if second_arm_change == 'fader-during-eq' else 0)
+                self.assertEqual(decks[1]['playing'],second_arm_change == 'play-during-eq')
+                after_miss = [cmd for cmd,_,_ in sent[missed[-1]:]]
+                if second_arm_change == 'stop':
+                    self.assertEqual(after_miss,['deck 1 pause & deck 2 pause'])
+                    self.assertFalse(decks[0]['playing'])
+                    self.assertIn('Both decks are paused',state['message'])
+                else:
+                    self.assertEqual(after_miss,[])
+                    self.assertEqual(state['phase'],'takeover')
+                    self.assertTrue(decks[0]['playing'])
+                if second_arm_change == 'none':
+                    self.assertEqual(len(receipts),1)
+                    self.assertEqual(receipts[0]['controls']['eq_low_freq'],{'before':.5,'observed':0})
+                    self.assertEqual(controls[2]['eq_low_freq'],0)
+                else:
+                    self.assertEqual(receipts,[])
+                    self.assertEqual(controls[2]['eq_low_freq'],.71 if second_arm_change in ('fader-read','stop') else 0)
+                self.assertEqual(decks[1]['id'],'3' if second_arm_change in ('recording-during-eq','stop') else '1')
                 return
             elif timed_retry not in (None,'once','preparation','bass-rescope'):
                 from hyphy_engine.vdj_session import TimedHandoffWindowExpired

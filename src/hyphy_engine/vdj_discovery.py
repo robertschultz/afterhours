@@ -14,6 +14,13 @@ RELATED_PREFETCH_START_SECONDS = 24
 RELATED_PREFETCH_YIELD_SECONDS = 20
 
 
+class RollingCatalogRevoked(BridgeError):
+    """The running set stopped authorizing automatic catalog work."""
+
+    def __init__(self):
+        super().__init__('Automatic catalog search ended. The playing queue was kept.')
+
+
 def timed_catalog_scope(state, folder):
     return (state['id'], state.get('startedAt'), (folder or {}).get('id'),
             state.get('agentDirection'), dj_settings.selection_epoch(state))
@@ -58,6 +65,7 @@ class CatalogSearch:
         self.phase='begin';self.ready_at=0;self.deadline=None;self.done=False
         self.last_id=None;self.repeated=0
         self.latest=None
+        self.rolling = False
         self.rolling_identity = None
         self.timed_scope = None
         self.rolling_accepts = None
@@ -68,7 +76,9 @@ class CatalogSearch:
         self.resolved_references = {}
         # A set opening can reuse its first matching records immediately.
         # An explicit import or expansion must dig beyond known archive rows.
-        opening=not session.snapshot().get('order') and not recheck_missing
+        state = session.snapshot()
+        self.rolling_owner = (state['id'], state.get('startedAt'))
+        opening=not state.get('order') and not recheck_missing
         self.reuse_matches=opening
         self.target=3 if opening else 6
         self.max_rows=12 if opening else 30
@@ -125,10 +135,19 @@ class CatalogSearch:
         """One bounded browser operation; the music worker chooses a safe gap."""
         s=self.session;now=self.clock();s.check()
         if self.done:return
-        scoped = self.timed_scope is not None or self.provisional_opening
+        scoped = self.rolling or self.timed_scope is not None or self.provisional_opening
         guard = s.lock if scoped else nullcontext()
-        with guard:
+
+        def authorize():
+            state = s.state
+            if self.rolling and (not state.get('rollingQueue') or not state['active']
+                                 or state['phase'] not in ('playing','mixing')
+                                 or (state['id'], state.get('startedAt')) != self.rolling_owner):
+                raise RollingCatalogRevoked()
             if self.authorize:self.authorize()
+
+        with guard:
+            authorize()
             if self.deadline is None:self.deadline=now+self.seconds
             if now>=self.deadline:
                 self.finish('Search window ended. Keeping the recordings already found.');return
@@ -146,7 +165,7 @@ class CatalogSearch:
             if s.folder and s.folder['id']!=self.folder['id'] and s.snapshot()['order'] and not self.recheck_missing:
                 raise BridgeError('Catalog folder changed. The playing queue was kept.')
             with guard:
-                if scoped:self.authorize()
+                if scoped:authorize()
                 s.folder=self.folder
         elif current_folder['id']!=self.folder['id']:
             raise BridgeError('Catalog folder changed during discovery. The queue was kept.')
@@ -154,7 +173,7 @@ class CatalogSearch:
 
         def send(client, script):
             with s.lock:
-                self.authorize()
+                authorize()
                 return s.send(client, script)
 
         browser_send = send if scoped else s.send
@@ -162,11 +181,13 @@ class CatalogSearch:
             self.latest=None
             s.catalog.search(client, term, send=browser_send);self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
             with guard:
-                if scoped:self.authorize()
+                if scoped:authorize()
                 self.publish('searching',f'Looking through {term}. Keeping the current queue.')
             return
         if self.phase=='settle':
             s.catalog.reset(client, send=browser_send);self.phase='read';return
+        with guard:
+            if scoped:authorize()
         try:selected=s.catalog.selected(client,True)
         except BridgeDeadlineReached:
             if self.related_prefetch:
@@ -176,7 +197,10 @@ class CatalogSearch:
         matches=False
         if selected:
             track=selected['metadata'];bpm=track.get('bpm')
-            if self.recheck_missing:self.session.availability.found_again(track['id'])
+            if self.recheck_missing:
+                with guard:
+                    if scoped:authorize()
+                    self.session.availability.found_again(track['id'])
             matches=(not self.artist or any(a in selected['artist'].casefold() for a in self.artist))
             matches = matches and self.matches_rolling_seed(track)
             matches=matches and (not self.genre or self.genre in re.sub(r'[^a-z0-9]','',str(track.get('genre') or '').casefold()))
@@ -184,7 +208,7 @@ class CatalogSearch:
             matches=matches and (self.rolling_accepts is None or self.rolling_accepts(track))
             matches=matches and not s.availability.blocked(track['id'])
         with guard:
-            if scoped:self.authorize()
+            if scoped:authorize()
             if self.related_prefetch:
                 client.check_budget()
                 if self.clock()>=self.deadline:

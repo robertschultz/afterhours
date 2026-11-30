@@ -43,7 +43,7 @@ from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolat
 from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
-from hyphy_engine.vdj_discovery import (CatalogSearch, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
+from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         timed_catalog_scope, timed_refill_allowed, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import automatic_scan_miss, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message
@@ -1745,7 +1745,7 @@ class DJSession:
         if not job or job.done:return
         rolling=getattr(job,'rolling',False)
         if (rolling is True or isinstance(getattr(job,'timed_scope',None),tuple)) and not self.state.get('rollingQueue'):
-            job.finish('Automatic catalog search ended. The playing queue was kept.')
+            job.finish(str(RollingCatalogRevoked()))
             return
         if isinstance(getattr(job,'related_prefetch',None),RelatedArtist):
             self.service_related_artist(client,job,lookahead_seconds)
@@ -1770,6 +1770,7 @@ class DJSession:
         elif seconds_available<(9 if rolling else 16):
             return
         try:job.step(client)
+        except RollingCatalogRevoked as exc:job.finish(str(exc))
         except (BridgeError,ValueError,OSError) as exc:
             job.done=True;job.publish('error',str(exc));self.event(str(exc),'catalog')
 

@@ -28,19 +28,24 @@ def transition_cost(outgoing, incoming, cues):
     return cost
 
 
-def quick_opening(session, query, found):
+def quick_opening(session, query, found, *, corrected_artist=None, requested_title=None, opener_ids=None):
     """Use an exact live match and a feasible next slot before audio analysis."""
     wanted=normalized(query)
-    title,artist=named_recording(query)
+    title,artist=(requested_title,corrected_artist) if corrected_artist else named_recording(query)
     title,artist=normalized(title),normalized(artist)
     blocked={item['trackId'] for item in session.get('recordingAvailability',[])}
     candidates=[row for row in session.get('candidates',[])
                 if row['id'] in found and row['id'] not in blocked and finite(row.get('bpm')) and row['bpm']>0]
     for first in candidates:
+        if opener_ids is not None and first['id'] not in opener_ids:
+            continue
         first_title=normalized(first.get('title'))
         first_artists=credit(first.get('artist'))
         qualified=bool(title and first_title==title and artist in first_artists)
-        if wanted!=first_title and wanted not in first_artists and not qualified:
+        if corrected_artist:
+            if not (qualified if title else artist in first_artists):
+                continue
+        elif wanted!=first_title and wanted not in first_artists and not qualified:
             continue
         used_work = work_history([first])
         followups=sorted((row for row in candidates if row['id']!=first['id']

@@ -344,6 +344,28 @@ class DigestRoomTests(unittest.TestCase):
             supplied={row['id'] for row in sized['music']['catalog']}
             self.assertTrue(set(book.surfaced[-4:])<=supplied,(queue,size))
 
+    def test_tight_digest_keeps_the_anchor_tempo_key_counts_and_lookup_errors(self):
+        session,request=real_session(queue=2,size=20)
+        book=lookups(session)
+        request['music']['catalog']=[row for row in request['music']['catalog']
+                                     if row['id'] in request['music']['currentOrder']]
+        anchor=session['order'][0]['id']
+        arguments={'afterId':anchor,'limit':8}
+        result=book.run('suggest_next',arguments)
+        repeated=book.run('suggest_next',arguments)
+        transcript=[{'tool':'suggest_next','result':reply,'summary':''.join(book.describe('suggest_next',arguments,reply))}
+                    for reply in (result,repeated)]
+        # All selectable slots are spoken for. One fewer byte requires the
+        # packet to shorten prose before discarding either finding.
+        request['music']['pinnedIds']=list(book.surfaced)
+        full,_=planning_request(request,book,transcript)
+        with patch.object(dj_agent,'MAX_REQUEST_BYTES',len(full)-1):
+            encoded,final=planning_request(request,book,transcript)
+        self.assertLess(len(encoded),len(full))
+        self.assertEqual(final['lookups'],[
+            f"After {book.title(anchor)}: {result['playable']} fit tempo, {result['compatibleKey']} fit key",
+            transcript[1]['summary']])
+
     def test_room_for_lookups_counts_the_digest_as_well_as_the_rows(self):
         session,request=real_session(queue=4,size=800)
         self.assertTrue(dj_agent.room_for_lookups(copy.deepcopy(request)))
@@ -525,6 +547,14 @@ class LoopTests(unittest.TestCase):
                 self.assertEqual(provider.decisions()[0]['text']['format']['schema']['properties']['mixTransitions'],
                                  json.loads(planning_request(request)[0])['text']['format']['schema']['properties']['mixTransitions'])
                 self.assertEqual(receipt['lookups'],12);self.assertEqual(len(final['lookups']),12)
+                self.assertEqual(receipt['requests'], LOOP_REQUESTS)
+                if (queue, guests) == (6, 8):
+                    answers = lookups(session)
+                    for track, digest in zip(session['candidates'], final['lookups']):
+                        answer = answers.run('suggest_next', {'afterId':track['id'],'limit':8})
+                        self.assertIn(answers.title(track['id']), digest)
+                        self.assertIn(str(answer['playable']), digest)
+                        self.assertIn(str(answer['compatibleKey']), digest)
 
     def test_when_the_decision_request_has_no_room_nothing_is_looked_up(self):
         session,request=real_session(queue=4)

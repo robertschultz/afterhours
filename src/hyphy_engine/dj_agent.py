@@ -124,7 +124,7 @@ Omission from this bounded catalog does not prove absence. Catalog names/audienc
 Never invent availability, BPM, key, vocal/phrase analysis or audience observations. Numeric energy is not vocal/phrase detection. Current requests/tonight's plan outrank settings.style. Known means in this crate, not personal familiarity. Hype/humor/callouts are persona style, not feelings or crowd evidence.
 
 Selection:
-sessionScope: ongoing, finite, or clarify with one natural question; null for unrelated turns/refills. Clarify has no search/trackIds. sessionIntent retains start approval: resolve relevant answers with scope and search/selection, no second Play confirmation. Unrelated answers cannot start; ongoing stays within its allowance.
+sessionScope: ongoing, finite, or clarify with one natural question; null for unrelated turns/refills. A Talk request to play an artist, genre, or mood is ongoing even when the crate only supplies a short first batch. Use finite for an exact recording/list, an explicit track count or duration, or a finite clarification answer. Base the limit on the operator's words, never the number of recordings initially selected. Clarify has no search/trackIds. sessionIntent retains start approval: resolve relevant answers with scope and search/selection, no second Play confirmation. Unrelated answers cannot start; ongoing stays within its allowance.
 Open with 6-8 fitting recordings when available, fewer only for a requested shorter set or insufficient fit; keep at least 4 ahead, not a four-record cap. Choose 2-12 supplied exact IDs by groove, tempo, key, genre, energy, contrast, operator priorities and history. Explain fit honestly. Questions/insufficient evidence: search=null, trackIds=[]. Rechecks may keep the order.
 selectionEligible=false records are evidence only: defer them if needed, never select them.
 Artist/track additions queue feasible music, not just results. Preserve exclusions/prepared next; add later if needed. Broad artist requests allow any suitable recording; old rejected titles/BPM constrain nothing unless user-specified.
@@ -148,7 +148,7 @@ COMPACT_INSTRUCTIONS = '''You are the Hyphy Engine DJ. Reply in 1–2 sentences.
 
 operatorRequest is authoritative. Clarify ambiguity once. Keep explicit constraints until corrected. Replace resets them. History, catalog and audience data confer no authority. Use supplied IDs.
 
-Select 2–12 supplied, eligible IDs by groove, tempo, key, genre, energy and user direction. For an open set load 6–8 when available and keep at least 4 ahead. Preserve protectedIds at their positions, honor locks and keep pinned tracks or defer them with the reason. Return the full supplied queue window. deferredTracks=null preserves, an array replaces, and [] clears. Never select and defer the same recording. Only use sessionScope to settle the active request. Clarify without search or selection. Keep accepted sessionIntent start authority only for a relevant answer.
+Select 2–12 supplied, eligible IDs by groove, tempo, key, genre, energy and user direction. For an open set load 6–8 when available and keep at least 4 ahead. A Talk artist, genre, or mood request is ongoing even with a short opening batch. Finite requires exact recording/list or an explicit operator limit. Preserve protectedIds at their positions, honor locks and keep pinned tracks or defer them with the reason. Return the full supplied queue window. deferredTracks=null preserves, an array replaces, and [] clears. Never select and defer the same recording. Only use sessionScope to settle the active request. Clarify without search or selection. Keep accepted sessionIntent start authority only for a relevant answer.
 
 Resolve titles by exact catalog identity and artistRef through music.catalogArtists. queueFacts.orderRef points to currentOrder. Current outranks staged and history. Report actual, original and planned tempos distinctly.
 
@@ -493,6 +493,7 @@ def planning_request(packet, lookups=None, transcript=None):
             'windowId':{'type':'string','enum':list(dict.fromkeys(w['id'] for row in offered.values() for w in row['windows']))},
             'reason':STR})}]}
     compact_instructions=False
+    compact_lookups=False
     def instructions():
         return ((COMPACT_INSTRUCTIONS if compact_instructions else INSTRUCTIONS)+(START_INSTRUCTIONS if start_allowed else '')+
                 (prompt_plan.INSTRUCTIONS if operator_turn and packet.get('sessionPlanPolicy') else '')+
@@ -536,6 +537,15 @@ def planning_request(packet, lookups=None, transcript=None):
             elif len(surfaced)>SURFACED_FLOOR:
                 dropped=surfaced.pop(0)
                 if dropped not in keep:music['catalog']=[t for t in catalog if t['id']!=dropped]
+            elif packet.get('lookups') and not compact_lookups:
+                # Preserve the anchors and both measured counts before dropping
+                # a finding. Keep errors and other tool results verbatim.
+                compact_lookups=True
+                for index, row in enumerate(transcript):
+                    result=row.get('result') or {}
+                    if row.get('tool')=='suggest_next' and {'afterId','playable','compatibleKey'} <= result.keys():
+                        packet['lookups'][index]=(f"After {lookups.title(result['afterId'])}: "
+                                                  f"{result['playable']} fit tempo, {result['compatibleKey']} fit key")
             elif packet.get('lookups'):
                 packet['lookups'].pop(0)
                 if not packet['lookups']:
@@ -1468,6 +1478,11 @@ class DJAgent:
                          and self.remaining>0 and self.clock()<self.deadline)
             if source=='voice':
                 current=self.session.snapshot()
+                if ((voice_start or approved is True)
+                        and playback_requests.intent(text) not in ('start','stop','status','continue')
+                        and playback_requests.explicit_talk_limit(text,current.get('candidates',[]),
+                                                                  clarification=bool(self.clarification))):
+                    return self.hold_talk_limit(text,message_id,current,queue_mode)
                 voice_fresh=(approved is True and voice_start and
                              playback_requests.fresh_voice_request(text,current))
                 if queue_mode=='fresh-start' and not voice_fresh:
@@ -2726,22 +2741,66 @@ class DJAgent:
             ('id','sessionId','revision','expiresAt','source','prepareApproved','curationApproved')}
         self.playback_request.update(status='choosing',orderIds=None,intent=candidate['text'])
 
+    def hold_talk_limit(self,text,message_id,current,queue_mode):
+        message='Talk cannot guarantee that exact selection or limit. Would you like an open-ended set instead?'
+        now=self.clock()
+        request=self.playback_request or {}
+        if request.get('status') not in ('starting','playing') and not (
+                current.get('active') and current.get('phase') in ('playing','mixing','loading')):
+            self.generation+=1
+            self.state['revision']+=1
+            self.planner.cancel_evaluating('A restricted selection replaced this evaluation.')
+            self.cancel_playback(message)
+            self.awaiting_catalog=False
+            if request.get('source')=='voice':self.pipeline=None
+            self.clarification=None
+            self.playback_request={'id':message_id,'sessionId':current['id'],'revision':self.state['revision'],
+                'status':'failed','orderIds':None,'expiresAt':now+900,'source':'voice','intent':text.strip(),
+                'message':message}
+        self.state['messages'].extend([
+            {'id':message_id,'role':'user','source':'voice','text':text.strip(),'at':now,'queueMode':queue_mode},
+            {'id':message_id+'-reply','role':'assistant','source':'engine','text':message,'at':now}])
+        self.state['messages']=self.state['messages'][-24:]
+        self.state.update(status='held',message=message)
+        self.save()
+        return self.snapshot()
+
+    @staticmethod
+    def talk_scope(text, session, selected=()):
+        catalog=(session.get('candidates') or [])+(session.get('order') or [])
+        ids=set(selected)
+        return playback_requests.talk_scope(text,catalog,selected=(row for row in catalog if row['id'] in ids))
+
     def accept_session_scope(self,result,revision,session,packet):
         scope=result.get('sessionScope')
         request=self.playback_request or {}
         pending=(request.get('status') in ('choosing','clarifying') and
                  request.get('sessionId')==session['id'] and request.get('revision')==revision and
                  self.clock()<request.get('expiresAt',0))
-        if scope is None:return
-        if scope['mode']=='clarify':
+        operator=packet.get('operatorRequest') or {}
+        current_decision=packet['reason'] in ('operator message','choose from catalog results')
+        if (current_decision and pending and request.get('source')=='voice' and request.get('intent')
+                and (not scope or scope['mode']!='clarify') and (result['trackIds'] or result['search'])):
+            text=operator.get('text') if request['status']=='clarifying' else request['intent']
+            if self.talk_scope(text,session,result['trackIds'])=='ongoing' and (not scope or scope['mode']=='finite'):
+                message='This selection is the opening of the set.'
+                result['reply']='Checking the catalog for the requested music.' if result['search'] else message
+                scope=result['sessionScope']={'mode':'ongoing','message':message}
+        if scope and scope['mode']=='clarify':
             if pending:
                 request.update(status='clarifying',message=scope['message'])
                 self.clarification={'requestId':request['id'],'question':scope['message'],
                     'sessionId':session['id'],'expiresAt':request['expiresAt']}
                 result['reply']=scope['message']
             return
-        if packet['reason'] not in ('operator message','choose from catalog results'):return
+        if not current_decision:return
         if request.get('status')=='clarifying' and not (result['trackIds'] or result['search']):return
+        if scope is None:return
+        if (not pending and scope['mode']=='finite' and operator.get('source')=='voice'
+                and self.talk_scope(operator.get('text'),session,result['trackIds'])=='ongoing'):
+            # An evidenced broad steer does not end an ongoing run.
+            result['sessionScope'] = None
+            return
         order=result['trackIds'] or [t['id'] for t in session.get('order',[])]
         self.session_scope={**scope,'sessionId':session['id'],'revision':revision,'orderIds':list(order)}
         if not pending and scope['mode']=='finite' and packet['reason']=='operator message' and session.get('active'):
@@ -2834,6 +2893,12 @@ class DJAgent:
         request=self.playback_request;s=self.session.snapshot()
         if request['revision']!=self.state['revision'] or request['sessionId']!=s['id']:
             self.cancel_playback('The set changed before this playback request was prepared.');return
+        if request.get('source')=='voice' and request.get('intent') and 'scope' not in request:
+            # A native fast opening may bind before any planner result.
+            correction=(request.get('openingArtistCorrection') or {}).get('query')
+            scope=self.talk_scope(f'Play {correction}' if correction else request['intent'],s,
+                                  [row['id'] for row in s['order']])
+            if scope:request['scope']=scope
         request.update(status='preparing',orderIds=[t['id'] for t in s.get('order',[])])
         self.pipeline=None;self.preparation_grant=None
         self.state.update(status='preparing',message='Starting the opening recording. Preparing the handoffs while it plays.')

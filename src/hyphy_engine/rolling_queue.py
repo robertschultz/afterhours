@@ -589,18 +589,6 @@ class RollingQueue:
             # verified tracks cover the next two handoffs. The pool pauses
             # native analysis before the mix and resumes it in the next gap.
             upcoming = len(order) - state['index'] - 1
-            if (trajectory and discovery_allowed and candidates and upcoming and not operator_deferred
-                    and all(genre_trajectory.genre_label(row.get('genre')) not in trajectory['genres']
-                            or tail_credit & credit(row.get('artist')) for row in candidates)):
-                if (catalog and not catalog.done and getattr(catalog,'trajectory_scope',None)==trajectory_scope
-                        and lookahead_seconds>RELATED_PREFETCH_YIELD_SECONDS):
-                    return
-                if (self.trajectory_probe_index!=state['index'] and (not catalog or catalog.done)
-                        and slack>=TIMED_CATALOG_RESERVE_SECONDS and lookahead_seconds>RELATED_PREFETCH_START_SECONDS):
-                    self.trajectory_probe_index = state['index']
-                    if self.search(session,state,order,style,False,low_reserve=upcoming<=1,
-                                   relations=related_artists,ordinary_reservation=ordinary_reservation):
-                        return
             batch_slack = 16 if upcoming >= 2 else 23
             batch = 2 if timed_set and upcoming > 0 and slack >= batch_slack else 1
             for _ in range(batch):
@@ -621,6 +609,11 @@ class RollingQueue:
                     if session.cancel.is_set():
                         return
                     operator = track['id'] in operator_deferred
+                    if (trajectory and discovery_allowed and upcoming and not operator and not operator_deferred
+                            and (genre_trajectory.genre_label(track.get('genre')) not in trajectory['genres']
+                                 or tail_credit & credit(track.get('artist')))
+                            and self.probe_trajectory(session,state,order,style,related_artists,slack,lookahead_seconds)):
+                        return
                     if picked:
                         # Keep manual-only revisions distinct from autonomous failure recovery.
                         if operator != (picked[0]['id'] in operator_deferred):
@@ -726,6 +719,24 @@ class RollingQueue:
             if not searching and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
+
+    def probe_trajectory(self, session, state, order, style, relations, slack, lookahead):
+        """Give exact distinct credits one bounded catalog window before fallback."""
+        if min(slack,lookahead)<=TIMED_CATALOG_RESERVE_SECONDS:
+            return False
+        job = session.catalog_job
+        if job and not job.done:
+            return (getattr(job,'trajectory_scope',None)==self.trajectory_scope
+                    and getattr(job,'trajectory_target_only',False) and job.clock()<job.deadline)
+        if self.trajectory_probe_index==state['index']:
+            return False
+        if self.search(session,state,order,style,False,lookahead=True,relations=relations,trajectory_only=True):
+            job = session.catalog_job
+            job.trajectory_probe = True
+            job.deadline = min(job.deadline, job.clock()+min(slack,lookahead)-TIMED_CATALOG_RESERVE_SECONDS)
+            self.trajectory_probe_index = state['index']
+            return True
+        return self.pending_curator(state,order,style,False,True)
 
     @staticmethod
     def matches_redirect(row, redirect, namespace):
@@ -975,7 +986,7 @@ class RollingQueue:
 
     def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False,
                low_reserve=False, direction_limit=None, ordinary_reservation=False,
-               genre_request=None, genre_window=None, early_authority=None):
+               genre_request=None, genre_window=None, early_authority=None, trajectory_only=False):
         tail = order[-1]
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         exact_subject = direction_limit and direction_limit.kind != 'genre'
@@ -1018,8 +1029,8 @@ class RollingQueue:
             else:
                 terms += [str(tail.get('genre') or style).strip(), style]
         elif trajectory:
-            terms = [*trajectory['genres'],*trajectory['fallbackGenres'],
-                     *(row.name for row in sourced),*terms]
+            terms = (list(trajectory['genres']) if trajectory_only else [
+                *trajectory['genres'],*trajectory['fallbackGenres'],*(row.name for row in sourced),*terms])
         else:
             terms = [row.name for row in sourced] + terms
         fallback = ()
@@ -1053,10 +1064,15 @@ class RollingQueue:
                 genre_window['attempts'] += 1
                 self.authorize_genre_catalog(session,job,genre_request,state,genre_window)
             elif trajectory:
-                allowed = trajectory['genres'] if term in identified else (*trajectory['genres'],*trajectory['fallbackGenres'])
+                target_only = trajectory_only or term in identified or normalized(term) in trajectory['genres']
+                allowed = trajectory['genres'] if target_only else (*trajectory['genres'],*trajectory['fallbackGenres'])
                 folder = state['catalogFolder']['id']
                 used = {track['id'] for track in order}
                 job.trajectory_scope = genre_trajectory.refill_scope(trajectory)
+                job.trajectory_target_only = target_only
+                if term in identified:
+                    job.target = job.quota = 1
+                    job.reuse_matches = True
                 job.rolling_accepts = lambda row: (row['id'] not in used and not previous & credit(row.get('artist'))
                     and timed_catalog_identity(row,folder,session.loader.namespace)
                     and genre_trajectory.genre_label(row.get('genre')) in allowed)

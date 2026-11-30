@@ -220,6 +220,45 @@ class GenreRedirectRefillTests(unittest.TestCase):
             discover.assert_called_once()
             self.assertEqual(discover.call_args.args[0],'soulful house')
 
+    def test_trajectory_probes_an_exact_distinct_credit_in_a_normal_handoff_window(self):
+        for exact_match in (False,True):
+            with self.subTest(exact_match=exact_match):
+                trajectory = genre_trajectory.begin({'requestId':'start-trajectory', 'phases':[
+                    {'genres':['disco'],'minEntries':1,'basis':'requested'},
+                    {'genres':['soulful house'],'minEntries':0,'basis':'requested'},
+                ]})
+                opener,cued,repeat,_,fallback = self.rows
+                repeat = dict(repeat,artist=cued['artist'])
+                exact = self.track(6,'Compatible native destination','Soulful House',125)
+                self.session.update(genreTrajectory=genre_trajectory.observe(trajectory,10,0,opener),
+                                    candidates=[opener,cued,repeat,fallback],queuedUpdate=None)
+                curator = Mock(enabled=True,clock=lambda:11)
+                curator.hints.return_value=({'artist':exact['artist'],'title':exact['title']},)
+                curator.related_artists.return_value=()
+                roller=RollingQueue(curator)
+                roller.tick(self.session,19.75,lookahead_seconds=19.75)
+                job=self.session.catalog_job
+                self.assertEqual(job.terms,[f"{exact['artist']} {exact['title']}"])
+                self.assertTrue(job.trajectory_probe)
+                self.assertEqual(job.target,1)
+                self.assertLessEqual(job.deadline-job.clock(),1.75)
+                self.assertTrue(job.rolling_accepts(exact))
+                self.assertFalse(job.rolling_accepts(repeat))
+                self.assertFalse(job.rolling_accepts(fallback))
+                self.assertIsNone(self.session.state['queuedUpdate'])
+
+                if exact_match:
+                    self.session.update(candidates=[opener,cued,repeat,fallback,exact])
+                    job.finish()
+                else:
+                    self.session.service_catalog(None,18,lookahead_seconds=18)
+                    self.assertTrue(job.done)
+                roller.tick(self.session,17,lookahead_seconds=17)
+                draft=self.session.state['queuedUpdate']
+                self.assertEqual(draft['rollingTrackId'],(exact if exact_match else fallback)['id'])
+                self.assertEqual(draft['protectedIds'],[opener['id'],cued['id']])
+                self.assertEqual(self.session.state['order'],[opener,cued])
+
     def test_pending_target_survives_one_handoff_but_not_second_or_changed_owner(self):
         draft = self.stage_soul()
         state = self.session.state

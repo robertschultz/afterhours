@@ -2000,7 +2000,8 @@ class DJSession:
             return
         early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
         genre_search = isinstance(getattr(job,'genre_redirect',None),str)
-        if early_native or genre_search or isinstance(getattr(job,'related_prefetch',None),RelatedArtist):
+        trajectory_search = getattr(job,'trajectory_probe',False) is True
+        if early_native or genre_search or trajectory_search or isinstance(getattr(job,'related_prefetch',None),RelatedArtist):
             if early_native and (self.state.get('queuedUpdate') or {}).get('status') == 'needs-analysis':
                 job.finish('Preparation takes priority over the early catalog search.')
                 return
@@ -2044,13 +2045,15 @@ class DJSession:
             except BridgeError as error:
                 job.finish(str(error));return
             genre_search = isinstance(getattr(job,'genre_redirect',None),str)
-            reserve = genre_redirect.CATALOG_RESERVE_SECONDS if genre_search else RELATED_PREFETCH_YIELD_SECONDS
+            trajectory_search = getattr(job,'trajectory_probe',False) is True
+            reserve = (TIMED_CATALOG_RESERVE_SECONDS if trajectory_search else
+                       genre_redirect.CATALOG_RESERVE_SECONDS if genre_search else RELATED_PREFETCH_YIELD_SECONDS)
             margin = seconds_available - reserve
             remaining = job.deadline - job.clock()
             if (not callable(limit) or not math.isfinite(margin) or margin <= 0
                     or (self.background_job is not None and not self.background_job.navigation_idle()) or remaining <= 0):
                 early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
-                purpose = 'Genre' if genre_search else 'Early catalog' if early_native else 'Related-artist'
+                purpose = 'Genre trajectory' if trajectory_search else 'Genre' if genre_search else 'Early catalog' if early_native else 'Related-artist'
                 job.finish(f'{purpose} search yielded to the next measured handoff.')
                 return
             job.related_prefetch_running=True

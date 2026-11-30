@@ -128,6 +128,201 @@ class SessionTests(unittest.TestCase):
             s.select(None,track)
         self.assertEqual(s.positions['record']['position'],1)
 
+    def test_guarded_stop_requires_exact_active_session_timestamp_and_nonce(self):
+        for phase, started in (('loading', None), ('playing', 100.0)):
+            with self.subTest(phase=phase):
+                session = DJSession(threading.Lock())
+                nonce = 'a'*32
+                session.update(phase=phase,active=True,startedAt=started,startRequestId=nonce)
+                owner = {'sessionId':session.state['id'],'startedAt':started,'startRequestId':nonce}
+                invalid = [None, {**owner,'sessionId':'foreign'}, {**owner,'startRequestId':'b'*32},
+                           {**owner,'startedAt':101.0},{**owner,'startedAt':True}]
+                if phase=='loading':invalid += [{'sessionId':owner['sessionId'],'startedAt':None}]
+                before = session.snapshot()
+                for expected in invalid:
+                    with self.assertRaisesRegex(ValueError,'No control was sent'):
+                        session.stop(expected=expected)
+                    self.assertEqual(session.snapshot(),before)
+                    self.assertFalse(session.cancel.is_set())
+                    self.assertFalse(session.stop_audio)
+                if phase=='playing':
+                    session.update(phase='loading')
+                    with self.assertRaisesRegex(ValueError,'owner changed'):
+                        session.stop(expected=owner)
+                    session.update(phase=phase)
+                session.stop(expected=owner)
+                self.assertTrue(session.cancel.is_set())
+                self.assertTrue(session.stop_audio)
+                session.cancel.clear()
+                session.update(active=False,phase='takeover')
+                with patch.object(session,'_launch') as launch:
+                    with self.assertRaisesRegex(ValueError,'owner changed'):
+                        session.stop(expected=owner)
+                    launch.assert_not_called()
+                self.assertFalse(session.cancel.is_set())
+
+    def test_guarded_pending_stop_uses_the_native_pause_readback_without_inventing_run_end(self):
+        commands = []
+        class Peer:
+            def __enter__(self):return self
+            def __exit__(self,*_args):pass
+            def send(self,script):commands.append(script)
+            def query(self,_script,_kind=None):return False
+
+        session = DJSession(threading.Lock(),client_factory=lambda *args,**kwargs:Peer())
+        nonce = 'a'*32
+        session.update(startedAt=None,endedAt=None,startRequestId=nonce,
+                       telemetry={'decks':[{'deck':1,'playing':False},{'deck':2,'playing':False}]})
+        waiting = threading.Event()
+
+        def pending(_client):
+            waiting.set()
+            session.cancel.wait(1)
+            session.check()
+
+        session._launch(pending,'loading')
+        self.assertTrue(waiting.wait(1))
+        owner = {'sessionId':session.state['id'],'startedAt':None,'startRequestId':nonce}
+        session.stop(expected=owner)
+        session.worker.join(2)
+        state = session.snapshot()
+        self.assertEqual(commands,['deck 1 pause & deck 2 pause'])
+        self.assertIsNone(state['endedAt'])
+        stamp = state['scopedStop']['confirmedAt']
+        self.assertIsInstance(stamp,float)
+        self.assertEqual(state['scopedStop'],{**owner,'status':'paused','confirmedAt':stamp,'decks':[1,2]})
+        self.assertEqual(state['phase'],'stopped')
+
+    def test_scoped_opening_clock_failure_pauses_only_the_exact_owned_native_recording(self):
+        for case in ('exact','foreign','operator','unconfirmed-pause','ambiguous-play'):
+            with self.subTest(case=case):
+                commands = []
+                native = {'playing':False,'selected':'exact'}
+
+                class Peer:
+                    def __enter__(self):return self
+                    def __exit__(self,*args):pass
+                    def send(self,script):
+                        commands.append(script)
+                        if script == 'deck 1 play':
+                            native['playing'] = True
+                            if case == 'ambiguous-play':
+                                raise BridgeError('Play dispatch returned no confirmation')
+                        if script == 'deck 1 pause' and case != 'unconfirmed-pause':
+                            native['playing'] = False
+
+                session = DJSession(threading.Lock(),client_factory=lambda *args,**kwargs:Peer())
+                track = {**tracks()[0],'engine':{'selection_id':'exact'}}
+                owner = {'sessionId':session.state['id'],'startRequestId':'a'*32,'startedAt':None}
+                session.update(startRequestId=owner['startRequestId'],startedAt=None,order=[track])
+
+                def read(_client, field, deck=None):
+                    if field == 'deck_count':return 4
+                    if field == 'selection_id':return native['selected']
+                    if field == 'playing':return native['playing'] if deck == 1 else deck == 4 and case == 'operator'
+                    self.fail((field,deck))
+
+                def fail_confirmation(*_):
+                    if case == 'foreign':native['selected'] = 'different'
+                    raise BridgeError('The native opening clock did not advance')
+
+                with (patch.object(session,'read',side_effect=read),
+                      patch('hyphy_engine.vdj_session.confirm_started',side_effect=fail_confirmation)):
+                    session._launch(lambda client:session.confirm_scoped_opening(client,track,0,owner),'loading')
+                    session.worker.join(2)
+                state = session.snapshot()
+                self.assertFalse(state['active'])
+                self.assertEqual(state['phase'],'error')
+                self.assertIsNone(state['startedAt'])
+                self.assertEqual(commands.count('deck 1 play'),1)
+                self.assertEqual(commands[1:],['deck 1 pause'] if case in ('exact','unconfirmed-pause') else [])
+                self.assertEqual(state['scopedStartCleanup']['status'],'paused' if case=='exact' else 'manual-attention')
+                self.assertEqual(state['scopedStartCleanup']['recordingId'],track['id'])
+                with self.assertRaisesRegex(ValueError,'owner changed'):
+                    session.stop(expected=owner)
+
+    def test_control_state_copies_native_telemetry_with_its_current_start_scope(self):
+        session = DJSession(threading.Lock())
+        telemetry = {'sampledAt':101.0,'decks':[{'deck':1,'playing':True}]}
+        session.update(startRequestId='a'*32,startedAt=100.0,telemetry=telemetry)
+        witness = session.control_state(include_scope=True)
+        session.update(startRequestId='b'*32,startedAt=102.0,telemetry=None)
+        self.assertEqual(witness,{'sessionId':session.state['id'],'startedAt':100.0,
+                                  'startRequestId':'a'*32,'telemetry':telemetry})
+
+    def test_scoped_stop_and_the_first_native_play_dispatch_share_the_same_lock(self):
+        sending = threading.Event()
+        probed = threading.Event()
+        stopped = threading.Event()
+        dispatches = []
+        admission = []
+
+        class Peer:
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def query(self,_script,_kind=None):return False
+            def send(self,script):
+                if script == 'deck 1 play':
+                    sending.set()
+                    probed.wait(1)
+                dispatches.append((script,session.cancel.is_set()))
+
+        session = DJSession(threading.Lock(),client_factory=lambda *args,**kwargs:Peer())
+        track = tracks()[0]
+        owner = {'sessionId':session.state['id'],'startRequestId':'d'*32,'startedAt':None}
+        session.update(startRequestId=owner['startRequestId'],startedAt=None,order=[track])
+
+        def operator():
+            if not sending.wait(1):return
+            took_lock = session.lock.acquire(blocking=False)
+            if took_lock:session.lock.release()
+            admission.append(took_lock)
+            probed.set()
+            session.stop(expected=owner)
+            stopped.set()
+
+        def confirm(*_):
+            stopped.wait(1)
+            session.check()
+
+        thread = threading.Thread(target=operator)
+        thread.start()
+        with patch('hyphy_engine.vdj_session.confirm_started',side_effect=confirm):
+            session._launch(lambda client:session.confirm_scoped_opening(client,track,0,owner),'loading')
+            session.worker.join(2)
+        thread.join(2)
+        self.assertEqual(admission,[False])
+        self.assertEqual(dispatches,[('deck 1 play',False),('deck 1 pause & deck 2 pause',True)])
+        self.assertEqual(session.snapshot()['scopedStop']['status'],'paused')
+
+    def test_guarded_start_admits_only_current_prepared_plan_and_publishes_nonce_atomically(self):
+        session = DJSession(threading.Lock())
+        session.update(candidates=tracks()[:2])
+        session.plan(['a','b'],mix_style='quick')
+        session.update(executionPlan={'id':'plan','applied':True},analysis={'cueVersion':'fixture'},
+                       aiReview={'selection':'fixture'},startedAt=99.0)
+        expected = {'sessionId':session.state['id'],'planId':'plan','trackIds':['a','b']}
+        nonce = 'c'*32
+        started = []
+
+        def worker(_work):
+            started.append(session.snapshot())
+            session.control_lock.release()
+
+        with (patch.object(session,'_work',side_effect=worker),
+              patch.object(session,'verify_analysis_receipts'),
+              patch('hyphy_engine.cue_planner.compile_plan',return_value={'id':'plan'})):
+            with self.assertRaisesRegex(ValueError,'prepared set changed'):
+                session.start(request_id=nonce,expected={**expected,'trackIds':['b','a']})
+            self.assertFalse(session.snapshot()['active'])
+            self.assertFalse(started)
+            response = session.start(request_id=nonce,expected=expected)
+            session.worker.join(1)
+        self.assertEqual(response['startRequestId'],nonce)
+        self.assertEqual(len(started),1)
+        self.assertIsNone(started[0]['startedAt'])
+        self.assertEqual(started[0]['startRequestId'],nonce)
+
     def test_idle_stop_waits_for_telemetry_owner_then_pauses_once(self):
         commands=[]
         class Peer:

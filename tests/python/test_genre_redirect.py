@@ -5,7 +5,7 @@ from threading import Event, Lock, RLock
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from hyphy_engine import genre_redirect
+from hyphy_engine import genre_redirect, genre_trajectory
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.dj_agent import DJAgent
 from hyphy_engine.record_crate import RecordCrate
@@ -167,6 +167,32 @@ class GenreRedirectRefillTests(unittest.TestCase):
         self.assertEqual(kept['sourceById'], manual)
         self.assertEqual(kept['mixTransitions'], [transitions[0],None,transitions[-1]])
         self.assertEqual(kept['status'], 'needs-analysis')
+        self.session.require_queue_revision(kept['id'])
+
+    def test_redirect_retires_only_the_trajectory_pick_in_a_manual_queue_edit(self):
+        trajectory = genre_trajectory.begin({'requestId':'start-trajectory', 'phases':[
+            {'genres':['soulful house'],'minEntries':2,'basis':'requested'},
+            {'genres':['techno'],'minEntries':0,'basis':'requested'},
+        ]})
+        self.session.update(genreTrajectory=genre_trajectory.observe(trajectory, 10, 0, self.rows[0]))
+        self.roller.tick(self.session, 30, lookahead_seconds=28)
+        original = self.session.state['queuedUpdate']
+        automatic_id = self.rows[2]['id']
+        manual_id = self.rows[4]['id']
+        pair_ids = [row['id'] for row in self.rows[:2]]
+        self.assertEqual(original['genreTrajectoryScope']['trackId'], automatic_id)
+        self.session.revise_queue([*pair_ids,automatic_id,manual_id],source='operator')
+        mixed = self.session.state['queuedUpdate']
+        self.assertEqual(mixed['genreTrajectoryScope'], original['genreTrajectoryScope'])
+        self.assertEqual(mixed['sourceById'], {automatic_id:'planner', manual_id:'operator'})
+
+        self.request('techno', 'techno')
+
+        self.assert_stale(mixed)
+        kept = self.session.state['queuedUpdate']
+        self.assertEqual([row['id'] for row in kept['tracks']], [*pair_ids,manual_id])
+        self.assertEqual(kept['sourceById'], {manual_id:'operator'})
+        self.assertEqual(kept['protectedIds'], pair_ids)
         self.session.require_queue_revision(kept['id'])
 
     def test_pending_target_survives_one_handoff_but_not_second_or_changed_owner(self):

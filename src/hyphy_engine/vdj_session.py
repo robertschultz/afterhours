@@ -59,8 +59,11 @@ CUE_DURATION_MATCH_SECONDS = .05
 MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
 
 
+GENRE_DRAFT_SCOPES = ('genreRedirectScope','genreTrajectoryScope')
+
+
 def automatic_queue_revision(pending):
-    return any(pending.get(field) for field in ('timedScope','rollingTrackId','rollingTrackIds','genreRedirectScope'))
+    return any(pending.get(field) for field in ('timedScope','rollingTrackId','rollingTrackIds',*GENRE_DRAFT_SCOPES))
 
 
 class TimedRefillRevoked(BridgeError):
@@ -2118,9 +2121,8 @@ class DJSession:
                     remember_work(history, row)
             prepared=cue_planner.revise_prepared_queue(s,order,mix_transitions,reason,protected,tempo_targets,cue_choices=cue_choices) if mix_transitions and not quick else None
             previous_draft = s.get('queuedUpdate') or {}
-            redirect_scope = previous_draft.get('genreRedirectScope')
-            if redirect_scope and (redirect_scope['trackId'] not in ids or redirect_scope['trackId'] in committed_ids):
-                redirect_scope = None
+            genre_scopes = {field:scope for field in GENRE_DRAFT_SCOPES if (scope:=previous_draft.get(field))
+                            and scope['trackId'] in ids and scope['trackId'] not in committed_ids}
             provenance = {}
             if source:
                 inherited = {}
@@ -2130,14 +2132,13 @@ class DJSession:
                     previous_tail = previous_draft.get('tracks', ())[len(previous_draft.get('protectedIds', ())):]
                     inherited = {row['id']: previous_sources.get(row['id'], 'planner')
                                  for row in previous_tail}
-                if redirect_scope:
-                    inherited[redirect_scope['trackId']] = 'planner'
+                inherited.update({scope['trackId']:'planner' for scope in genre_scopes.values()})
                 provenance = {'source': source,
                               'sourceById': {tid: inherited.get(tid, source) for tid in ids if tid not in committed_ids}}
             self.state['queuedUpdate']={'id':uuid.uuid4().hex,'tracks':order,'protectedIds':old[:protected],
                 'status':'ready' if prepared or quick else 'needs-analysis','reason':reason,'prepared':prepared,
                 **({'quick':True} if quick else {}),
-                **({'genreRedirectScope':redirect_scope} if redirect_scope else {}),
+                **genre_scopes,
                 **provenance,
                 'mixTransitions':copy.deepcopy(mix_transitions),'tempoTargets':copy.deepcopy(tempo_targets),
                 'cueChoices':copy.deepcopy(cue_choices) if cue_choices else None,
@@ -2206,7 +2207,7 @@ class DJSession:
         if redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder):
             return False
         phase_scope = pending.get('genreTrajectoryScope')
-        if phase_scope and tuple(phase_scope)!=genre_trajectory.refill_scope(genre_trajectory.refill_target(self.state)):
+        if phase_scope and not genre_trajectory.draft_authorized(phase_scope,self.state):
             return False
         stamp = pending.get('timedScope')
         return stamp is None or (timed_scope_matches(stamp,self.state,self.folder) and timed_refill_allowed(self.state))
@@ -2227,8 +2228,7 @@ class DJSession:
             redirect = pending.get('genreRedirectScope')
             stale_redirect = redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder)
             phase_scope = pending.get('genreTrajectoryScope')
-            phase_current = not phase_scope or tuple(phase_scope)==genre_trajectory.refill_scope(
-                genre_trajectory.refill_target(self.state))
+            phase_current = not phase_scope or genre_trajectory.draft_authorized(phase_scope,self.state)
             if rolling and phase_current and not stale_redirect and timed_scope_matches(pending.get('timedScope'),self.state,self.folder):
                 recheck = pending.get('metadataRecheckId')
                 if recheck and not unprotected_automatic_choice(self.state, pending, recheck, keep_siblings=True):
@@ -2246,27 +2246,29 @@ class DJSession:
             replacement = None
             if stale_redirect:
                 message = 'The genre direction changed before its draft was verified. The playing queue was kept.'
-                replacement = self.remove_redirect_choice(pending, redirect, message)
+                receipt = self.state.get('genreRedirect') or {}
+                committed = {row['id'] for row in self.state['order']}
+                if (receipt.get('status')=='preparing' and receipt.get('requestId')==redirect['requestId']
+                        and redirect['trackId'] not in committed):
+                    self.state['genreRedirect'] = {**receipt, 'status':'cancelled'}
+                replacement = self.remove_stale_genre_choice(pending,'genreRedirectScope',message)
             elif not rolling:
                 message = 'Automatic queueing ended. The playing queue was kept.'
             elif not phase_current:
                 message = 'The genre trajectory changed. The playing and cued recordings were kept.'
+                replacement = self.remove_stale_genre_choice(pending,'genreTrajectoryScope',message)
             else:
                 message = 'The timed queue direction or catalog changed. The playing queue was kept.'
             self.update(queuedUpdate=replacement,rollingQueue={'status':'ready'} if rolling else None,
                         backgroundAnalysis={'revision':pending['id'],'status':'cancelled','message':message})
             self.event(message,'queue')
 
-    def remove_redirect_choice(self, pending, stamp, message):
+    def remove_stale_genre_choice(self, pending, field, message):
         # An operator can edit a queue that already contains a planner draft.
         # Refit the surviving picks from the committed route without that row.
         state = self.state
-        target = stamp['trackId']
+        target = pending[field]['trackId']
         committed = [row['id'] for row in state['order']]
-        receipt = state.get('genreRedirect') or {}
-        if (receipt.get('status') == 'preparing' and receipt.get('requestId') == stamp['requestId']
-                and target not in committed):
-            state['genreRedirect'] = {**receipt, 'status': 'cancelled'}
         pinned = target in state.get('setPins', ()) or target in state['setlist'].get('lockedIds', ())
         if pending.get('source') != 'operator' and not pinned:
             return None
@@ -2292,7 +2294,7 @@ class DJSession:
             self.revise_queue(ids, pending['reason'], tempo_targets=tempo_targets, cue_choices=cue_choices,
                               source='operator')
             replacement = self.state['queuedUpdate']
-            replacement.pop('genreRedirectScope', None)
+            replacement.pop(field, None)
         except (BridgeError, ValueError):
             replacement = {'id':uuid.uuid4().hex, 'tracks':tracks, 'protectedIds':protected,
                            'status':'blocked', 'prepared':None, 'reason':pending['reason'], 'error':message,
@@ -2589,9 +2591,10 @@ class DJSession:
                     remaining['rollingTrackId'] = outstanding[0]
                     if len(outstanding) > 1:
                         remaining['rollingTrackIds'] = outstanding
-                redirect = remaining.get('genreRedirectScope')
-                if redirect and redirect['trackId'] in committed_ids:
-                    remaining.pop('genreRedirectScope', None)
+                for field in GENRE_DRAFT_SCOPES:
+                    scope = remaining.get(field)
+                    if scope and scope['trackId'] in committed_ids:
+                        remaining.pop(field,None)
                 if remaining.get('metadataRecheckId') not in outstanding:
                     remaining.pop('metadataRecheckId',None)
             # Which of the planner's window choices were used is a receipt, not set state.

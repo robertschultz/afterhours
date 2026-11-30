@@ -100,6 +100,7 @@ class GenreTrajectoryTests(unittest.TestCase):
 
     def test_approved_redirect_supersedes_only_future_trajectory(self):
         session=Session()
+        session.retire_stale_queue_revision=Mock()
         runtime=genre_trajectory.observe(genre_trajectory.begin(BRIEF),99,0,
                                          {'id':'a','genre':'Disco','artist':'A'})
         queue=copy.deepcopy(session.state['order'])
@@ -118,6 +119,7 @@ class GenreTrajectoryTests(unittest.TestCase):
         settled(agent)
         self.assertEqual(session.state['genreTrajectory']['supersededBy'],'steer-now')
         self.assertIsNone(genre_trajectory.refill_target(session.state))
+        session.retire_stale_queue_revision.assert_called_once_with()
         self.assertEqual(session.state['genreRedirect']['context']['trackIds'],['a','b'])
         self.assertEqual(session.state['order'],queue)
         self.assertEqual(session.state['index'],0)
@@ -141,7 +143,7 @@ class GenreTrajectoryTests(unittest.TestCase):
         session.update(order=[*state['order'],{'id':'c'}])
         job.authorize()
         session.update(queuedUpdate={'id':'draft','source':'planner','status':'needs-analysis','rollingTrackId':'d',
-            'genreTrajectoryScope':genre_trajectory.refill_scope(state['curatorGenrePhase'])})
+            'genreTrajectoryScope':{'phase':genre_trajectory.refill_scope(state['curatorGenrePhase']),'trackId':'d'}})
         session.retire_stale_queue_revision()
         self.assertEqual(session.state['queuedUpdate']['id'],'draft')
         session.update(genreTrajectory={**runtime,'supersededBy':'new-direction'})

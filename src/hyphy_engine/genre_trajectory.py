@@ -115,3 +115,7 @@ def refill_target(state):
 
 def refill_scope(target):
     return (target['requestId'],target['startedAt'],target['phaseIndex']) if target else None
+
+
+def draft_authorized(stamp,state):
+    return tuple(stamp['phase']) == refill_scope(refill_target(state))

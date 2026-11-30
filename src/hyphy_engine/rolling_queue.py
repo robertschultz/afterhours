@@ -662,7 +662,7 @@ class RollingQueue:
                     if timed_set:
                         queued['timedScope'] = self.timed_scope
                     if trajectory:
-                        queued['genreTrajectoryScope'] = trajectory_scope
+                        queued['genreTrajectoryScope'] = {'phase':trajectory_scope,'trackId':selected[0]}
                         session.event(f"Preparing {picked[0]['title']} for this genre trajectory.",'genre-selection',
                                       phaseIndex=trajectory['phaseIndex'],trackId=selected[0],
                                       genres=trajectory['genres'],

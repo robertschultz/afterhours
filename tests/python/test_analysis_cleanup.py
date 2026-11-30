@@ -199,18 +199,23 @@ class AnalysisCleanupTests(unittest.TestCase):
         self.assertTrue(s.state['cleanupPending']['analysis'][0]['identityChanged'])
         with tempfile.TemporaryDirectory() as directory:
             store = SessionRecovery(Path(directory) / 'queue.json')
-            store.save(s)
-            recovered = DJSession(threading.Lock())
-            store.restore(recovered)
-            peer.values['deck 3 get_filepath'] = 'test'
-            with self.assertRaisesRegex(BridgeError, 'needs operator cleanup'):
-                recovered.retry_paused_cleanup(peer)
-            self.assertTrue(recovered.state['resumeBlocked'])
-            self.assertEqual(peer.commands, [])
+            for legacy in (False, True):
+                with self.subTest(legacy=legacy):
+                    if legacy:
+                        s.state['cleanupPending']['analysis'][0].pop('identityChanged')
+                    store.save(s)
+                    recovered = DJSession(threading.Lock())
+                    store.restore(recovered)
+                    peer.values['deck 3 get_filepath'] = 'test'
+                    with self.assertRaisesRegex(BridgeError, 'needs operator cleanup'):
+                        recovered.retry_paused_cleanup(peer)
+                    self.assertTrue(recovered.state['resumeBlocked'])
+                    self.assertEqual(peer.commands, [])
 
     def test_revoked_spare_requires_a_complete_stable_readback(self):
         for change in ('loading_error', 'active_effect', 'different_effect', 'different_pfl',
-                       'different_volume', 'alias', 'outside_load', 'timeout'):
+                       'different_volume', 'boolean_volume', 'out_of_range_volume', 'alias',
+                       'nonfinite_layout', 'fractional_layout', 'outside_load', 'timeout'):
             with self.subTest(change=change):
                 s, peer, job = self.owned()
                 descriptor = {**job.cleanup_descriptors()[0], 'identityChanged':True}
@@ -220,7 +225,11 @@ class AnalysisCleanupTests(unittest.TestCase):
                              'different_effect':('deck 3 get_effect_name 1','Echo'),
                              'different_pfl':('deck 3 pfl',True),
                              'different_volume':('deck 3 volume',0),
-                             'alias':('deck 3 get_deck',1)}
+                             'boolean_volume':('deck 3 volume',True),
+                             'out_of_range_volume':('deck 3 volume',1.000005),
+                             'alias':('deck 3 get_deck',1),
+                             'nonfinite_layout':('get_decks',float('nan')),
+                             'fractional_layout':('get_decks',4.5)}
                 if change in differing:
                     key, value = differing[change]
                     peer.values[key] = value

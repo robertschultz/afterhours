@@ -37,6 +37,10 @@ class SpareLoadIdentityUnconfirmed(BridgeError):
 PLUGIN_INFO=PLUGIN_BUNDLE / 'Contents/Info.plist'
 
 
+def _identity_changed_message(deck):
+    return f'Analysis deck {deck} recording changed; cleanup ownership needs inspection.'
+
+
 def four_deck_tools(path=None):
     """Whether the installed analysis plugin can prepare on any isolated deck (0.3.0 or later)."""
     import plistlib
@@ -47,11 +51,25 @@ def four_deck_tools(path=None):
     return len(parts)>=2 and parts>=(0,3)
 
 
+def _native_number(client, script):
+    raw = client.query(script)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise BridgeError(f'VirtualDJ did not confirm a numeric value for {script}.') from exc
+    if isinstance(raw, bool) or not math.isfinite(value):
+        raise BridgeError(f'VirtualDJ did not confirm a numeric value for {script}.')
+    return value
+
+
 def guard_deck(client, deck=3):
     # Any of the four decks can be a spare in a four-deck rotation; which ones
     # are spare right now is the preparation pool's decision, never this guard's.
-    if type(deck) is not int or deck not in (1,2,3,4) or float(client.query('get_decks'))<4 or float(client.query(f'deck {deck} get_deck'))!=deck:
-        raise BridgeError('Background analysis needs a four-deck VirtualDJ layout; The analysis deck must not alias A/B.')
+    if type(deck) is int and deck in (1,2,3,4):
+        count = _native_number(client, 'get_decks')
+        if count.is_integer() and count >= 4 and _native_number(client, f'deck {deck} get_deck') == deck:
+            return
+    raise BridgeError('Background analysis needs a four-deck VirtualDJ layout; The analysis deck must not alias A/B.')
 
 def guard_isolation(client, deck=3):
     guard_deck(client,deck)
@@ -76,12 +94,15 @@ def cleanup_descriptor(value):
         raise BridgeError('Analysis cleanup baseline is invalid.')
     for field in ('loadPending','unloadRequested','restoreRequested','identityChanged','identityUnconfirmed'):
         if type(value.get(field,False)) is not bool:raise BridgeError('Analysis cleanup stage is invalid.')
+    error = str(value.get('error') or '')[:300]
+    # Older Stop retries persisted the exact mismatch error without its flag.
+    revoked = value.get('identityChanged') or error == _identity_changed_message(value['deck'])
     # Only a four-deck set can have prepared on A or B, and it says so.
     return {'version':1,'ownerId':owner,'deck':value['deck'],'selectionId':sid,
             'baseline':copy.deepcopy(baseline),'loadPending':value.get('loadPending',False),
             'unloadRequested':value.get('unloadRequested',False),
-            'restoreRequested':value.get('restoreRequested',False),'error':str(value.get('error') or '')[:300],
-            **({'identityChanged': True} if value.get('identityChanged') else {}),
+            'restoreRequested':value.get('restoreRequested',False),'error':error,
+            **({'identityChanged': True} if revoked else {}),
             **({'identityUnconfirmed': True} if value.get('identityUnconfirmed') else {}),
             **({'fourDeck':True} if value['deck'] in (1,2) else {})}
 
@@ -146,11 +167,12 @@ def cleanup_analysis_deck(client, descriptor):
             return (not as_bool(client.query(f'deck {deck} play', 'bool')) and
                     not as_bool(client.query(f'deck {deck} loaded', 'bool')) and
                     not as_bool(client.query(f'deck {deck} deck_has_error', 'bool')))
-        if (empty_and_stopped() and effect_is_restored() and
-                abs(float(client.query(f'deck {deck} volume')) - baseline['volume']) < .00001 and
-                as_bool(client.query(f'deck {deck} pfl', 'bool')) == baseline['pfl'] and
-                empty_and_stopped()):
-            return
+        if empty_and_stopped() and effect_is_restored():
+            volume = _native_number(client, f'deck {deck} volume')
+            if (0 <= volume <= 1 and abs(volume - baseline['volume']) < .00001 and
+                    as_bool(client.query(f'deck {deck} pfl', 'bool')) == baseline['pfl'] and
+                    empty_and_stopped()):
+                return
         raise SpareLoadIdentityChanged(
             f'Analysis deck {deck} needs operator cleanup. Empty the deck, restore its original '
             'volume, headphone cue and inactive effect, then retry Stop.')
@@ -181,7 +203,7 @@ def cleanup_analysis_deck(client, descriptor):
                 raise BridgeError(f'Analysis deck {deck} recording identity is unconfirmed; cleanup needs inspection.')
             if identity(locator) != row['selectionId']:
                 descriptor['identityChanged'] = True
-                raise SpareLoadIdentityChanged(f'Analysis deck {deck} recording changed; cleanup ownership needs inspection.')
+                raise SpareLoadIdentityChanged(_identity_changed_message(deck))
         if loaded:
             row['loadPending']=False;descriptor['loadPending']=False
         elif row['loadPending']:

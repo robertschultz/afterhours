@@ -2080,7 +2080,7 @@ class DJSession:
             self.state['queuedUpdate']={'id':uuid.uuid4().hex,'tracks':order,'protectedIds':old[:protected],
                 'status':'ready' if prepared or quick else 'needs-analysis','reason':reason,'prepared':prepared,
                 **({'quick':True} if quick else {}),
-                **({'sourceById':{tid:source for tid in ids if tid not in old}} if source else {}),
+                **({'source':source, 'sourceById':{tid:source for tid in ids if tid not in old}} if source else {}),
                 'mixTransitions':copy.deepcopy(mix_transitions),'tempoTargets':copy.deepcopy(tempo_targets),
                 'cueChoices':copy.deepcopy(cue_choices) if cue_choices else None,
                 'standingStyle':copy.deepcopy(getattr(self,'standing_style',None))}

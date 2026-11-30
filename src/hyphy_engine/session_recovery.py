@@ -24,6 +24,24 @@ LEGACY_HISTORY_ROWS = 256
 AUDIT_HISTORY_ROWS = 1024
 
 
+def _operator_draft(session, state, committed):
+    """Select a pending operator choice only while its reserved prefix still holds."""
+    draft = state.get('queuedUpdate') or {}
+    if (draft.get('source') != 'operator' or draft.get('status') not in ('needs-analysis', 'analyzing', 'ready')
+            or not draft.get('tracks') or not session.queue_revision_authorized(draft)):
+        return {}
+    reserved = draft.get('protectedIds')
+    if not isinstance(reserved, list) or len(reserved)>len(committed):
+        return {}
+    index = state.get('index', -1)
+    protected = max(len(reserved), min(len(committed), max(0, index)+2))
+    current = [track['id'] for track in committed[:protected]]
+    proposed = [track['id'] for track in draft['tracks'][:protected]]
+    if reserved != current[:len(reserved)] or proposed != current:
+        return {}
+    return draft
+
+
 def recovery_state(session):
     # Copy only recovery metadata while holding the state lock. Live telemetry,
     # waveform samples, command receipts and running workers are never saved.
@@ -32,8 +50,8 @@ def recovery_state(session):
         catalog = state.get('candidates', [])
         if len(catalog) < 2:
             return None
-        pending = state.get('queuedUpdate') or {}
         current_order = state.get('order', [])
+        pending = _operator_draft(session, state, current_order)
         order = pending.get('tracks') or current_order
         long_queue = len(order) > MAX_REMAINING
         fields = [key for key in FIELDS if key in state and key not in ('order', 'candidates')]

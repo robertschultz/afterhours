@@ -208,14 +208,23 @@ class RecoveryTests(unittest.TestCase):
                 self.assertTrue(target.state['resumeBlocked'])
                 self.assertFalse(result['autoplay'])
 
-    def test_long_checkpoint_keeps_operator_tail_before_analysis_finishes(self):
-        source = self.long_session(257, 260)
+    def stage_long_revision(self, replace, *, author='operator'):
+        source = self.long_session(255, 260)
         order = source.state['order']
-        recording = {**order[-1], 'id':'virtualdj:'+identity('pending-selection'), 'title':'Pending choice',
-                     'engine':{**order[-1]['engine'], 'selection_id':identity('pending-selection')}}
+        recording_id = identity('pending-selection')
+        recording = {**order[replace], 'id':'virtualdj:'+recording_id, 'title':'Pending choice',
+                     'engine':{**order[replace]['engine'], 'selection_id':recording_id}}
         source.state['candidates'].append(recording)
-        source.state['queuedUpdate'] = {'tracks':order[:259]+[recording], 'status':'analyzing',
-                                        'sourceById':{recording['id']:'operator'}, 'worker':'runtime-only'}
+        ids = [track['id'] for track in order]
+        ids[replace] = recording['id']
+        source.update(mixStyle='phrase')
+        source.revise_queue(ids, source=author)
+        return source, order, recording
+
+    def test_long_checkpoint_keeps_operator_tail_before_analysis_finishes(self):
+        source, order, recording = self.stage_long_revision(259)
+        source.state['queuedUpdate']['status'] = 'analyzing'
+        source.update(index=257)
         with tempfile.TemporaryDirectory() as directory:
             store = SessionRecovery(Path(directory)/'queue.json')
             store.save(source)
@@ -226,6 +235,47 @@ class RecoveryTests(unittest.TestCase):
             self.assertIsNone(target.state['queuedUpdate'])
             self.assertIsNone(target.state['analysis'])
             self.assertFalse(receipt['autoplay'])
+
+    def test_checkpoint_keeps_committed_order_if_draft_fails_or_reaches_the_playing_pair(self):
+        cases = (
+            ('blocked', 257, 'operator'),
+            ('analyzing', 257, 'operator'),
+            ('ready', 258, 'operator'),
+            ('needs-review', 259, 'operator'),
+            ('blocked', 259, 'operator'),
+            ('analyzing', 259, 'planner'),
+        )
+        index = 257
+        for status, slot, author in cases:
+            with self.subTest(status=status, slot=slot, author=author), tempfile.TemporaryDirectory() as directory:
+                source, order, recording = self.stage_long_revision(slot, author=author)
+                draft = source.state['queuedUpdate']
+                self.assertEqual(draft['protectedIds'][-1], order[256]['id'])
+                self.assertEqual(draft['source'], author)
+                draft['status'] = status
+                source.update(index=index, telemetry={'decks':[
+                    {'playing':True, 'id':order[index]['id']},
+                    {'playing':False, 'id':order[index+1]['id']},
+                ]})
+                store = SessionRecovery(Path(directory)/'queue.json')
+                store.save(source)
+                target = session()
+                receipt = store.restore(target)
+                self.assertEqual(target.state['order'], order[index:])
+                self.assertNotIn(recording['id'], target.state['setlist']['sourceById'])
+                self.assertEqual(receipt['playedHistoryCount'], index)
+                self.assertFalse(receipt['autoplay'])
+
+    def test_checkpoint_recognizes_an_operator_reordering_existing_future_tracks(self):
+        source = self.long_session(255, 260)
+        original = source.state['order']
+        reordered = original[:258]+[original[259],original[258]]
+        source.revise_queue([track['id'] for track in reordered], source='operator')
+        self.assertEqual(source.state['queuedUpdate']['sourceById'], {})
+        self.assertEqual(recovery_state(source)['order'], reordered[255:])
+        # Even an otherwise feasible draft cannot outlive its admission.
+        source.state['queuedUpdate']['protectedIds'][-1] = original[254]['id']
+        self.assertEqual(recovery_state(source)['order'], original[255:])
 
     def test_audit_budget_keeps_most_recent_identities_and_reports_omission(self):
         count = AUDIT_HISTORY_ROWS+2
@@ -342,7 +392,9 @@ class RecoveryTests(unittest.TestCase):
     def test_unprepared_tail_is_saved_with_its_full_order(self):
         s=session();order=copy.deepcopy(s.state['order'])
         s.update(order=order[:2],analysis={'stale':True},aiReview={'stale':True},
-                 queuedUpdate={'tracks':order,'status':'analyzing','sourceById':{t['id']:'planner' for t in order}})
+                 queuedUpdate={'tracks':order, 'status':'analyzing', 'source':'operator',
+                               'protectedIds':[t['id'] for t in order[:2]],
+                               'sourceById':{t['id']:'operator' for t in order}})
         saved=recovery_state(s)
         self.assertEqual(saved['order'],order);self.assertIsNone(saved['analysis']);self.assertIsNone(saved['aiReview'])
         self.assertEqual(len(saved['setlist']['sourceById']),4)

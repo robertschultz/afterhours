@@ -17,6 +17,7 @@ from hyphy_engine.deck_rotation import TWO
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
 from hyphy_engine.recording_availability import PREVIEW_ONLY
+from hyphy_engine.track_metadata import repeats_work, work_history
 
 
 class OpeningHandoffHeld(BridgeError):
@@ -334,39 +335,64 @@ def start_and_prepare(session,client,requested):
         startup.update(status='ready',preparedAt=time.time(),skipped=copy.deepcopy(skipped))
         if rejected:
             startup['measuredRouteRecovery']={'orderIds':[row['id'] for row in order],'rejected':list(rejected.values())}
-            policy={**policy,'sourceById':{**policy['sourceById'],pair[1]['id']:policy['sourceById'].get(pair[1]['id'],'planner')}}
-        future=None
-        deferred=[]
-        if len(order)>len(pair):
-            checked={t['id']:t for t in pair};order=[copy.deepcopy(checked.get(t['id'],t)) for t in order]
-            next_tracks = order
-            if snapshot.get('entryCadence') and snapshot.get('rollingQueue') and can_omit and not targets:
-                next_tracks = order[:len(pair)+1]
-                sources = policy.get('sourceById', {})
-                # Keep explicit selections bound to their exact recording IDs
-                # after the short opening has replaced the visible setlist.
-                deferred = [{**row,'queueSource':sources.get(row['id'],'planner')}
-                            for row in order[len(pair)+1:]]
-            future={'id':uuid.uuid4().hex,'tracks':next_tracks,'protectedIds':[t['id'] for t in pair],
-                    'status':'needs-analysis','reason':'Continue the selected session after the opening pair.',
-                    'prepared':None,'mixTransitions':None,'tempoTargets':targets,
-                    'startId':startup['id'],'skipped':copy.deepcopy(skipped),
-                    'sourceById':copy.deepcopy(policy.get('sourceById',{}))}
-        current_ids={t['id'] for t in pair}
-        policy={**policy,'sourceById':{tid:source for tid,source in policy.get('sourceById',{}).items() if tid in current_ids}}
+        edition_omissions = []
         with s.lock:
+            s.check()
+            live = s.state
+            if ((live.get('startup') or {}).get('id') != startup['id']
+                    or [row['id'] for row in live['order']] != committed_ids or live.get('queuedUpdate')):
+                raise OpeningHandoffHeld('The upcoming queue changed during opening preparation. The new queue stays in place.')
             if recovered:require_recovery(pair[1]['id'])
+            live_policy = live['setlist']
+            sources = live_policy['sourceById']
+            current_ids = {row['id'] for row in pair}
+            policy = {**live_policy,'sourceById':{tid:source for tid,source in sources.items() if tid in current_ids}}
+            if rejected:
+                policy['sourceById'].setdefault(pair[1]['id'],'planner')
+            future = None
+            deferred = []
+            tail = order[len(pair):]
+            if tail and live.get('entryCadence') and live.get('rollingQueue') and can_omit and not targets and (
+                    live_policy['allowReorder'] and not live_policy['lockedIds']):
+                pins = set(live.get('setPins', ()))
+                history = work_history([*pair, *(row for row in tail if sources.get(row['id']) == 'operator' or row['id'] in pins)])
+                first_next = next((i for i, row in enumerate(tail)
+                                   if sources.get(row['id']) == 'operator' or row['id'] in pins
+                                   or not repeats_work(row, history)), len(tail))
+                edition_omissions = [{'trackId':row['id'],'title':row['title'],'code':'duplicate-work-edition',
+                                      'reason':'Another recording of this work is already in the set.'}
+                                     for row in tail[:first_next]]
+                tail = tail[first_next:first_next+1]
+                deferred = [{**row,'queueSource':sources.get(row['id'],'planner')}
+                            for row in order[len(pair)+first_next+1:]]
+                if edition_omissions:
+                    startup['timedEditionOmission'] = {'omittedIds':[row['trackId'] for row in edition_omissions],
+                        'retainedIds':[row['id'] for row in [*pair,*tail,*deferred]]}
+                    startup['skipped'].extend(edition_omissions)
+            if tail:
+                future={'id':uuid.uuid4().hex,'tracks':copy.deepcopy([*pair,*tail]),'protectedIds':[t['id'] for t in pair],
+                        'status':'needs-analysis','reason':'Continue the selected session after the opening pair.',
+                        'prepared':None,'mixTransitions':None,'tempoTargets':targets,
+                        'startId':startup['id'],'skipped':copy.deepcopy(startup['skipped']),
+                        'sourceById':copy.deepcopy(sources)}
             s.update(order=pair,**prepared,queuedUpdate=future,timedContinuation=deferred,setlist=policy,startup=copy.deepcopy(startup),
                      tempoTargets=subset['tempoTargets'],mixPlans=plan['transitions'],
                      backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening handoff verified. Music has continued playing.'})
             checked={t['id']:t for t in pair}
             s.state['candidates']=[copy.deepcopy(checked.get(t['id'],t)) for t in s.state['candidates']]
+        if edition_omissions:
+            s.event('Skipped alternate editions of works already in the set.', 'queue-skipped', skipped=edition_omissions)
         s.event('Opening handoff verified without stopping or seeking the playing deck.','queue-ready')
         return pair,plan,t,window
     except OpeningHandoffHeld:
-        startup['status']='handoff-held';s.update(startup=copy.deepcopy(startup));raise
+        with s.lock:
+            if (s.state.get('startup') or {}).get('id') == startup['id']:
+                startup['status']='handoff-held';s.update(startup=copy.deepcopy(startup))
+        raise
     except SpareLoadIdentityUnconfirmed as exc:
-        startup['status']='handoff-held';s.update(startup=copy.deepcopy(startup))
+        with s.lock:
+            if (s.state.get('startup') or {}).get('id') == startup['id']:
+                startup['status']='handoff-held';s.update(startup=copy.deepcopy(startup))
         raise OpeningHandoffHeld(str(exc)) from exc
     except Exception:
         startup['status']='blocked';s.update(startup=copy.deepcopy(startup));raise

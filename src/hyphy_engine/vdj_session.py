@@ -20,7 +20,7 @@ from hyphy_engine.playback import (
     Action, PlaybackError as BridgeError, PlaybackReadTimeout, Reading, as_bool,
     console_control, console_controls, execute_playback, read_playback, refresh_console_controls,
 )
-from hyphy_engine.track_metadata import musical_key
+from hyphy_engine.track_metadata import musical_key, remember_work, repeats_work, work_history
 from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest, search_terms as split_search_terms
 from hyphy_engine.vdj_mixing import NativeHandoff, TransitionMixer, MixerControlChanged, transition_recipe
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
@@ -1497,6 +1497,15 @@ class DJSession:
                 raise ValueError('Planner reordering is off.')
             if any(i>=len(ids) or ids[i]!=tid for i,tid in enumerate(old) if tid in policy.get('lockedIds',[])):
                 raise ValueError('A locked track must keep its position.')
+            if source == 'planner':
+                retained = set(old) | set(s.get('setPins', ()))
+                history = work_history(row for row in order if row['id'] in retained)
+                for row in order:
+                    if row['id'] in retained:
+                        continue
+                    if repeats_work(row, history):
+                        raise ValueError(f"{row['title']} is another version of a work already in the queue.")
+                    remember_work(history, row)
             prepared=cue_planner.revise_prepared_queue(s,order,mix_transitions,reason,protected,tempo_targets,cue_choices=cue_choices) if mix_transitions and not quick else None
             self.state['queuedUpdate']={'id':uuid.uuid4().hex,'tracks':order,'protectedIds':old[:protected],
                 'status':'ready' if prepared or quick else 'needs-analysis','reason':reason,'prepared':prepared,

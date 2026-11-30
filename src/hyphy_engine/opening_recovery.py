@@ -61,7 +61,7 @@ def require_authority(session, snapshot, startup, committed_ids, rejected_ids, s
 def successor(session, client, snapshot, startup, committed_ids, order, rejected, measured, observe, searched, *,
               isolated_spare=None):
     """Prefer retained candidates, then search the active native catalog within verified runway."""
-    from hyphy_engine.rolling_queue import repeats_work, work_history
+    from hyphy_engine.track_metadata import repeats_work, work_history
     from hyphy_engine.vdj_session import song_identity
 
     opener = order[0]

@@ -2741,6 +2741,19 @@ class DJAgent:
                 future=[*materialized,*(t['id'] for t in s.get('timedContinuation',()))]
                 if materialized[:len(actual)]!=actual:
                     future=[]
+            edition_omission = startup.get('timedEditionOmission')
+            if edition_omission:
+                omitted = set(edition_omission['omittedIds'])
+                retained = [tid for tid in selected if tid not in omitted]
+                materialized = [t['id'] for t in (s.get('queuedUpdate') or {}).get('tracks', s['order'])]
+                continuation = [t['id'] for t in s.get('timedContinuation', ())]
+                if (startup.get('status')!='ready' or not startup.get('playingAt')
+                        or startup['playingAt']!=s.get('startedAt') or not actual
+                        or startup.get('openingId')!=actual[0] or not omitted or omitted & set(actual)
+                        or not omitted <= set(selected) or retained!=edition_omission['retainedIds']
+                        or materialized[:len(actual)]!=actual or materialized+continuation!=retained):
+                    return fail('The selected set changed. The pending start was cancelled.')
+                selected, future = retained, materialized+continuation
             if not (request['status']=='starting' and startup.get('requestedIds')==request['orderIds']
                     and actual==selected[:len(actual)] and (actual==selected or future==selected)):
                 return fail('The selected set changed. The pending start was cancelled.')

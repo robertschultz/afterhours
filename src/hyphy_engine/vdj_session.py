@@ -21,7 +21,8 @@ from hyphy_engine.playback import (
     console_control, console_controls, execute_playback, read_playback, refresh_console_controls,
 )
 from hyphy_engine.track_metadata import musical_key, remember_work, repeats_work, work_history
-from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest, search_terms as split_search_terms
+from hyphy_engine.catalog import (CatalogTemporarilyUnavailable, is_digest, locator_digest as identity,
+                                  recording_digest, search_terms as split_search_terms)
 from hyphy_engine.vdj_mixing import (
     NativeHandoff, TransitionMixer, MixerControlChanged, ShortEQInputUnverified,
     SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, mixer_control_readback, transition_recipe,
@@ -1985,7 +1986,6 @@ class DJSession:
         self._dig_resume=True
 
     def service_catalog(self,client,seconds_available,*,lookahead_seconds=0):
-        from hyphy_engine.catalog import CatalogTemporarilyUnavailable
         job=self.catalog_job
         # Audio timing has priority. Metadata work never loads a deck and stops
         # well before the beat-critical handoff. It resumes after that handoff.
@@ -2045,8 +2045,14 @@ class DJSession:
             with limit(min(1, margin, remaining)):
                 job.step(client)
         except (BridgeError,ValueError,OSError) as error:
-            message = ('The related-artist catalog step reached its timing limit.'
-                       if isinstance(error,BridgeDeadlineReached) else str(error))
+            if isinstance(error,CatalogTemporarilyUnavailable):
+                # A speculative lookup yields its short window to the
+                # prepared handoff, even during a confirmed metadata outage.
+                message = 'The catalog is temporarily unavailable. Keeping the prepared queue.'
+            elif isinstance(error,BridgeDeadlineReached):
+                message = 'The related-artist catalog step reached its timing limit.'
+            else:
+                message = str(error)
             with self.lock:
                 if self.catalog_job is job and not job.done:
                     job.finish(message)
@@ -4082,6 +4088,8 @@ class DJSession:
             self.verify_analysis_receipts(snapshot['analysis'])
         def ready(client,track,deck,target,index,override=None,*,measured_rearm=False):
             nonlocal order,planned
+            # A measured rearm can leave the browser untouched. If its exact
+            # locator is absent, select() resets an active search before browsing.
             if not measured_rearm and self.catalog_job and getattr(self.catalog_job,'rolling',False):
                 self.catalog_job.resume_search()
             selected = override or planned

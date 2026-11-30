@@ -1,11 +1,13 @@
 """Verified foreground preloads keep their exact recording source."""
 
 import unittest
+from contextlib import nullcontext
 from threading import Lock
 from unittest.mock import Mock, patch
 
 from hyphy_engine.catalog import CatalogTemporarilyUnavailable, locator_digest
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.vdj_catalog import VirtualDJRecordingLoader
 from hyphy_engine.vdj_session import Cancelled, DJSession, NativeStreamRejected
 
@@ -55,6 +57,28 @@ class CatalogOutageTests(unittest.TestCase):
         search.assert_called_once()
         restored.assert_not_called()
         selected.assert_not_called()
+
+    def test_measured_browser_fallback_resets_the_pending_catalog_cursor(self):
+        self.session.positions[self.track['id']] = {'query':'Measured edition','position':0}
+        self.session.catalog_job = Mock()
+        observed = {'id':self.track['engine']['selection_id']}
+
+        def browse(client,query,*,send):
+            self.assertEqual(query,'Measured edition')
+            self.session.catalog_job.resume_search.assert_called_once()
+
+        with (patch.object(self.loader,'automatic_preparation_handle',return_value=None),
+              patch.object(self.loader,'load_restored') as restored,
+              patch.object(self.loader,'load_selected',return_value={'sent':True,'verified':True}) as loaded,
+              patch.object(self.session,'sleep'), patch.object(self.session,'wait_observed'),
+              patch.object(self.session.catalog,'folder',return_value=self.session.folder),
+              patch.object(self.session.catalog,'search',side_effect=browse) as search,
+              patch.object(self.session.catalog,'reset'),
+              patch.object(self.session.catalog,'selected',return_value=observed)):
+            self.session.load(self.peer,self.track,2,measured_rearm=True)
+        search.assert_called_once()
+        restored.assert_not_called()
+        loaded.assert_called_once()
 
     def test_entitlement_failure_never_reloads_or_falls_back_to_browser(self):
         def read(_,field,deck):
@@ -163,3 +187,17 @@ class CatalogOutageTests(unittest.TestCase):
         search.assert_called_once()
         self.assertTrue(job.done)
         self.assertIsNone(job.retry_at)
+
+    def test_speculative_related_search_yields_on_outage_without_a_retry(self):
+        job, clock = self.search_job()
+        job.related_prefetch = RelatedArtist('Scoped artist','fixture-id','fixture-source')
+        job.authorize = Mock()
+        job.deadline = clock[0] + 4
+        self.peer.catalog_step_budget = lambda seconds:nullcontext()
+        with patch.object(self.session.catalog,'search',side_effect=CatalogTemporarilyUnavailable()) as search:
+            self.session.service_catalog(self.peer,25,lookahead_seconds=25)
+            self.session.service_catalog(self.peer,25,lookahead_seconds=25)
+        search.assert_called_once()
+        self.assertTrue(job.done)
+        self.assertIsNone(job.retry_at)
+        self.assertIn('temporarily unavailable',self.session.state['catalogSearch']['message'])

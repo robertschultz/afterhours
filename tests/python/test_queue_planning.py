@@ -532,6 +532,37 @@ class QueuePlanningTests(unittest.TestCase):
                     self.assertEqual(session.state['order'],[first,cued])
                     execute.assert_not_called()
 
+    def test_ordinary_pending_curator_peer_cannot_restart_the_measured_window(self):
+        from functools import partial
+
+        for condition in ('ready-before-bounds','late-result','changed-folder'):
+            with self.subTest(condition=condition):
+                session,tail,source,roller,clock = self.ordinary_curator_tail(index=0)
+                pair = session.state['order']
+                repeat = catalog_track('early-repeat','Another recording',tail['artist'])
+                repeat['engine']['folder_id'] = session.folder['id']
+                session.update(candidates=[*pair,repeat])
+                source.related_artists = Mock(return_value=())
+                with (patch('hyphy_engine.hyphy_curator_refill.Thread'),
+                      patch('hyphy_engine.vdj_session.CatalogSearch',partial(CatalogSearch,clock=lambda:clock[0]))):
+                    roller.tick(session,19.75,lookahead_seconds=19.75)
+                    self.assertIsNone(session.state['queuedUpdate'])
+                    self.assertIsNone(session.catalog_job)
+                    future = source.future
+                    clock[0] += 2 if condition=='late-result' else .75
+                    if condition=='changed-folder':
+                        session.folder = {'id':locator_digest('new folder')}
+                    future.set_result(({'artist':'Different artist','title':'Exact peer'},))
+                    roller.tick(session,19.75,lookahead_seconds=19.75)
+                    if condition=='ready-before-bounds':
+                        self.assertIsNone(session.state['queuedUpdate'])
+                        self.assertEqual(session.catalog_job.deadline,11.75)
+                        self.assertEqual(session.catalog_job.terms,['Different artist Exact peer'])
+                    else:
+                        self.assertIsNone(session.catalog_job)
+                        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],repeat['id'])
+                    self.assertEqual(session.state['order'],pair)
+
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')
         self.assertEqual(result['ids'], ['a', 'b', 'c', 'x', 'd'])

@@ -257,6 +257,7 @@ class RollingQueue:
         self.trajectory_probe_index = None
         self.trajectory_pages = {}
         self.ordinary_peer_attempt = None
+        self.ordinary_peer_window = None
 
     def refresh_verified_references(self, state, catalog):
         scope = playback_feedback_scope(state)
@@ -849,14 +850,14 @@ class RollingQueue:
             except BridgeError as error:
                 job.finish(str(error))
             return False
-        if (not leads or not finite(seconds) or seconds<=TIMED_CATALOG_RESERVE_SECONDS or not timed_genre(style)
+        if (not finite(seconds) or seconds<=TIMED_CATALOG_RESERVE_SECONDS or not timed_genre(style)
                 or not ordinary_curator_allowed(state) or session.background_job
                 or EXPLICIT_ROTATION_LIMIT.search(normalized(state.get('agentDirection')))):
             return False
         authority = genre_redirect.context(state)
         if not authority:
             return False
-        attempt = (*timed_catalog_scope(state,session.folder),state['index'])
+        attempt = (state['id'],state['startedAt'],state['index'])
         if self.ordinary_peer_attempt==attempt:
             return False
         tail = order[-1]
@@ -864,6 +865,14 @@ class RollingQueue:
         if displaced and not self.displaceable_artist_search(displaced,state,tail):
             return False
         previous = credit(tail.get('artist'))
+        budget = min(ORDINARY_RELATED_SEARCH_SECONDS,seconds-TIMED_CATALOG_RESERVE_SECONDS)
+        clock = getattr(self.hyphy_curator,'clock',monotonic)
+        now = clock()
+        window = self.ordinary_peer_window
+        if window and window[0]==attempt:
+            if window[1]!=authority or not finite(now) or now>=window[2]:
+                return False
+            budget = min(budget,window[2]-now)
         for lead in leads:
             names = credit(lead['artist'])
             term = f"{lead['artist']} {lead['title']}"
@@ -871,7 +880,12 @@ class RollingQueue:
             if names and names.isdisjoint(previous) and key and key not in self.searched and len(term)<=95 and ';' not in term:
                 break
         else:
-            return False
+            pending = getattr(self.hyphy_curator,'pending_hints',None)
+            if not finite(now) or not callable(pending) or pending(state,order,style) is not True:
+                return False
+            if not window or window[0]!=attempt:
+                self.ordinary_peer_window = (attempt,authority,now+budget)
+            return True
         if displaced:
             displaced.finish('The automatic same-artist lookup yielded to an exact Curator lead.')
         try:
@@ -883,7 +897,7 @@ class RollingQueue:
         job.ordinary_curator_peer = True
         job.target = job.quota = 1
         job.max_rows = ORDINARY_RELATED_MAX_ROWS
-        job.seconds = min(ORDINARY_RELATED_SEARCH_SECONDS,seconds-TIMED_CATALOG_RESERVE_SECONDS)
+        job.seconds = budget
         linked = session.catalog.linked_reference(lead)
         job.feedback_scope = playback_feedback_scope(state)
         job.set_rolling_seed(lead['artist'],lead['title'],version=lead.get('version'),

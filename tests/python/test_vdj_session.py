@@ -868,6 +868,7 @@ class SessionTests(unittest.TestCase):
         ready_priority = rolling_rescue == 'ready-priority'
         finite_before_exit = tail in ('finite-before-exit','finite-ready')
         before_preload = []
+        tail_lookup_budgets = []
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
         arm_expiry = bool(control and control.startswith('slow-mixer-expired-arm'))
@@ -969,6 +970,9 @@ class SessionTests(unittest.TestCase):
             def send(self,script):return send(self,script)
             def query(self,script,kind=None):return query(self,script,kind)
             def native_deadline(self,cutoff):return nullcontext()
+
+            catalog_step_budget = (lambda self,seconds:nullcontext()) if ready_priority else None
+
         def sleep(seconds):
             if tail:
                 s.check()
@@ -1282,6 +1286,13 @@ class SessionTests(unittest.TestCase):
         if tail or rolling_rescue and rolling_rescue != 'missing-end':
             roller = self.enterContext(patch('hyphy_engine.rolling_queue.RollingQueue'))
         if ready_priority:
+            def track_lookup_budget(session, slack, *, lookahead_seconds):
+                pending = session.state.get('queuedUpdate') or {}
+                if session.state['index']==1 and pending.get('status')=='analyzing':
+                    tail_lookup_budgets.append((decks[1]['beatPosition'],lookahead_seconds))
+
+            roller.return_value.tick.side_effect = track_lookup_budget
+
             def catalog_slice(client, slack, *, lookahead_seconds):
                 if (s.state['index']==1 and ('2',1) not in loads
                         and (s.state.get('queuedUpdate') or {}).get('status') == 'ready'):
@@ -1711,6 +1722,10 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(continuation['timing']['mixAtBeat'],144)
             self.assertAlmostEqual(continuation['at']-result['transitions'][0]['at'],80*60/155,delta=.3)
             self.assertEqual(before_preload,[('deck-clock',True)])
+            self.assertTrue(any(seconds>24 for _,seconds in tail_lookup_budgets))
+            self.assertTrue(any(0<seconds<20 for _,seconds in tail_lookup_budgets))
+            for beat,seconds in tail_lookup_budgets:
+                self.assertLessEqual(seconds,30-(beat-64)*60/155+.001)
             self.assertEqual(result['lastQueueApplication']['queueRevision'],scan_jobs[0].revision)
             return
         if changed_preload:

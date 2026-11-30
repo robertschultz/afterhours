@@ -9,7 +9,7 @@ from hyphy_engine import dj_agent, dj_discovery, queue_planning
 from hyphy_engine.agent_loop import Lookups
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
-from hyphy_engine.hyphy_curator_refill import RelatedArtist
+from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, RelatedArtist
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.vdj_discovery import CatalogSearch
 from hyphy_engine.vdj_session import DJSession
@@ -508,6 +508,57 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertTrue(self.session.catalog_job.rolling)
         self.assertIs(self.session.state['queuedUpdate'],queued)
         self.assertEqual(self.session.snapshot()['rollingQueue']['status'],'preparing')
+
+    def test_timed_final_record_waits_for_current_curator_hints_with_safe_runway(self):
+        native = self.timed_set(['a', 'b'], index=1, seen=[])
+        self.session.state['analysis'] = {'tracks': [{**native['b'], 'duration': 539.005}]}
+        now = [10]
+        relation_cache = Mock()
+        relation_cache.get.return_value.status = 'unavailable'
+        worker = HyphyCuratorRefill(enabled=True, clock=lambda: now[0], artist_relations=relation_cache)
+        roller = RollingQueue(worker)
+        roller.timed_scope = timed_catalog_scope(self.session.snapshot(), self.session.folder)
+        roller.searched.update({'fixture artist', 'house'})
+        previous_catalog = self.session.catalog_job
+
+        with (patch('hyphy_engine.hyphy_curator_refill.Thread'),
+              patch('hyphy_engine.rolling_queue.DISCOVERY.hints', return_value=())):
+            roller.tick(self.session, 35)
+            self.assertEqual(self.session.state['rollingQueue'], {'status': 'searching', 'reason': 'curator-pending'})
+            self.assertIs(self.session.catalog_job, previous_catalog)
+            self.assertGreater(self.session.final_preparation_runway(native['b'], 1, {'position': 123.072}), 300)
+
+            future_start = self.session.snapshot()
+            self.assertFalse(worker.pending_hints({**future_start, 'startedAt': 2}, future_start['order'], 'house'))
+            self.assertFalse(worker.pending_hints(future_start, future_start['order'], 'gospel'))
+            revoked = {**future_start, 'copilot': {**future_start['copilot'], 'selectionEpoch': 1}}
+            self.assertFalse(worker.pending_hints(revoked, future_start['order'], 'house'))
+            worker.future.set_result(({'artist': 'New Artist', 'title': 'New Recording'},))
+            # The result may complete before this worker can consume it.
+            self.assertTrue(worker.pending_hints(future_start, future_start['order'], 'house'))
+            roller.tick(self.session, 35)
+
+        self.assertFalse(worker.pending_hints(future_start, future_start['order'], 'house'))
+        self.assertEqual(self.session.catalog_job.terms, ['New Artist New Recording'])
+        self.assertEqual(self.session.state['rollingQueue']['status'], 'searching')
+        self.assertIsNone(self.session.state['queuedUpdate'])
+
+    def test_timed_final_record_does_not_wait_for_an_overdue_curator_lookup(self):
+        self.timed_set(['a', 'b'], index=1, seen=[])
+        now = [10]
+        relation_cache = Mock()
+        relation_cache.get.return_value.status = 'unavailable'
+        worker = HyphyCuratorRefill(enabled=True, clock=lambda: now[0], artist_relations=relation_cache)
+        roller = RollingQueue(worker)
+        roller.timed_scope = timed_catalog_scope(self.session.snapshot(), self.session.folder)
+        roller.searched.update({'fixture artist', 'house'})
+        with (patch('hyphy_engine.hyphy_curator_refill.Thread'),
+              patch('hyphy_engine.rolling_queue.DISCOVERY.hints', return_value=())):
+            roller.tick(self.session, 35)
+            now[0] += PENDING_LOOKUP_SECONDS
+            roller.tick(self.session, 35)
+        self.assertEqual(self.session.state['rollingQueue']['status'], 'held')
+        self.assertIsNone(self.session.state['queuedUpdate'])
 
     def related_fixture(self, *, relations=True):
         self.session = DJSession(threading.Lock(),client_factory=Mock(side_effect=AssertionError('No native connection')))

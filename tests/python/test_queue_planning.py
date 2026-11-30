@@ -1041,6 +1041,79 @@ class QueuePlanningTests(unittest.TestCase):
                 facts = next(event['musicEvidence'] for event in reversed(session.state['events']) if 'musicEvidence' in event)
                 self.assertEqual(facts['adjacentCreditOverlap'],[] if outcome=='related match' else ['forrest frank'])
 
+    def test_artist_only_subject_preserves_open_and_genre_only_directions(self):
+        from hyphy_engine.rolling_queue import timed_artist_limit
+
+        self.assertEqual(timed_artist_limit('Could you play music by The House Crew, and no one else, please?'),
+                         'the house crew')
+        self.assertEqual(timed_artist_limit('Play only Forrest Frank'),'forrest frank')
+        self.assertIsNone(timed_artist_limit('Play Forrest Frank'))
+        self.assertIsNone(timed_artist_limit('House only'))
+
+    def test_explicit_artist_only_limits_both_final_lookup_and_automatic_admission(self):
+        for direction in ('Play Forrest Frank and no one else','Forrest Frank only'):
+            with self.subTest(direction=direction):
+                roller,native,pending = self.related_fixture()
+                session = self.session
+                session.update(index=1,agentDirection=direction)
+                pending['timedScope'] = timed_catalog_scope(session.snapshot(),session.folder)
+                session.catalog_job = None
+                curator = roller.hyphy_curator
+                source = 'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001'
+                neighbor = RelatedArtist('for KING & COUNTRY','00000000-0000-0000-0000-000000000002',
+                                         source,'Forrest Frank',datetime.now(timezone.utc))
+                curator.related_artists.return_value = (neighbor,)
+                curator.hints.return_value = ({'artist':neighbor.name,'title':native['e']['title']},)
+                curator.related_artists.reset_mock()
+                curator.hints.reset_mock()
+
+                roller.tick(session,60,lookahead_seconds=34)
+                job = session.catalog_job
+                self.assertEqual(job.terms,['Forrest Frank'])
+                self.assertFalse(job.related_prefetch)
+                self.assertIs(session.state['queuedUpdate'],pending)
+                curator.hints.assert_not_called()
+                curator.related_artists.assert_not_called()
+
+                job.phase = 'read'
+                rows = [native[key] for key in ('e','c','d')]
+                client = Mock(catalog_step_budget=lambda _:nullcontext())
+                with (patch.object(session.catalog,'folder',return_value=session.folder),
+                      patch.object(session.catalog,'selected',side_effect=[
+                          {'id':row['id'],'artist':row['artist'],'metadata':row} for row in rows]),
+                      patch.object(session,'send')):
+                    for _ in rows:
+                        session.service_catalog(client,60,lookahead_seconds=34)
+                self.assertEqual(job.seen,{native['d']['id']})
+                job.finish()
+
+                session.update(order=pending['tracks'],queuedUpdate=None,index=2)
+                session.background_job = None
+                protected = [row['id'] for row in pending['tracks']]
+                # Simulate an earlier exact catalog witness in this scope.
+                # Discovery filtering alone must not admit it to the queue.
+                roller.live_matches.add(native['e']['id'])
+                roller.tick(session,30,lookahead_seconds=30)
+                automatic = session.state['queuedUpdate']
+                self.assertEqual(automatic['protectedIds'],protected)
+                self.assertEqual(automatic['rollingTrackId'],native['d']['id'])
+
+                session.update(queuedUpdate=None)
+                roller.missed.add(native['d']['id'])
+                roller.tick(session,30,lookahead_seconds=30)
+                self.assertIsNone(session.state['queuedUpdate'])
+                self.assertEqual(session.state['rollingQueue']['status'],'held')
+                self.assertIs(session.catalog_job,job)  # The exact query did not widen under scarcity.
+
+                for source in ('operator','planner'):
+                    session.update(queuedUpdate=None,timedContinuation=[{**native['e'],'queueSource':source}],
+                                   setPins=[native['e']['id']] if source=='planner' else [])
+                    roller.tick(session,30,lookahead_seconds=30)
+                    operator = session.state['queuedUpdate']
+                    self.assertEqual([row['id'] for row in operator['tracks']], [*protected,native['e']['id']])
+                    self.assertEqual(operator['sourceById'][native['e']['id']],'operator')
+                    self.assertEqual([row['id'] for row in session.state['order']],protected)
+
     def test_final_tail_treats_shared_alternate_credits_as_one_supply_path(self):
         for collab in (True,False):
             with self.subTest(collaboration=collab):

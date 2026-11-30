@@ -12,7 +12,7 @@ from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, normalize
 from hyphy_engine.playback_requests import normalized_intent
 from hyphy_engine.queue_eligibility import automatic_scan_miss
 from hyphy_engine.queue_planning import finite, transition_cost
-from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
+from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         related_catalog_witness, timed_catalog_scope, timed_refill_allowed)
 from hyphy_engine.vdj_mixing import camelot_compatible
 from hyphy_engine.vdj_session import song_identity
@@ -21,6 +21,8 @@ from hyphy_engine.track_metadata import repeats_work, work_history
 
 MAX_VERIFIED_REFERENCES = 128
 NATIVE_MISSES_BEFORE_FALLBACK = 2
+ORDINARY_RELATED_SEARCH_SECONDS = 4
+ORDINARY_RELATED_MAX_ROWS = 4
 CHRISTIAN_GENRES = frozenset(('christian','christian gospel','christian and gospel','christian contemporary',
                               'contemporary christian','christian pop','ccm'))
 UNSPECIFIED_GENRES = frozenset(('', 'other', 'unknown', 'music', 'dance', 'electronic', 'dance electronic',
@@ -449,11 +451,13 @@ class RollingQueue:
                 musical_cost = transition_cost(tail, candidate, {}) + (0 if same_genre else 2.5)
                 names = credit(candidate.get('artist'))
                 distinct = bool(names and tail_credit and not names & tail_credit)
-                exact_style = bool(destination and timed_genre(candidate.get('genre')) == requested_family)
+                candidate_style = timed_genre(candidate.get('genre'))
+                exact_style = bool(destination and candidate_style == requested_family)
                 families = ordinary_families(candidate.get('genre'))
                 matches_direction = bool(destination & families)
                 # A related artist can be a useful lead without being in this mix's style.
-                distinct_landing = distinct and bool(landing_families & families)
+                exact_landing = landing_style and candidate_style == landing_style
+                distinct_landing = distinct and (exact_landing or bool(landing_families & families))
                 preferred_credit = distinct_landing and camelot_compatible(tail.get('camelot'), candidate.get('camelot'))
                 return not exact_style, not matches_direction, not preferred_credit, musical_cost, not distinct_landing, candidate['id']
 
@@ -474,6 +478,7 @@ class RollingQueue:
                     style = requested_style
                 elif state['setlist'].get('sourceById', {}).get(tail['id']) == 'operator':
                     style = timed_genre(tail.get('genre')) or style
+                landing_style = timed_genre(style)
                 landing_families = destination or ordinary_families(style)
             if not timed_set and self.hyphy_curator.enabled and len(order) - state['index'] - 1 <= 2:
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
@@ -534,6 +539,9 @@ class RollingQueue:
                             break
                         if not operator and repeats_work(track, work_history(picked)):
                             continue
+                    if (not timed_set and not quick and not operator and tail_credit & credit(track.get('artist'))
+                            and self.prefetch_distinct(session, state, order, style, related_artists, lookahead_seconds)):
+                        return
                     try:
                         session.revise_queue(ids + [t['id'] for t in picked] + [track['id']],
                                              reason=f"Continuing the set with {', '.join(t['title'] for t in picked+[track])}.",
@@ -593,9 +601,38 @@ class RollingQueue:
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
 
-    def search_related(self, session, state, staged, style, relations, revision):
-        scope = self.timed_scope
-        direction_limit = self.timed_limit
+    def prefetch_distinct(self, session, state, order, style, relations, seconds):
+        """Give one exact peer a chance before using the same-credit fallback."""
+        job = session.catalog_job
+        if job and not job.done and getattr(job, 'ordinary_related', False):
+            try:
+                job.authorize()
+                if seconds > RELATED_PREFETCH_YIELD_SECONDS and job.clock() < job.deadline:
+                    return True
+                job.finish('Related-artist search yielded to the next measured handoff.')
+            except BridgeError as error:
+                job.finish(str(error))
+            return False
+        control = state['copilot']
+        if (not finite(seconds) or seconds <= RELATED_PREFETCH_START_SECONDS or not relations or not timed_genre(style)
+                or state.get('startedAt') is None or not (session.folder or {}).get('id')
+                or not (state.get('executionPlan') or {}).get('id')
+                or (control.get('command') or {}).get('status') == 'pending'
+                or EXPLICIT_ROTATION_LIMIT.search(normalized(state.get('agentDirection')))
+                or len(order) <= state['index'] + 1):
+            return False
+        displaced = job if job and not job.done else None
+        if displaced and (not displaced.rolling or displaced.related_prefetch or displaced.timed_scope
+                           or displaced.rolling_identity or displaced.provisional_opening or displaced.recheck_missing
+                           or displaced.external_request_id is not None or len(displaced.terms) != 1
+                           or displaced.rolling_owner != (state['id'], state['startedAt'])
+                           or not artist_matches(order[-1], displaced.terms[0])):
+            return False
+        return self.search_related(session, state, order, style, relations, None, ordinary=True, displaced=displaced)
+
+    def search_related(self, session, state, staged, style, relations, revision, *, ordinary=False, displaced=None):
+        scope = timed_catalog_scope(state, session.folder) if ordinary else self.timed_scope
+        direction_limit = None if ordinary else self.timed_limit
         attempt = (*scope,state['index'])
         if not style or self.related_attempt==attempt or state.get('resumeBlocked'):
             return False
@@ -610,11 +647,23 @@ class RollingQueue:
         final_tail = revision is not None and state['index'] == len(state['order'])-1
         expected_order = tuple(row['id'] for row in staged)
         staged_ids = set(expected_order)
+        plan_id = (state.get('executionPlan') or {}).get('id')
 
         def authorize():
             current = session.state
             pending = current.get('queuedUpdate') or {}
-            if (not timed_refill_allowed(current) or current['phase']!='playing' or current.get('resumeBlocked')
+            if ordinary:
+                control = current['copilot']
+                plan = current.get('executionPlan') or {}
+                allowed = (session.catalog_job is job and current.get('rollingQueue') and current['active']
+                           and not current.get('entryCadence')
+                           and current.get('mixStyle') == 'phrase' and plan_id and plan.get('id') == plan_id
+                           and plan.get('applied') and len(current['order']) > current['index'] + 1
+                           and dj_settings.lead(current) == 'all' and current['setlist']['allowReorder']
+                           and not control.get('held') and (control.get('command') or {}).get('status') != 'pending')
+            else:
+                allowed = timed_refill_allowed(current)
+            if (not allowed or current['phase']!='playing' or current.get('resumeBlocked')
                     or (*timed_catalog_scope(current,session.folder),current['index']) != attempt
                     or (revision is not None and (pending.get('id')!=revision or pending.get('status')!='analyzing'))
                     or (final_tail and (not timed_tail_relation_allowed(current,pending,scope)
@@ -624,6 +673,10 @@ class RollingQueue:
                 raise BridgeError('The related-artist search lost its current playback window.')
 
         target = staged[-1]['bpm']
+        if displaced:
+            # This is the same worker's generic same-credit lookup. Keep its
+            # results and yield the catalog before issuing any peer search.
+            displaced.finish('The automatic same-artist lookup yielded to a related artist.')
         try:
             session.discover_more(relation.name,bpm_min=max(40,target*.90),bpm_max=min(300,target*1.11),
                                   authorize=authorize)
@@ -631,13 +684,29 @@ class RollingQueue:
             return False
         job = session.catalog_job
         job.rolling = job.reuse_matches = True
-        job.timed_scope = scope
+        job.timed_scope = None if ordinary else scope
         job.direction_limit = direction_limit
         job.related_prefetch = relation
-        job.target = job.quota = 2
-        job.max_rows = 8
-        job.deadline = job.clock()+12
+        job.ordinary_related = ordinary
+        job.target = job.quota = 1 if ordinary else 2
+        job.max_rows = ORDINARY_RELATED_MAX_ROWS if ordinary else 8
+        job.deadline = job.clock() + (ORDINARY_RELATED_SEARCH_SECONDS if ordinary else 12)
         fresh = self.fresh_native_supply(state,staged,style,scope[2],session.loader.namespace) if final_tail else None
+        if ordinary:
+            genre = timed_genre(style)
+            families = ordinary_families(style)
+            tail_key = staged[-1].get('camelot')
+            history = work_history(staged)
+            used_titles = {song_identity(row)[0] for row in staged} | self.missed_titles
+            excluded_ids = self.missed | self.measured_fit_misses
+
+            def fresh(row):
+                return (row['id'] not in excluded_ids and song_identity(row)[0] not in used_titles
+                        and timed_catalog_identity(row, scope[2], session.loader.namespace)
+                        and (timed_genre(row.get('genre')) == genre or bool(families & ordinary_families(row.get('genre'))))
+                        and camelot_compatible(tail_key, row.get('camelot'))
+                        and not repeats_work(row, history))
+
         job.rolling_accepts = lambda row: (row['id'] not in staged_ids and artist_matches(row,relation.name)
                 and not previous & credit(row.get('artist'))
                 and (fresh(row) if fresh else timed_catalog_recording(row,scope[2],style,session.loader.namespace))
@@ -648,7 +717,7 @@ class RollingQueue:
             self.related_artist_ids.add(relation.artist_id)
         self.searched.add(normalized(relation.name))
         session.event(f'Checking the native catalog for related artist {relation.name}.', 'hyphy-curator-discovery',
-                      stage='related-artist-prefetch' if revision is not None else 'related-artist-refill',
+                      stage='ordinary-related-prefetch' if ordinary else 'related-artist-prefetch' if revision is not None else 'related-artist-refill',
                       artistId=relation.artist_id, sourceUrl=relation.source_url)
         return True
 

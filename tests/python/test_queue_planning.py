@@ -355,6 +355,116 @@ class QueuePlanningTests(unittest.TestCase):
                 self.assertEqual([row['id'] for row in queued['tracks']], ['a','b',expected])
                 self.assertEqual(queued['protectedIds'], ['a','b'])
 
+    def test_ordinary_repeat_waits_for_one_exact_peer_only_in_the_safe_catalog_window(self):
+        from functools import partial
+
+        for scenario in ('valid', 'exact-style', 'yield-repeat-search', 'keep-operator-search', 'timeout', 'stale-plan', 'reserve'):
+            with self.subTest(scenario=scenario):
+                session = DJSession(threading.Lock(), client_factory=Mock(side_effect=AssertionError('No native')))
+                self.addCleanup(session.crate.close)
+                folder = locator_digest('ordinary rehearsal folder')
+                rows = [catalog_track(f'netsearch://ordinary-{i}', title, artist)
+                        for i, (title, artist) in enumerate((('Opening', 'Seed'), ('Cued', 'Seed'),
+                                                             ('Repeat', 'Seed'), ('Fresh', 'Peer'),
+                                                             ('Shared credit decoy', 'Peer & Seed')))]
+                for row in rows:
+                    row['engine']['folder_id'] = folder
+                    if scenario == 'exact-style':
+                        row['genre'] = 'Downtempo'
+                opener, cued, repeat, distinct, decoy = rows
+                pair = [opener['id'], cued['id']]
+                session.folder = {'id': folder}
+                session.update(candidates=rows[:3])
+                session.plan(pair)
+                session.update(active=True, phase='playing', index=0, startedAt=1,
+                               rollingQueue={'status':'ready'},
+                               executionPlan={'id':'plan','applied':True,'targetBpm':125},
+                               telemetry={'decks':[{'id':pair[0],'playing':True},
+                                                    {'id':pair[1],'playing':False,'loaded':True}]})
+                curator = Mock(enabled=True)
+                curator.related_artists.return_value = (RelatedArtist('Peer','00000000-0000-0000-0000-000000000002',
+                    'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
+                    'Seed', datetime.now(timezone.utc)),)
+                curator.hints.return_value = ()
+                roller = RollingQueue(curator)
+                now = [100.]
+                limits = []
+                prior = None
+                if scenario in ('yield-repeat-search', 'keep-operator-search'):
+                    prior = CatalogSearch(session, ['Seed'], '', '', 40, 300, clock=lambda: now[0])
+                    prior.rolling = scenario == 'yield-repeat-search'
+                    session.catalog_job = prior
+                finds_peer = scenario in ('valid', 'exact-style', 'yield-repeat-search')
+
+                @contextmanager
+                def budget(seconds):
+                    limits.append(seconds)
+                    yield
+
+                client = Mock(catalog_step_budget=budget)
+                reads = iter((decoy, distinct))
+
+                def selected(*_):
+                    row = next(reads)
+                    if scenario == 'timeout':
+                        raise BridgeDeadlineReached('Catalog read reached the I/O limit.')
+                    if row is distinct and scenario == 'stale-plan':
+                        session.state['executionPlan']['id'] = 'replaced-plan'
+                    return {'id':row['engine']['selection_id'],'artist':row['artist'],'metadata':row}
+
+                with (patch('hyphy_engine.vdj_session.CatalogSearch', partial(CatalogSearch, clock=lambda: now[0])),
+                      patch.object(session.catalog, 'folder', return_value=session.folder),
+                      patch.object(session.catalog, 'selected', side_effect=selected) as read,
+                      patch.object(session, 'send') as send,
+                      patch.object(session, 'execute') as execute):
+                    roller.tick(session, 29, lookahead_seconds=29)
+                    if scenario == 'keep-operator-search':
+                        self.assertIs(session.catalog_job, prior)
+                        self.assertFalse(prior.done)
+                        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'], repeat['id'])
+                        send.assert_not_called()
+                        execute.assert_not_called()
+                        continue
+                    self.assertIsNone(session.state['queuedUpdate'])
+                    job = session.catalog_job
+                    if prior:
+                        self.assertTrue(prior.done)
+                        self.assertIsNot(job, prior)
+                    self.assertEqual(job.terms, ['Peer'])
+                    self.assertEqual(job.deadline, 104.)
+                    roller.tick(session, 29, lookahead_seconds=29)
+                    self.assertIs(session.catalog_job, job)
+                    self.assertIsNone(session.state['queuedUpdate'])
+                    if scenario == 'reserve':
+                        session.service_catalog(client, 29, lookahead_seconds=20)
+                        read.assert_not_called()
+                    else:
+                        session.service_catalog(client, 29, lookahead_seconds=29)
+                        now[0] += session.catalog.settle_seconds
+                        session.service_catalog(client, 27, lookahead_seconds=27)
+                        session.service_catalog(client, 27, lookahead_seconds=27)
+                        if scenario != 'timeout':
+                            self.assertFalse(job.related_witnesses)
+                            now[0] = job.deadline - .25
+                            session.service_catalog(client, 25, lookahead_seconds=25)
+                            self.assertEqual(limits[-1], .25)
+                    self.assertTrue(job.done)
+                    self.assertEqual(set(job.related_witnesses), {distinct['id']} if finds_peer else set())
+                    roller.tick(session, 25, lookahead_seconds=25)
+                    self.assertIs(session.catalog_job, job)
+                    expected = distinct if finds_peer else repeat
+                    queued = session.state['queuedUpdate']
+                    self.assertEqual(queued['protectedIds'], pair)
+                    self.assertEqual([row['id'] for row in queued['tracks']], pair + [expected['id']])
+                    self.assertEqual([row['id'] for row in session.state['order']], pair)
+                    self.assertEqual([deck['id'] for deck in session.state['telemetry']['decks']], pair)
+                    scripts = [call.args[1] for call in send.call_args_list]
+                    self.assertEqual(sum(script.startswith('search ') for script in scripts),
+                                     0 if scenario == 'reserve' else 1)
+                    self.assertTrue(all(script.startswith(('search ', 'browser_')) for script in scripts))
+                    self.assertIsNone(session.adopt_queue(0))
+                    execute.assert_not_called()
+
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')
         self.assertEqual(result['ids'], ['a', 'b', 'c', 'x', 'd'])

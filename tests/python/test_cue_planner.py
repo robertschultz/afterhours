@@ -224,6 +224,33 @@ class CueTests(unittest.TestCase):
                 self.assertLess(max(cp._verified_cadence_error(plan,2,tail['cueCandidates'],cadence[0],fade_beats=fade)
                                     for fade in (8,16)),.5)
 
+    def test_rolling_tail_scores_only_fades_the_replayed_outros_can_support(self):
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        # The independent beat-92 outro gives the beat-32 entrance an exact 30-second fit.
+        exits = (80,92,96,112,128,144,160,176,336,384,416)
+        for limit in ('maximum blend','measured span','unverified longer span','verified longer span'):
+            with self.subTest(limit=limit):
+                state,order,queued = self.rolling_tail_fixture(exits,16)
+                tail = order[2]
+                tail['title'] = "Say I Won't"
+                for cue in tail['cueCandidates']:
+                    if limit == 'measured span':
+                        cue.update(endBeat=cue['exitBeat']+8, endSeconds=cue['exitSeconds']+4)
+                    elif limit == 'unverified longer span' and cue['exitBeat']==416:
+                        cue['replayVerified'] = False
+                    elif limit == 'verified longer span' and cue['exitBeat']==80:
+                        cue['maxBlendBeats'] = 16
+                    else:
+                        cue['maxBlendBeats'] = 8
+                _,prepared = session.fit_background_tracks(state,queued,order[:3],[],2)
+                plan = prepared['executionPlan']
+                eight_only = limit != 'verified longer span'
+                self.assertEqual(plan['selections'][2]['entryBeat'],32 if eight_only else 16)
+                self.assertTrue(prepared['aiReview']['selections'][2]['provisionalCadence'])
+                self.assertEqual(cp._verified_cadence_error(plan,2,tail['cueCandidates'],30,fade_beats=8),0 if eight_only else 2)
+                self.assertEqual(cp._verified_cadence_error(plan,2,tail['cueCandidates'],30,fade_beats=16),float('inf') if eight_only else 2)
+
     def test_rolling_tail_only_reconsiders_the_exact_unprotected_provisional_cue(self):
         session = DJSession(threading.Lock())
         self.addCleanup(session.crate.close)

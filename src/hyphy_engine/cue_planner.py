@@ -410,7 +410,6 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
     protected_cues = max(protected, snapshot.get('index',-1)+2) if snapshot.get('active') else protected
     committed_cues = {row['trackId']:row['id'] for row in old.get('selections',())} if fit_provisional_tail else {}
     last_index = len(order)-1
-    provisional_fades = (8,16) if preferred_beats >= 16 else (8,)
     alternatives = {}
     chosen=[];cues=[]
     for i,track in enumerate(order):
@@ -516,14 +515,22 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
     fitted_review, plan = build(cues, chosen)
     if alternatives:
         affected = range(max(0, protected-1), len(order)-1)
+        provisional_fades = ()
+        if last_index in alternatives:
+            # Compare every proposed entrance against the same fade classes.
+            # A longer fade is relevant only if a replayed outro can fit it.
+            tail_exits = evidence[ids[last_index]]['cueCandidates']
+            provisional_fades = tuple(fade for fade in (8,16) if fade <= preferred_beats and any(
+                cue.get('replayVerified') is True and cue['maxBlendBeats'] >= fade
+                and cue['endBeat']-cue['exitBeat']+1e-4 >= fade for cue in tail_exits))
 
         def error(candidate_plan, index):
             try:
                 exits = evidence[ids[index]]['cueCandidates']
                 interval = cadence[index % len(cadence)]
                 if index == last_index:
-                    return max(_verified_cadence_error(candidate_plan,index,exits,interval,fade_beats=fade)
-                               for fade in provisional_fades)
+                    return max((_verified_cadence_error(candidate_plan,index,exits,interval,fade_beats=fade)
+                                for fade in provisional_fades), default=math.inf)
                 return _verified_cadence_error(candidate_plan,index,exits,interval)
             except (KeyError, TypeError, ArithmeticError):
                 return math.inf

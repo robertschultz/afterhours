@@ -534,7 +534,7 @@ class DJSession:
                     raise ValueError('This cadence request ID already belongs to a different change.')
                 return copy.deepcopy(previous['receipt'])
             state = self.state
-            if expected != copilot_commands.cadence_context(state):
+            if not isinstance(expected, dict) or expected != copilot_commands.cadence_context(state):
                 raise ValueError('The prepared set changed before the cadence request arrived. Ask again.')
             plan = state.get('executionPlan') or {}
             control = state['copilot']
@@ -613,14 +613,14 @@ class DJSession:
             first = context['index']
             control = state['copilot']
             selection = state.get('executionPlan') or {}
-            cues = selection.get('selections', ())[first:first + 3]
+            current_context = copilot_commands.cadence_context(state, index=first)
+            cues = selection['selections'][first:first + 3] if current_context == context else ()
             if (time.monotonic() >= request['expiresAt'] or self.cancel.is_set() or not state['active']
                     or state['phase'] != 'playing' or state.get('resumeBlocked')
                     or control['mode'] not in ('leading', 'mix') or control['held']
                     or control.get('command') != request['command']
                     or index not in (first, expected_index)
-                    or not selection.get('applied') or not selection.get('id')
-                    or copilot_commands.cadence_context(state, index=first) != context
+                    or current_context != context or not selection.get('id')
                     or [cue.get('trackId') for cue in cues] != context['trackIds']
                     or any(cue.get('replayVerified') is not True for cue in cues)):
                 self._finish_cadence('blocked', 'The verified pair or control changed before the new cadence could start. Ask again.')
@@ -1813,7 +1813,7 @@ class DJSession:
                 sources.update({track:'operator' for i,track in enumerate(ids) if i>=len(previous) or previous[i]!=track})
             if _archive_boundary:self.archive_call('boundary')
             self._finish_cadence('cancelled', 'The set was replanned before the cadence took effect.')
-            self.state.update(order=order, recoveryRemainder=[], secondsPerTrack=seconds, excerpt_bars=excerpt_bars,
+            self.state.update(order=order, recoveryRemainder=[], secondsPerTrack=seconds, excerptBars=excerpt_bars,
                               entryCadence=None, entryCadenceAnchor=0, entryCadenceRevision=None,
                               setlist={**policy,'sourceById':sources},
                               maxTempoShift=max_tempo_shift, mixStyle=mix_style, quickBlendSeconds=quick_blend_seconds, quickTargetBpm=None,

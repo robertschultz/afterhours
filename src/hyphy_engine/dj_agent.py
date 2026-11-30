@@ -2050,9 +2050,10 @@ class DJAgent:
                     and queue_mode=='steer' and surface in (None,'set') and transport is None
                     and hasattr(self.session,'request_cadence')):
                 current=self.session.snapshot()
-                if current.get('active') and (current.get('executionPlan') or {}).get('applied'):
+                scope=copilot_commands.cadence_context(current)
+                if scope:
                     self.cadence_request={'id':message_id,'source':source,
-                        'context':copilot_commands.cadence_context(current),'expiresAt':self.deadline,
+                        'context':scope,'expiresAt':self.deadline,
                         'revision':self.state['revision'],'generation':self.generation}
             self.prompt_plan_request=None
             if (source=='typed' and approved is True and approve_preparation is True and

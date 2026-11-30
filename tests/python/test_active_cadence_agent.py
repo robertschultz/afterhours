@@ -49,6 +49,16 @@ def cadence_decision(packet, *, request_id=None):
 
 
 class ActiveCadenceAgentTests(unittest.TestCase):
+    def test_cadence_scope_accepts_missing_tempo_route_and_skips_untimed_plans(self):
+        session=CadenceSession()
+        session.state['executionPlan']['tempoSchedule']=None
+        self.assertEqual(copilot_commands.cadence_context(session.state)['tempoRoute'],[])
+        session.state['executionPlan']['tempoSchedule']={'legacy':'unknown'}
+        self.assertIsNone(copilot_commands.cadence_context(session.state))
+        session.state['entryCadence']=None
+        session.state['executionPlan']['selections']=['legacy']
+        self.assertIsNone(copilot_commands.cadence_context(session.state))
+
     def test_http_cadence_uses_the_local_token_and_returns_worker_receipt(self):
         from hyphy_engine import server
 

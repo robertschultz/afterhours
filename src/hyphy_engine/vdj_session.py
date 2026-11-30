@@ -4268,7 +4268,7 @@ class DJSession:
                         with self.lock:
                             queued = self.state.get('queuedUpdate') or {}
                             if (queued.get('status') == 'analyzing' and queued.get('timedScope')
-                                    and self.timed_revision_authorized(queued)):
+                                    and self.queue_revision_authorized(queued)):
                                 lookahead_slack = min(runway,exit_runway,copilot_commands.continuation_lookup_margin(
                                     self.state,current,window,entry_cadence[index % len(entry_cadence)],elapsed_loop_seconds))
                     slack=max(slack,runway)

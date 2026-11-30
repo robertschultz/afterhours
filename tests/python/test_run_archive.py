@@ -167,6 +167,43 @@ class ArchiveTests(unittest.TestCase):
                 self.assertEqual(a.active['landed'], [])
         n.assert_not_called()
 
+    def test_wall_clock_collision_keeps_distinct_handoffs_and_deduplicates_the_same_intervals(self):
+        c,a,s,n=self.make()
+        emit(s,c)
+        c.advance(1)
+        emit(s,c,b=True,phase='mixing',cross=1)
+        owner = s.state['id'], s.state['startedAt']
+        pair = records()[:2]
+        completed = c.now
+
+        def mark():
+            receipt = {'verified': True, 'from': pair[0]['id'], 'to': pair[1]['id'], 'completedAt': c.now}
+            s.archive_verified_transition(receipt, owner, s.snapshot()['telemetry'], (1,2), pair, None)
+
+        mark()
+        c.advance(.25)
+        emit(s,c,a=False,b=False,phase='mixing',cross=1)
+        c.advance(.25)
+        emit(s,c,phase='mixing')
+        c.advance(.25)
+        c.now = completed
+        emit(s,c,b=True,phase='mixing',cross=1)
+        mark()
+        self.assertEqual(len(a.active['landed']), 2)
+
+        c.advance(.1)
+        emit(s,c,b=True,phase='mixing',cross=1)
+        mark()
+        c.advance(.1)
+        emit(s,c,a=False,b=False,phase='stopped',active=False)
+        landed = self.finish(a)['landed']
+        self.assertEqual(len(landed), 2)
+        receipts = [handoff['playbackEvidence'] for handoff in landed]
+        self.assertEqual([receipt['completedAt'] for receipt in receipts], [completed, completed])
+        self.assertEqual(len({receipt[role]['intervalId'] for receipt in receipts
+                              for role in ('outgoing','incoming')}), 4)
+        n.assert_not_called()
+
     def test_verified_followup_persists_only_exact_catalog_and_public_references(self):
         for condition in ('resolved', 'provider-collision', 'stale-scope', 'wrong-deck', 'unverified'):
             with self.subTest(condition=condition), tempfile.TemporaryDirectory() as folder:

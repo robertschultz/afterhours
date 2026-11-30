@@ -287,7 +287,10 @@ class RunArchive:
             else:
                 track=next((r for r in reversed(run['played']) if r['id']==tid),None)
             if not track or len(run['landed'])>=MAX_INTERVALS:return
-            key=str(evidence.get('from'))+':'+str(tid)+':'+str(evidence.get('completedAt'))
+            if playback is not None:
+                key = 'interval:'+playback['outgoing']['intervalId']+':'+playback['incoming']['intervalId']
+            else:
+                key=str(evidence.get('from'))+':'+str(tid)+':'+str(evidence.get('completedAt'))
             identifier=hashlib.sha256(key.encode()).hexdigest()[:24]
             if any(row['id']==identifier for row in run['landed']):return
             at=run['durationSeconds']

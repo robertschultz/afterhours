@@ -61,9 +61,18 @@ def emit(kind, **payload):
     print(json.dumps({'type': kind, **payload}, ensure_ascii=False), flush=True)
 
 
+def confirmed_start(state, previous_start):
+    started = state.get('startedAt')
+    if state['active'] and state['phase'] in ('playing', 'mixing') and started != previous_start:
+        return started
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--seconds', type=int, default=3600)
+    parser.add_argument('--minimum-handoffs', type=int, default=1,
+                        help='Require this many verified handoffs in addition to the cadence minimum.')
     parser.add_argument('--start', action='store_true', help='Start the already selected queue with alternating 60/30 seconds.')
     parser.add_argument('--prepare', action='store_true', help='Verify the opening buffer while paused before starting.')
     parser.add_argument('--loop-strategy', choices=('outgoing', 'incoming', 'none'),
@@ -75,10 +84,13 @@ def main():
         parser.error('--prepare requires --start.')
     if args.seconds < 30:
         parser.error('Observe at least 30 seconds.')
+    if args.minimum_handoffs < 1:
+        parser.error('Require at least one verified handoff.')
     expected_sources = tuple(source.strip() for source in args.provider_sequence.split(',')) if args.provider_sequence else ()
     if len(expected_sources) > 12 or not all(expected_sources):
         parser.error('Supply up to twelve nonempty provider IDs in order.')
     state = request(SESSION)
+    previous_start = state.get('startedAt') if args.start else None
     if args.start:
         if state['active'] or any(d.get('playing') for d in (state.get('telemetry') or {}).get('decks', [])):
             raise ValueError('The decks are already in use.')
@@ -101,6 +113,7 @@ def main():
         state = request(SESSION, {'action': 'start', 'prepareWhilePlaying': True, 'rollingQueue': True,
                                   'entryCadence': [60, 30], **loop_options}, token)
     session = state['id']
+    started_at = confirmed_start(state, previous_start)
     loop_strategy = args.loop_strategy or state.get('loopStrategy') or 'outgoing'
     cadence = state.get('entryCadence') or [60, 30]
     counts = {'handoffs': 0, 'passedHandoffs': 0, 'queueChanges': 0, 'catalogMatches': 0}
@@ -117,6 +130,14 @@ def main():
         state = request(SESSION)
         if state['id'] != session:
             raise RuntimeError('A different set replaced the observed session.')
+        started = state.get('startedAt')
+        if started_at is not None and started != started_at:
+            raise RuntimeError('A different run replaced the observed session.')
+        if started_at is None:
+            started_at = confirmed_start(state, previous_start)
+            if started_at is not None:
+                cadence = state.get('entryCadence') or [60, 30]
+                loop_strategy = args.loop_strategy or state.get('loopStrategy') or 'outgoing'
         order = state['order']
         ordered_ids = tuple(t['id'] for t in order)
         titles = {t['id']: t.get('title') for t in order}
@@ -135,9 +156,10 @@ def main():
                 emit('selection', foundInCurrentSearch=event['currentCatalogMatch'], detail=event['text'],
                      musicEvidence=event['musicEvidence'], at=event['at'])
             last_event = event['at']
-        for row in state['transitions'][counts['handoffs']:]:
+        transitions = state['transitions'] if started_at is not None else ()
+        for row in transitions[counts['handoffs']:]:
             if last_entry is None:
-                last_entry = state['startedAt']
+                last_entry = started_at
                 provider_sequence.append(providers.get(row['from']))
             provider_sequence.append(providers.get(row['to']))
             if args.provider and any(providers.get(row[key]) != args.provider for key in ('from','to')):
@@ -151,9 +173,8 @@ def main():
             emit('handoff', fromTrack=titles.get(row['from']), toTrack=titles.get(row['to']),
                  fromProvider=providers.get(row['from']), toProvider=providers.get(row['to']), at=row['at'], **checks)
             last_entry = row['at']
-        started = state.get('startedAt')
         now = time.time()
-        if started:
+        if started_at is not None:
             telemetry = state.get('telemetry') or {}
             playing = [d for d in telemetry.get('decks', []) if d.get('playing')]
             deck_meter_seen.update(d['id'] for d in playing if d.get('level', 0) > .025)
@@ -161,7 +182,7 @@ def main():
                 if last_music is not None:
                     max_observation_gap = max(max_observation_gap, now-last_music)
                 last_music = now
-            elapsed = now - started
+            elapsed = now - started_at
             if elapsed >= args.seconds and state['active']:
                 # Do not disturb the running set when observation finishes.
                 required = 0
@@ -169,7 +190,8 @@ def main():
                 while latest + cadence[required % len(cadence)] + 10 < args.seconds:
                     latest += cadence[required % len(cadence)] + 10
                     required += 1
-                passed = (counts['handoffs'] == counts['passedHandoffs'] and counts['handoffs'] >= max(1, required)
+                required = max(args.minimum_handoffs, required)
+                passed = (counts['handoffs'] == counts['passedHandoffs'] and counts['handoffs'] >= required
                           and heard <= deck_meter_seen and max_observation_gap <= 4
                           and len(provider_sequence) >= len(expected_sources))
                 emit('complete', seconds=round(elapsed, 1), nativeMeterTracks=len(deck_meter_seen),

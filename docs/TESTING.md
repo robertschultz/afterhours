@@ -46,6 +46,8 @@ For a native 60/30-second entry-cadence rehearsal, open the desired catalog
 in VirtualDJ and prepare a compatible queue. Use `scripts/verify-timed-set.py`
 to observe an active set, or pass `--start --prepare` to start the selected queue.
 It records confirmed transitions, beat phase, loop release and mixer readbacks.
+For a short rehearsal, pass `--minimum-handoffs 2` to require two verified
+handoffs even when the observation duration alone would accept one.
 
 Supply `--provider apple-music` to require Apple Music for every heard recording
 or `--provider-sequence beatport,apple-music,beatport,beatport,apple-music`

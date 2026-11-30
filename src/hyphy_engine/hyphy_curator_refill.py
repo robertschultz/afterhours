@@ -142,6 +142,12 @@ class HyphyCuratorRefill:
         self.requested_at = -float('inf')
         self.search_position = None
 
+    def suggest_opening_artist(self, name):
+        if not self.enabled:
+            return None
+        from hyphy_curator.artist_identity import opening_artist_evidence
+        return opening_artist_evidence(name)
+
     def hints(self, state, order, style, neighbors, *, activity=None, searched=()):
         if not self.enabled or not order or not style:
             return ()

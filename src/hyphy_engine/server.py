@@ -51,7 +51,8 @@ RUN_ARCHIVE = RunArchive(RUNTIME/'recaps')
 DJ_SESSION = DJSession(VDJ_LOCK, availability=RecordingAvailability(RUNTIME/'recording-availability.json'),
                        crate=RecordCrate(RUNTIME/'record-crate.sqlite3'),archive=RUN_ARCHIVE,
                        discovery=HyphyCuratorRefill())
-DJ_AGENT = DJAgent(DJ_SESSION, RUNTIME/'dj-conversation.json')
+DJ_AGENT = DJAgent(DJ_SESSION, RUNTIME/'dj-conversation.json',
+                   artist_resolver=DJ_SESSION.discovery.suggest_opening_artist if DJ_SESSION.discovery.enabled else None)
 TRACK_ARTWORK = TrackArtwork(on_refresh=DJ_SESSION.crate.refresh_artwork)
 PROFILES = AgentProfiles(ROOT)
 GUEST_LEDGER = GUEST_COORDINATOR = GUEST_PROTOCOL = GUEST_POLLS = POLL_COORDINATOR = None

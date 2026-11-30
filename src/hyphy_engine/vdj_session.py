@@ -4030,8 +4030,7 @@ class DJSession:
                             or (control.get('command') or {}).get('status')=='pending'):
                         raise MixerControlChanged('The handoff lost its playback authority. No Play was sent.')
 
-                can_prefetch_while_playing=bool(entry_cadence and planned and not final
-                                               and callable(getattr(client,'catalog_step_budget',None)))
+                can_budget_catalog = bool(entry_cadence and planned and callable(getattr(client,'catalog_step_budget',None)))
                 final_rolling = bool(final and planned and rolling)
                 timed_rolling = bool(entry_cadence and final_rolling)
 
@@ -4207,7 +4206,16 @@ class DJSession:
                                     continue  # adopt an insertion received as the last window ended
                                 self.state['phase']='stopping'
                         break
-                    measured_slack=slack if can_prefetch_while_playing else 0
+                    lookahead_slack = slack if can_budget_catalog and not final else 0
+                    if can_budget_catalog and timed_rolling and runway>=16:
+                        # A scoped draft keeps this recording playing. Bound
+                        # discovery by its requested time and a verified exit.
+                        with self.lock:
+                            queued = self.state.get('queuedUpdate') or {}
+                            if (queued.get('status') == 'analyzing' and queued.get('timedScope')
+                                    and self.timed_revision_authorized(queued)):
+                                lookahead_slack = min(runway,exit_runway,copilot_commands.continuation_lookup_margin(
+                                    self.state,current,window,entry_cadence[index % len(entry_cadence)],elapsed_loop_seconds))
                     slack=max(slack,runway)
                     self.service_background(client,slack)
                     if timed_rolling:
@@ -4231,9 +4239,9 @@ class DJSession:
                                 revised_final=True;break
                     discovery_slack = min(slack, exit_runway) if final_rolling else slack
                     if rolling:
-                        rolling.tick(self,discovery_slack,lookahead_seconds=measured_slack-(time.monotonic()-observed_at))
+                        rolling.tick(self,discovery_slack,lookahead_seconds=lookahead_slack-(time.monotonic()-observed_at))
                     self.service_catalog(client,discovery_slack,
-                                         lookahead_seconds=measured_slack-(time.monotonic()-observed_at))
+                                         lookahead_seconds=lookahead_slack-(time.monotonic()-observed_at))
                     self.service_dig(client,discovery_slack)
                     job = self.background_job
                     if entry_cadence and job and not job.done and slack >= 14:

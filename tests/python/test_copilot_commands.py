@@ -247,6 +247,19 @@ class CopilotControlTests(unittest.TestCase):
         self.assertGreater(cc.continuation_runway(snapshot['analysis'], current), 0)
         self.assertEqual(cc.continuation_runway(snapshot['analysis'], {**current, 'beatPosition': 273}), 0)
 
+    def test_final_lookup_protects_the_earlier_verified_full_fade_and_cadence(self):
+        session = running()
+        self.addCleanup(session.crate.close)
+        cue = session.state['executionPlan']['selections'][0]
+        outro = {**cue,'exitBeat':136,'exitSeconds':68,'endBeat':152,'endSeconds':76,'maxBlendBeats':16}
+        session.state['analysis']['tracks'][0]['cueCandidates'] = [outro]
+        current = {**session.state['telemetry']['decks'][0],'bpm':120}
+        self.assertEqual(cc.continuation_lookup_margin(session.state,current,cue,60,0),28)
+        self.assertEqual(cc.continuation_lookup_margin(session.state,current,cue,30,8),14)
+        self.assertEqual(cc.continuation_lookup_margin(session.state,{**current,'beatPosition':145},cue,60,0),0)
+        outro['replayVerified'] = False
+        self.assertEqual(cc.continuation_lookup_margin(session.state,current,cue,60,0),0)
+
     def test_rolling_continuation_keeps_the_original_ordinary_exit_when_still_reachable(self):
         session = running()
         original = session.state['executionPlan']['selections'][0]

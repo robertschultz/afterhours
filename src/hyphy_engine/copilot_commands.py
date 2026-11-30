@@ -282,6 +282,23 @@ def continuation_runway(analysis, current):
     return max(0, (max(exits, default=position) - position - HANDOFF_LEAD_BEATS) * 60 / bpm)
 
 
+def continuation_lookup_margin(snapshot, current, entry, interval, loop_seconds):
+    """Bound a metadata-only lookahead by the next timed, verified outro."""
+    bpm, position = current['bpm'], current['beatPosition']
+    nominal = interval - loop_seconds - (position-entry['entryBeat'])*60/bpm
+    if nominal <= 0:
+        return 0
+    exits = []
+    for fade in (8, 16):
+        try:
+            window = retime(snapshot,current,fade,entry_interval=interval,actual_entry=entry,
+                            elapsed_loop_seconds=loop_seconds,continuation=True)
+        except NoVerifiedHandoff:
+            continue
+        exits.append((window['mixAtBeat']-position)*60/bpm)
+    return min(nominal,*exits) if exits else 0
+
+
 def skip_plan(snapshot):
     """Choose another prepared future record, preserving heard/current tracks."""
     index = snapshot['index']

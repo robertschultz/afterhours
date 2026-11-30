@@ -5,7 +5,7 @@ from time import monotonic
 import re
 
 from hyphy_engine import copilot_commands, dj_settings, genre_redirect, genre_trajectory
-from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, recording_digest
+from hyphy_engine.catalog import DiscoveryHints, NoDiscovery
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.hyphy_curator_refill import RelatedArtist, hint_key
 from hyphy_engine.dj_bridge import BridgeError
@@ -14,7 +14,8 @@ from hyphy_engine.playback_requests import normalized_intent
 from hyphy_engine.queue_eligibility import automatic_scan_miss, ordinary_tail_scope
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
-                                        RollingCatalogRevoked, related_catalog_witness, timed_catalog_scope, timed_refill_allowed)
+                                        RollingCatalogRevoked, ordinary_tail_catalog_witness, related_catalog_witness,
+                                        timed_catalog_identity, timed_catalog_scope, timed_refill_allowed)
 from hyphy_engine.vdj_mixing import camelot_compatible
 from hyphy_engine.vdj_session import song_identity
 from hyphy_engine.track_metadata import repeats_work, work_history
@@ -142,12 +143,6 @@ def timed_direction_limit(direction, native_rows):
     if any(normalized(row.get('artist')) == subject for row in native_rows):
         return TimedDirectionLimit('artist', subject)
     return TimedDirectionLimit('unresolved', subject)
-
-
-def timed_catalog_identity(track, folder, namespace):
-    identity = track.get('engine') or {}
-    digest = recording_digest(track['id'], namespace=namespace)
-    return bool(folder and digest and identity.get('selection_id') == digest and identity.get('folder_id') == folder)
 
 
 def timed_catalog_recording(track, folder, family, namespace):
@@ -569,7 +564,8 @@ class RollingQueue:
                     and (not tail_retry.closed or ordinary_tail_scope(session.state,session.folder)==tail_retry.scope)):
                 if not self.advance_ordinary_tail_retry(session,state,order,style,tail_retry,tail_runway):
                     return
-                candidates = [track for track in candidates if track['id'] in tail_retry.job.seen]
+                candidates = [row for row in candidates
+                              if (row['id'],ordinary_tail_catalog_witness(row))==tail_retry.job.ordinary_tail_witness]
             else:
                 tail_retry = None
                 if (ordinary_reservation
@@ -700,7 +696,9 @@ class RollingQueue:
                     if timed_set:
                         queued['timedScope'] = self.timed_scope
                     if tail_retry:
-                        queued['ordinaryTailScope'] = {'scope':tail_retry.scope,'trackId':selected[0]}
+                        queued['ordinaryTailScope'] = {'scope':tail_retry.scope,'trackId':selected[0],
+                                                       'body':tail_retry.job.ordinary_tail_witness[1]}
+                        tail_retry.closed = True  # This verified row gets one preparation opportunity.
                     if trajectory:
                         queued['genreTrajectoryScope'] = {'phase':trajectory_scope,'trackId':selected[0],
                                                           'context':phase_context}
@@ -821,7 +819,8 @@ class RollingQueue:
         leads, lease = self.hyphy_curator.ready_reserved_hints(state,order,style,searched=self.searched)
         if lease is None:
             return False  # The exact admitted Future is still pending.
-        if not leads or not self.search(session,state,order,style,False,only_leads=leads):
+        now = clock()
+        if not leads or now>=lease or not self.search(session,state,order,style,False,only_leads=leads):
             self.close_ordinary_tail_retry(session,retry)
             return False
         job = retry.job = session.catalog_job
@@ -830,12 +829,13 @@ class RollingQueue:
         job.target = job.quota = 1
         job.max_rows = ORDINARY_TAIL_CATALOG_ROWS
         job.deadline = min(job.deadline,job.clock()+min(ORDINARY_TAIL_CATALOG_SECONDS,
-                           runway-TIMED_CATALOG_RESERVE_SECONDS,retry.deadline-clock()))
+                           now+runway-TIMED_CATALOG_RESERVE_SECONDS-clock(),
+                           min(lease,retry.deadline)-clock()))
         baseline = job.authorize
 
         def authorize():
             baseline()
-            if ordinary_tail_scope(session.state,session.folder)!=retry.scope:
+            if session.state.get('queuedUpdate') or ordinary_tail_scope(session.state,session.folder)!=retry.scope:
                 raise RollingCatalogRevoked()
 
         job.authorize = authorize

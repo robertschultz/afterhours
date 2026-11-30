@@ -8,6 +8,7 @@ import copy
 from hyphy_engine import copilot_commands, dj_settings, genre_redirect, genre_trajectory
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.recording_availability import PREVIEW_ONLY
+from hyphy_engine.vdj_discovery import ordinary_tail_catalog_witness
 
 
 class QueueEligibilityHeld(BridgeError):
@@ -73,6 +74,22 @@ def ordinary_tail_scope(state, folder):
     return (state['id'], state['startedAt'], folder_id, state.get('agentDirection'),
             dj_settings.selection_epoch(state), command.get('id'), command.get('status'), plan.get('id'),
             index, cue['id'], outgoing['id'], outgoing['deck'])
+
+
+def ordinary_tail_draft_authorized(draft, state, folder):
+    stamp = draft.get('ordinaryTailScope')
+    if not stamp:
+        return True
+    if stamp.get('recordingChanged') or tuple(stamp['scope'])!=ordinary_tail_scope(state,folder):
+        return False
+    recording = stamp['trackId']
+    body = tuple(stamp.get('body') or ())
+    current = next((row for row in state['candidates'] if row['id']==recording),None)
+    if current is None or ordinary_tail_catalog_witness(current)!=body:
+        return False
+    slot = len(state['order'])
+    return all(len(rows)>slot and rows[slot]['id']==recording and ordinary_tail_catalog_witness(rows[slot])==body
+               for rows in (draft['tracks'],draft.get('partialTracks')) if rows is not None)
 
 
 def preview_failure(availability, tracks, reason=None):

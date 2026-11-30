@@ -14,7 +14,7 @@ from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, RelatedArtist
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.vdj_discovery import CatalogSearch
-from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.vdj_session import DJSession, TimedRefillRevoked
 from test_dj_agent import decision, settled
 
 
@@ -1421,16 +1421,23 @@ class QueuePlanningTests(unittest.TestCase):
     def test_renewed_tail_catalog_rechecks_physical_and_operator_ownership(self):
         from functools import partial
 
-        for change in ('folder race','direction','hold','fader','paused','detached'):
+        for change in ('folder race','direction','hold','fader','paused','detached','manual draft','expired source lease'):
             with self.subTest(change=change), patch('hyphy_engine.hyphy_curator_refill.Thread'):
                 session,source,roller,clock,_ = self.expired_ordinary_tail()
                 with patch('hyphy_engine.vdj_session.CatalogSearch',partial(CatalogSearch,clock=lambda:clock[0])):
                     roller.tick(session,80,tail_runway=80)
+                    if change=='expired source lease': clock[0] += PENDING_LOOKUP_SECONDS-.2
                     source.future.set_result(({'artist':'New Artist','title':'Exact Recording'},))
                     roller.tick(session,80,tail_runway=80)
                 job = session.catalog_job
                 self.assertEqual(job.terms,['New Artist Exact Recording'])
-                self.assertAlmostEqual(job.deadline,clock[0]+8)
+                self.assertAlmostEqual(job.deadline,clock[0]+(.2 if change=='expired source lease' else 8))
+                if change=='expired source lease': clock[0] += .3
+                if change=='manual draft':
+                    manual = catalog_track('manual-tail','Operator Recording','Operator Artist')
+                    session.update(candidates=[*session.state['order'],manual])
+                    session.revise_queue([*[row['id'] for row in session.state['order']],manual['id']], source='operator')
+                draft = session.state['queuedUpdate']
                 if change=='direction': session.update(agentDirection='A different set.')
                 if change=='hold': session.state['copilot']['held'] = True
                 if change=='fader': session.state['telemetry']['crossfader'] = 0
@@ -1445,36 +1452,101 @@ class QueuePlanningTests(unittest.TestCase):
                 self.assertTrue(job.done)
                 search.assert_not_called()
                 execute.assert_not_called()
-                self.assertIsNone(session.state['queuedUpdate'])
+                self.assertIs(session.state['queuedUpdate'],draft)
 
-    def test_renewed_tail_draft_revokes_without_removing_an_operator_sibling(self):
-        with patch('hyphy_engine.hyphy_curator_refill.Thread'):
-            session,source,roller,_,_ = self.expired_ordinary_tail()
+    def renewed_tail_catalog(self):
+        from functools import partial
+
+        session,source,roller,clock,_ = self.expired_ordinary_tail()
+        with patch('hyphy_engine.vdj_session.CatalogSearch',partial(CatalogSearch,clock=lambda:clock[0])):
             roller.tick(session,80,tail_runway=80)
             source.future.set_result(({'artist':'Fresh Artist','title':'Fresh Recording'},))
             roller.tick(session,80,tail_runway=80)
-            fresh = catalog_track('fresh-tail','Fresh Recording','Fresh Artist')
-            manual = catalog_track('manual-tail','Operator Recording','Operator Artist')
-            for row in (fresh,manual):
-                row['engine']['folder_id'] = session.folder['id']
-            session.update(candidates=[*session.state['order'],fresh,manual])
-            session.catalog_job.seen.add(fresh['id'])
-            session.catalog_job.done = True
-            roller.tick(session,80,tail_runway=80)
-            draft = session.state['queuedUpdate']
-            self.assertEqual(draft['ordinaryTailScope']['trackId'],fresh['id'])
-            committed = [row['id'] for row in session.state['order']]
-            session.revise_queue([*committed,fresh['id'],manual['id']], source='operator')
-            edited = session.state['queuedUpdate']
-            self.assertEqual(edited['sourceById'],{fresh['id']:'planner',manual['id']:'operator'})
-            self.assertTrue(session.queue_revision_authorized(edited))
-            session.update(agentDirection='Play a different style.')
-            self.assertFalse(session.queue_revision_authorized(edited))
-            session.retire_stale_queue_revision()
-            remaining = session.state['queuedUpdate']
-            self.assertEqual([row['id'] for row in remaining['tracks']],[*committed,manual['id']])
-            self.assertEqual(remaining['sourceById'],{manual['id']:'operator'})
-            self.assertNotIn('ordinaryTailScope',remaining)
+        fresh = catalog_track('fresh-tail','Fresh Recording','Fresh Artist')
+        fresh['engine']['folder_id'] = session.folder['id']
+        return session,roller,clock,fresh
+
+    def scan_renewed_tail(self, session, clock, fresh, *, selected_id=None, selected_folder=None):
+        job = session.catalog_job
+        picked = {'metadata':fresh,'id':selected_id or fresh['engine']['selection_id'],'artist':fresh['artist'],
+                  'folder':selected_folder or session.folder}
+        client = Mock(catalog_step_budget=lambda seconds:nullcontext())
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'search'), patch.object(session.catalog,'reset'),
+              patch.object(session.catalog,'selected',return_value=picked), patch.object(session.catalog,'advance'),
+              patch.object(session,'execute') as execute):
+            session.service_catalog(client,80)
+            clock[0] += session.catalog.settle_seconds+.01
+            session.service_catalog(client,80)
+            job.position = job.max_rows-1
+            session.service_catalog(client,80)
+        self.assertTrue(job.done)
+        execute.assert_not_called()
+        return job
+
+    def test_renewed_tail_requires_fresh_exact_recording_body_before_staging(self):
+        for change in ('foreign cache','foreign source','changed selected folder','changed selected ID',
+                       'modified after scan','changed provider after scan','exact normalized body'):
+            with self.subTest(change=change), patch('hyphy_engine.hyphy_curator_refill.Thread'):
+                session,roller,clock,fresh = self.renewed_tail_catalog()
+                if change=='foreign cache':
+                    foreign = {**fresh,'title':'Wrong Recording','artist':'Unrelated Credit'}
+                    session.update(candidates=[*session.state['order'],foreign])
+                if change=='foreign source': fresh['engine']['folder_id'] = locator_digest('foreign source')
+                folder = {'id':locator_digest('foreign selected folder')} if change=='changed selected folder' else None
+                selection = locator_digest('another recording') if change=='changed selected ID' else None
+                job = self.scan_renewed_tail(session,clock,fresh,selected_folder=folder,selected_id=selection)
+                conflicted = change in ('foreign cache','foreign source','changed selected folder','changed selected ID')
+                self.assertEqual(job.matched,0 if conflicted else 1)
+                self.assertEqual(job.ordinary_tail_witness is None,conflicted)
+                if change=='foreign cache': self.assertIn(fresh['id'],job.seen)
+                if change=='modified after scan':
+                    session.state['candidates'][-1]['title'] = 'Wrong Recording'
+                if change=='changed provider after scan':
+                    session.state['candidates'][-1]['catalog'] = {'provider':'foreign','track_id':'metadata-only'}
+                if change=='exact normalized body':
+                    session.state['candidates'][-1]['title'] = 'FRESH recording'
+                roller.tick(session,80,tail_runway=80)
+                queued = session.state['queuedUpdate']
+                if change=='exact normalized body':
+                    self.assertEqual(queued['ordinaryTailScope']['trackId'],fresh['id'])
+                else:
+                    self.assertIsNone(queued)
+                    self.assertEqual(session.state['rollingQueue']['status'],'held')
+                self.assertTrue(session.state['telemetry']['decks'][1]['playing'])
+
+    def test_renewed_tail_draft_revokes_without_removing_an_operator_sibling(self):
+        for change in ('direction','cache body','draft body','partial body'):
+            with self.subTest(change=change), patch('hyphy_engine.hyphy_curator_refill.Thread'):
+                session,roller,clock,fresh = self.renewed_tail_catalog()
+                self.scan_renewed_tail(session,clock,fresh)
+                manual = catalog_track('manual-tail','Operator Recording','Operator Artist')
+                manual['engine']['folder_id'] = session.folder['id']
+                session.state['candidates'].append(manual)
+                roller.tick(session,80,tail_runway=80)
+                draft = session.state['queuedUpdate']
+                self.assertEqual(draft['ordinaryTailScope']['trackId'],fresh['id'])
+                committed = [row['id'] for row in session.state['order']]
+                session.revise_queue([*committed,fresh['id'],manual['id']], source='operator')
+                edited = session.state['queuedUpdate']
+                self.assertEqual(edited['sourceById'],{fresh['id']:'planner',manual['id']:'operator'})
+                self.assertTrue(session.queue_revision_authorized(edited))
+                if change=='direction': session.update(agentDirection='Play a different style.')
+                if change=='cache body': session.state['candidates'][-2]['artist'] = 'Unexpected Credit'
+                if change=='draft body': edited['tracks'][len(committed)]['title'] = 'Unexpected Recording'
+                if change=='partial body':
+                    edited['partialTracks'] = [*edited['tracks'][:len(committed)],{**fresh,'remix':'Foreign Edition'}]
+                self.assertFalse(session.queue_revision_authorized(edited))
+                with self.assertRaises(TimedRefillRevoked):
+                    session.require_queue_revision(edited['id'])
+                edited['status'] = 'ready'
+                self.assertIsNone(session.adopt_queue(session.state['index'],expected_revision=edited['id']))
+                session.retire_stale_queue_revision()
+                remaining = session.state['queuedUpdate']
+                self.assertEqual([row['id'] for row in remaining['tracks']],[*committed,manual['id']])
+                self.assertEqual(remaining['sourceById'],{manual['id']:'operator'})
+                self.assertNotIn('ordinaryTailScope',remaining)
+                self.assertTrue(roller.ordinary_tail_retry.closed)
 
     def test_ordinary_tail_keeps_runway_for_the_exact_pending_curator_request(self):
         session, tail, source, roller, clock = self.ordinary_curator_tail(index=0)

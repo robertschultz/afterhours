@@ -45,12 +45,14 @@ from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
 from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
 from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
+from hyphy_engine.dj_discovery import normalized
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         timed_catalog_scope, timed_refill_allowed, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import (
-    automatic_scan_miss, ordinary_tail_scope, unprotected_automatic_choice, preview_tail, preview_failure, QueueEligibilityHeld, skipped_message,
+    automatic_scan_miss, ordinary_tail_draft_authorized, unprotected_automatic_choice, preview_tail, preview_failure,
+    QueueEligibilityHeld, skipped_message,
 )
 
 
@@ -2376,8 +2378,7 @@ class DJSession:
         phase_scope = pending.get('genreTrajectoryScope')
         if phase_scope and not genre_trajectory.draft_authorized(phase_scope,self.state,self.folder):
             return False
-        tail = pending.get('ordinaryTailScope')
-        if tail and tuple(tail['scope'])!=ordinary_tail_scope(self.state,self.folder):
+        if not ordinary_tail_draft_authorized(pending,self.state,self.folder):
             return False
         stamp = pending.get('timedScope')
         return stamp is None or (timed_scope_matches(stamp,self.state,self.folder) and timed_refill_allowed(self.state))
@@ -2399,8 +2400,7 @@ class DJSession:
             stale_redirect = redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder)
             phase_scope = pending.get('genreTrajectoryScope')
             phase_current = not phase_scope or genre_trajectory.draft_authorized(phase_scope,self.state,self.folder)
-            tail = pending.get('ordinaryTailScope')
-            tail_current = not tail or tuple(tail['scope'])==ordinary_tail_scope(self.state,self.folder)
+            tail_current = ordinary_tail_draft_authorized(pending,self.state,self.folder)
             if (rolling and phase_current and tail_current and not stale_redirect
                     and timed_scope_matches(pending.get('timedScope'),self.state,self.folder)):
                 recheck = pending.get('metadataRecheckId')
@@ -4604,6 +4604,16 @@ class DJSession:
                     with self.preparation_authority(require_continuation_revision):
                         return operation(*args,**kwargs)
 
+                def confirm_tail_body(cued):
+                    if not queued.get('ordinaryTailScope') or all(
+                            normalized(cued.get(field))==normalized(next_track.get(field)) for field in ('artist','title')):
+                        return True
+                    with self.lock:
+                        if revision_is_current():
+                            self.state['queuedUpdate']['ordinaryTailScope']['recordingChanged'] = True
+                    self.retire_stale_queue_revision()
+                    return False
+
                 try:
                     outgoing, _ = copilot_commands.playing_pair({**pending, 'telemetry': reading})
                     choose_exit(outgoing)
@@ -4647,6 +4657,8 @@ class DJSession:
                         refined = True
                     fresh = self.telemetry(client, clock_only=True)
                     outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
+                    if not confirm_tail_body(cued):
+                        return None
                     choose_exit(outgoing)
                     with self.lock:
                         if not revision_is_current():
@@ -4658,7 +4670,9 @@ class DJSession:
                     if self.mixer:
                         prepare_current(self.mixer.arm,client,active,incoming,next_recipe)
                     fresh = self.telemetry(client, clock_only=True)
-                    outgoing, _ = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
+                    outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
+                    if not confirm_tail_body(cued):
+                        return None
                     next_window = choose_exit(outgoing)
                 except TimedRefillRevoked:
                     self.retire_stale_queue_revision()

@@ -4,7 +4,7 @@ from contextlib import nullcontext
 import re
 import time
 from hyphy_engine import dj_settings
-from hyphy_engine.catalog import CatalogTemporarilyUnavailable
+from hyphy_engine.catalog import CatalogTemporarilyUnavailable, recording_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
@@ -41,10 +41,21 @@ def timed_refill_allowed(state):
             and state['setlist']['allowReorder'])
 
 
+def timed_catalog_identity(track, folder, namespace):
+    identity = track.get('engine') or {}
+    digest = recording_digest(track['id'], namespace=namespace)
+    return bool(folder and digest and identity.get('selection_id') == digest and identity.get('folder_id') == folder)
+
+
 def related_catalog_witness(track):
     engine = track.get('engine') or {}
     return (engine.get('selection_id'),engine.get('folder_id'),
             *(normalized(track.get(field)) for field in ('artist','genre','title','remix')))
+
+
+def ordinary_tail_catalog_witness(track):
+    reference = track.get('catalog') or {}
+    return (*related_catalog_witness(track), reference.get('provider'), reference.get('track_id'))
 
 
 class CatalogSearch:
@@ -78,6 +89,7 @@ class CatalogSearch:
         self.related_prefetch = None
         self.related_prefetch_running = False
         self.related_witnesses = {}
+        self.ordinary_tail_witness = None
         self.public_reference = None
         self.resolved_references = {}
         self.catalog_retries = 0
@@ -179,8 +191,8 @@ class CatalogSearch:
         """One bounded browser operation; the music worker chooses a safe gap."""
         s=self.session;now=self.clock();s.check()
         if self.done:return
-        exact_peer = (getattr(self,'ordinary_curator_peer',False) is True
-                      or getattr(self,'ordinary_tail_retry',False) is True)
+        tail_retry = getattr(self,'ordinary_tail_retry',False) is True
+        exact_peer = getattr(self,'ordinary_curator_peer',False) is True or tail_retry
         scoped = self.rolling or self.timed_scope is not None or self.provisional_opening
         guard = s.lock if scoped else nullcontext()
 
@@ -275,6 +287,11 @@ class CatalogSearch:
             matches=matches and type(bpm) in (int,float) and self.bpm_min<=bpm<=self.bpm_max
             matches=matches and (self.rolling_accepts is None or self.rolling_accepts(track))
             matches=matches and not s.availability.blocked(track['id'])
+            if tail_retry and matches:
+                folder = selected.get('folder')
+                matches = (timed_catalog_identity(track,self.required_folder,s.loader.namespace)
+                           and selected['id']==track['engine']['selection_id']
+                           and (folder is None or folder.get('id')==self.required_folder))
             if self.genre_page:
                 names=credit(track.get('artist'))
                 matches=matches and bool(names) and self.genre_page_credits.isdisjoint(names)
@@ -300,21 +317,20 @@ class CatalogSearch:
             if selected:
                 self.repeated=self.repeated+1 if selected['id']==self.last_id else 0;self.last_id=selected['id']
                 self.latest={key:str(track.get(key) or '')[:120] for key in ('title','artist')}
-                if matches and self.public_reference:
-                    native = track.get('catalog') or {}
-                    if (native.get('provider'), native.get('track_id')) == self.rolling_identity[-1]:
-                        self.resolved_references[track['id']] = self.public_reference
                 if matches and track['id'] not in self.seen:
                     usable = True
                     if self.related_prefetch or exact_peer or getattr(self,'genre_redirect',None) or self.genre_page:
                         # The speculative window has no spare budget for
                         # SQLite contention. Normal analysis archives accepted rows.
-                        witness = related_catalog_witness(track)
+                        body = ordinary_tail_catalog_witness if tail_retry else related_catalog_witness
+                        witness = body(track)
                         current = next((row for row in s.state['candidates'] if row['id']==track['id']),None)
-                        usable = current is None or related_catalog_witness(current)==witness
+                        usable = current is None or body(current)==witness
                         inserted = False
                         if usable:
                             inserted=s.keep_catalog_candidate(track,term,self.position)
+                            if tail_retry:
+                                self.ordinary_tail_witness = track['id'], witness
                             if self.related_prefetch:
                                 self.related_witnesses[track['id']] = witness
                     else:
@@ -327,6 +343,10 @@ class CatalogSearch:
                         if self.opening_ready:self.opening_found.append(track['id'])
                         self.per_term+=int(inserted or self.reuse_matches)
                         self.added+=int(inserted)
+                if (matches and self.public_reference and (not tail_retry or (self.ordinary_tail_witness or (None,))[0]==track['id'])):
+                    native = track.get('catalog') or {}
+                    if (native.get('provider'), native.get('track_id')) == self.rolling_identity[-1]:
+                        self.resolved_references[track['id']] = self.public_reference
             self.publish('searching',f'{self.added} new recordings found. Existing queue kept.')
             if not repeated_page_row:self.position+=1
             progress=self.matched if self.reuse_matches else self.added

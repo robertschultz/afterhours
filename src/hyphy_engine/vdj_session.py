@@ -4,7 +4,7 @@ One worker owns the playback connection while preparing and running. Read-only s
 display, including hidden tabs. Cancellation is checked between bounded reads;
 no load, start, or transition is automatically replayed after uncertainty.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import copy
 import os
 from hyphy_engine.paths import setting
@@ -2958,7 +2958,7 @@ class DJSession:
         self.verify_analysis_receipts(prepared['analysis'])
         return order,prepared
 
-    def substitute_rejected_preload(self, index):
+    def substitute_rejected_preload(self, index, *, metadata_change=None):
         """Remove a rejected planner pick and refit the existing measured tail."""
         with self.lock:
             state = self.snapshot()
@@ -2966,27 +2966,90 @@ class DJSession:
             rejected = order[index]
             policy = state['setlist']
             queued = state.get('queuedUpdate')
+            track_id = rejected['id']
             if (state['phase'] != 'playing' or index != state['index']+1 or not state.get('entryCadence')
                     or not state.get('rollingQueue') or not policy['allowReorder'] or dj_settings.lead(state) != 'all'
-                    or policy.get('sourceById', {}).get(rejected['id']) == 'operator'
+                    or policy.get('sourceById', {}).get(track_id) == 'operator'
                     or any(track['id'] in policy['lockedIds'] for track in order[index:])
                     or (queued and not queued.get('rollingTrackId'))):
+                if metadata_change is not None:
+                    raise metadata_change
                 raise NativeStreamRejected('The playback software reports a streamed-track error.')
             retained = order[:index] + order[index+1:]
             targets = state.get('tempoTargets')
             if targets:
-                targets = [row for row in targets if row['trackId'] != rejected['id']]
-            reason = f"{rejected['title']} was rejected by the playback software. Keeping the playing track and refitting the remaining queue."
+                targets = [row for row in targets if row['trackId'] != track_id]
+            pending = None
+            if metadata_change is None:
+                reason = f"{rejected['title']} was rejected by the playback software. Keeping the playing track and refitting the remaining queue."
+            else:
+                self.check()
+                actual = metadata_change.track
+                if (actual['id'] != track_id or actual.get('engineChecked') is not True
+                        or not timed_refill_allowed(state) or state.get('resumeBlocked')
+                        or policy.get('sourceById', {}).get(track_id) != 'planner'
+                        or any(track['id'] in state.get('setPins', ()) for track in order[index:])):
+                    raise metadata_change
+                # A new recording or an audible deck invalidates the failed-cue proof.
+                copilot_commands.playing_pair(state)
+                if self.background_job and any(row['id']==track_id for row in self.background_job.tracks):
+                    raise metadata_change
+                if queued:
+                    pending = self.rebase_preload_draft(queued, order, metadata_change)
+                self.analysis_cache.pop(track_id,None)
+                if self.background_job:
+                    self.background_job.invalidate_cached_recording(track_id)
+                reason = (f"{rejected['title']} changed on the playback deck. Keeping the playing track "
+                          "and fitting the remaining verified cues.")
             prepared = cue_planner.complete_background_queue(state,retained,[],reason,index,tempo_targets=targets)
             self.verify_analysis_receipts(prepared['analysis'])
             plan = prepared['executionPlan']
             plan['applied'] = True
-            self.availability.record(rejected['id'],'native-stream-rejected',reason)
-            policy['sourceById'].pop(rejected['id'], None)
-            self.update(order=retained,setlist=policy,queuedUpdate=None,tempoTargets=targets,
-                        rollingQueue={'status':'ready'},mixPlans=plan['transitions'],**prepared)
-            self.event(reason,'queue-skipped',trackId=rejected['id'])
+            with self.availability.lock if metadata_change is not None else nullcontext():
+                facts = {}
+                if metadata_change is None:
+                    self.availability.record(track_id,'native-stream-rejected',reason)
+                else:
+                    if index < len(retained):
+                        successor=retained[index]
+                        self.require_available([successor['id']])
+                        self.availability.require_track(successor)
+                    facts = {'basis': 'native-metadata-changed', 'previousBpm': rejected['bpm'],
+                             'checkedBpm': actual['bpm'], 'previousKey': rejected.get('camelot'),
+                             'checkedKey': actual.get('camelot')}
+                policy['sourceById'].pop(track_id, None)
+                self.update(order=retained,setlist=policy,queuedUpdate=pending,tempoTargets=targets,
+                            rollingQueue=state['rollingQueue'] if pending else {'status':'ready'},
+                            mixPlans=plan['transitions'],**prepared)
+            self.event(reason,'queue-skipped',trackId=track_id,**facts)
             return retained,plan
+
+    def rebase_preload_draft(self, queued, order, metadata_change):
+        """Keep an independent timed scan while dropping its stale protected cue."""
+        track_id = metadata_change.track['id']
+        ids = [row['id'] for row in order]
+        protected = queued.get('protectedIds', [])
+        staged = queued.get('rollingTrackIds') or [queued.get('rollingTrackId')]
+        job = self.background_job
+        if (not queued.get('timedScope') or not self.timed_revision_authorized(queued)
+                or queued['status'] not in ('analyzing', 'needs-analysis', 'ready')
+                or protected != ids[:len(protected)]
+                or [row['id'] for row in queued['tracks'][:len(ids)]] != ids
+                or track_id in staged
+                or any(source != 'planner' for source in queued.get('sourceById', {}).values())
+                or (job and (job.revision != queued['id'] or any(row['id'] == track_id for row in job.tracks)))):
+            raise metadata_change
+        rebased = {**queued, 'status': 'analyzing' if job else 'needs-analysis', 'prepared': None,
+                   'tracks': [row for row in queued['tracks'] if row['id'] != track_id],
+                   'protectedIds': [tid for tid in protected if tid != track_id],
+                   'sourceById': {tid: source for tid, source in queued.get('sourceById', {}).items() if tid != track_id}}
+        if queued.get('tempoTargets'):
+            rebased['tempoTargets'] = [row for row in queued['tempoTargets'] if row['trackId'] != track_id]
+        if queued.get('cueChoices'):
+            rebased['cueChoices'] = [row for row in queued['cueChoices'] if row['trackId'] != track_id]
+        for key in ('partialTracks', 'partialPrepared', 'mixTransitions', 'error', 'failure'):
+            rebased.pop(key, None)
+        return rebased
 
     def refresh_preparing_queue(self, order):
         """Refit cues after a native key update without rescanning unchanged candidates."""
@@ -3265,8 +3328,16 @@ class DJSession:
                 ready(client,order[index],deck,target,index)
             except NativeStreamRejected:
                 order,planned = self.substitute_rejected_preload(index)
-                if index < len(order):
-                    ready(client,order[index],deck,target,index)
+            except TrackMetadataChanged as exc:
+                if not rolling or not entry_cadence:
+                    raise
+                self.telemetry(client,clock_only=True)
+                order,planned = self.substitute_rejected_preload(index,metadata_change=exc)
+                rolling.missed.add(exc.track['id'])
+            else:
+                return
+            if index < len(order):
+                ready(client,order[index],deck,target,index)
         def work(client):
             nonlocal order,planned
             self.update(rollingQueue={'status': 'ready'} if rolling else None,

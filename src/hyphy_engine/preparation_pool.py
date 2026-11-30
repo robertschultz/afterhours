@@ -58,6 +58,12 @@ class PreparationPool:
         for job in self.jobs:
             if not job.done:job.invalidate_catalog()
 
+    def invalidate_cached_recording(self, track_id):
+        """Drop a stale measurement copied into this pool and its child caches."""
+        self.cache.pop(track_id,None)
+        for job in self.jobs:
+            job.cache.pop(track_id,None)
+
     def remember_failure(self,job):
         self.error=job.error
         self.analysis_timed_out=job.analysis_timed_out

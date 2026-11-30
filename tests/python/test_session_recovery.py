@@ -289,7 +289,7 @@ class RecoveryTests(unittest.TestCase):
                                   {'id': playing['id'], 'playing': True}, {'id': cued['id'], 'playing': False},
                               ]})
                 if surface == 'catalog':
-                    source.program = lambda: {'current': playing['id']}
+                    source.program = lambda: {'current': playing['id'], 'connected': True}
                     CatalogBrowser(lambda: 100).play_next(source, pick['id'], 'test-operator-pick',
                                                           context(source.snapshot(), playing['id']))
                     expected = [playing, cued, pick, queued]

@@ -17,7 +17,8 @@ from hyphy_engine.catalog import locator_digest as identity
 from hyphy_engine.catalog import LoadCleanupUnconfirmed
 from hyphy_engine.audio_analysis import AudioAnalysisTimeout, AudioEndMarkerMissing, scan_track, restore_effect, PLUGIN, PLUGIN_BUNDLE
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
-from hyphy_engine.native_analysis import NativeAnalysisUnsettled, track_analysis
+from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
+from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.vdj_mixing import loop_cleanup_descriptor
 
 class AnalysisCancelled(Exception):pass
@@ -27,6 +28,10 @@ class SpareStreamRejected(BridgeError):pass
 
 class SpareLoadIdentityChanged(BridgeError):
     """The muted spare contains a verified recording other than the owned one."""
+
+
+class SpareLoadIdentityUnconfirmed(BridgeError):
+    """An owned spare reports a load but its exact identity read timed out."""
 
 PLUGIN_INFO=PLUGIN_BUNDLE / 'Contents/Info.plist'
 
@@ -68,7 +73,7 @@ def cleanup_descriptor(value):
             type(baseline.get('pfl')) is not bool or not isinstance(effect,str) or
             not re.fullmatch(r'[A-Za-z0-9 _.\-]{0,80}',effect)):
         raise BridgeError('Analysis cleanup baseline is invalid.')
-    for field in ('loadPending','unloadRequested','restoreRequested','identityChanged'):
+    for field in ('loadPending','unloadRequested','restoreRequested','identityChanged','identityUnconfirmed'):
         if type(value.get(field,False)) is not bool:raise BridgeError('Analysis cleanup stage is invalid.')
     # Only a four-deck set can have prepared on A or B, and it says so.
     return {'version':1,'ownerId':owner,'deck':value['deck'],'selectionId':sid,
@@ -76,6 +81,7 @@ def cleanup_descriptor(value):
             'unloadRequested':value.get('unloadRequested',False),
             'restoreRequested':value.get('restoreRequested',False),'error':str(value.get('error') or '')[:300],
             **({'identityChanged': True} if value.get('identityChanged') else {}),
+            **({'identityUnconfirmed': True} if value.get('identityUnconfirmed') else {}),
             **({'fourDeck':True} if value['deck'] in (1,2) else {})}
 
 def merge_cleanup_pending(*sources):
@@ -98,8 +104,8 @@ def merge_cleanup_pending(*sources):
                 if before:
                     for field in ('unloadRequested','restoreRequested'):row[field]=row[field] or before[field]
                     row['loadPending']=row['loadPending'] and before['loadPending']
-                    if before.get('identityChanged'):
-                        row['identityChanged'] = True
+                    for field in ('identityChanged','identityUnconfirmed'):
+                        if before.get(field):row[field] = True
                 decks[deck]=row
         retained_loops = source.get('loops', [])
         if not isinstance(retained_loops, list):
@@ -131,7 +137,7 @@ def cleanup_analysis_deck(client, descriptor):
     def effect_is_restored():
         return (client.query(f'deck {deck} get_effect_name 1','text')==expected_effect and
                 not as_bool(client.query(f'deck {deck} effect_active 1','bool')))
-    def isolated_identity():
+    def isolated_identity(*, initial=False):
         # A failed owned Load can apply the host's automatic headphone cue
         # even though the deck never loaded audio. Recover only that empty,
         # muted, stopped deck while its original effect is still intact.
@@ -146,7 +152,13 @@ def cleanup_analysis_deck(client, descriptor):
         guard_isolation(client,deck)
         loaded=as_bool(client.query(f'deck {deck} loaded','bool'))
         if loaded:
-            locator = client.query(f'deck {deck} get_filepath', 'text')
+            try:locator = client.query(f'deck {deck} get_filepath', 'text')
+            except PlaybackReadTimeout as exc:
+                if initial and row['selectionId'] and not (row['unloadRequested'] or row['restoreRequested']):
+                    raise SpareLoadIdentityUnconfirmed(
+                        f'Isolated preparation deck {deck} still has no exact recording readback.'
+                    ) from exc
+                raise
             if not row['selectionId'] or not isinstance(locator, str) or not locator.strip():
                 raise BridgeError(f'Analysis deck {deck} recording identity is unconfirmed; cleanup needs inspection.')
             if identity(locator) != row['selectionId']:
@@ -184,7 +196,7 @@ def cleanup_analysis_deck(client, descriptor):
     # its controls without treating a harmless cue toggle as audible playback.
     empty = owned_empty() if row['unloadRequested'] or row['restoreRequested'] else None
     if empty is None:
-        loaded = isolated_identity()
+        loaded = isolated_identity(initial=True)
         current = client.query(f'deck {deck} get_effect_name 1','text')
         if current not in (PLUGIN, baseline['effect']):
             raise BridgeError(f'Analysis deck {deck} effect changed; cleanup will not overwrite it.')
@@ -243,6 +255,7 @@ class BackgroundAnalysis:
         self.status='queued';self.message='Upcoming recordings waiting for background analysis.'
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
         self.owner_id=uuid.uuid4().hex;self.requested_load=None;self.cleanup_state={}
+        self.opening_read_failure = False
         self.authorize=None
         self.load_dispatches=0
         self.started=time.monotonic();self.serviced=0;self.suspended=True;self.last_clock=time.monotonic();self.active_time=0
@@ -402,16 +415,26 @@ class BackgroundAnalysis:
                 self.check()
         deadline=self.clock()+20
         sid = None
+        identity_timeouts = 0
         while self.clock()<deadline:
             self.wait(.15)
             try:
                 failed=as_bool(client.query(f'deck {self.deck} deck_has_error','bool'))
                 loaded=as_bool(client.query(f'deck {self.deck} loaded','bool'))
+            except (BridgeError,OSError):
+                identity_timeouts = 0
+                self.check();continue
+            try:
                 sid=identity(str(client.query(f'deck {self.deck} get_filepath','text'))) if loaded else None
+            except PlaybackReadTimeout:
+                identity_timeouts = identity_timeouts + 1 if loaded and not failed else 0
+                self.check();continue
             except (BridgeError,OSError):
                 # A streamed load can briefly occupy the host decoder. Retry
                 # only its bounded readbacks, never the uncertain Load action.
+                identity_timeouts = 0
                 self.check();continue
+            identity_timeouts = 0
             if failed:
                 message = 'Stream could not be prepared on the analysis deck.'
                 exact = track['engine']['selection_id']
@@ -425,6 +448,10 @@ class BackgroundAnalysis:
         if sid is not None:
             raise BridgeError('VirtualDJ loaded a different recording identity on the muted analysis deck. '
                               'No repeat load or handoff was sent.')
+        if identity_timeouts >= 2 and self.owned and self.requested_load==track['engine']['selection_id']:
+            raise SpareLoadIdentityUnconfirmed(
+                f'Preparation deck {self.deck} reported a load, but the exact recording did not respond.'
+            )
         raise BridgeError('Background stream load was not confirmed; no repeat load was sent.')
     def run(self):
         from hyphy_engine.vdj_session import DJSession, RecordingLookupIncomplete, RecordingUnavailable
@@ -479,6 +506,9 @@ class BackgroundAnalysis:
             self.session.availability.record(track['id'],code,str(exc))
             self.status='blocked';self.error=str(exc);self.message=str(exc)
         except Exception as exc:
+            self.opening_read_failure = (isinstance(exc, SpareLoadIdentityUnconfirmed)
+                or (isinstance(exc, PausedMetadataReadTimeout) and self.owned
+                    and self.loaded == track['engine']['selection_id']))
             if isinstance(exc,RecordingLookupIncomplete):self.catalog_miss=track['id']
             self.analysis_timed_out=isinstance(exc,AudioAnalysisTimeout)
             exact_analysis_failed = (isinstance(exc,(NativeAnalysisUnsettled,AudioAnalysisTimeout))
@@ -502,6 +532,8 @@ class BackgroundAnalysis:
             descriptor['error']=str(exc)[:300]
             if isinstance(exc, SpareLoadIdentityChanged):
                 descriptor['identityChanged'] = True
+            if self.opening_read_failure and isinstance(exc, SpareLoadIdentityUnconfirmed):
+                descriptor['identityUnconfirmed'] = True
             raise
         else:self.owned=False
         finally:self.cleanup_state=descriptor
@@ -514,6 +546,7 @@ class BackgroundAnalysis:
                  'restoreRequested':self.cleanup_state.get('restoreRequested',False),
                  'error':self.cleanup_state.get('error',''),
                  **({'identityChanged': True} if self.cleanup_state.get('identityChanged') else {}),
+                 **({'identityUnconfirmed': True} if self.cleanup_state.get('identityUnconfirmed') else {}),
                  **({'fourDeck':True} if self.deck in (1,2) else {})}]
     def snapshot(self):
         return {'revision':self.revision,'status':self.status,'message':self.message,

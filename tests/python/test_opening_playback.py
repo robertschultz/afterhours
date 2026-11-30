@@ -1,19 +1,23 @@
 """Real planning with simulated native I/O; never touches live decks."""
 from contextlib import nullcontext
 import copy
+import queue
 import threading
 import unittest
 from unittest.mock import Mock,patch
 from hyphy_engine import ai_mix, copilot_commands, dj_agent
 from hyphy_engine import cue_planner
+from hyphy_engine.background_analysis import BackgroundAnalysis
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.native_recording import ExactRecording
 from hyphy_engine.opening_playback import OpeningHandoffHeld,measured_plan,start_and_prepare
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.vdj_discovery import CatalogSearch
+from test_analysis_cleanup import CleanupPeer
 from test_cue_planner import fixture
 from hyphy_engine.vdj_catalog import identity
-from hyphy_engine.vdj_session import DJSession,TrackMetadataChanged
+from hyphy_engine.vdj_session import Cancelled,DJSession,TrackMetadataChanged
 
 
 class OpeningTests(unittest.TestCase):
@@ -141,8 +145,161 @@ class OpeningTests(unittest.TestCase):
             ready.set()
             s.sleep(5)
 
-        self.addCleanup(lambda:(s.stop(),s.worker.join(2)) if s.active else None)
+        self.addCleanup(lambda:(s.stop(),s.worker.join(2)) if s.worker and s.active else None)
         return s,report,trace,prepared,analysis,arm,ready
+
+    def test_opening_reuses_healthy_spare_after_a_typed_read_failure(self):
+        for signature, revoke in (
+            ('filepath', None), ('firstbeat', None),
+            ('filepath', 'direction'), ('filepath', 'takeover'),
+            ('filepath', 'unsafe-spare'), ('filepath', 'opener'), ('firstbeat', 'stop'),
+            ('filepath', 'last-dispatch'),
+        ):
+            with self.subTest(signature=signature, revoke=revoke):
+                s, report, trace, prepared, _, _, _ = self.forrest_opening()
+                ids = [row['id'] for row in report['tracks']]
+                peer = CleanupPeer()
+                peer.values.update({'deck 4 get_effect_name 1': 'Flanger'})
+                original_q = s.q
+                original_telemetry = s.telemetry
+                opening_beat = 0
+                dispatched = []
+                reached_dispatch_boundary = []
+                paused_failure = False
+                requested_change = False
+
+                def q(client, script, kind=None):
+                    if script.startswith(('deck 3 ', 'deck 4 ')):
+                        return peer.query(script, kind)
+                    return original_q(client, script, kind)
+
+                def telemetry(client):
+                    nonlocal opening_beat
+                    result = original_telemetry(client)
+                    if result['decks'][0]['playing']:
+                        opening_beat += .02
+                        result['decks'][0].update(beatPosition=opening_beat,position=opening_beat*60/117.9985)
+                    if paused_failure and revoke == 'opener':
+                        result['decks'][0]['id'] = 'operator-recording'
+                    return result
+
+                def child(session, revision, tracks, cache, *, deck):
+                    job = BackgroundAnalysis(session, revision, tracks, cache, deck=deck)
+                    track = tracks[0]
+                    expected = track['engine']['selection_id']
+                    locator = {ids[0]: '0', ids[1]: '1', ids[2]: 'netsearch://bp123789'}[track['id']]
+                    slices = 0
+
+                    def step(client, _remaining):
+                        nonlocal slices, paused_failure, requested_change
+                        slices += 1
+                        if slices == 1:
+                            job.acquire(client)
+                            job.thread = Mock()
+                            response = queue.Queue()
+                            job.pending.put(('load', '', {'track': track, 'browserEpoch': job.browser_epoch,
+                                                          'folderId': s.folder['id']}, response))
+                            BackgroundAnalysis.step(job, client, _remaining)
+                            load_result = response.get_nowait()
+                            if isinstance(load_result, Exception):
+                                self.assertEqual(job.load_dispatches, 0)
+                                self.assertIsNone(job.requested_load)
+                                job.error, job.done = str(load_result), True
+                                return
+                            self.assertEqual(job.requested_load, expected)
+                            self.assertEqual(job.load_dispatches, 1)
+                            dispatched.append((deck,track['id']))
+                            peer.values.update({f'deck {deck} loaded': True, f'deck {deck} get_filepath': locator})
+                            if deck != 4 or signature == 'firstbeat':job.loaded = expected
+                            return
+                        if deck == 4:
+                            paused_failure = True
+                            job.opening_read_failure = True  # Exercised by the real paused load and analyzer tests.
+                            job.error = 'Paused read did not respond.'
+                            if not requested_change:
+                                requested_change = True
+                                if revoke == 'direction':s.update(agentDirection='different genre')
+                                if revoke == 'takeover':s.state['copilot']['held'] = True
+                                if revoke == 'unsafe-spare':peer.values['deck 4 volume'] = .4
+                                if revoke == 'stop':s.stop()
+                        elif track['id'] == ids[0] and slices < 5:
+                            return  # Keep C occupied long enough to assign the incoming track to D.
+                        else:
+                            row = copy.deepcopy(next(row for row in report['tracks'] if row['id']==track['id']))
+                            row.update(preparationSeconds=s.state['secondsPerTrack'], timedPreparation=True)
+                            job.result.append(row)
+                            job.cache[track['id']] = row
+                        job.done = True
+                    job.step = step
+                    return job
+
+                def same_native_selection(connection, selection_id, scope):
+                    self.assertIs(connection, peer)
+                    self.assertEqual(scope, s.folder['id'])
+                    if paused_failure and selection_id == report['tracks'][1]['engine']['selection_id']:
+                        reached_dispatch_boundary.append(selection_id)
+                        if revoke == 'last-dispatch':
+                            s.update(agentDirection='different genre')
+
+                peer_query = peer.query
+
+                def query(script, kind=None):
+                    if signature == 'filepath' and paused_failure and script == 'deck 4 get_filepath':
+                        raise PlaybackReadTimeout('silent get_filepath')
+                    return peer_query(script, kind)
+
+                peer.query = query
+                s.q = q
+                s.telemetry = telemetry
+                s.sleep = lambda _: None
+                s.update(active=True, rollingQueue={'status': 'ready'}, entryCadence=[30])
+                with (patch('hyphy_engine.preparation_pool.BackgroundAnalysis', side_effect=child),
+                      patch('hyphy_engine.vdj_catalog.require_selection', side_effect=same_native_selection),
+                      patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+                      patch('hyphy_engine.cue_planner.verify_receipts')):
+                    mixer.return_value.baselines = {}
+                    if revoke is None:
+                        order, plan, _, _ = start_and_prepare(s, peer, s.snapshot()['order'])
+                    elif revoke == 'stop':
+                        with self.assertRaises(Cancelled):
+                            start_and_prepare(s, peer, s.snapshot()['order'])
+                        self.assertTrue(s.stop_audio)
+                    else:
+                        reason = {'direction': 'authority changed', 'takeover': 'authority changed',
+                                  'unsafe-spare': 'no longer paused and isolated', 'opener': 'opening decks changed',
+                                  'last-dispatch': 'authority changed'}
+                        with self.assertRaisesRegex(BridgeError, reason[revoke]):
+                            start_and_prepare(s, peer, s.snapshot()['order'])
+
+                self.assertEqual(trace.count('deck 1 play'), 1)
+                self.assertFalse(any('deck 1 pause' in command or 'deck 2 play' in command for command in trace))
+                self.assertEqual([row for row in dispatched if row[0] == 4], [(4, ids[1])])
+                self.assertEqual(peer.commands.count('deck 4 play ? nothing : deck 4 load'), 1)
+                if revoke == 'last-dispatch':
+                    self.assertEqual(reached_dispatch_boundary, [report['tracks'][1]['engine']['selection_id']])
+                    self.assertEqual(peer.commands.count('deck 3 play ? nothing : deck 3 load'), 1)
+                self.assertIsNone(s.availability.blocked(ids[1]))
+                if revoke:
+                    self.assertEqual(prepared, [])
+                    self.assertNotIn((3, ids[1]), dispatched)
+                else:
+                    self.assertEqual([row for row in dispatched if row[1] != ids[0]],
+                                     [(4, ids[1]), (3, ids[1]), (3, ids[2])])
+                    self.assertEqual([row['id'] for row in order], [ids[0],ids[2]])
+                    self.assertTrue(plan['applied'])
+                    self.assertEqual(prepared, [ids[2]])
+                    self.assertEqual(s.preparation_decks(), (3,))
+                    self.assertEqual(s.snapshot()['startup']['status'], 'ready')
+                    if signature == 'filepath':
+                        self.assertTrue(s.snapshot()['cleanupPending']['analysis'][0]['identityUnconfirmed'])
+                        self.assertFalse(any('deck 4 unload' in command for command in peer.commands))
+                        paused_failure = False
+                        s.retry_paused_cleanup(peer)
+                        self.assertFalse(s.state['resumeBlocked'])
+                        self.assertEqual(peer.commands.count('deck 4 play ? nothing : deck 4 unload'), 1)
+                    else:
+                        self.assertFalse(s.snapshot().get('resumeBlocked'))
+                        self.assertIn('deck 4 play ? nothing : deck 4 unload', peer.commands)
 
     def test_forrest_opening_recovers_exact_measured_tempo_route_with_retained_or_catalog_successor(self):
         for discover in (False,True):

@@ -1,8 +1,9 @@
 """Mailbox scheduling and deck isolation with simulated native replies only."""
 import queue,threading,time,unittest
 from unittest.mock import Mock,patch
-from hyphy_engine.background_analysis import BackgroundAnalysis,MailboxClient,AnalysisCancelled,SpareStreamRejected,guard_deck,guard_isolation,allowed
+from hyphy_engine.background_analysis import BackgroundAnalysis,MailboxClient,AnalysisCancelled,SpareLoadIdentityUnconfirmed,SpareStreamRejected,guard_deck,guard_isolation,allowed
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession
 
@@ -164,6 +165,42 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual([call[0] for call in sent],['load','isolate-loaded'])
         self.assertEqual(sent[0][0],'load')
         self.assertEqual(job.loaded,track['engine']['selection_id'])
+    def test_loaded_spare_with_persistent_missing_filepath_retains_one_load(self):
+        for native_reason in ('no-reply', 'not-loaded', 'error', 'different'):
+            with self.subTest(native_reason=native_reason):
+                job = self.job()
+                job.owned = True
+                clock = [0.0]
+                job.clock = lambda: clock[0]
+                job.wait = lambda seconds: clock.__setitem__(0, clock[0]+seconds)
+                helper = Mock()
+                helper.folder = {'id':'scope'}
+                helper.locate_for_load.return_value = None
+                track = {'engine':{'selection_id':identity('test')}}
+                sent = []
+
+                def request(kind, _script, arg):
+                    sent.append(kind)
+                    job.requested_load = arg['track']['engine']['selection_id']
+                    job.load_dispatches += 1
+
+                class DecodingPeer:
+                    def query(self, script, kind=None):
+                        if script == 'deck 3 get_filepath':
+                            if native_reason != 'different':raise PlaybackReadTimeout('silent get_filepath')
+                            return 'other recording'
+                        return {'deck 3 loaded': native_reason != 'not-loaded',
+                                'deck 3 deck_has_error': native_reason == 'error'}[script]
+
+                job.request = request
+                with self.assertRaises(BridgeError) as caught:
+                    job.load(helper, DecodingPeer(), track, 3)
+                self.assertEqual(isinstance(caught.exception, SpareLoadIdentityUnconfirmed), native_reason=='no-reply')
+                helper.locate_for_load.assert_called_once()
+                self.assertEqual(sent, ['load'])
+                self.assertIsNone(job.loaded)
+                self.assertEqual(job.cleanup_descriptors()[0]['selectionId'], identity('test'))
+
     def test_native_stream_rejection_is_exact_and_never_replays_load(self):
         expected = identity('test')
         for loaded, path, error in ((False,'',SpareStreamRejected), (True,'operator',BridgeError)):

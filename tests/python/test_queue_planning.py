@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from hyphy_engine import dj_agent, dj_discovery, queue_planning, tempo_planner
 from hyphy_engine.agent_loop import Lookups
 from hyphy_engine.catalog import locator_digest
-from hyphy_engine.dj_bridge import BridgeDeadlineReached
+from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, RelatedArtist
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.vdj_discovery import CatalogSearch
@@ -590,6 +590,183 @@ class QueuePlanningTests(unittest.TestCase):
             RollingQueue().tick(self.session, 35)
         self.assertEqual([call.args[0][-1] for call in stage.call_args_list], [native[key]['id'] for key in 'cdc'])
         self.assertEqual(self.session.state['queuedUpdate']['rollingTrackIds'], [native[key]['id'] for key in 'dc'])
+
+    def exhaust_timed_exact_leads(self, roller, leads):
+        session = self.session
+        for lead in leads:
+            roller.hyphy_curator.hints.return_value = (lead,)
+            roller.tick(session, 30)
+            job = session.catalog_job
+            self.assertEqual(job.terms, [lead['artist']+' '+lead['title']])
+            self.assertTrue(job.rolling_identity[3])
+            self.assertEqual((job.target, job.max_rows, job.seconds), (4,12,18))
+            job.phase = 'read'
+            # VirtualDJ can return plausible but different recordings for a
+            # public title. Exercise catalog admission instead of setting a
+            # miss flag on the queue planner.
+            misses = []
+            for index in range(12):
+                row = catalog_track(f'native-decoy-{index}', f'Different Recording {index}', lead['artist'])
+                row['engine']['folder_id'] = session.folder['id']
+                misses.append(row)
+            self.read_timed_catalog_rows(misses)
+            self.assertEqual((job.examined,job.matched,job.done),(12,0,True))
+
+    def read_timed_catalog_rows(self, rows):
+        session = self.session
+        client = Mock()
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'selected',side_effect=[
+                  {'id':row['id'],'artist':row['artist'],'metadata':row} for row in rows]),
+              patch.object(session,'send') as send):
+            for _ in rows:
+                session.service_catalog(client,30)
+            self.assertTrue(all(call.args[1].startswith('browser_') for call in send.call_args_list))
+
+    def test_timed_tail_searches_native_performer_after_two_exact_misses_and_stages_only_exact_credit(self):
+        rows = [{**track('a'),'artist':'Opening Artist'}, {**track('b'),'artist':'Tail Artist'},
+                {**track('c'),'artist':'Catalog Artist Tribute'}, {**track('d'),'artist':'Catalog Artist','genre':'Gospel'},
+                {**track('e'),'artist':'Catalog Artist','title':'Native Alternate'},
+                {**track('f'),'artist':'Catalog Artist','title':'B'}]
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        curator = Mock(enabled=True)
+        curator.related_artists.return_value = ()
+        roller = RollingQueue(curator)
+        self.exhaust_timed_exact_leads(roller, (
+            {'artist':'Lead A','title':'Unavailable One'}, {'artist':'Lead B','title':'Unavailable Two'},
+        ))
+        fresh_leads = ({'artist':'Old & Guest','title':'Another Unavailable'}, {'artist':'Catalog Artist','title':'New Lead'})
+        curator.hints.return_value = fresh_leads
+        roller.tick(session, 17)
+        self.assertTrue(session.catalog_job.done)
+        roller.tick(session, 30)
+        job = session.catalog_job
+        self.assertEqual(job.terms,['Catalog Artist'])
+        self.assertIsNone(job.rolling_identity)
+        self.assertEqual((job.target,job.max_rows,job.seconds),(2,8,12))
+        self.assertEqual(session.snapshot()['rollingQueue']['reason'],'native-lead-artist-after-exact-misses')
+        job.phase = 'read'
+        wrong_folder = {**native['e'],'engine':{**native['e']['engine'],'folder_id':'other folder'}}
+        self.read_timed_catalog_rows([native['c'],native['d'],native['f'],wrong_folder,native['e']])
+        self.assertEqual(job.seen,{native['e']['id']})
+        job.finish()
+        roller.tick(session,30)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['e']['id'])
+        self.assertEqual([row['id'] for row in session.state['order']],[native['a']['id'],native['b']['id']])
+
+    def test_timed_tail_alternates_sourced_artist_then_requested_genre_without_resetting_search_scope(self):
+        rows = [{**track('a'),'artist':'Original'}, {**track('b'),'artist':'Original'},
+                {**track('c'),'artist':'Different Performer'}]
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        session.update(agentDirection='switch to house')
+        curator = Mock(enabled=True)
+        curator.related_artists.return_value = ()
+        roller = RollingQueue(curator)
+        self.exhaust_timed_exact_leads(roller, (
+            {'artist':'Lead A','title':'Missing A'}, {'artist':'Lead B','title':'Missing B'},
+        ))
+        source = 'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001'
+        curator.related_artists.return_value = (
+            RelatedArtist('Verified Peer','00000000-0000-0000-0000-000000000002',source,
+                          'Original',datetime.now(timezone.utc)),
+        )
+        curator.hints.return_value = ({'artist':'Fresh Solo','title':'Missing C'},)
+        roller.tick(session,30)
+        job = session.catalog_job
+        self.assertEqual(job.terms,['Verified Peer'])
+        self.assertEqual(session.snapshot()['rollingQueue']['reason'],'native-related-artist-after-exact-misses')
+        job.finish()
+        self.exhaust_timed_exact_leads(roller, (
+            {'artist':'Lead C','title':'Missing C'}, {'artist':'Lead D','title':'Missing D'},
+        ))
+        curator.hints.return_value = ({'artist':'Yet Another Solo','title':'Missing E'},)
+        roller.tick(session,30)
+        job = session.catalog_job
+        self.assertEqual(job.terms,['house'])
+        self.assertEqual(session.snapshot()['rollingQueue']['reason'],'native-genre-after-exact-misses')
+        self.assertIn('verified peer',roller.searched)
+        self.assertEqual(job.timed_scope,roller.timed_scope)
+        self.assertTrue(job.rolling_accepts(native['c']))
+        self.assertFalse(job.rolling_accepts({**native['c'],'genre':'Gospel'}))
+        session.update(index=0)
+        with self.assertRaisesRegex(BridgeError,'lost its playback window'):
+            job.authorize()
+        session.update(index=1)
+        session.update(agentDirection='switch to tech house')
+        with patch.object(job,'step') as step:
+            session.service_catalog(None,30)
+            step.assert_not_called()
+        self.assertTrue(job.done)
+        self.assertIsNone(session.state['queuedUpdate'])
+        roller.tick(session,30)
+        self.assertEqual(session.catalog_job.terms,['Yet Another Solo Missing E'])
+        self.assertEqual((roller.exact_native_misses,roller.native_fallback_round),(0,0))
+
+    def test_timed_tail_counts_native_hits_the_frozen_tempo_cannot_admit(self):
+        rows = [{**track(key,bpm=bpm),'artist':artist} for key, bpm, artist in (
+            ('a',125,'Opening'), ('b',125,'Tail'), ('c',136.3,'Fast First'),
+            ('d',136.4,'Fast Second'), ('e',125,'Catalog Artist'),
+        )]
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        original = session.state['order']
+        session.state['executionPlan']['tempoSchedule'] = tempo_planner.estimate(original)
+        curator = Mock(enabled=True)
+        curator.related_artists.return_value = ()
+        roller = RollingQueue(curator)
+        with patch.object(session,'revise_queue',wraps=session.revise_queue) as revise:
+            for key in ('c','d'):
+                row = native[key]
+                curator.hints.return_value = ({'artist':row['artist'],'title':row['title']},)
+                roller.tick(session,30)
+                job = session.catalog_job
+                self.assertTrue(job.rolling_identity[3])
+                job.phase = 'read'
+                self.read_timed_catalog_rows([row])
+                self.assertEqual((job.matched,job.seen),(1,{row['id']}))
+                job.finish()
+                self.assertIsNone(session.state['queuedUpdate'])
+            curator.hints.return_value = ({'artist':'Catalog Artist','title':'Public Lead'},)
+            roller.tick(session,30)
+            job = session.catalog_job
+            self.assertEqual(job.terms,['Catalog Artist'])
+            self.assertEqual(set(call.args[0][-1] for call in revise.call_args_list),
+                             {native['c']['id'],native['d']['id']})
+            self.assertIsNone(session.state['queuedUpdate'])
+            job.phase = 'read'
+            self.read_timed_catalog_rows([native['e']])
+            job.finish()
+            roller.tick(session,30)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['e']['id'])
+        self.assertEqual(session.state['order'],original)
+
+    def test_timed_exact_draft_is_not_counted_as_verified_supply_until_adopted(self):
+        rows = [{**track(key),'artist':artist} for key,artist in (
+            ('a','Opening'), ('b','Tail'), ('c','Exact Artist'),
+        )]
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        curator = Mock(enabled=True)
+        curator.related_artists.return_value = ()
+        roller = RollingQueue(curator)
+        self.exhaust_timed_exact_leads(roller, ({'artist':'Missing Artist','title':'Missing Track'},))
+        curator.hints.return_value = ({'artist':'Exact Artist','title':native['c']['title']},)
+        roller.tick(session,30)
+        job = session.catalog_job
+        job.phase = 'read'
+        self.read_timed_catalog_rows([native['c']])
+        job.finish()
+        roller.tick(session,30)
+        staged = session.state['queuedUpdate']
+        self.assertEqual(staged['rollingTrackId'],native['c']['id'])
+        self.assertEqual((roller.exact_native_misses,roller.unresolved_exact_results),(1,1))
+        roller.tick(session,30)
+        self.assertEqual((roller.exact_native_misses,roller.unresolved_exact_results),(1,1))
+        session.update(order=staged['tracks'],queuedUpdate=None)
+        roller.tick(session,30)
+        self.assertEqual((roller.exact_native_misses,roller.unresolved_exact_results),(0,0))
 
     def related_fixture(self, *, relations=True):
         self.session = DJSession(threading.Lock(),client_factory=Mock(side_effect=AssertionError('No native connection')))

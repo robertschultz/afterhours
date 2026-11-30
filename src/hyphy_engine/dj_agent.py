@@ -1016,6 +1016,7 @@ class DJAgent:
         self.playback_request=None;self.session_scope=None;self.clarification=None;self.start_candidate=None
         self.queue_control_request=None
         self.cadence_request=None
+        self.cadence_delivery=None
         self.prompt_plan_request=None
         self.text_turn=False;self.queue_mode='steer';self.performance_context={}
         self.audience_requests=[]
@@ -1147,7 +1148,7 @@ class DJAgent:
         """Discard unaccepted choices; keep the already accepted audio pipeline."""
         self.generation+=1
         self.queue_control_request=None
-        self.cancel_cadence_turn()
+        self.cadence_request=None
         self.planner.cancel_evaluating(message)
         self.awaiting_catalog=False;self.search_rounds=0;self.searches=set()
         self.state['proposal']=None
@@ -1193,16 +1194,21 @@ class DJAgent:
         self.save()
         return reply_id
 
-    def cancel_cadence_turn(self):
-        request=self.cadence_request
-        self.cadence_request=None
-        if request and request.get('submitted'):
-            self.session.cancel_cadence(request['id'])
-            receipt=self.session.cadence_receipt(request['id'])
-            if receipt and (self.state.get('copilotControl') or {}).get('id')==request['id']:
+    def cancel_cadence_turn(self, *, voice_only=False):
+        if self.cadence_request and (not voice_only or self.cadence_request['source']=='voice'):
+            self.cadence_request=None
+        delivery=self.cadence_delivery
+        if delivery and (not voice_only or delivery['source']=='voice'):
+            self.cadence_delivery=None
+            self.session.cancel_cadence(delivery['id'])
+            receipt=self.session.cadence_receipt(delivery['id'])
+            if receipt and (self.state.get('copilotControl') or {}).get('id')==delivery['id']:
                 self.refresh_control_reply(receipt)
 
     def refresh_control_reply(self, receipt):
+        if (self.cadence_delivery and self.cadence_delivery['id']==receipt['id']
+                and receipt['status']!='pending'):
+            self.cadence_delivery=None
         self.state['copilotControl']=copy.deepcopy(receipt)
         reply=next((entry for entry in self.state['messages'] if entry['id']==receipt['id']+'-reply'),None)
         if reply:reply['text']=receipt['message']
@@ -1233,11 +1239,13 @@ class DJAgent:
                 receipt=self.session.request_cadence(choice['intervalsSeconds'],request['id'],request['context'])
                 if receipt.get('id')!=request['id'] or receipt.get('action')!='cadence':
                     raise ValueError('The engine did not acknowledge this cadence request.')
-                request['submitted']=receipt['status']=='pending'
+                if receipt['status']=='pending':
+                    self.cadence_delivery={'id':request['id'],'source':request['source']}
             except (ValueError,BridgeError) as exc:
                 receipt={'id':request['id'],'action':'cadence','status':'blocked','message':str(exc)}
                 self.planner.close(round_id,'held',receipt['message'])
             self.state['copilotControl']=copy.deepcopy(receipt)
+            self.cadence_request=None
             reply_id=self.record_control_reply(request['id'],receipt['message'])
             self.planner.reply(round_id,reply_id,receipt['message'],request['id'])
 
@@ -1569,8 +1577,7 @@ class DJAgent:
 
     def disable(self,preserve_playback=False):
         with self.lock:
-            if not preserve_playback or (self.cadence_request and self.cadence_request['source']=='voice'):
-                self.cancel_cadence_turn()
+            self.cancel_cadence_turn(voice_only=preserve_playback)
             request=self.queue_control_request
             if preserve_playback and request and request['source']=='voice':
                 self.settle_queue_control(request,'cancelled','Talk ended before this queue control was accepted.')
@@ -1962,7 +1969,7 @@ class DJAgent:
             self.performance_context=copy.deepcopy(context)
             self.mentioned_agents=mentions
             self.state['revision']+=1
-            self.cancel_cadence_turn()
+            self.cadence_request=None
             self.planner.cancel_evaluating('A newer direction replaced this evaluation.')
             # New clients disclose the combined selection + preparation ceiling.
             # Old clients retain their original allowance. A grant is memory-only,

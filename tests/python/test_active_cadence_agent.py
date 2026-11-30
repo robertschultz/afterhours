@@ -154,6 +154,24 @@ class ActiveCadenceAgentTests(unittest.TestCase):
         settled(agent)
         self.assertEqual(session.calls,[])
 
+    def test_unrelated_turn_leaves_an_accepted_cadence_request_pending(self):
+        for approved in (False,True):
+            with self.subTest(approved=approved):
+                session=CadenceSession()
+
+                def reply(packet):
+                    if packet['operatorRequest']['text']==CORRECTION:
+                        return cadence_decision(packet)
+                    return decision(),{}
+
+                agent=DJAgent(session,evaluator=reply)
+                agent.message(CORRECTION,source='voice',message_id='cadence-voice',approved=True)
+                self.assertEqual(settled(agent)['copilotControl']['status'],'pending')
+                agent.message('This is a pleasant evening.',source='typed',message_id='generic',approved=approved)
+                settled(agent)
+                self.assertEqual(session.cadence_receipt('cadence-voice')['status'],'pending')
+                self.assertEqual(len(session.calls),1)
+
     def test_closing_talk_while_the_model_is_running_revokes_unaccepted_cadence(self):
         session=CadenceSession()
         entered=threading.Event()

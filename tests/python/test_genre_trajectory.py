@@ -13,6 +13,7 @@ from hyphy_engine.rolling_queue import RollingQueue
 from hyphy_engine.vdj_discovery import RollingCatalogRevoked
 from hyphy_engine.vdj_session import DJSession
 from test_dj_agent import Session, decision, settled
+from test_queue_planning import catalog_track
 
 
 BRIEF = {'requestId':'music-request','phases':[
@@ -139,6 +140,41 @@ class GenreTrajectoryTests(unittest.TestCase):
         RollingQueue().authorize_reserved_catalog(session,job,state,state['order'],'disco')
         session.update(order=[*state['order'],{'id':'c'}])
         job.authorize()
+        session.update(queuedUpdate={'id':'draft','source':'planner','status':'needs-analysis','rollingTrackId':'d',
+            'genreTrajectoryScope':genre_trajectory.refill_scope(state['curatorGenrePhase'])})
+        session.retire_stale_queue_revision()
+        self.assertEqual(session.state['queuedUpdate']['id'],'draft')
         session.update(genreTrajectory={**runtime,'supersededBy':'new-direction'})
         with self.assertRaises(RollingCatalogRevoked):
             job.authorize()
+        session.retire_stale_queue_revision()
+        self.assertIsNone(session.state['queuedUpdate'])
+        self.assertEqual(session.state['order'],[{'id':'a'},{'id':'b'},{'id':'c'}])
+        self.assertEqual(session.state['index'],0)
+
+    def test_phase_rotation_uses_matching_distinct_genres_without_overriding_musical_fit(self):
+        for key, expected_title in (('8A','Distinct approved bridge'),('2B','Repeat destination')):
+            with self.subTest(key=key):
+                session=DJSession(threading.Lock(),client_factory=Mock(
+                    side_effect=AssertionError('No access to VirtualDJ is expected')))
+                self.addCleanup(session.crate.close)
+                session.folder={'id':locator_digest('genre catalog')}
+                rows=[
+                    {**catalog_track('one','Opener','Artist A'),'genre':'Disco'},
+                    {**catalog_track('two','Playing','Artist B'),'genre':'Soulful House'},
+                    {**catalog_track('three','Repeat destination','Artist B'),'genre':'Soulful House'},
+                    {**catalog_track('four','Distinct approved bridge','Artist C'),'genre':'Disco House','camelot':key},
+                    {**catalog_track('five','Generic house cannot fill the phase','Artist D'),'genre':'House'},
+                ]
+                for row in rows:
+                    row['engine']['folder_id']=session.folder['id']
+                order=rows[:2]
+                runtime={**genre_trajectory.begin(BRIEF),'phaseIndex':2,'confirmedEntries':1,'lastIndex':1,'startedAt':99}
+                session.update(genreTrajectory=runtime,startedAt=99,phase='playing',active=True,index=1,
+                               candidates=rows,order=order,executionPlan={'id':'plan','applied':True,'targetBpm':125},
+                               rollingQueue={'status':'ready'})
+                RollingQueue().tick(session,8)
+                draft=session.state['queuedUpdate']
+                self.assertEqual(draft['tracks'][-1]['title'],expected_title)
+                self.assertEqual(draft['protectedIds'],[t['id'] for t in order])
+                self.assertEqual(session.state['order'],order)

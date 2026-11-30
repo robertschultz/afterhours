@@ -2226,7 +2226,10 @@ class DJSession:
                 return
             redirect = pending.get('genreRedirectScope')
             stale_redirect = redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder)
-            if rolling and not stale_redirect and timed_scope_matches(pending.get('timedScope'),self.state,self.folder):
+            phase_scope = pending.get('genreTrajectoryScope')
+            phase_current = not phase_scope or tuple(phase_scope)==genre_trajectory.refill_scope(
+                genre_trajectory.refill_target(self.state))
+            if rolling and phase_current and not stale_redirect and timed_scope_matches(pending.get('timedScope'),self.state,self.folder):
                 recheck = pending.get('metadataRecheckId')
                 if recheck and not unprotected_automatic_choice(self.state, pending, recheck, keep_siblings=True):
                     job = self.background_job
@@ -2240,12 +2243,16 @@ class DJSession:
             # This draft contains only uncommitted automatic additions. The
             # already adopted prefix, exact pins, and operator revisions live
             # independently. The existing worker still owns any spare cleanup.
-            message = ('The timed queue direction or catalog changed. The playing queue was kept.' if rolling else
-                       'Automatic queueing ended. The playing queue was kept.')
             replacement = None
             if stale_redirect:
                 message = 'The genre direction changed before its draft was verified. The playing queue was kept.'
                 replacement = self.remove_redirect_choice(pending, redirect, message)
+            elif not rolling:
+                message = 'Automatic queueing ended. The playing queue was kept.'
+            elif not phase_current:
+                message = 'The genre trajectory changed. The playing and cued recordings were kept.'
+            else:
+                message = 'The timed queue direction or catalog changed. The playing queue was kept.'
             self.update(queuedUpdate=replacement,rollingQueue={'status':'ready'} if rolling else None,
                         backgroundAnalysis={'revision':pending['id'],'status':'cancelled','message':message})
             self.event(message,'queue')

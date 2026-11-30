@@ -317,6 +317,10 @@ class RollingQueue:
             trajectory = genre_trajectory.refill_target(state)
             trajectory_scope = genre_trajectory.refill_scope(trajectory)
             if trajectory_scope!=self.trajectory_scope:
+                job = session.catalog_job
+                if (job and not job.done and getattr(job,'trajectory_scope',None) is not None
+                        and job.trajectory_scope!=trajectory_scope):
+                    job.finish(str(RollingCatalogRevoked()))
                 self.trajectory_scope = trajectory_scope
                 self.trajectory_probe_index = None
                 self.searched.clear()
@@ -510,7 +514,8 @@ class RollingQueue:
                 distinct_landing = distinct and (exact_landing or bool(landing_families & families))
                 preferred_credit = distinct_landing and camelot_compatible(tail.get('camelot'), candidate.get('camelot'))
                 outside_target = trajectory and genre_trajectory.genre_label(candidate.get('genre')) not in trajectory['genres']
-                return bool(outside_target), not exact_style, not matches_direction, not preferred_credit, musical_cost, not distinct_landing, candidate['id']
+                phase_rotation = bool(trajectory and not (distinct and camelot_compatible(tail.get('camelot'), candidate.get('camelot'))))
+                return phase_rotation, bool(outside_target), not exact_style, not matches_direction, not preferred_credit, musical_cost, not distinct_landing, candidate['id']
 
             folder = ((session.folder if timed_set else state.get('catalogFolder')) or {}).get('id')
             candidates = [track for track in state['candidates']
@@ -583,13 +588,18 @@ class RollingQueue:
             # verified tracks cover the next two handoffs. The pool pauses
             # native analysis before the mix and resumes it in the next gap.
             upcoming = len(order) - state['index'] - 1
-            if (trajectory and candidates and upcoming and slack>=TIMED_CATALOG_RESERVE_SECONDS
-                    and all(genre_trajectory.genre_label(row.get('genre')) not in trajectory['genres'] for row in candidates)
-                    and self.trajectory_probe_index!=state['index'] and (not catalog or catalog.done)):
-                self.trajectory_probe_index = state['index']
-                if self.search(session,state,order,style,False,low_reserve=upcoming<=1,
-                               relations=related_artists,ordinary_reservation=ordinary_reservation):
+            if (trajectory and candidates and upcoming and not operator_deferred
+                    and all(genre_trajectory.genre_label(row.get('genre')) not in trajectory['genres']
+                            or tail_credit & credit(row.get('artist')) for row in candidates)):
+                if (catalog and not catalog.done and getattr(catalog,'trajectory_scope',None)==trajectory_scope
+                        and lookahead_seconds>RELATED_PREFETCH_YIELD_SECONDS):
                     return
+                if (self.trajectory_probe_index!=state['index'] and (not catalog or catalog.done)
+                        and slack>=TIMED_CATALOG_RESERVE_SECONDS and lookahead_seconds>RELATED_PREFETCH_START_SECONDS):
+                    self.trajectory_probe_index = state['index']
+                    if self.search(session,state,order,style,False,low_reserve=upcoming<=1,
+                                   relations=related_artists,ordinary_reservation=ordinary_reservation):
+                        return
             batch_slack = 16 if upcoming >= 2 else 23
             batch = 2 if timed_set and upcoming > 0 and slack >= batch_slack else 1
             for _ in range(batch):
@@ -987,6 +997,9 @@ class RollingQueue:
         excluded = self.searched | genre_window['searched'] if genre_request else self.searched
         leads = () if exact_subject or (not timed_set and not ordinary_curator_allowed(state)) else self.hyphy_curator.hints(
             state, order, style, sourced, activity=session.event, searched=excluded)
+        previous = credit(tail.get('artist'))
+        if trajectory:
+            leads = tuple(lead for lead in leads if not previous & credit(lead['artist']))
         if direct_neighbor and sourced and self.search_related(session,state,order,style,sourced,None):
             return True
         identified = {f"{lead['artist']} {lead['title']}": lead for lead in leads}
@@ -1041,7 +1054,8 @@ class RollingQueue:
                 allowed = trajectory['genres'] if term in identified else (*trajectory['genres'],*trajectory['fallbackGenres'])
                 folder = state['catalogFolder']['id']
                 used = {track['id'] for track in order}
-                job.rolling_accepts = lambda row: (row['id'] not in used
+                job.trajectory_scope = genre_trajectory.refill_scope(trajectory)
+                job.rolling_accepts = lambda row: (row['id'] not in used and not previous & credit(row.get('artist'))
                     and timed_catalog_identity(row,folder,session.loader.namespace)
                     and genre_trajectory.genre_label(row.get('genre')) in allowed)
                 self.authorize_reserved_catalog(session,job,state,order,style)

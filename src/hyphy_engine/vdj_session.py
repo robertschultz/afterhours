@@ -1859,9 +1859,10 @@ class DJSession:
             track.update(bpm=reading['bpm'], key=key, camelot=camelot, engineChecked=True)
             if reading.get('duration') is not None:
                 track['duration'] = reading['duration']
+        fit_provisional_tail = bool(state.get('active') and queued.get('timedScope') and queued.get('rollingTrackId'))
         prepared = cue_planner.complete_background_queue(state, tracks, measured, queued['reason'], protected,
             queued.get('mixTransitions'), queued.get('tempoTargets'), standing_style=queued.get('standingStyle'),
-            cue_choices=queued.get('cueChoices'))
+            cue_choices=queued.get('cueChoices'), fit_provisional_tail=fit_provisional_tail)
         return tracks, prepared
 
     def publish_prepared_prefix(self, job):

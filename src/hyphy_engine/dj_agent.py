@@ -1481,6 +1481,10 @@ class DJAgent:
 
     def disable(self,preserve_playback=False):
         with self.lock:
+            request=self.queue_control_request
+            if preserve_playback and request and request['source']=='voice':
+                self.settle_queue_control(request,'cancelled','Talk ended before this queue control was accepted.')
+                self.planner.cancel_evaluating('Talk ended before the queue control was accepted.')
             if not preserve_playback:
                 self.curation.end('revoked','Automatic curation was stopped.')
                 self.catalog_curation=None;self.clarification=None
@@ -1929,7 +1933,7 @@ class DJAgent:
                     and surface in (None,'set') and transport is None):
                 current=self.session.snapshot()
                 if current.get('active'):
-                    self.queue_control_request={'id':message_id,'action':action,
+                    self.queue_control_request={'id':message_id,'action':action,'source':source,
                         'context':copilot_commands.context(current),
                         'epoch':dj_settings.selection_epoch(current),
                         'command':copy.deepcopy((current.get('copilot') or {}).get('command')),

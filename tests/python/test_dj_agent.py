@@ -128,6 +128,25 @@ class QueueControlTests(unittest.TestCase):
                 self.assertEqual(state['copilotControl']['status'],'blocked')
                 self.assertEqual(state['messages'][-1]['id'],'test-reply')
 
+    def test_ending_talk_cancels_unaccepted_queue_control_and_preserves_audio(self):
+        arrived=threading.Event()
+        release=threading.Event()
+
+        def delayed(packet):
+            arrived.set()
+            release.wait(1)
+            return self.evaluate_control(packet)
+
+        s,a=self.booth(delayed)
+        a.message('Please pause the queue for now.',source='voice',message_id='close',approved=True)
+        self.assertTrue(arrived.wait(1))
+        a.disable(preserve_playback=True)
+        release.set()
+        state=settled(a)
+        self.assertTrue(s.state['active'])
+        self.assertEqual(s.calls,[])
+        self.assertEqual(state['copilotControl']['status'],'cancelled')
+
     def test_request_during_blend_gets_retry_without_model_or_transport(self):
         e=Mock(side_effect=self.evaluate_control)
         s,a=self.booth(e,phase='mixing')

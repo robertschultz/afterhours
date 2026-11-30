@@ -8,9 +8,14 @@ import xml.etree.ElementTree as ET
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.catalog import locator_digest as identity
 from hyphy_engine.audio_analysis import verified_energy
+from hyphy_engine.playback import PlaybackReadTimeout
 
 class NativeAnalysisUnsettled(BridgeError):
     """A confirmed, paused recording never exposed a stable native grid."""
+
+
+class PausedMetadataReadTimeout(PlaybackReadTimeout):
+    """The paused metadata window expired after a missing native reading."""
 
 
 DATABASE = Path.home() / 'Library/Application Support/VirtualDJ/database.xml'

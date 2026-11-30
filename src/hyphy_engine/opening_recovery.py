@@ -26,7 +26,7 @@ def genre_family(track):
     return 'christian and gospel' if value in GOSPEL_GENRES else value
 
 
-def require_authority(session, snapshot, startup, committed_ids, rejected_ids, successor_id=None):
+def require_authority(session, snapshot, startup, committed_ids, rejected_ids, successor_id=None, *, isolated_spare=None):
     """Only the original automatic owner may omit its uncommitted next track."""
     session.check()
     with session.lock:
@@ -34,10 +34,12 @@ def require_authority(session, snapshot, startup, committed_ids, rejected_ids, s
         current = state.get('startup') or {}
         policy = state['setlist']
         copilot = state['copilot']
+        cleanup_blocked = (state.get('resumeBlocked')
+                           and (isolated_spare is None or session.quarantined_preparation_decks() != (isolated_spare,)))
         if (state['id']!=snapshot['id'] or not state['active'] or state['phase']!='playing'
                 or state['index']!=0 or state.get('startedAt')!=startup['playingAt']
                 or current.get('id')!=startup['id'] or state.get('queuedUpdate')
-                or state.get('resumeBlocked') or not state.get('rollingQueue') or state['mixStyle']!='phrase'
+                or cleanup_blocked or not state.get('rollingQueue') or state['mixStyle']!='phrase'
                 or dj_settings.lead(snapshot)!='all' or dj_settings.lead(state)!='all'
                 or copilot.get('held') or (copilot.get('command') or {}).get('status')=='pending'
                 or dj_settings.selection_epoch(state)!=dj_settings.selection_epoch(snapshot)
@@ -56,7 +58,8 @@ def require_authority(session, snapshot, startup, committed_ids, rejected_ids, s
                 raise OpeningRecoveryHeld('An earlier pinned or operator-selected recording keeps its position.')
 
 
-def successor(session, client, snapshot, startup, committed_ids, order, rejected, measured, observe, searched):
+def successor(session, client, snapshot, startup, committed_ids, order, rejected, measured, observe, searched, *,
+              isolated_spare=None):
     """Prefer retained candidates, then search the active native catalog within verified runway."""
     from hyphy_engine.rolling_queue import repeats_work, work_history
     from hyphy_engine.vdj_session import song_identity
@@ -75,7 +78,7 @@ def successor(session, client, snapshot, startup, committed_ids, order, rejected
         return None
 
     def authority():
-        require_authority(session,snapshot,startup,committed_ids,rejected)
+        require_authority(session,snapshot,startup,committed_ids,rejected,isolated_spare=isolated_spare)
 
     def runway():
         authority()

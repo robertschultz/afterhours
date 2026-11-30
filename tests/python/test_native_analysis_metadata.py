@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock
 
 from hyphy_engine.catalog import locator_digest, recording_id
-from hyphy_engine.native_analysis import NativeAnalysisUnsettled
+from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout
 from hyphy_engine.playback import PlaybackError, PlaybackReadTimeout
 from hyphy_engine.vdj_session import Cancelled, DJSession
 
@@ -96,7 +96,7 @@ class NativeAnalysisMetadataTests(unittest.TestCase):
     def test_persistent_no_reply_expires_the_original_metadata_window(self):
         failure = PlaybackReadTimeout('No first-beat reply.')
         session, peer, track = self.paused_analysis(repeat(failure))
-        with self.assertRaisesRegex(PlaybackReadTimeout, 'within 15 seconds') as error:
+        with self.assertRaisesRegex(PausedMetadataReadTimeout, 'within 15 seconds') as error:
             session.analyze_deck(peer, track, 4, clock=lambda: peer.now)
         self.assertIs(error.exception.__cause__, failure)
         elapsed = peer.now - peer.sample_starts[0]
@@ -150,8 +150,9 @@ class NativeAnalysisMetadataTests(unittest.TestCase):
         track['bpm'] = 172
         peer.bpm = 86
         peer.identity_delay[2] = 14
-        with self.assertRaisesRegex(PlaybackReadTimeout, 'within 15 seconds'):
+        with self.assertRaisesRegex(PlaybackReadTimeout, 'within 15 seconds') as error:
             session.analyze_deck(peer, track, 4, clock=lambda: peer.now)
+        self.assertIs(type(error.exception), PlaybackReadTimeout)
         self.assertEqual(peer.identity_reads, 2)
         self.assertEqual(peer.first_beat_reads, 5)
         self.assert_one_preparation(session, peer, track)

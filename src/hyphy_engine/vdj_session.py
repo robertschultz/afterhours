@@ -23,7 +23,7 @@ from hyphy_engine.playback import (
 from hyphy_engine.track_metadata import musical_key
 from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest, search_terms as split_search_terms
 from hyphy_engine.vdj_mixing import NativeHandoff, TransitionMixer, MixerControlChanged, transition_recipe
-from hyphy_engine.native_analysis import NativeAnalysisUnsettled, track_analysis
+from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.audio_analysis import exceeds_scan_duration, scan_track
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
 from hyphy_engine.opening_playback import OpeningHandoffHeld, confirm_started
@@ -237,6 +237,7 @@ class DJSession:
         self.four_deck_enabled = self.native_analysis and setting('FOUR_DECK') == '1'
         self.active_deck = None
         self.pair_decks = None
+        self.failed_opening_spare = None
         self.dig_allowed = False      # the planner says when discovery is on; until then nothing browses on its own
         self._dig_ended = None
         self.dig_clock = time.monotonic
@@ -1382,17 +1383,19 @@ class DJSession:
         """
         if len(self.decks)==2 or not self.pair_decks:
             excluded = self.quarantined_preparation_decks()
-            return tuple(deck for deck in (3, 4) if deck not in excluded)
+            return tuple(deck for deck in (3, 4) if deck not in excluded and deck != self.failed_opening_spare)
         return tuple(reversed(deck_rotation.spares(*self.pair_decks,self.decks)))
 
     def quarantined_preparation_decks(self):
-        """Confirmed wrong loads on spares may hold cleanup without stopping A/B."""
+        """Known isolated identity faults may hold spare cleanup without stopping A/B."""
         with self.lock:
             pending = self.state.get('cleanupPending') or {}
             analysis = pending.get('analysis') or []
             if (self.decks != deck_rotation.TWO or not self.state.get('resumeBlocked')
                     or pending.get('unknown') or pending.get('ramps') or pending.get('loops')
-                    or not all(row.get('deck') in (3, 4) and row.get('identityChanged')
+                    or not all(row.get('deck') in (3, 4) and (row.get('identityChanged') or
+                               (row.get('identityUnconfirmed') and row.get('selectionId')
+                                and not row.get('unloadRequested') and not row.get('restoreRequested')))
                                for row in analysis)):
                 return ()
             return tuple(row['deck'] for row in analysis)
@@ -1761,7 +1764,8 @@ class DJSession:
                     if not cleanup_failed and miss and miss in staged_ids:
                         pending['catalogMissId']=miss
                     if quarantined:
-                        parked = {row.get('selectionId') for row in self.state['cleanupPending']['analysis']}
+                        parked = {row.get('selectionId') for row in self.state['cleanupPending']['analysis']
+                                  if row.get('identityChanged')}
                         rejected = [track['id'] for track in pending['tracks']
                                     if track['id'] in staged_ids
                                     and (track.get('engine') or {}).get('selection_id') in parked]
@@ -2542,6 +2546,7 @@ class DJSession:
         previous = None
         stable = 0
         read_timeout = None
+        consecutive_missing = 0
 
         def require_same_paused_recording():
             playing = as_bool(self.read(client, 'playing', deck))
@@ -2553,7 +2558,8 @@ class DJSession:
         def unsettled_metadata():
             self.check()
             if read_timeout is not None:
-                raise PlaybackReadTimeout(
+                timeout_kind = PausedMetadataReadTimeout if consecutive_missing >= 2 else PlaybackReadTimeout
+                raise timeout_kind(
                     f'Deck {deck} did not return stable BPM, key, and first-beat metadata within 15 seconds.'
                 ) from read_timeout
             raise NativeAnalysisUnsettled('Track analysis did not settle. No playback was started.')
@@ -2574,6 +2580,7 @@ class DJSession:
                 first = number(self.read(client, 'first_beat_ms', deck), -6000, 3_600_000)
                 if clock() >= deadline:
                     continue
+                consecutive_missing = 0
                 reading = (round(bpm, 3), camelot, round(first))
                 stable = stable + 1 if reading == previous else 0
                 previous = reading
@@ -2585,6 +2592,7 @@ class DJSession:
                         break
             except PlaybackReadTimeout as exc:
                 read_timeout = exc
+                consecutive_missing += 1
                 previous = None
                 stable = 0
             remaining = deadline - clock()
@@ -3074,6 +3082,7 @@ class DJSession:
             saved=tuple(snapshot.get('deckRotation') or deck_rotation.TWO)
             self.decks=(saved if saved in (deck_rotation.TWO,deck_rotation.FOUR) else deck_rotation.TWO) if resume else self.choose_rotation(client)
             self.active_deck=None;self.pair_decks=None
+            if not resume:self.failed_opening_spare=None
             self.update(deckRotation=list(self.decks))
             nxt=lambda deck:deck_rotation.following(deck,self.decks)
             if not resume and any(as_bool(self.read(client,'playing', deck)) for deck in self.decks[2:]):

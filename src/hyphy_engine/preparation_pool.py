@@ -5,7 +5,7 @@ its exact recording is confirmed; afterward C/D share slices, weighted toward
 the earliest queued recording. No audio output or model request is created.
 """
 import copy
-from hyphy_engine.background_analysis import BackgroundAnalysis,guard_deck
+from hyphy_engine.background_analysis import BackgroundAnalysis,SpareLoadIdentityUnconfirmed,guard_deck
 from hyphy_engine.dj_bridge import BridgeError,as_bool
 from hyphy_engine import cue_planner
 
@@ -20,6 +20,7 @@ class PreparationPool:
         self.end_marker_miss=None
         self.authorize=None
         self.timed_scope_revoked=False
+        self.opening_spare_fallback = None
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
         for track in self.tracks:
@@ -77,9 +78,23 @@ class PreparationPool:
             for track in self.tracks:self.session.availability.require_track(track)
         except BridgeError as exc:
             self.error=str(exc);self.done=True;return
-        for job in self.jobs:
+        for job in list(self.jobs):
             if job.done and not getattr(job,'pool_closed',False):
-                self.cache.update(job.cache);job.close(client);job.pool_closed=True
+                self.cache.update(job.cache)
+                recover = self.opening_spare_fallback is not None and job.opening_read_failure
+                try:job.close(client)
+                except SpareLoadIdentityUnconfirmed:
+                    if not recover:raise
+                job.pool_closed=True
+                if recover:
+                    self.authorize = self.opening_spare_fallback(job)
+                    self.opening_spare_fallback = None
+                    # Cleanup is complete or retained by the session. The
+                    # pool cannot touch the failed deck again.
+                    self.jobs.remove(job)
+                    for other in self.jobs:other.authorize = self.authorize
+                    self.pending[:0] = copy.deepcopy(job.tracks)
+                    continue
                 if job.error:self.remember_failure(job);return
                 self.result.extend(job.result)
         active=[j for j in self.jobs if not j.done]

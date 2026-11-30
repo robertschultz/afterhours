@@ -10,8 +10,10 @@ import time
 import uuid
 from hyphy_engine.playback import Action, PlaybackError as BridgeError, as_bool
 from hyphy_engine.vdj_mixing import TransitionMixer
+from hyphy_engine.background_analysis import SpareLoadIdentityUnconfirmed
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
 from hyphy_engine import cue_planner, opening_recovery, tempo_planner
+from hyphy_engine.deck_rotation import TWO
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
 from hyphy_engine.recording_availability import PREVIEW_ONLY
@@ -166,9 +168,21 @@ def start_and_prepare(session,client,requested):
     committed_ids=[row['id'] for row in order]
     rejected={}
     searched=set()
+    isolated_spare = None
+
+    def require_isolated_spare():
+        if isolated_spare is None:return
+        if s.snapshot().get('resumeBlocked'):
+            safe = s.verify_preparation_quarantine(client) == (isolated_spare,)
+        else:
+            safe = (not as_bool(s.read(client, 'playing', isolated_spare))
+                    and not as_bool(s.read(client, 'loaded', isolated_spare)))
+        if not safe:
+            raise OpeningHandoffHeld('Preparation deck isolation could not be confirmed. The opening keeps playing.')
 
     def observe():
         s.check()
+        require_isolated_spare()
         reading=s.telemetry(client)
         current,incoming=reading['decks'][:2]
         if (current.get('id')!=first['id'] or current.get('playing') is not True or reading['crossfader']>.02
@@ -179,24 +193,47 @@ def start_and_prepare(session,client,requested):
 
     def require_recovery(successor_id=None):
         try:
-            opening_recovery.require_authority(s,snapshot,startup,committed_ids,rejected,successor_id)
+            opening_recovery.require_authority(s,snapshot,startup,committed_ids,rejected,successor_id,
+                                               isolated_spare=isolated_spare)
         except opening_recovery.OpeningRecoveryHeld as exc:
             raise OpeningHandoffHeld(str(exc)) from exc
 
     def require_paused_spares():
+        require_isolated_spare()
         if s.native_analysis and any(as_bool(s.read(client,'playing',deck)) for deck in (3,4) if deck not in s.decks):
             raise OpeningHandoffHeld('A spare deck is playing. The current opening keeps playing without an automatic handoff.')
+
+    def recover_opening_spare(failed_job):
+        nonlocal isolated_spare
+        if isolated_spare is not None or s.decks != TWO or failed_job.deck not in (3, 4):
+            raise OpeningHandoffHeld('The preparation deck identity is unconfirmed. No repeat Load was sent.')
+        require_recovery()
+        isolated_spare = failed_job.deck
+        s.failed_opening_spare = isolated_spare
+        if failed_job.owned:
+            s.remember_cleanup_failure('background', failed_job)
+        current, _ = observe()
+        s.sleep(.12)
+        fresh, remaining = observe()
+        require_recovery()
+        if fresh['beatPosition'] <= current['beatPosition'] + .01 or remaining <= opening_recovery.REPLAN_LEAD_SECONDS:
+            raise OpeningHandoffHeld('No verified runway remains to prepare the opening on another deck.')
+        s.event(f'Preparation deck {isolated_spare} is isolated. Checking the same recording on the other spare.',
+                'analysis', deck=isolated_spare)
+        return lambda: require_recovery(failed_job.tracks[0]['id'])
 
     try:
         while True:
             pair=order[:2] if can_omit else order
             job=BackgroundAnalysis(s,startup['id'],pair,s.analysis_cache);s.background_job=job
-            if rejected:
+            if s.native_analysis and s.decks == TWO and isolated_spare is None:
+                job.opening_spare_fallback = recover_opening_spare
+            if rejected or isolated_spare is not None:
                 require_paused_spares()
                 job.authorize=lambda: require_recovery(pair[1]['id'])
             previous=None
             while not job.done:
-                if rejected:require_recovery()
+                if rejected or isolated_spare is not None:require_recovery()
                 _,remaining=observe()
                 if remaining<12:raise BridgeError('The opening recording is nearly finished; no unverified handoff was started.')
                 job.step(client,remaining)
@@ -225,7 +262,8 @@ def start_and_prepare(session,client,requested):
                     require_paused_spares()
                     try:
                         replacement=opening_recovery.successor(s,client,snapshot,startup,committed_ids,order,
-                                                               rejected,measured[first['id']],observe,searched)
+                                                               rejected,measured[first['id']],observe,searched,
+                                                               isolated_spare=isolated_spare)
                     except opening_recovery.OpeningRecoveryHeld as changed:
                         raise OpeningHandoffHeld(str(changed)) from changed
                     if replacement is None:
@@ -236,7 +274,7 @@ def start_and_prepare(session,client,requested):
                             'queue',previousId=failed['id'],nextId=replacement['id'],reason=str(exc))
                     continue
                 break
-            if rejected:
+            if rejected or isolated_spare is not None:
                 raise OpeningHandoffHeld(job.error)
             if job.analysis_timed_out:
                 t=s.telemetry(client)
@@ -258,8 +296,9 @@ def start_and_prepare(session,client,requested):
             committed_ids=[row['id'] for row in order]
         cue_planner.verify_receipts(prepared['analysis'])
         plan=prepared['executionPlan']
-        if rejected:require_paused_spares()
-        authority=s.preparation_authority(lambda: require_recovery(pair[1]['id'])) if rejected else nullcontext()
+        recovered = bool(rejected) or isolated_spare is not None
+        if recovered:require_paused_spares()
+        authority=s.preparation_authority(lambda: require_recovery(pair[1]['id'])) if recovered else nullcontext()
         with authority:
             try:s.prepare_deck(client,pair[1],2,plan['tempoSchedule'][1]['fromBpm'],cue=plan['selections'][1])
             except TrackMetadataChanged as exc:
@@ -271,7 +310,7 @@ def start_and_prepare(session,client,requested):
         if (t['decks'][0].get('id')!=first['id'] or not t['decks'][0].get('playing') or t['crossfader']>.02
                 or t['decks'][1].get('id')!=pair[1]['id'] or t['decks'][1].get('playing')):
             raise BridgeError('Opening pair was not confirmed; no handoff was started.')
-        if rejected:require_paused_spares()
+        if recovered:require_paused_spares()
         window=cue_planner.execution_window(plan['selections'][0],t['decks'][0]['beatPosition'],plan['transitions'][0]['fadeBeats'])
         window.update(entryBeat=startup['entryBeat'],entrySeconds=startup['entrySeconds'],
                       segmentBeats=window['endBeat']-startup['entryBeat'])
@@ -299,7 +338,7 @@ def start_and_prepare(session,client,requested):
         current_ids={t['id'] for t in pair}
         policy={**policy,'sourceById':{tid:source for tid,source in policy.get('sourceById',{}).items() if tid in current_ids}}
         with s.lock:
-            if rejected:require_recovery(pair[1]['id'])
+            if recovered:require_recovery(pair[1]['id'])
             s.update(order=pair,**prepared,queuedUpdate=future,timedContinuation=deferred,setlist=policy,startup=copy.deepcopy(startup),
                      tempoTargets=subset['tempoTargets'],mixPlans=plan['transitions'],
                      backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening handoff verified. Music has continued playing.'})
@@ -309,5 +348,8 @@ def start_and_prepare(session,client,requested):
         return pair,plan,t,window
     except OpeningHandoffHeld:
         startup['status']='handoff-held';s.update(startup=copy.deepcopy(startup));raise
+    except SpareLoadIdentityUnconfirmed as exc:
+        startup['status']='handoff-held';s.update(startup=copy.deepcopy(startup))
+        raise OpeningHandoffHeld(str(exc)) from exc
     except Exception:
         startup['status']='blocked';s.update(startup=copy.deepcopy(startup));raise

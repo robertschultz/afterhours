@@ -103,6 +103,17 @@ def hint_key(state, order, style):
     return (hint_scope(state, style), tuple(row['id'] for row in order), exact_playback_constraints(state, order))
 
 
+def phase_hint_current(previous, current):
+    """One appended slot does not invalidate read-only leads in the same phase."""
+    if not previous:
+        return False
+    old_scope, old_order, old_constraints = previous
+    scope, order, constraints = current
+    phase_request, _, _ = scope[-3:]
+    return (phase_request is not None and old_scope==scope and old_constraints==constraints
+            and len(order)==len(old_order)+1 and order[:-1]==old_order)
+
+
 @dataclass
 class SearchMemory:
     catalog: dict = field(default_factory=dict)
@@ -246,7 +257,8 @@ class HyphyCuratorRefill:
         """Whether this set has requested hints it hasn't consumed yet."""
         if not self.enabled or self.pending_key is None or not 0 <= self.clock() - self.requested_at < PENDING_LOOKUP_SECONDS:
             return False
-        return self.pending_key == hint_key(state, order, style)
+        key = hint_key(state, order, style)
+        return self.pending_key == key or phase_hint_current(self.pending_key,key)
 
     def retire_pending_hints(self):
         """Discard this result without overlapping workers that share search memory."""
@@ -265,7 +277,9 @@ class HyphyCuratorRefill:
         if self.future is not None:
             if not self.future.done():
                 return ()
-            if self.key == (key,neighbors):
+            prior = self.key[0] if self.key else None
+            phase_append = 0 <= now-self.requested_at < PENDING_LOOKUP_SECONDS and phase_hint_current(prior,key)
+            if self.key == (key,neighbors) or phase_append:
                 self.pending_key = None
                 lookup_due = self.memory.scheduled_lookup_due(self.wall_clock())
                 try:
@@ -279,6 +293,11 @@ class HyphyCuratorRefill:
                             or (self.memory.lookup_retry_after and not lookup_due)):
                         return ()
                 else:
+                    if phase_append:
+                        # The new recording may be one of the old leads. Its
+                        # queue position is already owned, even if unplayed.
+                        tail = order[-1]
+                        excluded = excluded | {normalized(f"{tail['artist']} {tail['title']}")}
                     fresh = tuple(row for row in rows if normalized(f"{row['artist']} {row['title']}") not in excluded)
                     if activity and not self.reported:
                         count = len(fresh)

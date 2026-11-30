@@ -187,6 +187,37 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         self.assertEqual(worker.hints(state, order, 'gospel', ()), ({'artist':'Artist', 'title':'gospel'},))
         self.assertEqual(seen[0], (tuple(str(i) for i in range(10)), 'house', ('Related',)))
 
+    def test_current_phase_leads_survive_only_one_recent_append_with_the_same_authority(self):
+        opener = exact_track('a','Anchor','beatport','100')
+        next_track = exact_track('b','Upcoming','beatport','101')
+        extra = exact_track('c','Queued','beatport','102')
+        future = {'artist':'Distinct artist','title':'An unheard recording'}
+        already_committed = {key:next_track[key] for key in ('artist','title')}
+        phase = {'requestId':'opening','phaseIndex':1,'genres':('soulful house',)}
+        state = {'id':'run','startedAt':1,'catalogFolder':{'id':'active'},'curatorGenrePhase':phase}
+        for changed, order, age in (
+                ({}, [opener,next_track], 29),
+                ({}, [opener,next_track], 30),
+                ({}, [opener,next_track,extra], 29),
+                ({'catalogFolder':{'id':'new'}}, [opener,next_track], 29),
+                ({'curatorGenrePhase':{**phase,'phaseIndex':2}}, [opener,next_track], 29),
+                ({'copilot':{'selectionEpoch':7}}, [opener,next_track], 29),
+                ({'agentDirection':'A changed direction'}, [opener,next_track], 29),
+                ({}, [next_track,opener], 29)):
+            with self.subTest(changed=changed,order=order,age=age):
+                now = [100]
+                refill = HyphyCuratorRefill(enabled=True,clock=lambda:now[0])
+                with patch('hyphy_engine.hyphy_curator_refill.Thread'):
+                    refill.hints(state,[opener],'soulful house',())
+                    original = refill.future
+                    now[0] += age
+                    current = dict(state,**changed)
+                    retained = not changed and order==[opener,next_track] and age<30
+                    self.assertEqual(refill.pending_hints(current,order,'soulful house'),retained)
+                    original.set_result((already_committed,future))
+                    self.assertEqual(refill.hints(current,order,'soulful house',()),(future,) if retained else ())
+                    self.assertEqual(refill.future is original,retained)
+
     def test_new_native_failure_invalidates_an_unfinished_hint(self):
         began, finish = Event(), Event()
         self.addCleanup(finish.set)

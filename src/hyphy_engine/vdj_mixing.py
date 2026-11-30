@@ -29,6 +29,16 @@ class MixerControlChanged(BridgeError):
     """An operator changed the owned mixer before a blend was dispatched."""
 
 
+class ShortEQInputUnverified(MixerControlChanged):
+    """The incoming signal or its clock could not authorize an EQ step."""
+    def __init__(self, proof):
+        self.proof = proof
+        reason = {'meter-unavailable':'The incoming deck signal reading was unavailable',
+                  'signal-quiet':'The incoming deck signal was below the verification floor',
+                  'phase-unverified':'The decks’ synchronized phase could not be confirmed'}[proof['status']]
+        super().__init__(reason+' during the short EQ handoff.')
+
+
 def transition_recipe(outgoing, incoming, style='phrase', seconds=None, bpm=None, *, quick_blend_seconds=None):
     if style == 'quick':
         fade=8
@@ -695,28 +705,38 @@ class TransitionMixer(PlaybackAutomation):
                 if abs(actual[name]-before[name])>.001}
 
     @staticmethod
-    def signal_proof(incoming, outgoing):
+    def signal_observation(incoming, outgoing):
+        """Separate level from paired-clock evidence without retaining raw state."""
+        def checked(sample, name, low=None, high=None):
+            raw = (sample or {}).get(name)
+            return raw if (type(raw) in (int,float) and math.isfinite(raw)
+                           and (low is None or low <= raw <= high)) else None
+
+        level = checked(incoming,'level',0,1)
+        ibpm,obpm = checked(incoming,'bpm',40,300),checked(outgoing,'bpm',40,300)
+        iphase,ophase = checked(incoming,'phase',0,1),checked(outgoing,'phase',0,1)
+        iclock,oclock = checked(incoming,'phaseClock'),checked(outgoing,'phaseClock')
+        offset = iclock-oclock if iclock is not None and oclock is not None else None
+        if offset is not None and not math.isfinite(offset):
+            offset = None
+        error = None
+        if None not in (ibpm,obpm,iphase,ophase,offset) and abs(offset)<=.45:
+            delta = ((ophase + offset * obpm / 60) - iphase) % 1
+            error = min(delta,1-delta)
+        paired = (incoming or {}).get('playing') is True and (outgoing or {}).get('playing') is True
+        phase_ok = paired and error is not None and error<=.15 and abs(ibpm-obpm)<=.15
+        status = ('meter-unavailable' if level is None else 'phase-unverified' if not phase_ok
+                  else 'signal-quiet' if level<.01 else 'verified')
+        return {'level':level,'incomingBpm':ibpm,'outgoingBpm':obpm,'playingPair':paired,
+                'phaseReadOffsetSeconds':offset,'phaseErrorBeats':error,'status':status}
+
+    @classmethod
+    def signal_proof(cls, incoming, outgoing):
         """Return the incoming signal and phase error from one paired observation."""
-        if not (incoming and outgoing and incoming.get('playing') is True and outgoing.get('playing') is True):
-            return None
-        level, ibpm, obpm, iphase, ophase, iclock, oclock = (
-            incoming.get('level'), incoming.get('bpm'), outgoing.get('bpm'),
-            incoming.get('phase'), outgoing.get('phase'),
-            incoming.get('phaseClock'), outgoing.get('phaseClock'),
-        )
-        if not all(type(sample) in (int, float) and math.isfinite(sample)
-                   for sample in (level, ibpm, obpm, iphase, ophase, iclock, oclock)):
-            return None
-        elapsed = iclock - oclock
-        if (not .01 <= level <= 1 or not 40 <= ibpm <= 300 or not 40 <= obpm <= 300
-                or abs(ibpm - obpm) > .15 or abs(elapsed) > .45
-                or not 0 <= iphase <= 1 or not 0 <= ophase <= 1):
-            return None
-        delta = ((ophase + elapsed * obpm / 60) - iphase) % 1
-        error = min(delta, 1 - delta)
-        if error > .15:
-            return None
-        return {'level': level, 'phaseErrorBeats': error}
+        observed = cls.signal_observation(incoming,outgoing)
+        if observed['status']=='verified':
+            return {name:observed[name] for name in ('level','phaseErrorBeats')}
+        return None
 
     def confirm_incoming(self, incoming, outgoing, *, expected_ids=None):
         """Keep the crossfader closed until the synchronized incoming source is proven."""

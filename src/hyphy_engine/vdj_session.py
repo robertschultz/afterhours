@@ -23,8 +23,8 @@ from hyphy_engine.playback import (
 from hyphy_engine.track_metadata import musical_key, remember_work, repeats_work, work_history
 from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest, search_terms as split_search_terms
 from hyphy_engine.vdj_mixing import (
-    NativeHandoff, TransitionMixer, MixerControlChanged, SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS,
-    mixer_control_readback, transition_recipe,
+    NativeHandoff, TransitionMixer, MixerControlChanged, ShortEQInputUnverified,
+    SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, mixer_control_readback, transition_recipe,
 )
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.audio_analysis import exceeds_scan_duration, scan_track
@@ -1306,9 +1306,12 @@ class DJSession:
                 self.update(phase='error',message=message,lastError=message)
                 self.event(message,'error')
             else:
-                message=('Deck tempos changed. Automatic mixing is paused; the current track keeps playing.'
-                         if str(exc).startswith('Deck tempos moved') else
-                         'Mixer controls changed. You have control; the current track keeps playing.')
+                if isinstance(exc,ShortEQInputUnverified):
+                    message = str(exc)+' Automatic mixing is paused.'
+                elif str(exc).startswith('Deck tempos moved'):
+                    message = 'Deck tempos changed. Automatic mixing is paused; the current track keeps playing.'
+                else:
+                    message = 'Mixer controls changed. You have control; the current track keeps playing.'
                 with self.lock:
                     state=self.state['copilot']
                     state.update(mode='off',held=False,selectionEpoch=state.get('selectionEpoch',0)+1)
@@ -4310,6 +4313,8 @@ class DJSession:
                     first_cutoff = None
                     final_clocks = None
                     final_dispatch_clock = None
+                    early_meter = ('source_signal_level' if source_signal else 'pre_fader_signal_level'
+                                   if getattr(client,'supports_pre_fader_signal',False) is True else 'signal_level')
                     def mix_scope():
                         state = self.state
                         return (state['id'],state.get('startedAt'),dj_settings.selection_epoch(state),
@@ -4340,20 +4345,23 @@ class DJSession:
                                 or abs(number(self.read(client,'crossfader'),0,1)-fader)>.005):
                             raise MixerControlChanged('The playing pair or crossfader changed during the short EQ handoff.')
 
+                    def read_short_phase(deck):
+                        started = time.monotonic()
+                        phase = number(self.read(client,'bar_phase',deck),0,1)
+                        return (phase*4)%1,(started+time.monotonic())/2
+
                     def prove_short_signal(previous, location):
                         def sample(deck, previous):
                             beat_at = time.monotonic()
                             beat = number(self.read(client,'beat_position',deck),-10000,100000)
-                            phase_at = time.monotonic()
-                            phase = number(self.read(client,'bar_phase',deck),0,1)
-                            phase_at = (phase_at+time.monotonic())/2
+                            phase,phase_at = read_short_phase(deck)
                             bpm = number(self.read(client,'bpm',deck),40,300)
                             advanced = beat-previous['beatPosition']
                             expected_advance = (beat_at-previous['phaseClock'])*previous['bpm']/60
                             if (advanced<-.05 or abs(advanced-expected_advance)>.30
                                     or abs(bpm-previous['bpm'])>.15):
                                 raise MixerControlChanged(f'The playhead or tempo moved {location}.')
-                            return {**previous,'beatPosition':beat,'bpm':bpm,'phase':(phase*4)%1,
+                            return {**previous,'beatPosition':beat,'bpm':bpm,'phase':phase,
                                     'phaseClock':phase_at}
 
                         out_now = sample(active,previous[0])
@@ -4450,6 +4458,8 @@ class DJSession:
                                   'reason':str(exc), 'lastEQBeat':previous.get('beat'),
                                   'lastEQReadCompletedAt':previous.get('readCompletedAt'),
                                   'steps':sorted(self.mixer.done)}
+                        if isinstance(exc,ShortEQInputUnverified):
+                            latest['shortFade']['inputProof'] = dict(exc.proof)
                         self.update(activeHandoff=latest)
 
                     handoff_options['short_fade_guard'] = short_fade_guard
@@ -4527,17 +4537,51 @@ class DJSession:
                                 cutoff = read_started+(last_beat-progress)*60/incoming_reading['bpm']
                                 if time.monotonic()>=cutoff:
                                     raise BridgeError(f'The short EQ step {name} missed its timing window. No late EQ was sent.')
+                                # Low and mid are deliberately cut during the bass
+                                # and lead transfer. A routed meter can underread
+                                # here without disproving deck playback.
+                                meter = early_meter if name in ('out_low','out_lead','in_low','in_lead') else 'signal_level'
+                                level = incoming_reading.get('level')
+                                clock_basis = 'telemetry'
+                                in_clock,out_clock = incoming_reading,outgoing_reading
                                 with short_budget(cutoff):
-                                    if (not self.matches_recording(client,track,active)
-                                            or not self.matches_recording(client,expected,incoming)):
-                                        raise MixerControlChanged('The playing pair changed before the short EQ step.')
+                                    if meter!='signal_level':
+                                        try:
+                                            level = number(self.read(client,meter,incoming),0,1)
+                                        except (BridgeError,OSError,ValueError):
+                                            level = None
+                                    if level is not None or meter=='signal_level':
+                                        if (not self.matches_recording(client,track,active)
+                                                or not self.matches_recording(client,expected,incoming)):
+                                            raise MixerControlChanged('The playing pair changed before the short EQ step.')
+                                    if meter!='signal_level' and level is not None:
+                                        # A new source read cannot authorize an EQ move using
+                                        # beat phases that predate that potentially slow call.
+                                        try:
+                                            out_bpm = number(self.read(client,'bpm',active),40,300)
+                                            in_bpm = number(self.read(client,'bpm',incoming),40,300)
+                                            out_playing = as_bool(self.read(client,'playing',active))
+                                            in_playing = as_bool(self.read(client,'playing',incoming))
+                                            out_phase,out_at = read_short_phase(active)
+                                            in_phase,in_at = read_short_phase(incoming)
+                                            out_clock = {'bpm':out_bpm,'playing':out_playing,'phase':out_phase,'phaseClock':out_at}
+                                            in_clock = {'bpm':in_bpm,'playing':in_playing,'phase':in_phase,'phaseClock':in_at}
+                                            clock_basis = 'native-after-meter'
+                                        except (BridgeError,OSError,ValueError):
+                                            in_clock,out_clock = {},{}
+                                            clock_basis = 'unavailable'
+                                input_proof = self.mixer.signal_observation({**in_clock,'level':level},out_clock)
+                                receipt = {**input_proof,'meter':meter,'clockBasis':clock_basis,'step':name,
+                                           'beat':progress,'routedLevel':incoming_reading.get('level')}
                                 with self.lock,short_budget(cutoff):
                                     require_short_mix()
+                                    if input_proof['status']!='verified':
+                                        raise ShortEQInputUnverified(receipt)
                                     if time.monotonic()>=cutoff:
                                         raise BridgeError(f'The short EQ step {name} missed its timing window. No late EQ was sent.')
-                                    if self.mixer.signal_proof(incoming_reading,outgoing_reading) is None:
-                                        raise MixerControlChanged('Incoming signal or phase could not be confirmed in the short EQ window.')
                                     yield
+                                    if name=='out_low':
+                                        short_fade['earlyInputProof'] = receipt
 
                         if self.mixer:
                             if self.mixer.signal_pair and self.mixer.recipe.get('bassSwap'):

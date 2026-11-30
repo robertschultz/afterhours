@@ -766,9 +766,30 @@ class SessionTests(unittest.TestCase):
             with self.subTest(control=control):
                 self.simulate_run(30,8,128,bpms=[120]*4,control=control)
 
+    def test_short_eq_pre_fader_input_can_verify_a_low_band_intro(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-prefader-intro')
+
+    def test_short_eq_pre_fader_proof_preserves_silence_phase_and_missing_meter_holds(self):
+        for scenario in ('silent','offphase','meter-drift','unavailable'):
+            with self.subTest(scenario=scenario):
+                self.simulate_run(30,8,128,bpms=[120]*4,control=f'short-eq-prefader-{scenario}')
+
+    def test_short_eq_takeover_reports_actual_unverified_input(self):
+        from hyphy_engine.vdj_mixing import ShortEQInputUnverified
+
+        session = DJSession(threading.Lock())
+        session.update(active=True,phase='mixing')
+        session.control_lock.acquire()
+        with patch.object(session,'connect',return_value=nullcontext(Mock())):
+            session._work(Mock(side_effect=ShortEQInputUnverified({'status':'signal-quiet'})))
+        self.assertEqual(session.state['phase'],'takeover')
+        self.assertIn('signal was below the verification floor',session.state['message'])
+        self.assertIn('Automatic mixing is paused',session.state['message'])
+
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None):
         """Deterministic peer simulation; this does not play or assess music."""
         short_eq = bool(control and control.startswith('short-eq'))
+        pre_fader = short_eq and control.startswith('short-eq-prefader-')
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
         arm_expiry = bool(control and control.startswith('slow-mixer-expired-arm'))
@@ -832,6 +853,7 @@ class SessionTests(unittest.TestCase):
         decks=[{'deck':n,'loaded':True,'playing':False,'id':'','bpm':155,'beatPosition':64,'phase':0,'level':.2,'sync':True} for n in numbers]
         changed_assignments = set()
         source_levels = {}
+        pre_fader_reads = []
         endpoint_attempts = []
         pause_ambiguous = control=='short-eq-endpoint-pause-unconfirmed'
         if control=='slow-mixer-spare':
@@ -855,6 +877,7 @@ class SessionTests(unittest.TestCase):
                 decks[0]['playing']=False;cross[0]=.46
         class Peer:
             supports_source_signal = control=='short-eq-source-loss'
+            supports_pre_fader_signal = pre_fader
             def status(self):return {'automix':False,'decks':decks[:2]}
             def send(self,script):return send(self,script)
             def query(self,script,kind=None):return query(self,script,kind)
@@ -883,6 +906,10 @@ class SessionTests(unittest.TestCase):
                         sleep(4.888-.16)
                 if control=='short-eq-silent' and s.state['phase']=='mixing':
                     decks[1]['level']=0
+                if pre_fader and s.state['phase']=='mixing' and s.state['index']==0:
+                    decks[1]['level'] = .004 if controls[2]['eq_low_freq'] < .3 else .2
+                    if control=='short-eq-prefader-offphase':
+                        decks[1]['phase'] = .40
             if rolling_rescue and s.state['index'] >= 2:
                 s.update(rollingQueue={'status':'held'})
             if late_background:
@@ -1034,9 +1061,22 @@ class SessionTests(unittest.TestCase):
                             (control=='stems-drop' and s.state['index']==0 and deck==2
                              and decks[0]['beatPosition']>=mix_at-9))
             if key=='get_beatpos':return decks[deck-1]['beatPosition']
-            if key=='get_beat_bar':return decks[deck-1]['phase']/4
+            if key=='get_beat_bar':
+                if control=='short-eq-prefader-intro' and s.state['phase']=='mixing':
+                    position = now[0]*2+.01  # This peer's synced deck phase advances with its shared clock.
+                    sleep(.01)
+                    return (position%1)/4
+                return decks[deck-1]['phase']/4
             if key=='get_vu_meter':return decks[deck-1]['level']
             if key=='get_level_peak':return source_levels.get(deck,decks[deck-1]['level'])
+            if key=='get_level':
+                pre_fader_reads.append((deck,decks[deck-1]['level']))
+                if control=='short-eq-prefader-meter-drift':
+                    decks[deck-1]['phase']=.4
+                if control=='short-eq-prefader-unavailable':
+                    from hyphy_engine.playback import PlaybackReadTimeout
+                    raise PlaybackReadTimeout('Fixture lost the pre-fader read.')
+                return 0 if control=='short-eq-prefader-silent' else .2
             if (short_eq and control.startswith('short-eq-endpoint-') and s.state['index']==0 and
                     s.state['phase']=='mixing' and cross[0]>=.999 and key=='get_filepath' and deck==1):
                 from hyphy_engine.playback import PlaybackReadTimeout
@@ -1306,11 +1346,11 @@ class SessionTests(unittest.TestCase):
                 self.assertFalse(decks[1]['playing'])
                 self.assertFalse(any('hyphy_engine_crossfade' in cmd for cmd,_,_ in sent))
                 return
-            elif short_eq and control not in ('short-eq','short-eq-endpoint-timeout-once'):
+            elif short_eq and control not in ('short-eq','short-eq-endpoint-timeout-once','short-eq-prefader-intro'):
                 from hyphy_engine.playback import PlaybackError
                 from hyphy_engine.vdj_session import Cancelled
                 errors = {'short-eq-gap':'EQ timing window was missed','short-eq-controls':'EQ or level changed',
-                          'short-eq-side':'playing pair or crossfader changed', 'short-eq-silent':'Incoming signal or phase',
+                          'short-eq-side':'playing pair or crossfader changed', 'short-eq-silent':'signal was below',
                           'short-eq-dependency-gap':'short EQ step in_low missed',
                           'short-eq-early-end':'before the verified short fade finished',
                           'short-eq-seek':'playhead or tempo moved','short-eq-tempo':'playhead or tempo moved',
@@ -1321,7 +1361,11 @@ class SessionTests(unittest.TestCase):
                           'short-eq-endpoint-delayed':'endpoint readback timed out during playback',
                           'short-eq-endpoint-timeout-persistent':'endpoint readback timed out during playback',
                           'short-eq-endpoint-changed-after-retry':'playhead or tempo moved at the short crossfade endpoint',
-                          'short-eq-endpoint-pause-unconfirmed':'No repeat Pause was sent'}
+                          'short-eq-endpoint-pause-unconfirmed':'No repeat Pause was sent',
+                          'short-eq-prefader-silent':'signal was below',
+                          'short-eq-prefader-offphase':'synchronized phase could not be confirmed',
+                          'short-eq-prefader-meter-drift':'synchronized phase could not be confirmed',
+                          'short-eq-prefader-unavailable':'signal reading was unavailable'}
                 with self.assertRaisesRegex(Cancelled if control=='short-eq-stop' else PlaybackError,errors.get(control,'')):
                     s.start(entry_cadence=[30,60])
                 self.assertEqual(sync_sources,[(2,1)])
@@ -1338,6 +1382,21 @@ class SessionTests(unittest.TestCase):
                     receipt=s.state['activeHandoff']
                     self.assertEqual((receipt['status'],receipt['shortFade']['phase'],receipt['steps']),('held','overlap',[]))
                     self.assertAlmostEqual(receipt['lastEQBeat'],.566)
+                if pre_fader or control=='short-eq-silent':
+                    self.assertEqual(s.state['activeHandoff']['steps'],[])
+                    proof = s.state['activeHandoff']['shortFade']['inputProof']
+                    phase_mismatch = control in ('short-eq-prefader-offphase','short-eq-prefader-meter-drift')
+                    self.assertEqual(proof['meter'],'pre_fader_signal_level' if pre_fader else 'signal_level')
+                    self.assertEqual(proof['status'],'phase-unverified' if phase_mismatch else
+                                     'meter-unavailable' if control=='short-eq-prefader-unavailable' else 'signal-quiet')
+                    self.assertEqual((proof['incomingBpm'],proof['outgoingBpm']),(120,120))
+                    self.assertAlmostEqual(proof['phaseErrorBeats'],.4 if phase_mismatch else 0)
+                    self.assertEqual(proof['level'],.2 if phase_mismatch else
+                                     None if control=='short-eq-prefader-unavailable' else 0)
+                    self.assertFalse(any('hyphy_engine_out_low' in cmd or 'hyphy_engine_out_mid' in cmd
+                                         for cmd,_,_ in sent))
+                    if control=='short-eq-prefader-meter-drift':
+                        self.assertEqual(proof['clockBasis'],'native-after-meter')
                 self.assertEqual(len([cmd for cmd,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in cmd]),
                                  2 if final_sent else 1)
                 self.assertEqual(sum(cmd=='deck 1 pause' for cmd,_,_ in sent),int(pause_ambiguous))
@@ -1372,6 +1431,14 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual([row['shortFade']['endpointReadRetries'] for row in transitions],[1,0,0])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],
                                  ['deck 1 pause','deck 2 pause','deck 1 pause','deck 2 pause'])
+            if pre_fader:
+                self.assertIn((2,.004),pre_fader_reads)
+                early = transitions[0]['shortFade']['earlyInputProof']
+                self.assertEqual((early['clockBasis'],early['step'],early['level'],early['routedLevel']),
+                                 ('native-after-meter','out_low',.2,.004))
+                self.assertAlmostEqual(early['phaseReadOffsetSeconds'],.01)
+                self.assertAlmostEqual(early['phaseErrorBeats'],0)
+                self.assertGreater(transitions[0]['shortFade']['endpointSignalProof']['level'],.01)
             return
         if slow_mixer:
             transitions = result['transitions']

@@ -25,7 +25,8 @@ def timed_scope_matches(stamp, state, folder):
 
 def timed_refill_allowed(state):
     control = state['copilot']
-    return (state.get('entryCadence') and state['active'] and state['phase'] in ('playing', 'mixing')
+    return (state.get('rollingQueue') and state.get('entryCadence')
+            and state['active'] and state['phase'] in ('playing', 'mixing')
             and dj_settings.lead(state) == 'all' and not control.get('held')
             and (control.get('command') or {}).get('status') != 'pending'
             and state['setlist']['allowReorder'])

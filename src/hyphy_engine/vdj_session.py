@@ -47,6 +47,10 @@ class TimedRefillRevoked(BridgeError):
     """A provisional automatic continuation lost its selection authority."""
 
 
+class TimedRampStartDeferred(BridgeError):
+    """A timed preload clock or operator change blocked the unsent ramp."""
+
+
 class Cancelled(Exception):
     pass
 
@@ -843,22 +847,140 @@ class DJSession:
         if self.cancel.wait(seconds):
             raise Cancelled()
 
-    def service_telemetry(self, client):
+    def service_telemetry(self, client, *, refresh=False):
         """The active worker refreshes the display while holding the OSC lock."""
         s = self.snapshot()
         if s['phase'] != 'playing' or s['index'] < 0:
             return
         t = s.get('telemetry')
-        if t and time.time() - t['sampledAt'] < .4:
+        if not refresh and t and time.time() - t['sampledAt'] < .4:
             return
         try:
             reading=self.telemetry(client, preloading=True)
         except (BridgeError, OSError):
             return  # Real read failures still expire; never invent a live clock.
-        if self.tempo_ramp and self.tempo_ramp.row:
-            active=self.tempo_ramp.deck
-            self.update(tempoControl=self.tempo_ramp.tick(client,reading['decks'][active-1],
-                                                          reading['decks'][deck_rotation.following(active,self.decks)-1]))
+        ramp=self.tempo_ramp
+        if ramp and ramp.row:
+            active=ramp.deck
+            current=reading['decks'][active-1]
+            incoming=reading['decks'][deck_rotation.following(active,self.decks)-1]
+            loop_seconds=getattr(self._preparation_authority,'timed_preload_loop_seconds',None)
+            if loop_seconds is not None and not (ramp.running or ramp.done):
+                self.start_timed_ramp_during_preload(client,s,reading,ramp,current,incoming,loop_seconds)
+            else:
+                self.update(tempoControl=ramp.tick(client,current,incoming))
+        return reading
+
+    @contextmanager
+    def timed_preload_ramp(self, client, elapsed_loop_seconds):
+        scope=self._preparation_authority
+        previous=getattr(scope,'timed_preload_loop_seconds',None)
+        scope.timed_preload_loop_seconds=elapsed_loop_seconds
+        try:
+            # After the previous fade completes the audible deck is near its
+            # first solo bar. Give it one short opportunity before the next load.
+            ramp=self.tempo_ramp
+            deadline=time.monotonic()+2.5
+            while ramp and ramp.row and not (ramp.running or ramp.done):
+                reading=self.service_telemetry(client,refresh=True)
+                beat=(reading['decks'][ramp.deck-1].get('beatPosition') if reading else None)
+                if beat is None or beat < ramp.entry+ramp.row['startOffsetBeats']-4:
+                    break
+                remaining=deadline-time.monotonic()
+                if ramp.running or remaining<=0:
+                    break
+                self.sleep(min(.12,remaining))
+            yield
+        finally:
+            scope.timed_preload_loop_seconds=previous
+
+    def start_timed_ramp_during_preload(self, client, snapshot, reading, ramp, current, incoming, elapsed_loop_seconds):
+        index=snapshot['index']
+        plan=snapshot.get('executionPlan') or {}
+        cadence=snapshot.get('entryCadence')
+        active=ramp.deck
+        start=ramp.entry+ramp.row['startOffsetBeats']
+        expected=snapshot['order'][index:index+2]
+        route=plan.get('tempoSchedule') or []
+        if (not cadence or not plan.get('applied') or len(expected)!=2 or not snapshot['active']
+                or len(route)<=index or route[index]!=ramp.row
+                or current.get('id')!=ramp.track['id'] or current.get('playing') is not True
+                or expected[0]['id']!=current['id']
+                or any(row.get('playing') is not False for n,row in enumerate(reading['decks'],1) if n!=active)
+                or abs(reading['crossfader']-deck_rotation.crossfader_end(active))>.02
+                or current['beatPosition']<start):
+            return
+        epoch=dj_settings.selection_epoch(snapshot)
+        expected_ids=[row['id'] for row in expected]
+
+        def authorize():
+            try:
+                self.check()
+            except Cancelled:
+                ramp.running=False
+                raise
+            state=self.state
+            control=state['copilot']
+            if (self.tempo_ramp is not ramp or state['id']!=snapshot['id'] or state['startedAt']!=snapshot['startedAt']
+                    or not state['active'] or state['phase']!='playing' or state['index']!=index
+                    or state.get('entryCadence')!=cadence
+                    or [row['id'] for row in state['order'][index:index+2]]!=expected_ids
+                    or (state.get('executionPlan') or {}).get('id')!=plan.get('id')
+                    or dj_settings.selection_epoch(state)!=epoch or control['mode']=='off' or control['held']
+                    or (control.get('command') or {}).get('status')=='pending'):
+                raise TimedRampStartDeferred('Tempo ramp deferred because playback authority changed.')
+            if ramp.running:
+                # Native pitch queries take time. Recheck the full window
+                # after them and before committing the ramp to the engine.
+                try:
+                    beat=self.timed_ramp_solo_beat(client,ramp)
+                    if (beat<ramp.start or beat<tempo_planner.delayed_ramp_start(ramp.row,start,beat,goal)
+                            or beat+ramp.row['durationBeats']+ramp.row['settleBeats']>goal):
+                        raise TimedRampStartDeferred('Tempo ramp deferred because the native clock moved.')
+                except (BridgeError,OSError,Cancelled):
+                    ramp.running=False
+                    raise
+                ramp.start=beat
+
+        try:
+            with self.lock:
+                authorize()
+            try:
+                window=copilot_commands.retime(snapshot,current,plan['transitions'][index]['fadeBeats'],
+                    entry_interval=cadence[index%len(cadence)],elapsed_loop_seconds=elapsed_loop_seconds)
+            except copilot_commands.NoVerifiedHandoff as exc:
+                raise BridgeError(str(exc)) from exc
+            goal=window['mixAtBeat']
+            with self.preparation_authority(authorize):
+                self.update(tempoControl=ramp.tick(client,current,incoming,handoff_beat=goal))
+        except TimedRampStartDeferred:
+            # An authorization failure happens before the write; only an
+            # uncertain transport error keeps ownership for native cleanup.
+            ramp.running=False
+
+    def timed_ramp_solo_beat(self, client, ramp):
+        """One bounded fresh read group at the actual ramp dispatch boundary."""
+        deadline=time.monotonic()+.45
+        active=ramp.deck
+
+        def observe(field, deck=None):
+            if time.monotonic()>=deadline:
+                raise TimedRampStartDeferred('Tempo ramp deferred because the solo readback expired.')
+            value=self.read(client,field,deck)
+            if time.monotonic()>=deadline:
+                raise TimedRampStartDeferred('Tempo ramp deferred because the solo readback expired.')
+            return value
+
+        deck_count=number(observe('deck_count'),0,99)
+        crossfader=number(observe('crossfader'),0,1)
+        if (deck_count not in (2,4) or max(self.decks)>deck_count
+                or abs(crossfader-deck_rotation.crossfader_end(active))>.02
+                or observe('selection_id',active)!=ramp.track['engine']['selection_id']
+                or not as_bool(observe('playing',active))
+                or any(as_bool(observe('playing',deck))
+                       for deck in range(1,int(deck_count)+1) if deck!=active)):
+            raise TimedRampStartDeferred('Tempo ramp deferred because the native solo deck changed.')
+        return number(observe('beat_position',active),-10000,100000)
 
     def wait_observed(self, client, seconds):
         if self.snapshot()['phase'] != 'playing':
@@ -3720,7 +3842,11 @@ class DJSession:
                     if not self.tempo_ramp:self.tempo_ramp=tempo_planner.TempoRamp(self.q,self.send,self.event)
                     self.tempo_ramp.arm(order[index+1],active,planned['tempoSchedule'][index+1],planned['selections'][index+1]['entryBeat'])
                 if index+2 < len(order):
-                    preload_following(client,nxt(active),target,index+2)
+                    if entry_cadence:
+                        with self.timed_preload_ramp(client,elapsed_loop_seconds):
+                            preload_following(client,nxt(active),target,index+2)
+                    else:
+                        preload_following(client,nxt(active),target,index+2)
                 t = self.telemetry(client)
                 if index+2 < len(order):
                     entries[nxt(active)] = round(t['decks'][nxt(active)-1]['beatPosition'])

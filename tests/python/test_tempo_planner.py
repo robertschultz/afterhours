@@ -4,7 +4,7 @@ from unittest.mock import Mock,patch
 from hyphy_engine.tempo_planner import schedule,estimate,TempoRouteError,TempoRamp
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.dj_bridge import BridgeError
-from hyphy_engine.vdj_session import DJSession,validate_order,TempoFitError
+from hyphy_engine.vdj_session import Cancelled,DJSession,validate_order,TempoFitError
 from test_cue_planner import fixture
 from hyphy_engine import ai_mix, cue_planner
 
@@ -151,6 +151,123 @@ class NativeRamp(unittest.TestCase):
         with self.assertRaisesRegex(BridgeError,'No compressed ramp'):
             self.tick(7.5,125,handoff_beat=48)
         self.assertFalse(self.sent)
+
+    def preload_session(self, beat):
+        self.setup_ramp()
+        session=DJSession(threading.Lock(),client_factory=Mock(side_effect=AssertionError('No physical deck')))
+        self.addCleanup(session.crate.close)
+        order=tracks([125,126])
+        row={**self.row,'trackId':'0','startOffsetBeats':12}
+        self.ramp.arm(order[0],1,row,64)
+        self.ramp.send=session.send
+        session.tempo_ramp=self.ramp
+        cue={'id':'measured','trackId':'0','entryBeat':64,'entrySeconds':30.72,'exitBeat':124.,
+             'exitSeconds':59.52,'endBeat':156.,'endSeconds':74.88,'replayVerified':True,'maxBlendBeats':32}
+        session.update(active=True,phase='playing',index=0,startedAt=15.,order=order,entryCadence=[30,60],
+            executionPlan={'id':'applied-plan','applied':True,'selections':[cue],'tempoSchedule':[row],
+                           'transitions':[{'fadeBeats':8}]},
+            analysis={'tracks':[{'id':'0','cueCandidates':[cue]}]})
+        current={'id':'0','playing':True,'beatPosition':beat,'bpm':125}
+        following={'playing':False}
+        session.telemetry=Mock(return_value={'decks':[current,following],'crossfader':0.})
+        def native_read(client,field,deck=None):
+            return {'deck_count':2,'crossfader':0.,'selection_id':order[0]['engine']['selection_id'],
+                    'playing':current['playing'] if deck==1 else following['playing'],
+                    'beat_position':current['beatPosition']}[field]
+        session.read=Mock(side_effect=native_read)
+        return session,current,following
+
+    def test_timed_preload_service_starts_full_ramp_on_a_late_but_verified_bar(self):
+        session,current,_=self.preload_session(71.)
+        with session.timed_preload_ramp(self.client,0):
+            self.assertFalse(self.sent)
+            current['beatPosition']=80.2
+            session.wait_observed(self.client,0)
+            self.assertEqual(len(self.sent),1)
+            self.assertIn('32bt & deck 1 pitch',self.sent[0])
+            current.update(beatPosition=112.4,bpm=126)
+            session.wait_observed(self.client,0)
+            self.assertTrue(self.ramp.done)
+            self.assertTrue(self.sent[1].startswith('deck 1 repeat_stop'))
+        self.assertIsNone(session._preparation_authority.timed_preload_loop_seconds)
+
+    def test_timed_preload_prioritizes_a_ramp_that_can_start_before_next_load(self):
+        session,_,_=self.preload_session(76.2)
+        with session.timed_preload_ramp(self.client,0):
+            self.assertTrue(self.ramp.running)
+            self.assertEqual(len(self.sent),1)
+
+    def test_timed_preload_never_shortens_or_dispatches_when_last_read_misses_the_window(self):
+        session,_,_=self.preload_session(80.2)
+        observe=session.read.side_effect
+        session.read.side_effect=lambda client,field,deck:84.5 if field=='beat_position' else observe(client,field,deck)
+        with self.assertRaisesRegex(BridgeError,'No compressed ramp'):
+            with session.timed_preload_ramp(self.client,0):
+                self.fail('No next load should be attempted')
+        self.assertFalse(self.sent)
+        self.assertFalse(self.ramp.running)
+
+    def test_timed_preload_does_not_dispatch_if_next_track_no_longer_has_a_verified_exit(self):
+        session,current,_=self.preload_session(71.)
+        with session.timed_preload_ramp(self.client,0):
+            current['beatPosition']=80.2
+            session.state['analysis']['tracks'][0]['cueCandidates'][0]['replayVerified']=False
+            with self.assertRaisesRegex(BridgeError,'No verified handoff'):
+                session.wait_observed(self.client,0)
+        self.assertFalse(self.sent)
+
+    def test_timed_preload_does_not_dispatch_if_hold_or_stop_wins_during_the_native_pitch_read(self):
+        for action in ('hold','stop'):
+            with self.subTest(action=action):
+                session,current,_=self.preload_session(71.)
+                read_pitch=self.ramp.q
+                def interrupt_at_identity(client,script,kind=None):
+                    if script=='deck 1 get_filepath':
+                        if action=='hold':
+                            session.state['copilot']['held']=True
+                        else:
+                            session.stop()
+                    return read_pitch(client,script,kind)
+                self.ramp.q=interrupt_at_identity
+                with session.timed_preload_ramp(self.client,0):
+                    current['beatPosition']=80.2
+                    if action=='stop':
+                        with self.assertRaises(Cancelled):
+                            session.wait_observed(self.client,0)
+                    else:
+                        session.wait_observed(self.client,0)
+                self.assertFalse(self.sent)
+                self.assertFalse(self.ramp.running)
+
+    def test_timed_preload_rechecks_all_physical_decks_after_native_pitch_read(self):
+        for foreign in (2,4):
+            with self.subTest(foreign=foreign):
+                session,current,following=self.preload_session(71.)
+                deck_started=False
+                read_pitch=self.ramp.q
+                native_read=session.read.side_effect
+                def start_other_at_identity(client,script,kind=None):
+                    nonlocal deck_started
+                    value=read_pitch(client,script,kind)
+                    if script=='deck 1 get_filepath':
+                        deck_started=True
+                        if foreign==2:
+                            following['playing']=True
+                    return value
+                def read_native_state(client,field,deck):
+                    if field=='deck_count':
+                        return foreign
+                    if field=='playing' and deck==4:
+                        return deck_started
+                    return native_read(client,field,deck)
+                self.ramp.q=start_other_at_identity
+                session.read.side_effect=read_native_state
+                with session.timed_preload_ramp(self.client,0):
+                    current['beatPosition']=80.2
+                    session.wait_observed(self.client,0)
+                self.assertTrue(deck_started)
+                self.assertFalse(self.sent)
+                self.assertFalse(self.ramp.running)
 
     def test_operator_pitch_change_cancels_instead_of_catching_up(self):
         self.setup_ramp();self.tick(4,125)

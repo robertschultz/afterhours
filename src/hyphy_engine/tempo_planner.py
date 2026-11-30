@@ -12,11 +12,25 @@ VERSION = 'afterhours.tempo.v1'
 BPM_PER_BEAT = 1 / 32  # at most 2 BPM over sixteen bars
 MAX_CHANGE = 4.0
 SETTLE_BEATS = 8
+LATE_START_TOLERANCE_BEATS = 2
+MAX_LATE_START_BEATS = 8
 
 class TempoRouteError(ValueError):
     def __init__(self, track, message):
         self.track = track
         super().__init__(message)
+
+
+def delayed_ramp_start(row, start, beat, handoff_beat):
+    """Check a full late ramp against a verified handoff and return its next bar."""
+    delay = beat - start
+    if delay <= LATE_START_TOLERANCE_BEATS:
+        return start
+    next_bar = start + 4 * math.ceil((delay - LATE_START_TOLERANCE_BEATS) / 4)
+    if (handoff_beat is None or delay > MAX_LATE_START_BEATS or
+            max(beat, next_bar) + row['durationBeats'] + row['settleBeats'] + LATE_START_TOLERANCE_BEATS > handoff_beat):
+        raise BridgeError('The tempo ramp window was missed. No compressed ramp was sent.')
+    return next_bar
 
 def finite(value, low, high):
     if type(value) not in (int,float) or not math.isfinite(value) or not low <= value <= high:
@@ -125,15 +139,10 @@ class TempoRamp(PlaybackAutomation):
         if not self.running:
             if abs(current['bpm']-row['fromBpm'])>.2:raise BridgeError('Playing tempo changed before its ramp. No tempo command sent.')
             if beat<start:return {'status':'waiting','targetBpm':row['toBpm']}
-            if beat-start>2:
-                # A following deck's load can occupy the first few solo
-                # beats. Use a nearby bar only when the full ramp, endpoint
-                # readback and settle window all fit before the measured exit.
-                next_bar = start + 4 * math.ceil((beat-start-2)/4)
-                if (handoff_beat is None or beat-start>8 or
-                        max(beat,next_bar)+row['durationBeats']+row['settleBeats']+2 > handoff_beat):
-                    raise BridgeError('The tempo ramp window was missed. No compressed ramp was sent.')
-                if beat<next_bar:return {'status':'waiting','targetBpm':row['toBpm']}
+            # A following load can occupy the first beats, but only a
+            # verified future exit can authorize the original full ramp.
+            if beat < delayed_ramp_start(row,start,beat,handoff_beat):
+                return {'status':'waiting','targetBpm':row['toBpm']}
             if incoming and incoming.get('playing'):raise BridgeError('Tempo ramps require a solo playing deck.')
             if as_bool(self.read_field(client, 'linked_pitch')):raise BridgeError('Turn off linked pitch before the set; the tempo ramp did not change it.')
             native=finite(self.read_field(client, 'original_bpm', self.deck),40,300)
@@ -152,7 +161,7 @@ class TempoRamp(PlaybackAutomation):
             # playing deck; background catalog/loading can change selection.
             self.execute(client, Action('ramp', self.deck,
                                        (self.NAME, 'pitch_slider', self.deck, slider, goal, row['durationBeats'])))
-            if beat-start>2:
+            if beat-start>LATE_START_TOLERANCE_BEATS:
                 self.event('Started the full tempo ramp at a nearby bar before the verified handoff.','tempo')
             self.event(row['reason'],'tempo')
         progress=max(0,min(1,(beat-self.start)/row['durationBeats']))

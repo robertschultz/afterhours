@@ -14,6 +14,7 @@ from hyphy_engine.queue_eligibility import automatic_scan_miss
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         related_catalog_witness, timed_catalog_scope, timed_refill_allowed)
+from hyphy_engine.vdj_mixing import camelot_compatible
 from hyphy_engine.vdj_session import song_identity
 from hyphy_engine.track_metadata import repeats_work, work_history
 
@@ -449,8 +450,12 @@ class RollingQueue:
                 names = credit(candidate.get('artist'))
                 distinct = bool(names and tail_credit and not names & tail_credit)
                 exact_style = bool(destination and timed_genre(candidate.get('genre')) == requested_family)
-                matches_direction = bool(destination and destination & ordinary_families(candidate.get('genre')))
-                return not exact_style, not matches_direction, musical_cost, not distinct, candidate['id']
+                families = ordinary_families(candidate.get('genre'))
+                matches_direction = bool(destination & families)
+                # A related artist can be a useful lead without being in this mix's style.
+                distinct_landing = distinct and bool(landing_families & families)
+                preferred_credit = distinct_landing and camelot_compatible(tail.get('camelot'), candidate.get('camelot'))
+                return not exact_style, not matches_direction, not preferred_credit, musical_cost, not distinct_landing, candidate['id']
 
             folder = ((session.folder if timed_set else state.get('catalogFolder')) or {}).get('id')
             candidates = [track for track in state['candidates']
@@ -469,6 +474,7 @@ class RollingQueue:
                     style = requested_style
                 elif state['setlist'].get('sourceById', {}).get(tail['id']) == 'operator':
                     style = timed_genre(tail.get('genre')) or style
+                landing_families = destination or ordinary_families(style)
             if not timed_set and self.hyphy_curator.enabled and len(order) - state['index'] - 1 <= 2:
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
                 anchors = (order[0], tail)

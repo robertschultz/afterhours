@@ -258,19 +258,102 @@ class QueuePlanningTests(unittest.TestCase):
                 if should_stage:
                     self.assertEqual(pending['tracks'][-1]['id'],'c')
 
-    def test_ordinary_refill_prefers_distinct_artist_at_equal_musical_fit(self):
-        for alt_key, expected in [('8A','d'),('2B','c')]:
-            with self.subTest(alt_key=alt_key):
+    def test_ordinary_refill_prefers_compatible_distinct_credits(self):
+        scenarios = (
+            ('same musical fit', 'Other', 'House', '8A', 125, 'd'),
+            ('small tempo difference', 'Other', 'House', '8A', 127, 'd'),
+            ('compatible neighbor style', 'Other', 'Deep House', '7A', 126, 'd'),
+            ('key clash', 'Other', 'House', '2B', 125, 'c'),
+            ('outside pitch limit', 'Other', 'House', '8A', 240, 'c'),
+            ('genre mismatch', 'Other', 'Techno', '8A', 125, 'c'),
+            ('co-credit overlap', 'Other feat. Seed', 'House', '8A', 125, 'c'),
+            ('missing credit', '', 'House', '8A', 125, 'c'),
+        )
+        for name, artist, genre, key, bpm, expected in scenarios:
+            with self.subTest(name=name):
                 seed = {**track('a'), 'artist':'Seed', 'genre':'House'}
                 tail = {**seed, **track('b')}
                 same = {**seed, **track('c')}
-                other = {**track('d',alt_key), 'artist':'Other', 'genre':'House'}
+                other = {**track('d',key,bpm), 'artist':artist, 'genre':genre}
                 self.session.update(candidates=[seed,tail,same,other],active=False,queuedUpdate=None)
                 self.session.plan(['a','b'])
                 self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
                                     executionPlan={'id':'plan','applied':True,'targetBpm':125})
-                RollingQueue().tick(self.session, 30)
-                self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],expected)
+                roller = RollingQueue()
+                roller.tick(self.session, 30)
+                snapshot = self.session.snapshot()
+                self.assertEqual([row['id'] for row in snapshot['order']], ['a','b'])
+                self.assertEqual([row['id'] for row in snapshot['queuedUpdate']['tracks']], ['a','b',expected])
+                self.assertEqual(snapshot['queuedUpdate']['rollingTrackId'], expected)
+                self.assertEqual(snapshot['queuedUpdate']['status'], 'needs-analysis')
+
+                if name == 'small tempo difference':
+                    self.session.state['queuedUpdate'].update(
+                        status='blocked', measuredFitMissId='d', error='No safe route in the measured cue windows.')
+                    roller.tick(self.session, 30)
+                    fallback = self.session.snapshot()['queuedUpdate']
+                    self.assertEqual([row['id'] for row in fallback['tracks']], ['a','b','c'])
+                    self.assertEqual(fallback['protectedIds'], ['a','b'])
+                    self.assertEqual(fallback['status'], 'needs-analysis')
+
+    def test_trusted_related_artist_does_not_override_the_ordinary_mix_style(self):
+        scenarios = (
+            ('Techno', 'House', '', 'c'),
+            ('Unknown', 'House', '', 'c'),
+            ('Techno', 'Deep House', '', 'c'),
+            ('Unknown', 'Deep House', '', 'c'),
+            ('Deep House', 'House', '', 'd'),
+            ('Techno', 'House', 'switch to techno', 'd'),
+        )
+        edge = RelatedArtist('Neighbor', '00000000-0000-0000-0000-000000000002',
+            'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
+            'Seed', datetime.now(timezone.utc))
+        self.assertTrue(edge.public_seed_id())
+        for genre, repeat_genre, direction, expected in scenarios:
+            with self.subTest(genre=genre, repeat_genre=repeat_genre, direction=direction):
+                opener = {**track('a'), 'artist':'Seed', 'genre':'House'}
+                tail = {**opener, **track('b')}
+                repeat = {**opener, **track('c'), 'genre':repeat_genre}
+                related = {**track('d'), 'artist':'Neighbor', 'genre':genre}
+                self.session.update(candidates=[opener, tail, repeat, related], active=False, queuedUpdate=None)
+                self.session.plan(['a','b'])
+                self.session.update(active=True, phase='playing', index=1, agentDirection=direction,
+                                    rollingQueue={'status':'ready'},
+                                    executionPlan={'id':'plan','applied':True,'targetBpm':125})
+                curator = Mock(enabled=True)
+                curator.related_artists.return_value = (edge,)
+                curator.hints.return_value = ()
+                RollingQueue(curator).tick(self.session, 30)
+                curator.hints.assert_called_once()
+                self.assertEqual(curator.hints.call_args.args[3], (edge,))
+                queued = self.session.snapshot()['queuedUpdate']
+                self.assertEqual([row['id'] for row in queued['tracks']], ['a','b',expected])
+                self.assertEqual(queued['protectedIds'], ['a','b'])
+
+    def test_distinct_refill_follows_the_operator_style_not_a_planner_tail(self):
+        edge = RelatedArtist('Neighbor', '00000000-0000-0000-0000-000000000002',
+            'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
+            'Seed', datetime.now(timezone.utc))
+        for source, expected, style in (('planner', 'c', 'christian pop'), ('operator', 'd', 'deep house')):
+            with self.subTest(source=source):
+                opener = {**track('a'), 'artist':'Seed', 'genre':'Christian Pop'}
+                tail = {**track('b'), 'artist':'Tail Artist', 'genre':'Deep House'}
+                in_brief = {**track('c', bpm=127), 'artist':'Christian Artist', 'genre':'Christian Pop'}
+                related = {**track('d'), 'artist':'Neighbor', 'genre':'House'}
+                self.session.update(candidates=[opener, tail, in_brief, related], active=False, queuedUpdate=None)
+                self.session.plan(['a','b'])
+                policy = {**self.session.state['setlist'], 'sourceById':{'a':'planner','b':source}}
+                self.session.update(active=True, phase='playing', index=1, setlist=policy,
+                                    rollingQueue={'status':'ready'},
+                                    executionPlan={'id':'plan','applied':True,'targetBpm':125})
+                curator = Mock(enabled=True)
+                curator.related_artists.return_value = (edge,)
+                curator.hints.return_value = ()
+                RollingQueue(curator).tick(self.session, 30)
+                self.assertEqual(curator.hints.call_args.args[2:4], (style, (edge,)))
+                queued = self.session.snapshot()['queuedUpdate']
+                self.assertEqual([row['id'] for row in queued['tracks']], ['a','b',expected])
+                self.assertEqual(queued['protectedIds'], ['a','b'])
 
     def test_engine_inserts_between_compatible_neighbors_without_reordering(self):
         result = queue_planning.placement(self.session.snapshot(), 'x')

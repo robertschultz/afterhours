@@ -39,6 +39,15 @@ class ShortEQInputUnverified(MixerControlChanged):
         super().__init__(reason+' during the short EQ handoff.')
 
 
+def camelot_compatible(outgoing_key, incoming_key):
+    a = re.fullmatch(r'(1[0-2]|[1-9])([AB])', outgoing_key or '')
+    b = re.fullmatch(r'(1[0-2]|[1-9])([AB])', incoming_key or '')
+    if not a or not b:
+        return False
+    gap = abs(int(a[1]) - int(b[1]))
+    return gap == 0 or (a[2] == b[2] and min(gap, 12 - gap) == 1)
+
+
 def transition_recipe(outgoing, incoming, style='phrase', seconds=None, bpm=None, *, quick_blend_seconds=None):
     if style == 'quick':
         fade=8
@@ -48,12 +57,7 @@ def transition_recipe(outgoing, incoming, style='phrase', seconds=None, bpm=None
             reason='Native crossfader blend aligned to four-beat bars.'
         return {'technique':'crossfade','label':'Quick crossfade','reason':reason,
                 'fadeBeats':fade,'phraseBeats':4}
-    a = re.fullmatch(r'(1[0-2]|[1-9])([AB])', outgoing.get('camelot') or '')
-    b = re.fullmatch(r'(1[0-2]|[1-9])([AB])', incoming.get('camelot') or '')
-    compatible = False
-    if a and b:
-        gap = abs(int(a[1])-int(b[1]));gap = min(gap,12-gap)
-        compatible = gap == 0 or (a[2] == b[2] and gap == 1)
+    compatible = camelot_compatible(outgoing.get('camelot'), incoming.get('camelot'))
     def family(track):
         genre=re.sub(r'[^a-z0-9]', '', (track.get('genre') or '').lower())
         if 'drumandbass' in genre or 'drumbass' in genre or genre=='dnb':return 'dnb'

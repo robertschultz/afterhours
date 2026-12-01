@@ -18,7 +18,8 @@ from hyphy_engine.vdj_discovery import CatalogSearch
 from test_analysis_cleanup import CleanupPeer
 from test_cue_planner import fixture
 from hyphy_engine.vdj_catalog import identity
-from hyphy_engine.vdj_session import Cancelled,DJSession,TrackMetadataChanged
+from hyphy_engine.vdj_session import Cancelled,DJSession,RecordingLookupIncomplete,TrackMetadataChanged
+from hyphy_engine.virtualdj_playback import VirtualDJConnection
 
 
 class OpeningTests(unittest.TestCase):
@@ -148,6 +149,148 @@ class OpeningTests(unittest.TestCase):
 
         self.addCleanup(lambda:(s.stop(),s.worker.join(2)) if s.worker and s.active else None)
         return s,report,trace,prepared,analysis,arm,ready
+
+    def test_automatic_opening_advances_only_after_a_proven_preplay_failure(self):
+        for failure in ('recover', 'unconfirmed', 'identity', 'pin', 'manual', 'manual-play',
+                        'different-fader', 'different-recording', 'late-roster', 'late-four-deck',
+                        'unsafe-layout', 'disabled', 'bounded'):
+            with self.subTest(failure=failure):
+                s,report,trace,*_=self.forrest_opening(retained_tail=True)
+                rows=report['tracks']
+                ids=[row['id'] for row in rows]
+                selected=None
+                current=None
+                playing=False
+                operator_deck=None
+                errored=False
+                load_attempts=[]
+                lookup_attempts=[]
+                analysis_started=threading.Event()
+                old_read=s.read
+
+                def locate(client,track,deck,*,reuse_selected=False):
+                    nonlocal selected
+                    self.assertIs(threading.current_thread(),s.worker)
+                    lookup_attempts.append(track['id'])
+                    if track['id']==ids[1] or failure=='bounded' and track['id']==ids[2]:
+                        raise RecordingLookupIncomplete('The exact catalog row was not found.')
+                    selected=track
+
+                def load(_client,deck,digest,folder,*,before_dispatch,wait,dispatch=None):
+                    nonlocal current,errored
+                    before_dispatch()
+                    self.assertEqual(selected['engine']['selection_id'],digest)
+                    if dispatch:dispatch('deck 1 play ? nothing : deck 1 load')
+                    load_attempts.append(selected['id'])
+                    current=selected
+                    errored=selected['id']==ids[0]
+                    if errored and failure=='identity':current=rows[4]
+                    if errored and failure=='pin':s.set_pins([ids[0]])
+                    if errored and failure=='unconfirmed':raise BridgeError('Unconfirmed Load result.')
+                    return {'verified':not errored,'sent':True}
+
+                def read(client,field,deck=None,argument=None):
+                    nonlocal operator_deck
+                    if field=='automix':return False
+                    if field=='crossfader':return .5 if failure=='different-fader' and errored else 0
+                    if field=='deck_count':return 4 if failure=='late-four-deck' else 2
+                    if field=='deck_number':return 1 if failure=='unsafe-layout' else deck
+                    if field=='playing':
+                        return playing if deck==1 else deck==operator_deck or failure=='manual-play' and errored and deck==2
+                    if deck==1:
+                        if field=='loaded':return current is not None
+                        if field=='selection_id':return current['engine']['selection_id'] if current else None
+                        if field=='load_error':return errored
+                    return old_read(client,field,deck,argument)
+
+                def telemetry(client):
+                    nonlocal current
+                    beat=float(playing)
+                    native={'decks':[{'deck':1,'id':current['id'] if current else None,
+                                     'playing':playing,'bpm':120,'position':beat/2,'beatPosition':beat},
+                                    {'deck':2,'id':None,'playing':False}],
+                            'crossfader':0}
+                    s.update(telemetry=native)
+                    if failure=='different-recording':current=rows[4]
+                    return native
+
+                class Peer:
+                    receipt=0
+                    locator=None
+                    def status(self):return {'automix':False,'decks':[{'playing':False},{'playing':False}]}
+                    def native_deadline(self,_deadline):return nullcontext()
+                    def guarded_opening_dispatch(self,*args,**kwargs):
+                        return VirtualDJConnection(self).guarded_opening_dispatch(*args,**kwargs)
+                    def query(self,script,kind=None):
+                        nonlocal operator_deck
+                        if script=="get_var '$hyphy_engine_opening_gate'":return self.receipt
+                        if script=="get_var '$hyphy_engine_opening_recording'":return self.locator
+                        if script=='deck 1 get_filepath':
+                            if s.state['startup']['status']=='starting' and failure in ('late-roster','late-four-deck'):
+                                operator_deck=4 if failure=='late-four-deck' else 2
+                            return 'netsearch://bp123789'
+                        raise AssertionError(script)
+                    def send_text(self,script,value):
+                        self.assert_selection_slot(script)
+                        self.locator=value
+                    def assert_selection_slot(self,script):
+                        assert script=="set_var '$hyphy_engine_opening_recording'"
+                    def send(self,script):
+                        nonlocal playing
+                        trace.append(script)
+                        if not script.startswith('param_equal `get_decks`'):return
+                        count=read(self,'deck_count')
+                        self_case.assertTrue(script.startswith(f'param_equal `get_decks` {count} ?'))
+                        self_case.assertTrue(all(f'deck {deck} play ?' in script for deck in range(1,count+1)))
+                        self_case.assertIn('param_equal `crossfader` 0%',script)
+                        self_case.assertIn('automix ?',script)
+                        self.receipt=4 if self.receipt in (2,3) else 2
+                        if operator_deck is not None:self.receipt+=1
+                        elif "( deck 1 play &" in script:
+                            self_case.assertIn('param_equal `deck 1 get_filepath`',script)
+                            playing=True
+                        self.locator=None
+
+                self_case=self
+                if failure=='manual':
+                    s.update(setlist={**s.state['setlist'],'sourceById':{**s.state['setlist']['sourceById'],ids[0]:'operator'}})
+                s.connect=lambda **kwargs:nullcontext(Peer())
+                s.send=DJSession.send.__get__(s)
+                s.read=read
+                s.locate_for_load=locate
+                s.loader.load_selected=load
+                s.telemetry=telemetry
+                s.wait_observed=lambda *_:None
+
+                def stop_after_verify(*_args):
+                    analysis_started.set()
+                    raise OpeningHandoffHeld('Fixture stopped after confirming the opening.')
+
+                with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=stop_after_verify),
+                      patch('hyphy_engine.opening_playback.TransitionMixer',return_value=Mock(baselines={}))):
+                    s.start(initialize_mixer=True,immediate=True,opening_fallback=failure!='disabled')
+                    s.worker.join(2)
+                    self.assertFalse(s.worker.is_alive())
+                state=s.snapshot()
+                if failure=='recover':
+                    self.assertTrue(analysis_started.is_set(), (state['message'],lookup_attempts,trace))
+                    self.assertEqual(lookup_attempts,ids[:3])
+                    self.assertEqual(load_attempts,[ids[0],ids[2]])
+                    self.assertEqual(sum("( deck 1 play &" in cmd for cmd in trace),1)
+                    self.assertNotIn('crossfader 0%',trace)
+                    self.assertEqual(state['startup']['openingId'],ids[2])
+                    self.assertEqual(state['startup']['requestedIds'],ids)
+                    self.assertEqual([(skip['trackId'],skip['code']) for skip in state['startup']['skipped']],
+                                     [(ids[0],'native-stream-rejected'),(ids[1],'recording-lookup-incomplete')])
+                    self.assertIsNotNone(s.availability.blocked(ids[0]))
+                    self.assertIsNone(s.availability.blocked(ids[1]))
+                else:
+                    self.assertFalse(analysis_started.is_set())
+                    self.assertNotIn('deck 1 play',trace)
+                    self.assertFalse(playing)
+                    changed=failure in ('different-recording','late-roster','late-four-deck')
+                    self.assertEqual(load_attempts,[ids[0],ids[2]] if changed else ids[:1])
+                    self.assertEqual(lookup_attempts,ids[:3] if changed or failure=='bounded' else ids[:1])
 
     def test_opening_reuses_healthy_spare_after_a_typed_read_failure(self):
         for signature, revoke in (

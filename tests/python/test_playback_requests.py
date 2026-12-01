@@ -50,7 +50,7 @@ RESTRICTED_OPENINGS = (
 
 
 class PlaybackSession(ScenarioSession):
-    def start(self,initialize_mixer=False,immediate=False,rolling_queue=False,*,startup_id=None):
+    def start(self,initialize_mixer=False,immediate=False,rolling_queue=False,*,startup_id=None,opening_fallback=False):
         assert immediate is True
         assert initialize_mixer is True
         self.calls.append(('start',))
@@ -664,6 +664,34 @@ class PlaybackRequestTests(unittest.TestCase):
                 'skipped':[{'trackId':'b','code':'limited-decoded-audio','reason':'Only 30 seconds.'}]})
             a.advance_playback()
             self.assertEqual(a.playback_request['status'],'playing' if receipt else 'failed')
+
+    def test_ongoing_talk_start_keeps_exact_owned_fallback_receipt(self):
+        for change in (None, 'appended', 'other-start', 'wrong-order', 'wrong-deck', 'finite'):
+            with self.subTest(change=change):
+                s,a,e=self.make()
+                s.start=Mock(side_effect=lambda **_:s.update(active=True,phase='loading'))
+                a.enable(True,1800,6)
+                e.return_value=(self.model_start(scope='finite' if change=='finite' else 'ongoing'),{})
+                a.message('Begin a funky underground set.',source='voice',message_id='natural',approved=True)
+                self.drain(a)
+                self.assertEqual(a.playback_request['status'],'starting')
+                self.assertEqual(s.start.call_args.kwargs.get('opening_fallback',False),change!='finite')
+                startup_id=a.playback_request['startupId']
+                ids=['b','c','d'] if change=='appended' else ['b','c']
+                startup={'id':'other' if change=='other-start' else startup_id,
+                         'requestedIds':['a','c','b'] if change=='wrong-order' else ['a','b','c'],
+                         'status':'ready','openingId':'b','playingAt':100.0,
+                         'skipped':[{'trackId':'a','code':'native-stream-rejected'}]}
+                s.update(order=[row for row in s.records if row['id'] in ids],startedAt=100.0,
+                         index=0,startup=startup,active=True,phase='playing',
+                         telemetry={'decks':[{'playing':True,'id':'c' if change=='wrong-deck' else 'b'}]})
+                if change=='appended':
+                    s.update(lastQueueApplication={'startupId':startup_id,'queueRevision':'revision',
+                                                    'trackIds':ids,'appliedAt':101.0})
+                a.advance_playback()
+                expected='playing' if change in (None,'appended') else 'starting' if change=='wrong-deck' else 'failed'
+                self.assertEqual(a.playback_request['status'],expected)
+                s.start.assert_called_once()
 
     def test_delayed_start_receipt_binds_to_exact_opening_and_adopted_append(self):
         for alteration in (None, 'wrong-startup', 'wrong-open', 'wrong-request-order', 'stale-time',

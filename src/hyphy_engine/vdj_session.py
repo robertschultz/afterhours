@@ -3408,7 +3408,7 @@ class DJSession:
             raise
         return (None, target) if prefer_restored else None
 
-    def load(self, client, track, deck, *, reuse_selected=False, measured_rearm=False):
+    def load(self, client, track, deck, *, reuse_selected=False, measured_rearm=False, opening_dispatch=None):
         self.availability.require_track(track)
         authorize = getattr(self._preparation_authority, 'authorize', None)
         dispatch = {}
@@ -3416,6 +3416,7 @@ class DJSession:
             if getattr(self.loader, 'supports_scoped_load', False) is not True:
                 raise OpeningHandoffHeld('The recording loader cannot fence that provisional handoff.')
             dispatch['dispatch'] = lambda script: self.send(client, script)
+        if opening_dispatch is not None:dispatch['dispatch']=opening_dispatch
         restored = None
         folder = self.folder['id']
         if measured_rearm:
@@ -4324,7 +4325,8 @@ class DJSession:
 
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
               held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
-              request_id=None, expected=None, *, startup_id=None, trajectory=None, opening_variety=True):
+              request_id=None, expected=None, *, startup_id=None, trajectory=None, opening_variety=True,
+              opening_fallback=False):
         from hyphy_engine.rolling_queue import RollingQueue
 
         if ((request_id is not None or expected is not None)
@@ -4491,7 +4493,7 @@ class DJSession:
             if immediate:
                 from hyphy_engine.opening_playback import start_and_prepare
                 order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id,
-                                                               opening_variety=opening_variety)
+                    opening_variety=opening_variety,opening_fallback=opening_fallback)
                 target=planned['targetBpm'];active,index=1,0
             elif resume:
                 if not planned or not copilot_commands.resumable(snapshot):

@@ -195,6 +195,68 @@ class VirtualDJConnection:
     def status(self):
         return self.client.status()
 
+    def guarded_opening_dispatch(self, deck_count, script, *, selection_id, dispatch):
+        """Run one recovery write only while the complete booth is paused."""
+        if type(deck_count) is not int or deck_count not in (2,4):
+            raise ValueError('Opening recovery requires an exact native deck roster.')
+        if isinstance(script,tuple):
+            script=' & '.join(native_action(action) for action in script)
+        client=self.client
+        marker='$hyphy_engine_opening_gate'
+        slot='$hyphy_engine_opening_recording'
+        lookup=f"get_var '{slot}'"
+
+        def receipt():
+            try:
+                return float(client.query(f"get_var '{marker}'",'text'))
+            except (TypeError,ValueError):
+                return None
+
+        prior=receipt()
+        if prior not in (0,2,3,4,5):
+            raise PlaybackError('The native opening guard receipt could not be verified.')
+        accepted=4 if prior in (2,3) else 2
+        rejected=accepted+1
+        reject=f"set_var '{marker}' {rejected}"
+        confirm=f"set_var '{marker}' {accepted}"
+        clear=f"set_var '{slot}' 0"
+        if selection_id is not None:
+            reject=f"( {clear} & {reject} )"
+            confirm=f'{clear} & {confirm}'
+        command=f"( {script} & {confirm} )"
+        if selection_id is not None:
+            command=(f"param_equal `deck 1 get_filepath` `{lookup}` ? {command} : {reject}")
+            command=f'deck 1 deck_has_error ? {reject} : {command}'
+        command=f"param_equal `crossfader` 0% ? {command} : {reject}"
+        for deck in range(deck_count,0,-1):
+            command=f'deck {deck} play ? {reject} : {command}'
+        command=f'automix ? {reject} : {command}'
+        command=f"param_equal `get_decks` {deck_count} ? ( {command} ) : {reject}"
+
+        staged=False
+        try:
+            if selection_id is not None:
+                locator=client.query('deck 1 get_filepath','text')
+                if not isinstance(locator,str) or not locator or locator_digest(locator)!=selection_id:
+                    raise PlaybackError('The confirmed fallback recording changed before dispatch.')
+                staged=True
+                client.send_text(f"set_var '{slot}'",locator)
+                if client.query(lookup,'text')!=locator:
+                    raise PlaybackError('The exact fallback recording guard could not be staged.')
+            address=dispatch(command)
+            outcome=receipt()
+            if outcome in (accepted,rejected):staged=False
+            if outcome==rejected:
+                raise PlaybackError('The native opening guard saw a change. Playback was not started.')
+            if outcome!=accepted:
+                raise PlaybackError('Opening dispatch could not be confirmed. No repeat command was sent.')
+            return address
+        finally:
+            if staged:
+                try:client.send(clear)
+                except (PlaybackError,OSError):
+                    raise PlaybackError('The native opening guard cleanup is unconfirmed. No command was repeated.') from None
+
     def console_controls(self, deck, loaded):
         from hyphy_engine.vdj_controls import bounded_controls
 

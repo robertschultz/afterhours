@@ -179,6 +179,15 @@ class RecordCrate:
             return [json.loads(row['metadata']) for row in
                     self.db.execute('SELECT metadata FROM records ORDER BY slot LIMIT ?', (int(limit),))]
 
+    def era_opening_leads(self, start_year):
+        """Return a small cache of exact search leads, not playback authority."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT metadata FROM records WHERE json_extract(metadata, '$.year') BETWEEN ? AND ? "
+                "ORDER BY analysis_status='analyzed' DESC, last_seen DESC LIMIT 12",
+                (start_year, start_year+9)).fetchall()
+        return [json.loads(row['metadata']) for row in rows]
+
     def planner_facts(self, text, anchor, shift):
         # Bound JSON decoding while retrieving named, tempo-fit and recent tracks.
         named = self.search(text[:1600], limit=24) if text.strip() else []

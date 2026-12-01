@@ -51,7 +51,7 @@ class BrowserPeer:
             'get_browsed_genre': 'Electronica',
             "get_browsed_song 'remix'": '',
             "get_browsed_song 'label'": '',
-            "get_browsed_song 'year'": '',
+            "get_browsed_song 'year'": str(artists[1]) if len(artists)>1 else '',
             "get_browsed_song 'length' 'ms'": duration,
         }[script]
 

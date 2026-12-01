@@ -387,7 +387,8 @@ class DJSession:
         """Detach the inputs to refill selection, including exact earlier recordings."""
         fields = ('id', 'startedAt', 'index', 'active', 'phase', 'order', 'candidates', 'entryCadence',
                   'agentDirection', 'genreRedirect', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
-                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'genreTrajectory', 'genreTrajectoryDiscover')
+                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'genreTrajectory', 'genreTrajectoryDiscover',
+                  'rollingEra')
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
             selected['catalogFolder'] = self.folder
@@ -2138,7 +2139,8 @@ class DJSession:
         return self.snapshot()
 
     def plan(self, ids, seconds=30, excerpt_bars=16, max_tempo_shift=8, mix_style='phrase',
-             source='planner', tempo_targets=None, _tempo_route=None, _archive_boundary=True, quick_blend_seconds=None):
+             source='planner', tempo_targets=None, _tempo_route=None, _archive_boundary=True, quick_blend_seconds=None,
+             *, _single_rolling_opener=False):
         with self.lock:
             if self.state['active']:
                 raise ValueError('Wait for the current session operation to finish.')
@@ -2156,9 +2158,19 @@ class DJSession:
                     raise ValueError('Choose a 15, 20 or 30 second quick blend with time to prepare the next deck.')
             if mix_style == 'phrase' and excerpt_bars % 16:
                 raise ValueError('Phrase mixing needs an excerpt at 0, 16 or 32 bars.')
-            order = validate_order(ids, self.state['candidates'], max_tempo_shift, seconds, tempo_targets,
-                                   frozen=_tempo_route,opening=_tempo_route[0]['fromBpm'] if _tempo_route else None,
-                                   fixed=mix_style=='quick')
+            if _single_rolling_opener:
+                candidate=next((row for row in self.state['candidates'] if [row['id']]==ids),None)
+                if (candidate is None or self.state['order'] or source!='planner' or mix_style!='phrase'
+                        or tempo_targets or _tempo_route or exceeds_scan_duration(candidate)
+                        or not recording_digest(candidate['id'],namespace=self.loader.namespace)):
+                    raise ValueError('A rolling opening needs one available exact recording.')
+                number(candidate.get('bpm'),40,300)
+                self.require_recording_identity(candidate)
+                order=[copy.deepcopy(candidate)]
+            else:
+                order = validate_order(ids, self.state['candidates'], max_tempo_shift, seconds, tempo_targets,
+                                       frozen=_tempo_route,opening=_tempo_route[0]['fromBpm'] if _tempo_route else None,
+                                       fixed=mix_style=='quick')
             if source=='planner':self.require_available(ids)
             policy=self.state.get('setlist',{'allowReorder':True,'lockedIds':[],'sourceById':{}})
             previous=[t['id'] for t in self.state['order']]
@@ -2188,7 +2200,7 @@ class DJSession:
 
     def discover_more(self, query, artist='', genre='', bpm_min=40, bpm_max=300, recheck_missing=False,
                       external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
-                      opening_ready=None, search_services=False, opening_match=False):
+                      opening_ready=None, search_services=False, opening_match=False, opening_pick=None):
         terms=search_terms(query, self.catalog)
         if not isinstance(artist,str) or len(artist)>120 or not isinstance(genre,str) or len(genre)>80:
             raise ValueError('Invalid catalog filters.')
@@ -2205,7 +2217,7 @@ class DJSession:
                               opening_nonce=opening_nonce,required_folder=required_folder,opening_ready=opening_ready,
                               search_services=(search_services and required_folder is None
                                                and not self.state['active'] and not self.state['order']),
-                              opening_match=opening_match)
+                              opening_match=opening_match,opening_pick=opening_pick)
             if self.state['active']:
                 if self.state['phase'] not in ('playing','mixing','loading'):
                     raise ValueError('Wait for current preparation to finish.')
@@ -4616,9 +4628,41 @@ class DJSession:
                 self.state['scopedStartCleanup'] = receipt
             raise
 
+    def start_rolling_opening(self, recording_id, *, startup_id, expected_session_id, expected_folder):
+        """Admit one exact recording for a fresh already-authorized rolling start."""
+        from hyphy_engine.native_sources import exact_native_catalog_reference
+        from hyphy_engine.vdj_catalog import VirtualDJCatalog
+
+        with self.lock:
+            state=self.state
+            if (not self.native_analysis or not is_digest(expected_folder)
+                    or (self.folder or {}).get('id')!=expected_folder or state['id']!=expected_session_id
+                    or not isinstance(startup_id,str) or not re.fullmatch(r'[0-9a-f]{32}',startup_id)
+                    or state['active'] or state['order'] or state.get('queuedUpdate') or state.get('resumeBlocked')
+                    or state.get('setPins') or not state['setlist']['allowReorder'] or state['setlist']['lockedIds']
+                    or dj_settings.lead(state)!='all' or state['copilot'].get('held')
+                    or (state['copilot'].get('command') or {}).get('status')=='pending'
+                    or any(d.get('playing') for d in (state.get('telemetry') or {}).get('decks',[]))):
+                raise ValueError('The current booth cannot start this exact rolling opening.')
+            if isinstance(self.catalog,VirtualDJCatalog):
+                candidate=next((row for row in state['candidates'] if row['id']==recording_id),{})
+                if not exact_native_catalog_reference(recording_id,candidate.get('catalog')):
+                    raise ValueError('This recording cannot use the guarded service opening.')
+            before={**state,'events':state['events'].copy()}
+            self.plan([recording_id],state['secondsPerTrack'],0,state['maxTempoShift'],'phrase',
+                      _single_rolling_opener=True,_archive_boundary=False)
+            try:
+                return self.start(immediate=True,initialize_mixer=True,rolling_queue=True,startup_id=startup_id,
+                                  _single_rolling_opener=True)
+            except (BridgeError,ValueError,OSError):
+                self.state.clear()
+                self.state.update(before)
+                raise
+
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
               held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
-              request_id=None, expected=None, *, startup_id=None, trajectory=None, opening_variety=True):
+              request_id=None, expected=None, *, startup_id=None, trajectory=None, opening_variety=True,
+              _single_rolling_opener=False):
         from hyphy_engine.rolling_queue import RollingQueue
 
         if ((request_id is not None or expected is not None)
@@ -4656,17 +4700,23 @@ class DJSession:
             raise ValueError('The opening preparation changed before Start. No control was sent.')
         if immediate and not self.native_analysis:
             raise ValueError('This backend needs a prepared set before starting playback.')
+        single = (_single_rolling_opener and immediate and rolling is not None and startup_id and not entry_cadence
+                  and trajectory is None and loop_strategy=='none' and not snapshot.get('tempoTargets')
+                  and snapshot['mixStyle']=='phrase' and len(snapshot['order'])==1)
         if ((snapshot['phase'] not in (('ready', 'completed', 'stopped', 'takeover', 'error') if immediate else ('ready', 'completed', 'stopped', 'takeover'))
-             and not (resume and copilot_commands.resumable(snapshot))) or len(snapshot['order']) < 2):
+             and not (resume and copilot_commands.resumable(snapshot))) or not single and len(snapshot['order']) < 2):
             raise ValueError('Build a set before starting playback.')
         if immediate:planned=None
-        order = validate_order([t['id'] for t in snapshot['order']], snapshot['candidates'], snapshot.get('maxTempoShift',8),
-                               snapshot['secondsPerTrack'],snapshot.get('tempoTargets'),
-                               frozen=(planned or {}).get('tempoSchedule'),opening=(planned or {}).get('targetBpm'),
-                               fixed=snapshot['mixStyle']=='quick',
-                               history_prefix=[t['id'] for t in snapshot['order'][:max(0,snapshot['index'])]] if resume else [],
-                               retained_final_resume=bool(resume and snapshot['index']==len(snapshot['order'])-1 and
-                                   (planned or {}).get('applied') and (planned or {}).get('orderIds')==[t['id'] for t in snapshot['order']]))
+        if single:
+            order=snapshot['order']
+        else:
+            order = validate_order([t['id'] for t in snapshot['order']], snapshot['candidates'], snapshot.get('maxTempoShift',8),
+                                   snapshot['secondsPerTrack'],snapshot.get('tempoTargets'),
+                                   frozen=(planned or {}).get('tempoSchedule'),opening=(planned or {}).get('targetBpm'),
+                                   fixed=snapshot['mixStyle']=='quick',
+                                   history_prefix=[t['id'] for t in snapshot['order'][:max(0,snapshot['index'])]] if resume else [],
+                                   retained_final_resume=bool(resume and snapshot['index']==len(snapshot['order'])-1 and
+                                       (planned or {}).get('applied') and (planned or {}).get('orderIds')==[t['id'] for t in snapshot['order']]))
         if not immediate and snapshot['mixStyle']=='phrase' and not (snapshot.get('analysis') or {}).get('cueVersion'):
             raise ValueError('Analyze this set and apply a measured mix plan before starting.')
         if not immediate and (planned or (snapshot.get('analysis') and snapshot['analysis'].get('cueVersion'))):
@@ -4791,7 +4841,7 @@ class DJSession:
             if immediate:
                 from hyphy_engine.opening_playback import start_and_prepare
                 order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id,
-                                                               opening_variety=opening_variety)
+                    opening_variety=opening_variety,**({'single':True} if single else {}))
                 target=planned['targetBpm'];active,index=1,0
             elif resume:
                 if not planned or not copilot_commands.resumable(snapshot):

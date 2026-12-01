@@ -32,7 +32,8 @@ class ServiceRootAuthorityTests(unittest.TestCase):
 
         with patch('hyphy_engine.vdj_session.CatalogSearch', side_effect=capture_job), \
                 patch.object(session, '_launch', side_effect=lambda worker, phase: session.update(active=True, phase=phase)):
-            agent.message('Play 90s music', source='voice', message_id='era-one-record', approved=True)
+            agent.message('Can you go play a 90s electronica music set', source='voice',
+                          message_id='era-one-record', approved=True)
         job, = jobs
         peer = BrowserPeer(root,{root:(
             ('netsearch://bp12', 'Era fixture', 300_000, 'Fixture', 2019),

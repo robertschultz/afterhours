@@ -72,6 +72,8 @@ class PlaybackRequestTests(unittest.TestCase):
     def test_simple_decade_requests_preserve_exact_dates_and_scope(self):
         for text, expected_year, expected_genre in (
             ('Play 90s music', 1990, None),
+            ('Can you go play a 90s dance music set', 1990, 'dance'),
+            ('Play a house music set from the nineties', 1990, 'house'),
             ('Hey Dot, play ‘90s dance music, please', 1990, 'dance'),
             ('Start playing 1990s house music now', 1990, 'house'),
             ('Put on dance music from the nineties', 1990, 'dance'),
@@ -94,6 +96,9 @@ class PlaybackRequestTests(unittest.TestCase):
         self.assertEqual(named_query('Play 90s music', catalog), '90s music')
         self.assertIsNone(requested_decade('Play 90s music', catalog))
         self.assertIsNone(opening_selector('Play 90s music', catalog))
+        self.assertIsNone(opening_selector('Play a 90s dance music set', [
+            {'title': 'A 90s Dance Music Set', 'artist': 'Fixture'},
+        ]))
         for text in (
             'Play "90s Music"', 'Play 90s music by Fixture', 'Play 90s Alternative Set',
             'Play 90s for an hour', 'Play 60 minutes of 90s music', 'Play three 90s songs',

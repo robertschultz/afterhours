@@ -99,8 +99,8 @@ DECADE_WORDS = {
     'seventies': 1970, 'eighties': 1980, 'nineties': 1990, 'noughties': 2000,
 }
 DECADE = rf"(?P<decade>(?:(?:19|20)[0-9]0|'?[0-9]0)'?s|(?:nineteen )?(?:{'|'.join(DECADE_WORDS)}))"
-ERA_FIRST = re.compile(rf"(?:some )?(?:the )?{DECADE}(?: (?P<kind>.+))?")
-ERA_LAST = re.compile(rf"(?:some )?(?P<kind>.+) from (?:the )?{DECADE}")
+ERA_FIRST = re.compile(rf"(?:some |a )?(?:the )?{DECADE}(?: (?P<kind>.+))?")
+ERA_LAST = re.compile(rf"(?:some |a )?(?P<kind>.+) from (?:the )?{DECADE}")
 
 
 def supported_count(number):
@@ -222,7 +222,8 @@ def era_selector(query):
     match = ERA_FIRST.fullmatch(query) or ERA_LAST.fullmatch(query)
     if not match:
         return None
-    kind = re.sub(r'(?:^| )(?:music|songs|tracks)$', '', match['kind'] or '')
+    kind = re.sub(r'(?:^| )(?:set|mix)$', '', match['kind'] or '')
+    kind = re.sub(r'(?:^| )(?:music|songs|tracks)$', '', kind)
     style = genre_label(kind)
     if kind and (not re.fullmatch(GENRE_WORDS, kind) or style not in SIMPLE_STYLES):
         return None

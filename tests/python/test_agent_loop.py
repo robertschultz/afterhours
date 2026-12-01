@@ -679,6 +679,30 @@ class CrateReachTests(unittest.TestCase):
             agent.message('find me that stored gem',message_id='m1',approved=True);settled(agent);agent.tick(force=True);settled(agent)
         self.assertTrue({'t01','t02','t03','t77'}<=set(kept))
 
+    def test_a_held_crate_recording_is_recalled_without_changing_the_selected_order(self):
+        recalled=[]
+        kept=[]
+        def hydrate(session,ids,keep):
+            recalled.extend(ids);kept.extend(keep)
+            session.state['candidates'].extend(session.crate.get(tid) for tid in ids)
+
+        search={'text':'stored gem','genre':None,'bpmMin':None,'bpmMax':None,'limit':8}
+        hold={'trackId':'t77','reason':'Save this for the next section.'}
+        result=decides(['t01','t02','t03'])
+        result['output'][0]['content'][0]['text']=json.dumps({
+            **full_decision(['t01','t02','t03']),'deferredTracks':[hold]})
+        provider=Provider(asks(call('search_catalog',search)),ready(),result)
+        agent,session=self.agent(provider,hydrate)
+        with patch('hyphy_engine.ai_mix.api_key',return_value='fixture-key'):
+            agent.message('Keep this direction and save that stored gem for later.',message_id='m1',approved=True)
+            settled(agent);agent.tick(force=True);state=settled(agent)
+
+        self.assertEqual(recalled,['t77'])
+        self.assertTrue({'t01','t02','t03','t77'}<=set(kept))
+        self.assertEqual(state['proposal']['trackIds'],['t01','t02','t03'])
+        self.assertEqual([{key:row[key] for key in hold} for row in state['deferredTracks']],[hold])
+        self.assertEqual([t['id'] for t in session.state['order']],['t01','t02','t03'])
+
     def test_music_that_changed_during_the_decision_is_asked_again_even_for_a_crate_pick(self):
         recalled=[]
         search={'text':'stored gem','genre':None,'bpmMin':None,'bpmMax':None,'limit':8}

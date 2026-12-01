@@ -47,7 +47,8 @@ class VoiceTests(unittest.TestCase):
         instructions=json.loads(self.requests[0].data)['session']['instructions']
         self.assertIn('"Surprise me", "play something else", and "you pick"',instructions)
         self.assertIn("Delegate the operator's original words once",instructions)
-        self.assertIn('only after the backend\nacknowledges the request as searching',instructions)
+        self.assertIn('let the backend pick and start without another question',instructions)
+        self.assertIn('Wait quietly through routine searching',instructions)
         self.assertIn('give its specific reason',instructions)
 
     def test_only_voice_stop_passes_the_request_identity_to_playback(self):

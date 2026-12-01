@@ -15,6 +15,7 @@ LOOP_BACK_SETTING = "setting 'loopBackMode'"
 READ_FIELDS = {
     'deck_count': ('get_decks', None),
     'deck_number': ('get_deck', None),
+    'automix': ('automix', 'bool'),
     'crossfader': ('crossfader', None),
     'crossfader_side': ("cross_assign '{}'", 'bool'),
     'playing': ('play', 'bool'),

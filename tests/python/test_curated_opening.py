@@ -8,6 +8,8 @@ from unittest.mock import Mock, patch
 
 from hyphy_engine import curated_opening
 from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.playback import Reading
+from hyphy_engine.virtualdj_playback import VirtualDJConnection
 from hyphy_engine.vdj_discovery import CatalogSearch
 from hyphy_engine.vdj_session import DJSession
 from test_service_root_discovery import BrowserPeer
@@ -39,6 +41,12 @@ class CuratedOpeningTests(unittest.TestCase):
         self.planner = Mock(side_effect=AssertionError('Do not use the legacy planner for a curated opening'))
         self.agent = DJAgent(self.session, clock=lambda:self.now, opening_resolver=self.resolver, evaluator=self.planner)
         self.agent.enable(True, seconds=60, requests=5)
+
+    def test_native_adapter_reads_automix_for_the_guarded_opener(self):
+        peer=Mock()
+        peer.query.return_value=False
+        self.assertIs(VirtualDJConnection(peer).read(Reading('automix')),False)
+        peer.query.assert_called_once_with('automix','bool')
 
     def test_spoken_set_uses_curated_recordings_and_starts_one_verified_edition(self):
         spoken = 'Could you take me back to a late-90s club floor for a while?'

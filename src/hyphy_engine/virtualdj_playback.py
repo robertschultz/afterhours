@@ -1,10 +1,12 @@
 """Translate Hyphy Engine deck and mixer operations to VirtualDJ OSC."""
 from contextlib import contextmanager
+import math
 from hyphy_engine.paths import setting
 
 from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.dj_bridge import VirtualDJ
-from hyphy_engine.playback import PlaybackError
+from hyphy_engine.native_sources import catalog_reference
+from hyphy_engine.playback import Action, PlaybackError
 
 LOOP_BACK_SETTING = "setting 'loopBackMode'"
 
@@ -200,6 +202,95 @@ class VirtualDJConnection:
 
     def status(self):
         return self.client.status()
+
+    def guarded_service_opening(self, *, selection_id, folder_id, deck_count, level, dispatch,
+                                actions=None, expected_fader=0):
+        """Issue one guarded cue preparation or Play for a numeric streaming record."""
+        from hyphy_engine.opening_playback import ROLLING_OPENER_PREPARE
+
+        if actions not in (None,ROLLING_OPENER_PREPARE):
+            raise ValueError('Unknown guarded opening action.')
+        if (type(deck_count) is not int or deck_count not in (2,4)
+                or type(level) not in (int,float) or not math.isfinite(level) or not .1<=level<=1
+                or type(expected_fader) not in (int,float) or not math.isfinite(expected_fader)
+                or not 0<=expected_fader<=1 or (actions is None and expected_fader!=0)):
+            raise PlaybackError('The opening booth or mixer level could not be confirmed.')
+        client=self.client
+        locator=client.query('deck 1 get_filepath','text')
+        source,_=catalog_reference(locator) if isinstance(locator,str) else (None,None)
+        root={'beatport':'beatport:', 'apple-music':'applemusic:'}.get(source.id) if source else None
+        if not root or locator_digest(locator)!=selection_id or locator_digest(root)!=folder_id:
+            raise PlaybackError('This recording has no verified service-root playback guard.')
+        folder=client.query('get_browsed_folder_path','text')
+        if folder!=root:
+            raise PlaybackError('The browser folder changed before opening Play.')
+
+        marker='$hyphy_engine_service_opening_gate'
+        slot='$hyphy_engine_service_opening_recording'
+        lookup=f"get_var '{slot}'"
+        clear=f"set_var '{slot}' 0"
+
+        def receipt():
+            value=client.query(f"get_var '{marker}'",'text')
+            try:
+                return float(value) if type(value) in (int,float,str) else None
+            except ValueError:
+                return None
+
+        previous=receipt()
+        if previous not in (0,2,3,4,5):
+            raise PlaybackError('The native opening guard receipt could not be verified.')
+        accepted=4 if previous in (2,3) else 2
+        rejected=accepted+1
+        reject=f"( {clear} & set_var '{marker}' {rejected} )"
+        action=' & '.join(native_action(action) for action in (actions or (Action('start',1),)))
+        command=f"( {action} & {clear} & set_var '{marker}' {accepted} )"
+        # VirtualDJ compares text case-insensitively. A native service reference
+        # has only a fixed scheme/provider token and a numeric track ID. This
+        # is never used as authority over a case-sensitive local filename.
+        predicates=(
+            f"param_equal `get_decks` {deck_count}",
+            f'param_equal `get_browsed_folder_path` "{root}"',
+            'mixermode',
+            f'param_equal `crossfader` {expected_fader*100:.8g}%',
+            f"param_equal `deck 1 get_filepath` `{lookup}`",
+            f'param_bigger `deck 1 level` {(level-.025)*100:.8g}%',
+        )
+        if level+.025<1:
+            predicates += (f'param_smaller `deck 1 level` {(level+.025)*100:.8g}%',)
+        forbidden=['automix','fake_eq','fake_mixer','deck 1 deck_has_error']
+        forbidden.extend(f'deck {deck} play' for deck in range(1,deck_count+1))
+        for condition in reversed(forbidden):
+            command=f"{condition} ? {reject} : ( {command} )"
+        for condition in reversed(predicates):
+            command=f"{condition} ? ( {command} ) : {reject}"
+
+        staged=False
+        try:
+            staged=True
+            client.send_text(f"set_var '{slot}'",locator)
+            if client.query(lookup,'text')!=locator:
+                raise PlaybackError('The exact streaming recording guard could not be staged.')
+            native_level=client.query('deck 1 level')
+            if (type(native_level) not in (float,int) or not math.isfinite(native_level)
+                    or abs(native_level-level)>.025):
+                raise PlaybackError('The opening channel level changed before Play.')
+            dispatch(f'( {command} )')
+            outcome=receipt()
+            if outcome in (accepted,rejected):
+                staged=False
+            if outcome==rejected:
+                raise PlaybackError('The native opening guard saw a folder, deck or mixer change.')
+            if outcome!=accepted:
+                raise PlaybackError('Opening dispatch is unconfirmed. No command was repeated.')
+        finally:
+            if staged:
+                try:
+                    client.send(clear)
+                    if client.query(lookup,'text') not in (0,0.0,'0','0.0'):
+                        raise PlaybackError('The native opening guard scratch value was not cleared.')
+                except (PlaybackError,OSError):
+                    raise PlaybackError('The native opening guard cleanup is unconfirmed. No Play was repeated.') from None
 
     def console_controls(self, deck, loaded):
         from hyphy_engine.vdj_controls import bounded_controls

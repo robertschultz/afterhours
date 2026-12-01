@@ -18,6 +18,7 @@ from hyphy_engine.vdj_discovery import CatalogSearch
 from test_analysis_cleanup import CleanupPeer
 from test_cue_planner import fixture
 from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.virtualdj_playback import VirtualDJConnection
 from hyphy_engine.vdj_session import Cancelled,DJSession,TrackMetadataChanged
 
 
@@ -801,19 +802,83 @@ class OpeningTests(unittest.TestCase):
             s.stop();s.worker.join(2)
 
     def test_one_record_starts_before_analysis_then_reuses_the_rolling_worker(self):
-        for outcome in ('refill','unmeasurable opener','physical spare busy','late physical spare'):
+        for outcome in ('refill','unmeasurable opener','physical spare busy','late physical spare',
+                        'changed native folder','foreign before cue','foreign before Play','folder before Play'):
             with self.subTest(outcome=outcome):
                 session,report,trace,_,_,_,_=self.forrest_opening()
                 first,second=copy.deepcopy(report['tracks'][0]),copy.deepcopy(report['tracks'][2])
+                expected_locator='netsearch://bp101'
+                source='beatport:'
+                folder_id=identity(source)
+                first.update(id='virtualdj:'+identity(expected_locator),catalog={'provider':'beatport','track_id':'101'},
+                             engine={'selection_id':identity(expected_locator),'folder_id':folder_id})
+                second['engine']['folder_id']=folder_id
+                session.folder={'id':folder_id}
                 session.update(order=[],candidates=[first],phase='catalog-ready')
                 session.choose_rotation=Mock(return_value=(1,2))
                 telemetry=session.telemetry
                 native_read=session.read
+                runtime_connect=session.connect
+
+                class Peer:
+                    marker=0
+                    scratch=None
+                    locator=expected_locator
+                    folder='applemusic:' if outcome=='changed native folder' else source
+
+                    def query(self,script,kind=None):
+                        if script=='get_browsed_folder_path':return self.folder
+                        if script=='deck 1 get_filepath':return self.locator
+                        if script=='deck 1 level':return .7
+                        if script=="get_var '$hyphy_engine_service_opening_gate'":return self.marker
+                        if script=="get_var '$hyphy_engine_service_opening_recording'":return self.scratch
+                        raise AssertionError(script)
+
+                    def send_text(self,script,value):
+                        self.scratch=value
+
+                    def guarded_service_opening(self,**kwargs):
+                        return VirtualDJConnection(self).guarded_service_opening(**kwargs)
+
+                    def send(self,script):
+                        if not script.startswith('( param_equal `get_decks` 4'):
+                            return raw.send(script)
+                        cue='deck 1 goto_first_beat' in script
+                        if (outcome=='foreign before cue' and cue) or (outcome=='foreign before Play' and not cue):
+                            self.locator='netsearch://bp999'
+                        if outcome=='folder before Play' and not cue:
+                            self.folder='applemusic:'
+                        assert "param_equal `deck 1 get_filepath` `get_var '$hyphy_engine_service_opening_recording'`" in script
+                        assert 'param_equal `get_browsed_folder_path` "beatport:"' in script
+                        assert all(f'deck {deck} play ?' in script for deck in (1,2,3,4))
+                        applied=self.locator.casefold()==self.scratch.casefold() and self.folder.casefold()==source
+                        self.marker=(4 if self.marker in (2,3) else 2)+int(not applied)
+                        self.scratch='0'
+                        if applied:
+                            if cue:
+                                raw.send('deck 1 goto_first_beat')
+                                raw.send('crossfader 0%')
+                            else:
+                                raw.send('deck 1 play')
+
+                peer=Peer()
+                @contextmanager
+                def connect(**kwargs):
+                    nonlocal raw
+                    with runtime_connect(**kwargs) as raw:
+                        peer.status=raw.status
+                        yield peer
+                raw=None
+                session.connect=connect
+                session.send=DJSession.send.__get__(session)
+                session.catalog.folder=Mock(side_effect=lambda connection:{'id':identity(connection.folder)})
 
                 def read(client,field,deck=None,argument=None):
                     if field=='deck_count':return 4
                     if field=='deck_number':return deck
+                    if field=='crossfader':return 0
                     if field=='automix':return False
+                    if field=='selection_id' and deck==1:return identity(peer.locator)
                     if field=='playing' and deck==4:
                         return (outcome=='physical spare busy'
                                 or outcome=='late physical spare' and 'crossfader 0%' in trace)
@@ -824,7 +889,7 @@ class OpeningTests(unittest.TestCase):
                 def readback(client,*,clock_only=False):
                     value=telemetry(client)
                     value['sampledAt']=time.time()
-                    value['decks'][0]['loaded']=True
+                    value['decks'][0].update(id='virtualdj:'+identity(peer.locator),loaded=True)
                     value['decks'][1]['loaded']=bool(value['decks'][1]['id'])
                     session.update(telemetry=value)
                     return value
@@ -861,13 +926,24 @@ class OpeningTests(unittest.TestCase):
                     owner.cancel.set()
 
                 with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analyze),
-                      patch('hyphy_engine.opening_playback.TransitionMixer',return_value=Mock(baselines={})),
+                      patch('hyphy_engine.opening_playback.TransitionMixer',return_value=Mock(baselines={1:{'level':.7}})),
                       patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(RollingQueue,'tick',tick)):
                     session.start_rolling_opening(first['id'],startup_id='a'*32,
                         expected_session_id=session.state['id'],expected_folder=session.folder['id'])
                     session.worker.join(2)
                     self.assertFalse(session.worker.is_alive(),session.snapshot()['message'])
                 state=session.snapshot()
+                if outcome=='changed native folder':
+                    self.assertFalse(active_receipts)
+                    self.assertIn('browser folder changed',state['message'])
+                    self.assertEqual(trace,[])
+                    continue
+                if outcome in ('foreign before cue','foreign before Play','folder before Play'):
+                    self.assertFalse(active_receipts)
+                    self.assertIn('native opening guard saw',state['message'])
+                    self.assertNotIn('deck 1 play',trace)
+                    if outcome=='foreign before cue':self.assertEqual(trace,[])
+                    continue
                 if outcome.endswith('spare') or outcome=='physical spare busy':
                     self.assertFalse(active_receipts)
                     self.assertNotIn('deck 1 play',trace)

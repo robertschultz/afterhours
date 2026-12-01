@@ -23,6 +23,8 @@ from hyphy_engine.track_metadata import musical_key, repeats_work, work_history
 
 
 OPENING_VARIETY_PROBE_SECONDS = .25
+ROLLING_OPENER_PREPARE = (Action('reset_pitch',1),Action('key_lock',1),Action('seek_first_beat',1),
+                          Action('set_crossfader',args=(0,)))
 
 
 class OpeningHandoffHeld(BridgeError):
@@ -295,7 +297,11 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             'skipped':copy.deepcopy(skipped),'at':time.time(),'basis':'known-provider-preview-only'})
         s.event(skipped_message(skipped),'queue-skipped',skipped=copy.deepcopy(skipped))
     single_roster=()
+    folder_id=(snapshot.get('catalogFolder') or {}).get('id')
     if single:
+        dispatch_opening=getattr(client,'guarded_service_opening',None)
+        if not callable(dispatch_opening):
+            raise BridgeError('The native adapter cannot guard a single-record start.')
         count=number(s.read(client,'deck_count'),2,4)
         if count not in (2,4) or count<max(s.decks):
             raise BridgeError('The physical deck roster could not be verified before opening playback.')
@@ -304,9 +310,10 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             raise BridgeError('The physical deck roster could not be verified before opening playback.')
 
     def require_paused_opening():
-        roster=single_roster or (1,2)
-        if ((single and as_bool(s.read(client,'automix')))
-                or any(as_bool(s.read(client,'playing',deck)) for deck in roster)):
+        if (not folder_id or s.catalog.folder(client)['id']!=folder_id):
+            raise BridgeError('The browser folder changed before the opening. The selected recording was kept paused.')
+        if (as_bool(s.read(client,'automix'))
+                or any(as_bool(s.read(client,'playing',deck)) for deck in single_roster)):
             raise BridgeError('A deck started manually or Automix is active. The opening start was cancelled.')
 
     if single:require_paused_opening()
@@ -341,15 +348,40 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             skipped.append({'trackId':first['id'],'code':'recording-unavailable','reason':str(exc)})
             order.pop(0)
     first=order[0]
-    if single:
+    def authorize_solo_opening():
+        s.check()
+        state=s.state
+        control=state['copilot']
+        original=snapshot['copilot']
+        if (state['id']!=snapshot['id'] or not state['active'] or state['phase']!='loading'
+                or (state.get('startup') or {}).get('id')!=startup['id']
+                or (s.folder or {}).get('id')!=folder_id
+                or [row['id'] for row in state['order']]!=[first['id']]
+                or state.get('resumeBlocked') or control.get('mode')!='leading' or control.get('held')
+                or control.get('selectionEpoch')!=original.get('selectionEpoch')
+                or control.get('command')!=original.get('command')):
+            raise BridgeError('The authority for the opening recording changed.')
+
+    def guarded_opening(**options):
         require_paused_opening()
-    elif any(as_bool(s.read(client, 'playing', deck)) for deck in (1,2)):
-        raise BridgeError('A deck started manually. The opening start was cancelled.')
+        with s.preparation_authority(authorize_solo_opening):
+            dispatch_opening(selection_id=first['engine']['selection_id'],folder_id=folder_id,
+                deck_count=len(single_roster),level=(s.mixer.baselines.get(1) or {}).get('level'),
+                dispatch=lambda command:s.send(client,command),**options)
+
     # The opening is the only audible deck. Start at native speed and use
     # the running deck's measured tempo when preparing the first handoff.
-    s.execute(client, Action('reset_pitch', 1), Action('key_lock', 1), Action('seek_first_beat', 1))
-    s.execute(client, Action('set_crossfader', args=(0,)))
-    s.mixer=TransitionMixer(s.q,s.send);s.mixer.initialize_opening(client)
+    s.mixer=TransitionMixer(s.q,s.send)
+    if single:
+        s.mixer.preflight(client)
+        fader=number(s.read(client,'crossfader'),0,1)
+        guarded_opening(actions=ROLLING_OPENER_PREPARE,expected_fader=fader)
+    else:
+        if any(as_bool(s.read(client, 'playing', deck)) for deck in (1,2)):
+            raise BridgeError('A deck started manually. The opening start was cancelled.')
+        s.execute(client,*ROLLING_OPENER_PREPARE[:3])
+        s.execute(client,ROLLING_OPENER_PREPARE[3])
+        s.mixer.initialize_opening(client)
     before=s.telemetry(client)
     if before['crossfader']>.02 or before['decks'][0].get('id')!=first['id'] or any(d.get('playing') for d in before['decks']):
         raise BridgeError('The opening recording and paused mixer could not be confirmed.')
@@ -358,11 +390,8 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                    openingId=first['id'],targetBpm=number(before['decks'][0]['bpm'],40,300),status='starting')
     s.update(order=order,startup=copy.deepcopy(startup),mixerBaselines=copy.deepcopy(s.mixer.baselines))
     s.availability.require_track(first)
-    if single:
-        require_paused_opening()
-        if not s.matches_recording(client,first,1):
-            raise BridgeError('The exact opening recording changed before Play.')
-    s.execute(client, Action('start', 1))
+    if single:guarded_opening()
+    else:s.execute(client, Action('start', 1))
     try:t=confirm_started(s,client,1,first['id'],startup['entryBeat'])
     except BridgeError:
         startup['status']='blocked';s.update(startup=copy.deepcopy(startup));raise

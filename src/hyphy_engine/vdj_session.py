@@ -4630,6 +4630,9 @@ class DJSession:
 
     def start_rolling_opening(self, recording_id, *, startup_id, expected_session_id, expected_folder):
         """Admit one exact recording for a fresh already-authorized rolling start."""
+        from hyphy_engine.native_sources import exact_native_catalog_reference
+        from hyphy_engine.vdj_catalog import VirtualDJCatalog
+
         with self.lock:
             state=self.state
             if (not self.native_analysis or not is_digest(expected_folder)
@@ -4641,6 +4644,10 @@ class DJSession:
                     or (state['copilot'].get('command') or {}).get('status')=='pending'
                     or any(d.get('playing') for d in (state.get('telemetry') or {}).get('decks',[]))):
                 raise ValueError('The current booth cannot start this exact rolling opening.')
+            if isinstance(self.catalog,VirtualDJCatalog):
+                candidate=next((row for row in state['candidates'] if row['id']==recording_id),{})
+                if not exact_native_catalog_reference(recording_id,candidate.get('catalog')):
+                    raise ValueError('This recording cannot use the guarded service opening.')
             before={**state,'events':state['events'].copy()}
             self.plan([recording_id],state['secondsPerTrack'],0,state['maxTempoShift'],'phrase',
                       _single_rolling_opener=True,_archive_boundary=False)

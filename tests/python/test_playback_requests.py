@@ -384,6 +384,41 @@ class PlaybackRequestTests(unittest.TestCase):
                 self.assertEqual(session.calls,[])
                 evaluator.assert_not_called()
 
+    def test_active_fresh_search_has_the_original_running_owner(self):
+        for change in ('stopped','new worker','normal handoff'):
+            with self.subTest(change=change):
+                session, agent, evaluator = self.make(True)
+                session.update(active=True,phase='playing',index=0,startedAt=100,
+                               telemetry={'decks':[{'id':'a','playing':True}]})
+                before=session.snapshot()['order']
+                agent.enable(True,seconds=120,requests=6)
+                evaluator.return_value=(decision(search={'query':'Disco','artist':'','genre':'',
+                                                          'bpmMin':40,'bpmMax':300}),{})
+                agent.message('Start a fresh set',source='voice',message_id='fresh-search',approved=True)
+                settled(agent)
+                self.assertEqual(session.calls[0][0],'search')
+                self.assertTrue(agent.awaiting_catalog)
+                session.finish_search()
+                if change=='stopped':
+                    session.update(phase='stopped')
+                else:
+                    if change=='new worker':
+                        session._transport_generation+=1
+                    session.update(active=True,phase='playing',index=1,telemetry={'decks':[{'id':'b','playing':True}]})
+                evaluator.return_value=(decision(['a','b','c','d']),{})
+                agent.tick(force=True)
+                settled(agent)
+                self.assertEqual(session.snapshot()['order'],before)
+                if change=='normal handoff':
+                    self.assertEqual(evaluator.call_count,2)
+                    self.assertTrue(evaluator.call_args.args[0]['freshActiveSet'])
+                    self.assertEqual([row['id'] for row in session.snapshot()['queuedUpdate']['tracks']],['a','b','c','d'])
+                else:
+                    self.assertEqual(evaluator.call_count,1)
+                    self.assertIsNone(session.snapshot()['queuedUpdate'])
+                    self.assertIn('original playing set changed',agent.snapshot()['message'])
+                    self.assertFalse(agent.awaiting_catalog)
+
     def test_blocked_idle_start_retires_an_older_voice_selection_writer(self):
         session, agent, evaluator = self.make(True)
         agent.enable(True,seconds=120,requests=6)

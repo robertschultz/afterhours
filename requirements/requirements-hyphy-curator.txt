@@ -1,1 +1,1 @@
-hyphy-curator @ git+https://github.com/robertschultz/hyphy-curator.git@bab21ca6d2f5e1dc6b780c639b1a90d03907903f
+hyphy-curator @ git+https://github.com/robertschultz/hyphy-curator.git@c3ac9055306fa0a2916456f46614d70405299024

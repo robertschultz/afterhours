@@ -53,6 +53,44 @@ class GenreSearchPeer(ExactSearchPeer):
 
 @unittest.skipUnless(HAS_CURATOR_OPENING, 'Optional Hyphy Curator opener package is not installed.')
 class CuratorOpeningCorpusTests(unittest.TestCase):
+    def test_dated_refill_recalls_only_exact_native_handles(self):
+        queue=RollingQueue(Mock(enabled=True))
+        original='virtualdj:'+identity('netsearch://bp77')
+        stale='virtualdj:'+identity('netsearch://bp78')
+        rows=[{'id':original},{'id':stale}]
+        session=Mock()
+        session.loader.supports_exact_automatic_preparation=True
+        session.loader.automatic_preparation_handle.side_effect=['exact-handle',None]
+        session.hydrate_records.return_value=rows
+        session.availability.blocked.return_value=False
+        leads=[{'public_reference':('beatport','77')},{'public_reference':('beatport','78')},
+               {'public_reference':('native-crate','some-cache-row')},
+               {'public_reference':('musicbrainz','arbitrary-mbid')}]
+        self.assertEqual(queue.recall_exact_era_leads(session,leads,{'playing'}),[rows[0]])
+        session.hydrate_records.assert_called_once_with([original,stale],keep={'playing'})
+
+    def test_dated_refill_searches_ranked_recordings_and_rejects_newer_editions(self):
+        session=DJSession(Lock(),client_factory=Mock(side_effect=AssertionError('No native host')))
+        self.addCleanup(session.crate.close)
+        opener={'id':'opener','title':'Opener','artist':'First Artist','bpm':130}
+        session.update(order=[opener],active=True,phase='playing',
+                       rollingEra={'kind':'era','startYear':1990,'endYear':1999,'genre':None,'genres':['dance']})
+        curator=Mock()
+        curator.enabled=True
+        curator.hints.return_value=({'title':'Fallback title','artist':'Second Artist','version':None},)
+        queue=RollingQueue(curator)
+        state=session.snapshot()
+        self.assertTrue(queue.search(session,state,[opener],'house',False,low_reserve=True))
+        self.assertEqual(session.catalog_job.terms,['Fallback title'])
+        self.assertTrue(session.catalog_job.matches_rolling_seed(
+            {'title':'Fallback title','artist':'Second Artist'}))
+        row={'title':'Fallback title','artist':'Second Artist','genre':'Dance','year':1997}
+        self.assertTrue(session.catalog_job.rolling_accepts(row))
+        self.assertFalse(session.catalog_job.rolling_accepts({**row,'year':2024}))
+        self.assertFalse(session.catalog_job.rolling_accepts({**row,'genre':'Gospel'}))
+        self.assertFalse(session.catalog_job.rolling_accepts({**row,'artist':'First Artist'}))
+        self.assertIs(curator.hints.call_args.kwargs['crate'],session.crate)
+
     def test_all_twenty_five_spoken_prompts_rank_and_admit_one_provider_recording(self):
         cases = json.loads(CASES.read_text())
         self.assertEqual(len(cases), 25)

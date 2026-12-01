@@ -1,9 +1,11 @@
 """Optional background discovery for the native rolling queue."""
 
 from concurrent.futures import Future
+import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import logging
+from math import isfinite
 import os
 import re
 from hyphy_engine.paths import setting
@@ -14,8 +16,9 @@ from hyphy_engine import dj_settings
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.native_sources import linked_apple_recording as linked_apple_recording
-from hyphy_engine.dj_discovery import credited_names, normalized
+from hyphy_engine.dj_discovery import credit, credited_names, normalized
 from hyphy_engine.recording_availability import LIFETIMES, PREVIEW_ONLY
+from hyphy_engine.track_metadata import repeats_work, work_history
 
 LOG = logging.getLogger(__name__)
 RETRY_INTERVAL = 20
@@ -71,9 +74,24 @@ def recording_ref(track):
     return 'hyphy-engine', track['id']
 
 
+def requested_era(state):
+    """Freeze the native set's release range and genre in discovery ownership."""
+    era = state.get('rollingEra')
+    if not isinstance(era, dict) or era.get('kind') != 'era':
+        return None
+    start = era.get('startYear')
+    if type(start) is not int or not 1900 <= start <= 2100:
+        return None
+    end = era.get('endYear', min(2100, start + 9))
+    if type(end) is not int or not start <= end <= 2100:
+        return None
+    genres = era.get('genres') or (era.get('genre'),)
+    return start, end, tuple(genre for genre in genres if isinstance(genre, str) and genre.strip())
+
+
 def hint_scope(state, style):
     phase = state.get('curatorGenrePhase') or {}
-    return (*playback_feedback_scope(state), dj_settings.selection_epoch(state), style,
+    return (*playback_feedback_scope(state), dj_settings.selection_epoch(state), style, requested_era(state),
             phase.get('requestId'), phase.get('phaseIndex'), phase.get('genres'))
 
 
@@ -191,6 +209,52 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
                  for row in plan.selections[len(order):])
 
 
+def propose_era(order, era, *, style, tempo, max_shift, candidates=(), crate=None, excluded=(),
+                unavailable_ids=(), constraints=PlaybackConstraints()):
+    """Find dated successors without importing modern artist-radio candidates."""
+    from hyphy_curator.curation import valid_bpm
+    from hyphy_curator.opening import OpeningBrief, recommend_opening
+    from hyphy_engine.curated_opening import catalog_evidence, release_year
+    from hyphy_engine.vdj_mixing import camelot_compatible
+
+    start, end, genres = era
+    brief = OpeningBrief(genres=genres or ((style,) if style else ()), start_year=start, end_year=end)
+    aliases = dict(constraints.public_references)
+    unavailable_refs = constraints.unavailable_recordings | frozenset(
+        ref for row in order for ref in (recording_ref(row), aliases.get(row['id'], recording_ref(row))))
+    previous = credit(order[-1].get('artist'))
+    used_titles = {normalized(row.get('title')) for row in order}
+    history = work_history(order)
+    target = tempo if type(tempo) in (int, float) and isfinite(tempo) and 40 <= tempo <= 300 else None
+    shift = max_shift / 100 if type(max_shift) in (int, float) and 0 <= max_shift <= 8 else .08
+
+    def eligible(track):
+        artist = ', '.join(track.artists)
+        artists = credit(artist)
+        bpm = track.bpm
+        return (track.ref not in unavailable_refs and normalized(track.title) not in used_titles
+                and bool(artists) and not previous & artists
+                and normalized(f'{artist} {track.title}') not in excluded
+                and not repeats_work({'title':track.title,'artist':artist,'remix':track.version}, history)
+                and (target is None or not valid_bpm(bpm) or target / (1 + shift) <= bpm <= target / (1 - shift)))
+
+    def fit(track):
+        key = order[-1].get('camelot')
+        known_tempo = valid_bpm(track.bpm)
+        distance = abs(track.bpm - target) if known_tempo and target is not None else float('inf')
+        return not known_tempo, not camelot_compatible(key, track.camelot), distance
+
+    year_lookup = getattr(crate, 'opening_year_evidence', None)
+    warm = tuple(year_lookup(start, end)) if callable(year_lookup) else ()
+    native = catalog_evidence(None, brief, (row for row in (*candidates, *warm)
+                                            if row['id'] not in unavailable_ids
+                                            and start <= (release_year(row) or 0) <= end))
+    leads = recommend_opening(brief, evidence=sorted(native, key=fit), limit=3, eligible=eligible)
+    return tuple({'artist':', '.join(lead.artists), 'title':lead.title, 'version':lead.version,
+                  'public_reference':lead.reference, 'source_url':lead.source_url}
+                 for lead in leads)
+
+
 class HyphyCuratorRefill:
     def __init__(self, lookup=propose, *, enabled=None, clock=monotonic, wall_clock=None, artist_relations=None):
         self.enabled = setting('HYPHY_CURATOR', os.getenv('AFTERHOURS_ALGORHYTHM')) == '1' if enabled is None else enabled
@@ -206,6 +270,7 @@ class HyphyCuratorRefill:
         self.requested_at = -float('inf')
         self.requested_command = None
         self.requested_plan = None
+        self.requested_exclusions = frozenset()
         self.search_position = None
         self.artist_relations = artist_relations if artist_relations is not None else artist_relation_cache() if self.enabled else None
         self.relation_worker = None
@@ -281,7 +346,7 @@ class HyphyCuratorRefill:
             self.pending_key = None
             self.key = None
 
-    def renew_expired_hints(self, state, order, style, *, activity=None, searched=()):
+    def renew_expired_hints(self, state, order, style, *, activity=None, searched=(), crate=None):
         """Start a new request only for the exact expired reservation."""
         key = hint_key(state, order, style)
         age = self.clock() - self.requested_at
@@ -295,15 +360,16 @@ class HyphyCuratorRefill:
         self.retire_pending_hints()
         self.future = None
         self.scope = None
-        self.hints(state, order, style, (), activity=activity, searched=searched)
+        self.hints(state, order, style, (), activity=activity, searched=searched, crate=crate)
         return self.future
 
-    def hints(self, state, order, style, neighbors, *, activity=None, searched=()):
-        if not self.enabled or not order or not style:
+    def hints(self, state, order, style, neighbors, *, activity=None, searched=(), crate=None):
+        era = requested_era(state)
+        if not self.enabled or not order or (not style and not era):
             return ()
         key = hint_key(state, order, style)
         scope, _, constraints = key
-        neighbors = tuple(neighbors)
+        neighbors = () if era else tuple(neighbors)
         excluded = frozenset(searched)
         now = self.clock()
         if self.future is not None:
@@ -340,7 +406,8 @@ class HyphyCuratorRefill:
                         activity(message, 'hyphy-curator-discovery', stage='leads' if count else 'no-match')
                         self.reported = True
                     searched_more = self.memory.position() != self.search_position
-                    if fresh or (not rows and not searched_more and not lookup_due) or now - self.requested_at < RETRY_INTERVAL:
+                    hold = (not rows and not searched_more and not lookup_due) or now - self.requested_at < RETRY_INTERVAL
+                    if fresh or (hold and not (era and excluded != self.requested_exclusions)):
                         return fresh
         if self.scope != scope:
             self.scope, self.memory = scope, SearchMemory()
@@ -349,6 +416,7 @@ class HyphyCuratorRefill:
         self.requested_at = now
         self.requested_command = ((state.get('copilot') or {}).get('command') or {}).get('id')
         self.requested_plan = (state.get('executionPlan') or {}).get('id')
+        self.requested_exclusions = excluded
         self.search_position = self.memory.position()
         self.reported = False
         self.future = future = Future()
@@ -357,16 +425,29 @@ class HyphyCuratorRefill:
         memory = self.memory
         phase_genres = (state.get('curatorGenrePhase') or {}).get('genres')
         phase_options = {'phase_genres':phase_genres} if phase_genres else {}
+        if era:
+            candidates = tuple(copy.deepcopy(state.get('candidates', ())))
+            unavailable = frozenset(row['trackId'] for row in state.get('recordingAvailability', ())
+                                    if row.get('code') in KNOWN_UNAVAILABLE_CODES)
+            tempo = state.get('quickTargetBpm') or snapshot[-1].get('bpm')
+            max_shift = state.get('maxTempoShift', 8)
 
         def work():
             try:
-                future.set_result(self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded,
-                                              constraints=constraints, **phase_options))
+                if era:
+                    rows = propose_era(snapshot, era, style=style, tempo=tempo, max_shift=max_shift,
+                                       candidates=candidates, crate=crate, excluded=excluded, unavailable_ids=unavailable,
+                                       constraints=constraints)
+                else:
+                    rows = self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded,
+                                       constraints=constraints, **phase_options)
+                future.set_result(rows)
             except Exception as exc:
                 LOG.debug('Hyphy Curator lookup unavailable: %s', type(exc).__name__)
                 future.set_exception(exc)
 
         Thread(target=work, name='hyphy-engine-hyphy-curator-refill', daemon=True).start()
         if activity:
-            activity('Checking related tracks to refill the queue.', 'hyphy-curator-discovery', stage='searching')
+            message = 'Checking same-era tracks to refill the queue.' if era else 'Checking related tracks to refill the queue.'
+            activity(message, 'hyphy-curator-discovery', stage='searching')
         return ()

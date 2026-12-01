@@ -1,12 +1,13 @@
 """Operator intent to verified start, with fake providers and no native audio."""
 import copy
+import json
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.dj_agent import DJAgent, planning_request
 from hyphy_engine.playback_requests import explicit_talk_limit, intent, named_query, open_choice, talk_scope
 from test_agent_scenarios import ScenarioSession
 from test_dj_agent import Session, decision, settled
@@ -311,6 +312,11 @@ class PlaybackRequestTests(unittest.TestCase):
                 packet=evaluator.call_args.args[0]
                 self.assertTrue(packet['canRequestStart'])
                 self.assertEqual(packet['operatorRequest']['text'],text)
+                instructions=json.loads(planning_request(packet)[0])['instructions']
+                self.assertIn('Choose fitting music. Use concrete catalog terms.',instructions)
+                unrelated={**packet,'reason':'refill upcoming queue'}
+                self.assertNotIn('Choose fitting music. Use concrete catalog terms.',
+                                 json.loads(planning_request(unrelated)[0])['instructions'])
                 self.assertTrue(open_choice(text))
                 self.assertIsNone(named_query(text))
         self.assertEqual(named_query('Play Something Else by a Named Artist'),'something else by a named artist')
@@ -411,7 +417,11 @@ class PlaybackRequestTests(unittest.TestCase):
                 self.assertEqual(session.snapshot()['order'],before)
                 if change=='normal handoff':
                     self.assertEqual(evaluator.call_count,2)
-                    self.assertTrue(evaluator.call_args.args[0]['freshActiveSet'])
+                    for call in evaluator.call_args_list:
+                        packet=call.args[0]
+                        self.assertTrue(packet['freshActiveSet'])
+                        instructions=json.loads(planning_request(packet)[0])['instructions']
+                        self.assertIn('Fresh set: replace unprotected future picks.',instructions)
                     self.assertEqual([row['id'] for row in session.snapshot()['queuedUpdate']['tracks']],['a','b','c','d'])
                 else:
                     self.assertEqual(evaluator.call_count,1)

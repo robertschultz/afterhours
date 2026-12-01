@@ -54,7 +54,7 @@ from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RE
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import (
     automatic_scan_miss, ordinary_tail_draft_authorized, unprotected_automatic_choice, preview_tail, preview_failure,
-    QueueEligibilityHeld, skipped_message,
+    QueueEligibilityHeld, require_distinct_artist_additions, skipped_message,
 )
 
 
@@ -2503,7 +2503,6 @@ class DJSession:
                     if repeats_work(row, history):
                         raise ValueError(f"{row['title']} is another version of a work already in the queue.")
                     remember_work(history, row)
-            prepared=cue_planner.revise_prepared_queue(s,order,mix_transitions,reason,protected,tempo_targets,cue_choices=cue_choices) if mix_transitions and not quick else None
             previous_draft = s.get('queuedUpdate') or {}
             scoped_choices = {field:scope for field in SCOPED_DRAFT_CHOICES if (scope:=previous_draft.get(field))
                             and scope['trackId'] in ids and scope['trackId'] not in committed_ids}
@@ -2519,6 +2518,9 @@ class DJSession:
                 inherited.update({scope['trackId']:'planner' for scope in scoped_choices.values()})
                 provenance = {'source': source,
                               'sourceById': {tid: inherited.get(tid, source) for tid in ids if tid not in committed_ids}}
+            if source == 'planner':
+                require_distinct_artist_additions(s, order, provenance['sourceById'])
+            prepared=cue_planner.revise_prepared_queue(s,order,mix_transitions,reason,protected,tempo_targets,cue_choices=cue_choices) if mix_transitions and not quick else None
             self.state['queuedUpdate']={'id':uuid.uuid4().hex,'tracks':order,'protectedIds':old[:protected],
                 'status':'ready' if prepared or quick else 'needs-analysis','reason':reason,'prepared':prepared,
                 **({'quick':True} if quick else {}),

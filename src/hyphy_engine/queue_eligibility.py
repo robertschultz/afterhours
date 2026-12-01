@@ -7,6 +7,7 @@ import copy
 
 from hyphy_engine import copilot_commands, dj_settings, genre_redirect, genre_trajectory
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.dj_discovery import credit
 from hyphy_engine.recording_availability import PREVIEW_ONLY
 from hyphy_engine.vdj_discovery import ordinary_tail_catalog_witness
 
@@ -15,6 +16,38 @@ class QueueEligibilityHeld(BridgeError):
     def __init__(self, failure):
         self.failure=copy.deepcopy(failure)
         super().__init__(failure['reason'])
+
+
+def requires_distinct_artist_rotation(state):
+    """An ongoing set started from one recording delegates its remaining selection."""
+    startup = state.get('startup') or {}
+    order = state.get('order') or ()
+    started = state.get('startedAt')
+    if (not state.get('rollingQueue') or not order or started is None
+            or startup.get('playingAt') != started
+            or startup.get('requestedIds') != [order[0]['id']]):
+        return False
+    from hyphy_engine.rolling_queue import timed_direction_limit
+
+    limit = timed_direction_limit(state.get('agentDirection'), order)
+    return not limit or limit.kind != 'artist'
+
+
+def require_distinct_artist_additions(state, order, new_sources):
+    """Validate newly planned handoffs while keeping the original and manual choices."""
+    if not requires_distinct_artist_rotation(state):
+        return
+    current = state['order']
+    kept_edges = {(left['id'], right['id']) for left, right in zip(current, current[1:])}
+    sources = {**state['setlist'].get('sourceById', {}), **new_sources}
+    pinned = set(state.get('setPins', ()))
+    for outgoing, incoming in zip(order, order[1:]):
+        edge = outgoing['id'], incoming['id']
+        if edge in kept_edges or sources.get(incoming['id']) != 'planner' or incoming['id'] in pinned:
+            continue
+        outgoing_credits, incoming_credits = credit(outgoing.get('artist')), credit(incoming.get('artist'))
+        if not outgoing_credits or not incoming_credits or not outgoing_credits.isdisjoint(incoming_credits):
+            raise ValueError('Automatic continuation needs a different credited artist for the next track.')
 
 
 def unprotected_automatic_choice(state, queued, track_id, *, keep_siblings=False):

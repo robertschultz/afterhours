@@ -813,6 +813,7 @@ class OpeningTests(unittest.TestCase):
                 first.update(id='virtualdj:'+identity(expected_locator),catalog={'provider':'beatport','track_id':'101'},
                              engine={'selection_id':identity(expected_locator),'folder_id':folder_id})
                 second['engine']['folder_id']=folder_id
+                second['artist'] = 'Related Artist'
                 session.folder={'id':folder_id}
                 session.update(order=[],candidates=[first],phase='catalog-ready')
                 session.choose_rotation=Mock(return_value=(1,2))

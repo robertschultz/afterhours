@@ -31,7 +31,7 @@ from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS, OpeningArtistL
 from hyphy_engine import opening_recovery, session_curation, queue_planning
 from hyphy_engine import prompt_plan
 from hyphy_engine import genre_trajectory
-from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
+from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, requires_distinct_artist_rotation, skipped_message
 from hyphy_engine.planner_journal import PlannerJournal, comparison
 from hyphy_engine import conversation_feed
 from hyphy_engine import catalog_browser
@@ -3427,6 +3427,8 @@ class DJAgent:
                             targets=staged.get('tempoTargets') if staged else s.get('tempoTargets')
                             if blends is None and isinstance(source,list) and len(source)==len(p['trackIds'])-1:blends=copy.deepcopy(source)
                             if 'tempo_targets' not in tempo and targets is not None:tempo['tempo_targets']=copy.deepcopy(targets)
+                    if not paused and not self.evaluation_from_turn and requires_distinct_artist_rotation(s):
+                        tempo['source'] = 'planner'
                     self.session.revise_queue(p['trackIds'],reason=p['reason'],mix_transitions=blends,**tempo)
                     message=self.session.snapshot()['message']
                 elif (error:=execution_error(s)):

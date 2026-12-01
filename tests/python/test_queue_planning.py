@@ -310,6 +310,79 @@ class QueuePlanningTests(unittest.TestCase):
                     self.assertEqual(fallback['protectedIds'], ['a','b'])
                     self.assertEqual(fallback['status'], 'needs-analysis')
 
+    def single_record_rolling_set(self, *future):
+        opener = catalog_track('netsearch://bp100', 'Requested Opener', 'Seed', bpm=125)
+        self.session.update(order=[], candidates=[opener, *future])
+        self.session.plan([opener['id']], _single_rolling_opener=True)
+        self.session.update(active=True, phase='playing', index=0, startedAt=100,
+                            agentDirection='Play Seed', rollingQueue={'status':'ready'},
+                            startup={'id':'opening','requestedIds':[opener['id']],'playingAt':100,'status':'ready'},
+                            executionPlan={'id':'plan','applied':True,'targetBpm':125})
+        return opener
+
+    def test_single_record_rolling_set_skips_same_credit_even_when_the_cue_is_warm(self):
+        warm = catalog_track('netsearch://bp101', 'Warm Native Cue', 'Guest feat. Seed', bpm=125)
+        unknown = catalog_track('netsearch://bp102', 'Missing Artist', '', bpm=125)
+        opener = self.single_record_rolling_set(warm, unknown)
+        self.session.analysis_cache[warm['id']] = {'id':warm['id'],'preparationSeconds':30,
+                                                  'cueCandidates':[{'replayVerified':True}]}
+        roller = RollingQueue()
+        roller.tick(self.session, 8)
+        self.assertIsNone(self.session.state['queuedUpdate'])
+        self.assertEqual([row['id'] for row in self.session.state['order']], [opener['id']])
+
+        other = catalog_track('netsearch://bp103', 'Related Mix', 'Neighbor', bpm=126)
+        self.session.update(candidates=[opener, warm, unknown, other])
+        roller.tick(self.session, 8)
+        staged = self.session.state['queuedUpdate']
+        self.assertEqual(staged['rollingTrackId'], other['id'])
+        self.assertEqual(staged['protectedIds'], [opener['id']])
+        self.assertEqual([row['id'] for row in staged['tracks']], [opener['id'], other['id']])
+
+    def test_single_record_rolling_set_checks_every_planned_new_edge_and_keeps_manual_intent(self):
+        same = catalog_track('netsearch://bp101', 'Another Seed Track', 'Seed', bpm=125)
+        next_track = catalog_track('netsearch://bp102', 'First Neighbor', 'Another Artist', bpm=126)
+        repeat_neighbor = catalog_track('netsearch://bp103', 'Neighbor Followup', 'Another Artist', bpm=126)
+        opener = self.single_record_rolling_set(same, next_track, repeat_neighbor)
+        fresh = [opener['id'], next_track['id']]
+        self.session.revise_queue(fresh, source='planner')
+        staged = self.session.state['queuedUpdate']['id']
+        with self.assertRaisesRegex(ValueError, 'different credited artist'):
+            self.session.revise_queue([*fresh, repeat_neighbor['id']], source='planner')
+        self.assertEqual(self.session.state['queuedUpdate']['id'], staged)
+
+        manual = [opener['id'], same['id']]
+        self.session.revise_queue(manual, source='operator')
+        self.session.revise_queue([*manual, next_track['id']], source='planner')
+        updated = self.session.state['queuedUpdate']
+        self.assertEqual(updated['sourceById'][same['id']], 'operator')
+        self.assertEqual([row['id'] for row in updated['tracks']], [*manual, next_track['id']])
+
+        self.session.update(queuedUpdate=None, agentDirection='Play only house')
+        with self.assertRaisesRegex(ValueError, 'different credited artist'):
+            self.session.revise_queue(manual, source='planner')
+        self.session.update(agentDirection='Play only Seed')
+        self.session.revise_queue(manual, source='planner')
+        self.assertEqual([row['id'] for row in self.session.state['queuedUpdate']['tracks']], manual)
+
+    def test_background_model_cannot_bypass_the_native_artist_gate(self):
+        repeat = catalog_track('netsearch://bp101', 'Another Seed Track', 'Seed', bpm=125)
+        opener = self.single_record_rolling_set(repeat)
+        agent = dj_agent.DJAgent(self.session, evaluator=Mock())
+        state = self.session.snapshot()
+        wanted = [opener['id'], repeat['id']]
+        revision = agent.state['revision']
+        agent.state['proposal'] = {**dj_agent.validate_decision(decision(wanted), state),
+                                   'contextKey':dj_agent.context_key(state),
+                                   'revision':revision,'status':'proposed'}
+        with self.assertRaisesRegex(ValueError, 'different credited artist'):
+            agent.apply(revision)
+        self.assertIsNone(self.session.state['queuedUpdate'])
+
+        agent.evaluation_from_turn = True
+        agent.apply(revision)
+        self.assertEqual([row['id'] for row in self.session.state['queuedUpdate']['tracks']], wanted)
+
     def test_trusted_related_artist_does_not_override_the_ordinary_mix_style(self):
         scenarios = (
             ('Techno', 'House', '', 'c'),

@@ -10,6 +10,7 @@ from threading import Thread
 
 from hyphy_engine import ai_mix, playback_requests
 from hyphy_engine.audio_analysis import exceeds_scan_duration
+from hyphy_engine.catalog import recording_digest
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.native_sources import exact_native_catalog_reference
 
@@ -146,7 +147,13 @@ def catalog_evidence(crate, direction, candidates):
         cached = crate.opening_year_evidence(start or 1900, end or 2100) + cached
     records = {}
     for track in (*candidates, *cached):
-        locator = exact_native_catalog_reference(track.get('id'), track.get('catalog'))
+        track_id = track.get('id')
+        locator = exact_native_catalog_reference(track_id,track.get('catalog'))
+        engine = track.get('engine') or {}
+        if not locator and engine.get('name')=='virtualdj' and recording_digest(track_id,namespace='virtualdj'):
+            # Older crate rows are still useful as leads. Their cache IDs
+            # cannot authorize a provider search result or a native move.
+            locator = ('native-crate',track_id)
         artist = track.get('artist')
         title = track.get('title')
         if not locator or locator in records or not artist or not title or short_or_overlong(track):

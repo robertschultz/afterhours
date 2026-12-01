@@ -1,13 +1,14 @@
 """Operator intent to verified start, with fake providers and no native audio."""
 import copy
+import json
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from hyphy_engine.dj_agent import DJAgent
-from hyphy_engine.playback_requests import explicit_talk_limit, intent, talk_scope
+from hyphy_engine.dj_agent import DJAgent, planning_request
+from hyphy_engine.playback_requests import explicit_talk_limit, intent, named_query, open_choice, talk_scope
 from test_agent_scenarios import ScenarioSession
 from test_dj_agent import Session, decision, settled
 
@@ -286,6 +287,186 @@ class PlaybackRequestTests(unittest.TestCase):
         for text in ('go play some music later', 'go play some music if the room is ready',
                      'go play some music in two hours', 'please do not go play some music'):
             self.assertIsNone(intent(text), text)
+
+    def test_unspecified_talk_choices_use_approved_semantic_start(self):
+        for text in ('Surprise me.', 'Can you play something else?', 'You pick the music.'):
+            with self.subTest(text=text):
+                session, agent, evaluator = self.make()
+                original = session.snapshot()
+                agent.enable(True,seconds=120,requests=6)
+                proposal = self.model_start('choose-for-me',['c','d'])
+                if text.startswith('Surprise'):
+                    proposal.pop('sessionScope')
+                evaluator.return_value=(proposal,{})
+                with patch.object(session,'new_set',wraps=session.new_set) as clear, \
+                     patch.object(session,'start',wraps=session.start) as start:
+                    agent.message(text,source='voice',message_id='choose-for-me',approved=True)
+                    self.drain(agent)
+                    clear.assert_not_called()
+                    self.assertTrue(start.call_args.kwargs['rolling_queue'])
+                request=agent.snapshot()['playbackRequest']
+                self.assertEqual((request['id'],request['status'],request['orderIds']),
+                                 ('choose-for-me','playing',['c','d']))
+                self.assertEqual(session.snapshot()['id'],original['id'])
+                self.assertEqual(session.calls,[('start',)])
+                packet=evaluator.call_args.args[0]
+                self.assertTrue(packet['canRequestStart'])
+                self.assertEqual(packet['operatorRequest']['text'],text)
+                instructions=json.loads(planning_request(packet)[0])['instructions']
+                self.assertIn('Choose fitting music. Use concrete catalog terms.',instructions)
+                unrelated={**packet,'reason':'refill upcoming queue'}
+                self.assertNotIn('Choose fitting music. Use concrete catalog terms.',
+                                 json.loads(planning_request(unrelated)[0])['instructions'])
+                self.assertTrue(open_choice(text))
+                self.assertIsNone(named_query(text))
+        self.assertEqual(named_query('Play Something Else by a Named Artist'),'something else by a named artist')
+        self.assertEqual(named_query('Play "Something Else"'),'"something else"')
+        self.assertFalse(open_choice('Surprise me when I get back.'))
+
+    def test_model_cannot_send_generic_voice_text_to_the_catalog(self):
+        session, agent, evaluator = self.make(True)
+        original = session.snapshot()
+        agent.enable(True,seconds=120,requests=6)
+        proposal=self.model_start('generic-search')
+        proposal.update(trackIds=[],search={'query':'something else','artist':'','genre':'','bpmMin':40,'bpmMax':300})
+        evaluator.return_value=(proposal,{})
+        agent.message('Can you play something else?',source='voice',message_id='generic-search',approved=True)
+        settled(agent)
+        request=agent.snapshot()['playbackRequest']
+        self.assertEqual((request['id'],request['status']),('generic-search','failed'))
+        self.assertIn('concrete catalog search',request['message'])
+        self.assertEqual(session.snapshot()['order'],original['order'])
+        self.assertEqual(session.calls,[])
+
+    def test_open_ended_talk_steers_the_playing_set_without_starting_or_resetting(self):
+        for text in ('Surprise me','Start a fresh set'):
+            with self.subTest(text=text):
+                session, agent, evaluator = self.make(True)
+                session.update(active=True,phase='playing',index=0,telemetry={'decks':[{'id':'a','playing':True}]})
+                agent.enable(True,seconds=120,requests=6)
+                agent.state['direction']='Previous strict disco set.'
+                agent.state['messages']=[{'id':'previous','role':'user','source':'voice','text':'Only disco.','at':agent.clock()}]
+                agent.audience_request('old request','a'*32)
+                evaluator.return_value=(decision(['a','b','d']),{})
+                agent.message(text,source='voice',message_id='steer-next',approved=True)
+                settled(agent)
+                packet=evaluator.call_args.args[0]
+                self.assertNotIn('canRequestStart',packet)
+                self.assertEqual([row['id'] for row in session.snapshot()['order']],['a','b','c'])
+                self.assertEqual([row['id'] for row in session.snapshot()['queuedUpdate']['tracks']],['a','b','d'])
+                self.assertIsNone(agent.snapshot()['playbackRequest'])
+                self.assertEqual(session.calls,[])
+                if text=='Start a fresh set':
+                    self.assertEqual(packet['queueMode'],'replace')
+                    self.assertEqual(packet['direction'],'')
+                    self.assertEqual([m['id'] for m in packet['messages']],['steer-next'])
+                    self.assertEqual(packet['audienceRequests'],[])
+                    self.assertEqual(packet['pastSets'],[])
+                    self.assertEqual(agent.audience_requests,[])
+                else:
+                    self.assertEqual(packet['queueMode'],'steer')
+                    self.assertEqual(packet['direction'],'Previous strict disco set.')
+                    self.assertEqual(packet['audienceRequests'][0]['text'],'old request')
+
+    def test_pending_fresh_cleanup_gets_a_single_scoped_blocked_talk_receipt(self):
+        for text in ('Can you play something else?', 'Surprise me', 'Play Daft Punk'):
+            with self.subTest(text=text):
+                session, agent, evaluator = self.make(True)
+                session.update(phase='stopped',resumeBlocked=True,cleanupPending={'analysis':[
+                    {'deck':3,'identityChanged':True,'error':'Private native path'},
+                    {'deck':4,'identityChanged':True,'error':'Private native path'}]})
+                original=session.snapshot()
+                agent.enable(True,seconds=120,requests=6)
+                with patch.object(session,'prepare_fresh_set',wraps=session.prepare_fresh_set) as cleanup:
+                    state=agent.message(text,source='voice',message_id='blocked-voice',approved=True)
+                    duplicate=agent.message(text,source='voice',message_id='blocked-voice',approved=True)
+                    cleanup.assert_called_once()
+                receipt=state['playbackRequest']
+                self.assertEqual(receipt,duplicate['playbackRequest'])
+                self.assertEqual((receipt['id'],receipt['status']),('blocked-voice','failed'))
+                self.assertIn('spare decks C and D',receipt['message'])
+                self.assertNotIn('Private native path',receipt['message'])
+                self.assertEqual(session.snapshot(),original)
+                self.assertEqual(session.calls,[])
+                evaluator.assert_not_called()
+
+    def test_active_fresh_search_has_the_original_running_owner(self):
+        for change in ('stopped','new worker','normal handoff'):
+            with self.subTest(change=change):
+                session, agent, evaluator = self.make(True)
+                session.update(active=True,phase='playing',index=0,startedAt=100,
+                               telemetry={'decks':[{'id':'a','playing':True}]})
+                before=session.snapshot()['order']
+                agent.enable(True,seconds=120,requests=6)
+                evaluator.return_value=(decision(search={'query':'Disco','artist':'','genre':'',
+                                                          'bpmMin':40,'bpmMax':300}),{})
+                agent.message('Start a fresh set',source='voice',message_id='fresh-search',approved=True)
+                settled(agent)
+                self.assertEqual(session.calls[0][0],'search')
+                self.assertTrue(agent.awaiting_catalog)
+                session.finish_search()
+                if change=='stopped':
+                    session.update(phase='stopped')
+                else:
+                    if change=='new worker':
+                        session._transport_generation+=1
+                    session.update(active=True,phase='playing',index=1,telemetry={'decks':[{'id':'b','playing':True}]})
+                evaluator.return_value=(decision(['a','b','c','d']),{})
+                agent.tick(force=True)
+                settled(agent)
+                self.assertEqual(session.snapshot()['order'],before)
+                if change=='normal handoff':
+                    self.assertEqual(evaluator.call_count,2)
+                    for call in evaluator.call_args_list:
+                        packet=call.args[0]
+                        self.assertTrue(packet['freshActiveSet'])
+                        instructions=json.loads(planning_request(packet)[0])['instructions']
+                        self.assertIn('Fresh set: replace unprotected future picks.',instructions)
+                    self.assertEqual([row['id'] for row in session.snapshot()['queuedUpdate']['tracks']],['a','b','c','d'])
+                else:
+                    self.assertEqual(evaluator.call_count,1)
+                    self.assertIsNone(session.snapshot()['queuedUpdate'])
+                    self.assertIn('original playing set changed',agent.snapshot()['message'])
+                    self.assertFalse(agent.awaiting_catalog)
+
+    def test_blocked_idle_start_retires_an_older_voice_selection_writer(self):
+        session, agent, evaluator = self.make(True)
+        agent.enable(True,seconds=120,requests=6)
+        entered=threading.Event()
+        release=threading.Event()
+        self.addCleanup(release.set)
+
+        def decide(packet):
+            entered.set()
+            if not release.wait(2):
+                raise TimeoutError('Expected the replacement Talk request')
+            return decision(['c','d']),{}
+
+        evaluator.side_effect=decide
+        agent.message('Select a different opening.',source='voice',message_id='old-directed-picks',approved=True)
+        self.assertTrue(entered.wait(1))
+        session.update(phase='stopped',resumeBlocked=True)
+        previous=session.snapshot()['order']
+        state=agent.message('Surprise me',source='voice',message_id='new-blocked',approved=True)
+        self.assertEqual(state['playbackRequest']['status'],'failed')
+        release.set()
+        settled(agent)
+        self.assertEqual(session.snapshot()['order'],previous)
+        self.assertEqual(agent.snapshot()['playbackRequest'],state['playbackRequest'])
+        self.assertEqual(session.calls,[])
+
+    def test_open_choice_title_collision_requests_clarification_without_starting(self):
+        session, agent, evaluator = self.make(True)
+        agent.enable(True,seconds=120,requests=6)
+        row={'id':'collision','title':'Something Else','artist':'Named Artist','genre':'House','bpm':124}
+        session.update(candidates=[*session.state['candidates'],row])
+        before=session.snapshot()
+        self.assertEqual(talk_scope('Play Something Else',[row]),'finite')
+        state=agent.message('Play something else',source='voice',message_id='title-collision',approved=True)
+        self.assertIn('matches a track title',state['playbackRequest']['message'])
+        self.assertEqual(session.snapshot()['order'],before['order'])
+        self.assertEqual(session.calls,[])
+        evaluator.assert_not_called()
 
     def test_failed_native_start_settles_with_copilot_off_without_replaying(self):
         session, agent, evaluator = self.make(True)

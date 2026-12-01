@@ -152,16 +152,18 @@ def merge_cleanup_pending(*sources):
     if retained_loops:result['loops']=retained_loops
     return result
 
-def cleanup_analysis_deck(client, descriptor):
+def cleanup_analysis_deck(client, descriptor, *, verify_only=False):
     """Recover only the retained exact spare-deck ownership; never start audio."""
     row=cleanup_descriptor(descriptor);deck=row['deck'];baseline=row['baseline']
     expected_effect=baseline['effect'] or PLUGIN
     def effect_is_restored():
         return (client.query(f'deck {deck} get_effect_name 1','text')==expected_effect and
                 not as_bool(client.query(f'deck {deck} effect_active 1','bool')))
-    if row.get('identityChanged'):
-        # A different recording revoked our authority to write to this deck.
-        # Verify an operator restoration without claiming the deck again.
+    if verify_only and row['loadPending']:
+        raise BridgeError(f'Analysis deck {deck} still has an unconfirmed load. Stop explicitly before restarting.')
+    if row.get('identityChanged') or verify_only:
+        # A fresh set can verify a restored spare without dispatching an
+        # unload. A different recording revokes further write authority.
         def empty_and_stopped():
             guard_deck(client, deck)
             return (not as_bool(client.query(f'deck {deck} play', 'bool')) and

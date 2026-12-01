@@ -11,7 +11,9 @@ from unittest.mock import Mock,patch
 
 from hyphy_engine.background_analysis import BackgroundAnalysis,cleanup_analysis_deck,merge_cleanup_pending
 from hyphy_engine.preparation_pool import PreparationPool
+from hyphy_engine.playback_requests import FreshSetBlocked
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.dj_agent import DJAgent
 from hyphy_engine.session_recovery import SessionRecovery
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_mixing import NativeHandoff,TransitionMixer
@@ -70,6 +72,130 @@ class AnalysisCleanupTests(unittest.TestCase):
         p.fail_query='get_decks'
         with self.assertRaises(BridgeError):j.close(p)
         s.remember_cleanup_failure('background',j)
+
+    def test_fresh_start_checks_the_original_paused_spare_before_replacing_the_queue(self):
+        for case in ('loaded foreign','loaded owned','load pending','playing','busy','unreadable','restored'):
+            with self.subTest(case=case):
+                session, peer, job = self.owned()
+                self.addCleanup(session.crate.close)
+                self.latch(session,peer,job)
+                descriptor = session.state['cleanupPending']['analysis'][0]
+                if case=='load pending':
+                    descriptor['loadPending']=True
+                baseline = descriptor['baseline']
+                session.update(phase='stopped',order=[{'id':'previous','title':'Previous set'}])
+                before = session.snapshot()
+                peer.values.update({'deck 3 get_filepath':'operator' if case=='loaded foreign' else 'test',
+                                    'deck 3 loaded':case in ('loaded foreign','loaded owned'),
+                                    'deck 3 play':case=='playing',
+                                    'deck 3 volume':baseline['volume'],'deck 3 pfl':baseline['pfl'],
+                                    'deck 3 get_effect_name 1':baseline['effect'],'deck 3 effect_active 1':False})
+                if case=='unreadable':
+                    peer.fail_query='deck 3 play'
+                peer.commands.clear()
+                with patch.object(session,'connect',return_value=nullcontext(peer)) as connector:
+                    if case=='restored':
+                        after = session.new_set_when_clean()
+                        self.assertNotEqual(after['id'],before['id'])
+                        self.assertEqual(after['order'],[])
+                        self.assertFalse(after['resumeBlocked'])
+                        session.new_set_when_clean()  # A later clean request need not reopen native playback.
+                    elif case=='busy':
+                        with session.control_lock, self.assertRaisesRegex(FreshSetBlocked,'busy'):
+                            session.new_set_when_clean()
+                    else:
+                        with self.assertRaises(FreshSetBlocked):
+                            session.new_set_when_clean()
+                    self.assertEqual(connector.call_count,0 if case=='busy' else 1)
+                self.assertEqual(peer.commands,[])
+                if case!='restored':
+                    after=session.snapshot()
+                    self.assertEqual(after['id'],before['id'])
+                    self.assertEqual(after['order'],before['order'])
+                    self.assertTrue(after['resumeBlocked'])
+
+    def test_fresh_cleanup_does_not_release_a_loop_or_cancel_a_ramp_during_manual_play(self):
+        for case in ('playing during loop read','retained ramp','inactive loop'):
+            with self.subTest(case=case):
+                session=DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                pending={'loops':[{'deck':1,'recording':identity('outgoing'),'beats':4,'startMs':8000.0}]}
+                if case=='retained ramp':
+                    pending['ramps']=['hyphy_engine_out_low']
+                session.update(phase='stopped',order=[{'id':'previous','title':'Previous set'}],
+                               resumeBlocked=True,cleanupPending=pending)
+                before=session.snapshot()
+                playing=[False]
+                peer=Mock()
+
+                def read(script,kind=None):
+                    if script=='deck 1 loop' and case=='playing during loop read':
+                        playing[0]=True
+                        return True
+                    return playing[0] if script=='deck 1 play' else False
+
+                peer.query.side_effect=read
+                with patch.object(session,'connect',return_value=nullcontext(peer)):
+                    if case=='inactive loop':
+                        self.assertNotEqual(session.new_set_when_clean()['id'],before['id'])
+                    else:
+                        with self.assertRaises(FreshSetBlocked):
+                            session.new_set_when_clean()
+                        self.assertEqual(session.snapshot()['id'],before['id'])
+                        self.assertEqual(session.snapshot()['order'],before['order'])
+                peer.send.assert_not_called()
+
+    def test_fresh_start_cannot_apply_cleanup_from_an_older_playback_worker(self):
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        session.update(phase='stopped',order=[{'id':'previous','title':'Previous set'}])
+        before = session.snapshot()
+        prepare = session.prepare_fresh_set
+
+        def changed():
+            scope = prepare()
+            session._transport_generation += 1
+            return scope
+
+        with patch.object(session,'prepare_fresh_set',side_effect=changed):
+            with self.assertRaisesRegex(FreshSetBlocked,'queue changed'):
+                session.new_set_when_clean()
+        self.assertEqual(session.snapshot()['id'],before['id'])
+        self.assertEqual(session.snapshot()['order'],before['order'])
+
+    def test_named_fresh_talk_flushes_after_the_existing_cleanup_is_confirmed_once(self):
+        session, peer, job = self.owned()
+        self.addCleanup(session.crate.close)
+        self.latch(session,peer,job)
+        session.update(phase='stopped',order=[{'id':'previous','title':'Previous set'}])
+        before = session.snapshot()
+        baseline = session.state['cleanupPending']['analysis'][0]['baseline']
+        peer.values.update({'deck 3 loaded':False,'deck 3 volume':baseline['volume'],
+                            'deck 3 pfl':baseline['pfl'],'deck 3 get_effect_name 1':baseline['effect'],
+                            'deck 3 effect_active 1':False})
+        peer.commands.clear()
+        agent = DJAgent(session,evaluator=Mock(side_effect=AssertionError('The catalog is still searching')))
+        agent.enable(True,seconds=120,requests=6)
+
+        def connect(**kwargs):
+            self.assertEqual(session.state['order'],before['order'])
+            return nullcontext(peer)
+
+        with patch.object(session,'connect',side_effect=connect) as connector, \
+             patch.object(session,'discover_more') as discover, patch.object(agent.opening_artist,'start'):
+            first=agent.message('Play Daft Punk',source='voice',message_id='approved-new',approved=True)
+            repeated=agent.message('Play Daft Punk',source='voice',message_id='approved-new',approved=True)
+            connector.assert_called_once_with(timeout=.5,budget_seconds=3)
+            discover.assert_called_once()
+            self.assertEqual(discover.call_args.args,('daft punk',))
+        self.assertEqual(peer.commands,[])
+        self.assertFalse(session.state['resumeBlocked'])
+        self.assertNotEqual(session.state['id'],before['id'])
+        self.assertEqual(session.state['order'],[])
+        receipt=first['playbackRequest']
+        self.assertEqual(receipt,repeated['playbackRequest'])
+        self.assertEqual((receipt['id'],receipt['sessionId'],receipt['freshQueue']),
+                         ('approved-new',session.state['id'],True))
 
     def test_native_auto_headphone_cue_after_unload_allows_safe_restoration(self):
         for during_retry in (False, True):

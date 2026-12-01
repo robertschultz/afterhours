@@ -2893,7 +2893,8 @@ class DJAgent:
 
     def opener_search_options(self, snapshot, nonce):
         request=self.playback_request or {}
-        if (not callable(getattr(type(self.session),'start_rolling_opening',None))
+        if (getattr(self.session,'native_analysis',False) is not True
+                or not callable(getattr(type(self.session),'start_rolling_opening',None))
                 or request.get('source')!='voice' or request.get('status')!='choosing'
                 or request.get('scope') in ('finite','clarify') or request.get('genreTrajectory')
                 or not playback_requests.idle_decks(snapshot) or snapshot.get('order')

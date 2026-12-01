@@ -2,21 +2,134 @@
 import re
 from difflib import SequenceMatcher
 
-from hyphy_engine.dj_discovery import credit, normalized
+from hyphy_engine.dj_discovery import HOUSE_STYLES, credit, normalized
+from hyphy_engine.genre_trajectory import MAX_ENTRIES, genre_label
 
 
 NAMED_PLAY = re.compile(r'^(?:play|start playing|start (?:a |the )?(?:new )?(?:dj )?(?:session|set|mix) (?:based on|inspired by|with|of|around|featuring))\s+(\S.*)$')
 # Detect only clear limits this automatic Talk entry point cannot enforce.
+SMALL_NUMBERS = (
+    'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
+    'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen',
+)
+TENS = ('twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety')
+NUMBER_VALUES = {**{name: value for value, name in enumerate(SMALL_NUMBERS)},
+                 **{name: 10 * value for value, name in enumerate(TENS, 2)}}
+UNITS = '|'.join(SMALL_NUMBERS[1:10])
+WORD_NUMBER = (
+    rf"{'|'.join(SMALL_NUMBERS)}|(?:{'|'.join(TENS)})(?:[- ](?:{UNITS}))?"
+)
+COUNT_NUMBER = rf"(?:{WORD_NUMBER}|\d+)"
+DURATION = rf"(?:(?:half )?an?|{COUNT_NUMBER}) (?:seconds?|minutes?|hours?)(?: and a half)?"
+TRACK_KIND = r"(?:songs?|tracks?|recordings?|picks?)"
+TRACK_COUNT = (
+    rf"{COUNT_NUMBER} "
+    r"(?:more )?(?:(?!(?:seconds?|minutes?|hours?|per)\b)[\w'-]+ ){0,3}"
+    rf"{TRACK_KIND}(?![\w -]*\bevery\b)"
+)
 SPOKEN_BOUND = re.compile(
     r"\b(?:and then stop|then stop|keep it to|stick to|only play|play only|only$|exclusively$|"
     r"(?:play|start) (?:the |this |whole |full )?album|the (?:whole|entire) album|album$|"
     r"from start to finish|front to back|until (?:noon|midnight|\d)|"
-    r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|\d+) "
-    r"(?:more )?(?:(?!(?:seconds?|minutes?|hours?|per)\b)[\w'-]+ ){0,3}"
-    r"(?:songs?|tracks?|recordings?)(?![\w -]*\bevery\b)|"
-    r"(?:for |don't exceed |no more than )(?:(?:half )?an?|\d+|one|two|three|ten) "
-    r"(?:minutes?|hours?)(?!\s+(?:per|each)\b)|\d+[- ](?:seconds?|minutes?|hours?) (?:set|mix))\b"
+    rf"{TRACK_COUNT}|"
+    rf"(?:for |don't exceed |no more than |capped at ){DURATION}(?!\s+(?:per|each)\b)|"
+    rf"{COUNT_NUMBER}[- ]{TRACK_KIND}[- ](?:set|mix|session|queue)|"
+    r"\d+[- ](?:seconds?|minutes?|hours?) (?:set|mix))\b"
 )
+BARE_DURATION = re.compile(rf"(?:play(?: me)?|start playing|put on) (?:for )?{DURATION}")
+TALK_LIMIT_COMMAND = re.compile(
+    r"^(?:(?:i (?:only )?want|i'd like) to )?(?:(?:only|just) )?"
+    r"(?:play|start|put|hear|keep|stick|open|begin|kick off)\b"
+)
+OPENING_COUNT = re.compile(
+    rf"\b(?:(?:opening|first|initial)|(?:open|start|begin|kick off)(?: the set)? with) {COUNT_NUMBER}\b"
+)
+PLAY_PREFACE = re.compile(
+    rf"(?:play(?: me)?(?: (?:a set|the set|{DURATION}|a (?:{WORD_NUMBER})-(?:minute|hour) set))?|"
+    r"start (?:a|the) set)[,.;] "
+)
+PHASE_LINK = re.compile(r"[,.;]? (?:and )?(?:then|after that,?|(?P<followed_by>followed by)) ")
+GENRE_WORDS = r"[\w&'-]+(?: [\w&'-]+)*?"
+OPEN_WITH = r"(?:open|start|begin|kick off)(?: the set)? with"
+DECLARED_COUNT = rf"(?P<count>{COUNT_NUMBER})"
+FIRST_COUNT = rf"(?:the )?(?:opening|first|initial) {DECLARED_COUNT} {TRACK_KIND}"
+OPENING_GENRES = (
+    re.compile(rf"{OPEN_WITH} {DECLARED_COUNT} (?P<genres>{GENRE_WORDS}) {TRACK_KIND}"),
+    re.compile(rf"{OPEN_WITH} {DECLARED_COUNT} {TRACK_KIND} split between (?P<genres>{GENRE_WORDS})"),
+    re.compile(rf"split {FIRST_COUNT} between (?P<genres>{GENRE_WORDS})(?: when available)?"),
+    re.compile(rf"use {FIRST_COUNT} for (?P<genres>{GENRE_WORDS})"),
+    re.compile(rf"for {FIRST_COUNT},? (?:choose|pick|play) (?P<genres>{GENRE_WORDS})"),
+)
+OPENING_RATIO = re.compile(
+    rf"for {FIRST_COUNT},? (?:choose|pick|play) (?:about |roughly )?"
+    rf"(?P<left_count>{COUNT_NUMBER}) (?P<left>{GENRE_WORDS}) {TRACK_KIND} for every "
+    rf"(?P<right_count>{COUNT_NUMBER}) (?P<right>{GENRE_WORDS}) {TRACK_KIND}"
+)
+MOVE_INTO = r"(?:bridge|blend|move|shift|transition|segue|ease|head|switch|take (?:me|us))"
+DESTINATION = re.compile(
+    rf"(?:{MOVE_INTO}(?: gradually| slowly)? (?:into|to|towards?)|"
+    rf"continue with|follow (?:it|that) up with|play) (?P<target>{GENRE_WORDS})"
+)
+BRIDGE = re.compile(
+    rf"(?:bridge through|blend through|use|play|add) {DECLARED_COUNT} (?P<genres>{GENRE_WORDS}) {TRACK_KIND} "
+    rf"(?:to {MOVE_INTO} |before (?:moving|transitioning|blending|shifting) )?"
+    rf"(?:into|to|towards?) (?P<target>{GENRE_WORDS})"
+)
+# Only known genre names may qualify a counted opening for the scope exception.
+# Imported labels remain searchable but cannot extend this vocabulary.
+OPENING_STYLES = frozenset((
+    *HOUSE_STYLES, 'soulful house', 'disco house', 'funky house', 'french house', 'afro house', 'progressive house',
+    'acid house', 'disco', 'boogie', 'brazilian boogie', 'funk', 'soul', 'jazz', 'gospel', 'r and b', 'hip hop',
+    'pop', 'rock', 'reggae', 'techno', 'trance', 'garage', 'uk garage', 'drum and bass', 'breakbeat', 'broken beat',
+    'no wave', 'ambient', 'downtempo',
+))
+
+
+def supported_count(number):
+    if number.isdecimal():
+        return len(number) <= len(str(MAX_ENTRIES)) and 1 <= int(number) <= MAX_ENTRIES
+    tens, _, units = number.replace('-', ' ').partition(' ')
+    return 1 <= NUMBER_VALUES.get(tens, 0) + NUMBER_VALUES.get(units, 0) <= MAX_ENTRIES
+
+
+def genre_group(words):
+    if genre_label(words) in OPENING_STYLES:
+        return True
+    return any(genre_label(words[:link.start()]) in OPENING_STYLES
+               and genre_label(words[link.end():]) in OPENING_STYLES
+               for link in re.finditer(r' (?:and|or) ', words))
+
+
+def opening_track_phase(value, catalog):
+    """Exempt only a complete affirmative opening-and-continuation instruction."""
+    if not TALK_LIMIT_COMMAND.match(value):
+        return False
+    preface = PLAY_PREFACE.match(value)
+    body = value[preface.end():] if preface else value
+    link = PHASE_LINK.search(body)
+    if not link:
+        return False
+    opening, following = body[:link.start()], body[link.end():]
+    ratio = OPENING_RATIO.fullmatch(opening)
+    if ratio:
+        styles = {genre_label(ratio[side]) for side in ('left', 'right')}
+        if (len(styles) != 2 or not styles <= OPENING_STYLES
+                or not all(supported_count(ratio[key]) for key in ('count', 'left_count', 'right_count'))):
+            return False
+    elif not any((match := pattern.fullmatch(opening)) and supported_count(match['count'])
+                 and genre_group(match['genres'])
+                 for pattern in OPENING_GENRES):
+        return False
+    if link['followed_by']:
+        target = genre_label(following) if re.fullmatch(GENRE_WORDS, following) else ''
+    elif bridge := BRIDGE.fullmatch(following):
+        if not supported_count(bridge['count']) or not genre_group(bridge['genres']):
+            return False
+        target = genre_label(bridge['target'])
+    else:
+        direct = DESTINATION.fullmatch(following)
+        target = genre_label(direct['target']) if direct else ''
+    return target in OPENING_STYLES and not any(genre_label(row.get('title')) == target for row in catalog)
 
 
 def explicit_talk_limit(text,catalog=(),*,clarification=False):
@@ -25,8 +138,9 @@ def explicit_talk_limit(text,catalog=(),*,clarification=False):
         return False
     if clarification and re.fullmatch(r'(?:just |only )?(?:a few|a couple|[1-9]|one|two|three|four)',value):
         return True
-    return bool(re.match(r"^(?:(?:i (?:only )?want|i'd like) to )?(?:(?:only|just) )?(?:play|start|put|hear|keep|stick)\b",value)
-                and (SPOKEN_BOUND.search(value) or value.startswith('i only want ')))
+    return bool(TALK_LIMIT_COMMAND.match(value) and (
+        BARE_DURATION.fullmatch(value) or OPENING_COUNT.search(value)
+        or SPOKEN_BOUND.search(value) or value.startswith('i only want ')))
 
 
 def named_query(text):
@@ -64,7 +178,7 @@ def talk_scope(text,catalog=(),*,selected=()):
     query=talk_music_query(value) or (named[1] if named else '')
     clean=normalized(query)
     if not clean:
-        return None
+        return 'ongoing' if opening_track_phase(value,catalog) else None
     titles={normalized(track.get('title')) for track in catalog}
     topics={name for track in catalog for name in
             {normalized(track.get('artist')),normalized(track.get('genre')),*credit(track.get('artist'))}}
@@ -72,6 +186,8 @@ def talk_scope(text,catalog=(),*,selected=()):
         return None
     if clean in titles or (' by ' in query and any(talk_track_matches(text,row) for row in catalog)):
         return 'finite'
+    if OPENING_COUNT.search(value):
+        return 'ongoing' if opening_track_phase(value,catalog) else None
     broad=re.sub(r'^(?:some music by |something (?:by|from) |music (?:by|from) |some )','',clean)
     if clean in topics or (broad and broad in topics and broad not in titles):
         return 'ongoing'
@@ -81,7 +197,7 @@ def talk_scope(text,catalog=(),*,selected=()):
             selected_titles={normalized(track.get('title')) for track in selected if artist in credit(track.get('artist'))}
             if len(selected_titles-{''})>=2:
                 return 'ongoing'
-    return None
+    return 'ongoing' if opening_track_phase(value,catalog) else None
 
 
 def truncated_artist(query, artist_names):
@@ -151,6 +267,7 @@ def normalized_intent(text):
 def fresh_voice_request(text, snapshot):
     command=normalized_intent(text)
     if not command or queue_intent(command):return False
+    if opening_track_phase(command,snapshot.get('candidates',[])):return False
     meaning=intent(text)
     if meaning not in ('start','select-and-start','fresh-start'):return False
     if meaning=='select-and-start' and not named_query(text):return False

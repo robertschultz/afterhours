@@ -1143,8 +1143,43 @@ class SessionTests(unittest.TestCase):
         self.assertIn('signal was below the verification floor',session.state['message'])
         self.assertIn('Automatic mixing is paused',session.state['message'])
 
+    def test_bounded_flat_tempo_recovery_needs_a_fresh_exact_matched_pair_and_exit(self):
+        for evidence in ('matched','matched-background','unmatched','changed-deck','changed-fader',
+                         'unverified-cue','pending','pitch-limit','linked','cleanup','late-cleanup'):
+            with self.subTest(evidence=evidence):
+                self.simulate_run(30,8,128,bpms=[120]*4,control='flat-drift-'+evidence,
+                                  background=evidence=='matched-background')
+
+    def test_recovered_pitch_write_is_native_guarded_if_pitch_link_changes_during_dispatch(self):
+        from hyphy_engine.playback import Reading
+        from hyphy_engine.virtualdj_playback import VirtualDJConnection
+        session=DJSession(threading.Lock())
+        recording={'id':'2','engine':{'selection_id':identity('2')}}
+        session.sleep=lambda _seconds:None
+
+        class Peer:
+            linked=False
+            writes=[]
+            def query(self,script,kind=None):
+                return {'pitch_lock':self.linked,'deck 2 play':False,'deck 2 get_filepath':'2',
+                        'deck 2 get_bpm absolute':120,'deck 2 is_fluid':False}[script]
+            def send(self,script):
+                self.linked=True  # Native state changed after the host's last read.
+                self.writes.append(script)
+                if not script.startswith('pitch_lock ? nothing :'):
+                    raise AssertionError('An unconditional pitch write would move the playing deck.')
+
+        peer=Peer()
+        client=VirtualDJConnection(peer)
+        with self.assertRaisesRegex(BridgeError,'unlinked pitch'):
+            session.match_tempo(client,recording,2,120.4,guarded_pitch=True)
+        self.assertEqual(peer.writes,['pitch_lock ? nothing : deck 2 play ? nothing : deck 2 pitch 100.333333%'])
+        self.assertTrue(client.read(Reading('linked_pitch')))
+
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False):
         """Deterministic peer simulation; this does not play or assess music."""
+        flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
+        flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
         pre_fader = short_eq and control.startswith('short-eq-prefader-')
         final_runway = short_eq and control.startswith('short-eq-final-runway-')
@@ -1310,6 +1345,22 @@ class SessionTests(unittest.TestCase):
                 if key=='pitch':
                     d=decks[deck-1];d['bpm']=pool[int(d['id'])]['bpm']*(1+(controls[deck][key]-.5)*.16)
         def telemetry(c,**kwargs):
+            if flat_drift=='matched-background' and s.state['index']==3:
+                s.update(rollingQueue=None)  # End the finite witness after the staged queue adopts.
+            if flat_drift and s.state['phase']=='playing' and s.state['index']==0 and s.state.get('timing'):
+                if not flat_observations:
+                    decks[0]['bpm']=120.4
+                    if flat_drift!='unmatched':decks[1]['bpm']=120.4
+                    if flat_drift=='unverified-cue':s.state['analysis']['tracks'][0]['cueCandidates']=[]
+                elif len(flat_observations)==1:
+                    if flat_drift=='changed-deck':decks[1]['id']='3'
+                    if flat_drift=='changed-fader':cross[0]=.25
+                    if flat_drift=='pending':s.state['copilot']['command']={'id':'operator','status':'pending'}
+                    if flat_drift=='cleanup':s.update(resumeBlocked=True,cleanupPending={'unknown':True})
+                elif len(flat_observations)==2 and flat_drift=='late-cleanup':
+                    s.update(resumeBlocked=True,cleanupPending={'unknown':True})
+                flat_observations.append(now[0])
+                decks[1]['position']=s.state['executionPlan']['selections'][1]['entrySeconds']
             if short_eq:
                 for deck in decks:
                     deck['phaseClock']=now[0]
@@ -1429,7 +1480,8 @@ class SessionTests(unittest.TestCase):
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
-        def prepare(c,track,deck,target,cue=None,checked=None):
+        def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False):
+            if flat_drift and target==120.4:self.assertTrue(guarded_pitch)
             if quick_insert and track['id']=='3' and checked is None:
                 from hyphy_engine.vdj_session import TrackMetadataChanged
                 raise TrackMetadataChanged({**track,'camelot':'1A'})
@@ -1530,7 +1582,7 @@ class SessionTests(unittest.TestCase):
                     cross[0]=1
                 return cross[0]
             if script=='mixermode':return True
-            if script=='pitch_lock':return False
+            if script=='pitch_lock':return flat_drift=='linked' and len(flat_observations)>1
             if script in ('fake_eq','fake_mixer'):return False
             _,deck,key=script.split(maxsplit=2);deck=int(deck)
             if key=='masterdeck':return master[0]==deck
@@ -1579,7 +1631,8 @@ class SessionTests(unittest.TestCase):
                 elif control=='short-eq-endpoint-pause-receipt-expired' and len(endpoint_attempts)==3:
                     sleep(.35)
             if key=='get_bpm':return decks[deck-1]['bpm']
-            if key=='get_bpm absolute':return pool[int(decks[deck-1]['id'])]['bpm']
+            if key=='get_bpm absolute':
+                return 111.3 if flat_drift=='pitch-limit' and flat_observations else pool[int(decks[deck-1]['id'])]['bpm']
             if key=='get_filepath':return decks[deck-1]['id']
             if key=='pitch_range':return .08
             if key=='pitch':return .5+(decks[deck-1]['bpm']/pool[int(decks[deck-1]['id'])]['bpm']-1)/.16
@@ -1879,7 +1932,8 @@ class SessionTests(unittest.TestCase):
             self.enterContext(patch.object(TransitionMixer,'verify_short_fade_controls',final_read))
         if control=='short-eq-source-loss':
             self.enterContext(patch('hyphy_engine.vdj_session.swap_for_cues',return_value=None))
-        wire = nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved else patch.object(s,'send',side_effect=send)
+        wire = (nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved or flat_drift=='late-cleanup'
+                else patch.object(s,'send',side_effect=send))
         with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),wire,patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
             if control in ('handback','paused-handback'):
                 from hyphy_engine.dj_agent import DJAgent
@@ -2020,6 +2074,29 @@ class SessionTests(unittest.TestCase):
                 controls[2].update(eq_low_freq=.5,eq_mid_freq=.5)
                 from hyphy_engine.vdj_mixing import TransitionMixer
                 TransitionMixer(s.q,s.send).preflight(Peer())
+                return
+            elif flat_drift:
+                from hyphy_engine.tempo_planner import FlatTempoChanged
+                if flat_drift in ('matched','matched-background'):
+                    s.start(rolling_queue=background,**timed_options)
+                    recovered=[row for row in s.state['events'] if row.get('observedBpm')==120.4
+                               and row.get('previousBpm')==120]
+                    self.assertEqual(len(recovered),1)
+                    self.assertEqual(s.state['executionPlan']['tempoSchedule'][0]['toBpm'],120)
+                    self.assertEqual(s.state['transitions'][0]['tempoPlan']['toBpm'],120.4)
+                    self.assertEqual(sync_sources,[(2,1),(1,2),(2,1)])
+                    self.assertFalse(any('deck 1 pitch' in cmd for cmd,_,_ in sent))
+                    if background:
+                        self.assertTrue(revised[0] and scan_jobs)
+                        self.assertEqual(s.state['lastQueueApplication']['trackIds'],['0','1','2','3'])
+                else:
+                    if flat_drift=='late-cleanup':
+                        with self.assertRaisesRegex(BridgeError,'held for native cleanup'):s.start(**timed_options)
+                    else:
+                        with self.assertRaises(FlatTempoChanged):s.start(**timed_options)
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertFalse(decks[1]['playing'])
+                    self.assertEqual(sync_sources,[])
                 return
             elif control in ('slow-mixer-expired','slow-mixer-fader','slow-mixer-cue','slow-mixer-spare','slow-mixer-side'):
                 from hyphy_engine.vdj_session import RollingContinuationHeld

@@ -128,6 +128,11 @@ def native_action(action):
                 f"{prefix}param_equal `{LOOP_BACK_SETTING}` 'smart' ? {loop} : nothing")
     if kind == 'unload_if_paused':
         return prefix + 'play ? nothing : ' + prefix + 'unload'
+    if kind == 'set_pitch_ratio_if_unlinked_paused':
+        ratio, = args
+        if action.deck is None or type(ratio) not in (int,float) or not .92<=ratio<=1.08:
+            raise ValueError('Invalid guarded pitch ratio or deck.')
+        return f'pitch_lock ? nothing : {prefix}play ? nothing : {prefix}pitch {ratio*100:.6f}%'
     if kind == 'seek_fraction_if_paused':
         fraction, = args
         if action.deck is None or type(fraction) not in (int,float) or not 0 <= fraction <= 1:
@@ -179,6 +184,7 @@ class VirtualDJConnection:
     supports_stems = True
     supports_continuous_loops = True
     supports_pre_fader_signal = True
+    supports_guarded_pitch = True
 
     def __init__(self, client):
         self.client = client

@@ -302,6 +302,7 @@ class BackgroundAnalysis:
         self.analysis_miss=None
         self.end_marker_miss=None
         self.duration_miss=None
+        self.exact_track_failure=None
         self.exact_preparation=None
         self.status='queued';self.message='Upcoming recordings waiting for background analysis.'
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
@@ -596,6 +597,9 @@ class BackgroundAnalysis:
             if isinstance(exc,RecordingUnavailable):self.catalog_miss=track['id']
             if not recheck:
                 self.session.availability.record(track['id'],code,str(exc))
+                if isinstance(exc,RecordingUnavailable) or (self.owned and
+                        self.loaded==track['engine']['selection_id']):
+                    self.exact_track_failure=(track['id'],code)
             elif (isinstance(exc,LimitedAudio) and recheck==track['id'] and self.owned
                     and self.loaded==track['engine']['selection_id']):
                 self.analysis_miss=recheck
@@ -604,7 +608,12 @@ class BackgroundAnalysis:
             self.opening_read_failure = (isinstance(exc, SpareLoadIdentityUnconfirmed)
                 or (isinstance(exc, PausedMetadataReadTimeout) and self.owned
                     and self.loaded == track['engine']['selection_id']))
-            if isinstance(exc,RecordingLookupIncomplete):self.catalog_miss=track['id']
+            if isinstance(exc,RecordingLookupIncomplete):
+                self.catalog_miss=track['id']
+                if not self.load_dispatches:
+                    self.exact_track_failure=(track['id'],'recording-lookup-incomplete')
+            if isinstance(exc,SpareStreamRejected):
+                self.exact_track_failure=(track['id'],'native-stream-rejected')
             self.analysis_timed_out=isinstance(exc,AudioAnalysisTimeout)
             exact_analysis_failed = (isinstance(exc,(NativeAnalysisUnsettled,AudioAnalysisTimeout))
                                      and self.owned and self.loaded==track['engine']['selection_id'])
@@ -613,6 +622,7 @@ class BackgroundAnalysis:
             if (isinstance(exc, DecodedDurationMismatch) and self.owned
                     and exc.recording_id == self.loaded == track['engine']['selection_id']):
                 self.duration_miss=track['id']
+                self.exact_track_failure=(track['id'],'decoded-duration-mismatch')
             if isinstance(exc, AudioEndMarkerMissing) and self.owned and self.loaded==track['engine']['selection_id']:
                 self.end_marker_miss=track['id']
             self.status='blocked';self.error=str(exc);self.message=str(exc)

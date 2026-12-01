@@ -19,6 +19,7 @@ class PreparationPool:
         self.analysis_miss=None
         self.end_marker_miss=None
         self.duration_miss=None
+        self.exact_track_failure=None
         self.exact_load_miss=None
         self.authorize=None
         self.timed_scope_revoked=False
@@ -81,6 +82,7 @@ class PreparationPool:
         self.analysis_miss=getattr(job,'analysis_miss',None)
         self.end_marker_miss=getattr(job,'end_marker_miss',None)
         self.duration_miss=getattr(job,'duration_miss',None)
+        self.exact_track_failure=getattr(job,'exact_track_failure',None)
         self.done=True
 
     def step(self,client,seconds_available):

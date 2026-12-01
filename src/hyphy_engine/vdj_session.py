@@ -270,6 +270,8 @@ class DJSession:
         self._voice_stop = None
         self._voice_stop_request = threading.local()
         self._transport_generation = 0
+        self._draft_failure_scope = None
+        self._draft_failure_ids = ()
         self._voice_stop_admission = None
         self._voice_stop_confirmation = None
         self._voice_stop_clock = time.monotonic
@@ -389,6 +391,7 @@ class DJSession:
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
             selected['catalogFolder'] = self.folder
+            selected['draftPreparationMissIds'] = self.draft_preparation_misses()
             plan = self.state.get('executionPlan')
             if plan:
                 selected['executionPlan'] = {key: plan.get(key) for key in ('id', 'applied', 'targetBpm')}
@@ -2365,6 +2368,8 @@ class DJSession:
                 raise ValueError('A locked track must keep its position.')
             committed_ids = set(old)
             if source == 'planner':
+                if set(ids[protected:]).intersection(self.draft_preparation_misses()):
+                    raise ValueError('An exact upcoming recording already failed preparation for this run.')
                 retained = committed_ids | set(s.get('setPins', ()))
                 history = work_history(row for row in order if row['id'] in retained)
                 for row in order:
@@ -2430,26 +2435,41 @@ class DJSession:
             if (queued.get('id') != job.revision or queued.get('status') != 'analyzing'
                     or len(queued.get('rollingTrackIds', [])) < 2 or not self.queue_revision_authorized(queued)):
                 return
-            measured = {t['id']: t for t in job.result}
-            order = state['order']
-            ids = [t['id'] for t in order]
-            tracks = queued['tracks']
-            if [t['id'] for t in tracks[:len(ids)]] != ids:
-                return
-            end = len(ids)
-            while end < len(tracks) and tracks[end]['id'] in measured:
-                end += 1
-            if end <= len(ids) or end == len(tracks):
-                return
-            protected = min(len(order), max(len(queued['protectedIds']), max(0, state['index'])+2))
-            try:
-                selected, prepared = self.fit_background_tracks(state, queued, tracks[:end],
-                    [measured[t['id']] for t in tracks[len(ids):end]], protected)
-                self.verify_analysis_receipts(prepared['analysis'])
-            except (BridgeError, ValueError, OSError):
-                return  # The complete revision keeps the ordinary failure reporting.
-            self.state['queuedUpdate'].update(status='ready', partialTracks=selected, partialPrepared=prepared)
-            self.event('The immediate next track is verified. Preparing the rest of the queue continues.', 'queue-ready')
+            self.fit_prepared_prefix(state, queued, {t['id']: t for t in job.result})
+
+    def fit_prepared_prefix(self, state, queued, measured, *, complete=False):
+        order = state['order']
+        ids = [t['id'] for t in order]
+        tracks = queued['tracks']
+        if [t['id'] for t in tracks[:len(ids)]] != ids:
+            return False
+        end = len(ids)
+        while end < len(tracks) and tracks[end]['id'] in measured:
+            end += 1
+        if end <= len(ids) or (end == len(tracks) and not complete):
+            return False
+        protected = min(len(order), max(len(queued['protectedIds']), max(0, state['index'])+2))
+        try:
+            prefix = queued
+            if complete and end < len(tracks):
+                prefix_ids = {t['id'] for t in tracks[:end]}
+                prefix = {**queued, 'mixTransitions': (queued.get('mixTransitions') or [])[:end-1],
+                          'tempoTargets': [r for r in queued.get('tempoTargets') or ()
+                                           if r['trackId'] in prefix_ids] or None,
+                          'cueChoices': [r for r in queued.get('cueChoices') or ()
+                                         if r['trackId'] in prefix_ids] or None}
+            selected, prepared = self.fit_background_tracks(state, prefix, tracks[:end],
+                [measured[t['id']] for t in tracks[len(ids):end]], protected)
+            self.verify_analysis_receipts(prepared['analysis'])
+        except (BridgeError, ValueError, OSError):
+            return False  # The remaining queue can still use ordinary preparation.
+        current = self.state['queuedUpdate']
+        if end == len(tracks):
+            current.update(status='ready', tracks=selected, prepared=prepared)
+        else:
+            current.update(status='ready', partialTracks=selected, partialPrepared=prepared)
+        self.event('The immediate next track is verified. Preparing the rest of the queue continues.', 'queue-ready')
+        return True
 
     def queue_revision_authorized(self, pending):
         if automatic_queue_revision(pending) and not self.state.get('rollingQueue'):
@@ -2570,6 +2590,94 @@ class DJSession:
         replacement.update(sourceById=sources, mixTransitions=transitions, standingStyle=pending.get('standingStyle'))
         return replacement
 
+    def draft_failure_scope(self):
+        state = self.state
+        control = state['copilot']
+        command = control.get('command') or {}
+        folder = (self.folder or {}).get('id')
+        if (self.cancel.is_set() or not folder or not state.get('startedAt') or not state['active']
+                or state['phase'] != 'playing' or not state.get('rollingQueue') or state.get('resumeBlocked')
+                or control.get('mode') != 'leading' or control.get('held') or command.get('status') == 'pending'):
+            return None
+        return (state['id'], state['startedAt'], self._transport_generation, folder, state.get('agentDirection'),
+                control.get('selectionEpoch'), command.get('id'), command.get('status'))
+
+    def draft_preparation_misses(self):
+        return self._draft_failure_ids if self._draft_failure_scope == self.draft_failure_scope() else ()
+
+    def repair_failed_draft_track(self, pending, job, reason, progress):
+        """Omit one conclusively failed, uncommitted planner pick from its live draft."""
+        evidence = getattr(job,'exact_track_failure',None)
+        scope = self.draft_failure_scope()
+        state = self.state
+        policy = state['setlist']
+        if (not isinstance(evidence,tuple) or not scope or scope != getattr(job,'draft_failure_scope',None)
+                or pending.get('metadataRecheckId') or pending.get('timedScope')
+                or any(pending.get(field) for field in SCOPED_DRAFT_CHOICES)
+                or not policy['allowReorder']):
+            return False
+        track_id, code = evidence
+        committed = [row['id'] for row in state['order']]
+        if (pending.get('sourceById',{}).get(track_id) != 'planner'
+                or track_id in {*committed, *pending['protectedIds'], *state.get('setPins', ()), *policy['lockedIds']}):
+            return False
+        ids = [row['id'] for row in pending['tracks']]
+        protected = min(len(committed),max(len(pending['protectedIds']),max(0,state['index'])+2))
+        if (track_id not in ids or ids[:protected] != committed[:protected]
+                or pending['protectedIds'] != committed[:len(pending['protectedIds'])]):
+            return False
+        rejected = pending['tracks'][ids.index(track_id)]
+        observed = next((row for row in job.tracks if row['id'] == track_id),None)
+        selection = rejected.get('engine',{}).get('selection_id')
+        if not is_digest(selection) or not observed or observed.get('engine',{}).get('selection_id') != selection:
+            return False
+        kept = [tid for tid in ids if tid != track_id]
+        if any(i>=len(kept) or kept[i]!=tid for i,tid in enumerate(ids) if tid in policy['lockedIds']):
+            return False
+        if code in ('limited-decoded-audio','recording-unavailable'):
+            checked = self.availability.blocked(track_id)
+            if not checked or checked['code'] != code or checked['reason'] != reason:
+                return False
+        failure = {'trackId':track_id,'title':rejected['title'],'code':code,'reason':reason}
+        message = f"Skipping {rejected['title']}. Preparing the remaining queue."
+        if kept == committed:
+            self.update(queuedUpdate=None,rollingQueue={'status':'ready'},
+                        backgroundAnalysis={**progress,'status':'cancelled','message':message})
+        else:
+            targets = [row for row in pending.get('tempoTargets') or () if row['trackId'] != track_id] or None
+            choices = [row for row in pending.get('cueChoices') or () if row['trackId'] != track_id] or None
+            try:
+                self.revise_queue(kept,pending['reason'],tempo_targets=targets,cue_choices=choices,
+                                  preserve_prefix=protected)
+            except (BridgeError,ValueError,OSError):
+                return False
+            revised = state['queuedUpdate']
+            revised.update(source=pending.get('source'),standingStyle=pending.get('standingStyle'),
+                           sourceById={tid:source for tid,source in pending.get('sourceById',{}).items() if tid in kept},
+                           skipped=[*pending.get('skipped',[]),failure])
+            if pending.get('startId'):
+                revised['startId'] = pending['startId']
+            if pending.get('mixTransitions'):
+                edges = {(row['fromId'],row['toId']):row for row in pending['mixTransitions'] if isinstance(row,dict)}
+                revised['mixTransitions'] = [edges.get(edge) for edge in zip(kept,kept[1:])]
+            staged = [tid for tid in pending.get('rollingTrackIds') or [pending.get('rollingTrackId')] if tid in kept]
+            if staged:
+                revised.update(rollingTrackId=staged[0],rollingTrackIds=staged)
+            measured = {tid:row for tid,row in job.cache.items() if tid in kept}
+            ready = self.fit_prepared_prefix(state,revised,measured,complete=True)
+            self.update(rollingQueue={'status':'preparing'},
+                        backgroundAnalysis={**progress,'revision':revised['id'],'status':'ready' if ready else 'queued',
+                                            'message':message})
+        self.analysis_cache.update(job.cache)
+        self.analysis_cache.pop(track_id,None)
+        self._draft_failure_ids = (*self.draft_preparation_misses(),track_id)[-32:]
+        self._draft_failure_scope = scope
+        state['lastQueueRepair'] = {'id':uuid.uuid4().hex,'queueRevision':(state.get('queuedUpdate') or {}).get('id'),
+            'previousRevision':pending['id'],'requestedIds':ids,'retainedIds':kept,'skipped':[failure],
+            'at':time.time(),'basis':'exact-background-preparation-failure'}
+        self.event(message,'queue-skipped',skipped=[failure])
+        return True
+
     def service_background(self,client,seconds_available):
         """One bounded analysis slice between clock reads, never during a mix."""
         self.retire_stale_queue_revision()
@@ -2677,6 +2785,7 @@ class DJSession:
                 existing = {track['id'] for track in (self.state.get('analysis') or {}).get('tracks', [])}
                 todo = [track for track in q['tracks'] if track['id'] not in existing]
                 self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
+                job.draft_failure_scope=self.draft_failure_scope()
                 if automatic_queue_revision(q):
                     def authorize():
                         try:self.require_queue_revision(job.revision)
@@ -2749,8 +2858,11 @@ class DJSession:
             with self.lock:
                 if (self.state.get('queuedUpdate') and self.state['queuedUpdate']['id']==job.revision
                         and self.queue_revision_authorized(self.state['queuedUpdate'])):
-                    failure=preview_failure(self.availability,self.state['queuedUpdate']['tracks'],str(exc))
-                    self.state['queuedUpdate'].update(status='blocked',error=str(exc))
+                    pending=self.state['queuedUpdate']
+                    if not cleanup_failed and self.repair_failed_draft_track(pending,job,str(exc),progress):
+                        return
+                    failure=preview_failure(self.availability,pending['tracks'],str(exc))
+                    pending.update(status='blocked',error=str(exc))
                     self.state['queuedUpdate'].pop('failure',None)
                     miss=getattr(job,'catalog_miss',None)
                     scan_miss=getattr(job,'analysis_miss',None)

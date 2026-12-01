@@ -519,6 +519,7 @@ class RollingQueue:
             operator_deferred = {row['id'] for row in deferred
                                  if row.get('queueSource') == 'operator' or row['id'] in pins}
             unavailable = {row['trackId'] for row in state.get('recordingAvailability', [])}
+            unavailable.update(state.get('draftPreparationMissIds', ()))
             tail = order[-1]
             tail_credit = credit(tail.get('artist'))
             genre = normalized(tail.get('genre'))

@@ -7,6 +7,16 @@ from hyphy_engine.genre_trajectory import MAX_ENTRIES, genre_label
 
 
 NAMED_PLAY = re.compile(r'^(?:play|start playing|start (?:a |the )?(?:new )?(?:dj )?(?:session|set|mix) (?:based on|inspired by|with|of|around|featuring))\s+(\S.*)$')
+OPEN_CHOICE = re.compile(
+    r'(?:surprise me|you (?:pick|choose)(?: the music| what to play)?|'
+    r'(?:pick|choose) something(?: else| different)?(?: for me)?|'
+    r'(?:play(?: me)?|put on|start playing) (?:something (?:else|different|new)|anything|whatever)'
+    r'(?: you (?:like|recommend|think fits))?)'
+)
+
+
+class FreshSetBlocked(ValueError):
+    """Native state could not safely permit a new set."""
 # Detect only clear limits this automatic Talk entry point cannot enforce.
 SMALL_NUMBERS = (
     'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
@@ -145,12 +155,47 @@ def explicit_talk_limit(text,catalog=(),*,clarification=False):
 
 def named_query(text):
     """Use the named portion of an explicit play request for a catalog lookup."""
-    if intent(text) != 'select-and-start':return None
+    if intent(text) != 'select-and-start' or open_choice(text):return None
     match=re.fullmatch(r'(?:play|start playing)\s+(\S.*)',normalized_intent(text))
     if not match:return None
     query=re.sub(r'^(?:some|something (?:by|from)|a track (?:by|from))\s+', '', match[1])
     query=re.sub(r'(?:,? now|,? right now)$', '', query).strip()
     return query if 2<=len(query)<=120 and ';' not in query else None
+
+
+def open_choice(text):
+    """Identify a request that gives the DJ a choice without naming catalog music."""
+    value = normalized_intent(text) or ''
+    return bool(OPEN_CHOICE.fullmatch(re.sub(r',? (?:right )?now$', '', value)))
+
+
+def unspecified_music_query(text):
+    return (open_choice(text) or normalized(text) in
+            {'something','something else','something different','something new','anything','whatever'})
+
+
+def idle_decks(snapshot):
+    return (not snapshot.get('active')
+            and not any(deck.get('playing') for deck in (snapshot.get('telemetry') or {}).get('decks', [])))
+
+
+def native_start_block(snapshot):
+    """Describe the same cleanup guard that prevents a fresh native start."""
+    if snapshot.get('resumeBlocked') is not True or not idle_decks(snapshot):
+        return None
+    cleanup = snapshot.get('cleanupPending')
+    rows = cleanup.get('analysis') if isinstance(cleanup, dict) else None
+    changed = {row['deck'] for row in rows if isinstance(row, dict) and type(row.get('deck')) is int
+               and row['deck'] in (3,4)
+               and row.get('identityChanged') is True} if isinstance(rows, list) else set()
+    if changed == {3,4}:
+        return 'The recordings on spare decks C and D changed. Check those decks in VirtualDJ before restarting.'
+    if changed:
+        deck = 'C' if 3 in changed else 'D'
+        return f'The recording on spare deck {deck} changed. Check that deck in VirtualDJ before restarting.'
+    if isinstance(rows,list) and any(isinstance(row,dict) and row.get('loadPending') is True for row in rows):
+        return 'A spare deck has an unconfirmed load. Stop explicitly and check VirtualDJ before restarting.'
+    return 'Native automation cleanup is unconfirmed. Stop playback and verify cleanup before restarting.'
 
 
 def named_recording(query):
@@ -178,7 +223,7 @@ def talk_scope(text,catalog=(),*,selected=()):
     query=talk_music_query(value) or (named[1] if named else '')
     clean=normalized(query)
     if not clean:
-        return 'ongoing' if opening_track_phase(value,catalog) else None
+        return 'ongoing' if open_choice(text) or opening_track_phase(value,catalog) else None
     titles={normalized(track.get('title')) for track in catalog}
     topics={name for track in catalog for name in
             {normalized(track.get('artist')),normalized(track.get('genre')),*credit(track.get('artist'))}}
@@ -186,6 +231,8 @@ def talk_scope(text,catalog=(),*,selected=()):
         return None
     if clean in titles or (' by ' in query and any(talk_track_matches(text,row) for row in catalog)):
         return 'finite'
+    if open_choice(text):
+        return 'ongoing'
     if OPENING_COUNT.search(value):
         return 'ongoing' if opening_track_phase(value,catalog) else None
     broad=re.sub(r'^(?:some music by |something (?:by|from) |music (?:by|from) |some )','',clean)
@@ -266,13 +313,12 @@ def normalized_intent(text):
 
 def fresh_voice_request(text, snapshot):
     command=normalized_intent(text)
-    if not command or queue_intent(command):return False
+    if not command or queue_intent(command) or open_choice(text):return False
     if opening_track_phase(command,snapshot.get('candidates',[])):return False
     meaning=intent(text)
     if meaning not in ('start','select-and-start','fresh-start'):return False
     if meaning=='select-and-start' and not named_query(text):return False
-    return (not snapshot.get('active') and
-            not any(deck.get('playing') for deck in (snapshot.get('telemetry') or {}).get('decks', [])))
+    return idle_decks(snapshot)
 
 
 def intent(text):

@@ -38,6 +38,7 @@ from hyphy_engine import ai_mix
 from hyphy_engine import tempo_planner
 from hyphy_engine import copilot_commands
 from hyphy_engine import dj_settings
+from hyphy_engine import playback_requests
 from hyphy_engine import genre_redirect, genre_trajectory
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
@@ -907,11 +908,60 @@ class DJSession:
             self._copilot_result('unconfirmed', 'The replacement could not be confirmed. Scheduling stopped; no retry was sent.', command['id'])
             raise
 
-    def new_set(self):
+    def prepare_fresh_set(self, expected_session_id=None):
+        """Retry one owned idle cleanup before admitting a fresh playback scope."""
+        with self.lock:
+            state = self.state
+            session_id = state['id']
+            scope = session_id,self._transport_generation
+            if expected_session_id is not None and session_id != expected_session_id:
+                raise playback_requests.FreshSetBlocked('The queue changed. Ask again to start a new set.')
+            if not playback_requests.idle_decks(state) or self.worker and self.worker.is_alive():
+                raise playback_requests.FreshSetBlocked('Pause playback and finish preparation before starting a fresh set.')
+            if not state.get('resumeBlocked'):
+                return scope
+        if not self.control_lock.acquire(timeout=.35):
+            raise playback_requests.FreshSetBlocked(f'{self.backend_name} is busy. Try the new set again after its current check.')
+        try:
+            with self.lock:
+                state = self.state
+                if ((state['id'],self._transport_generation)!=scope or not playback_requests.idle_decks(state)
+                        or self.worker and self.worker.is_alive()):
+                    raise playback_requests.FreshSetBlocked('The decks changed. Ask again to start a fresh set.')
+                if not state.get('resumeBlocked'):
+                    return scope
+                pending = merge_cleanup_pending(state.get('cleanupPending'))
+                reason = playback_requests.native_start_block(state)
+                if not any(pending.get(key) for key in ('analysis','loops','ramps')):
+                    raise playback_requests.FreshSetBlocked(reason)
+                addressed_ramps = {int(name[0]) for name in pending.get('ramps',[])
+                                   if name[:2] in ('1:','2:','3:','4:')}
+                decks = sorted(set(self.decks) | addressed_ramps | {row['deck'] for field in ('analysis','loops')
+                                                                    for row in pending.get(field,[])})
+                try:
+                    with self.connect(timeout=.5, budget_seconds=3) as client:
+                        if any(as_bool(read_playback(client, Reading('playing', deck))) for deck in decks):
+                            raise playback_requests.FreshSetBlocked('A deck is playing in the DJ app. Pause it before starting a fresh set.')
+                        self.retry_paused_cleanup(client, fresh_set_decks=decks)
+                except (BridgeError,OSError,ValueError) as error:
+                    if isinstance(error, playback_requests.FreshSetBlocked):
+                        raise
+                    raise playback_requests.FreshSetBlocked(playback_requests.native_start_block(state) or reason) from error
+                if state.get('resumeBlocked'):
+                    raise playback_requests.FreshSetBlocked(playback_requests.native_start_block(state) or reason)
+                return scope
+        finally:
+            self.control_lock.release()
+
+    def new_set(self, *, verify_cleanup=False):
+        expected = self.prepare_fresh_set() if verify_cleanup else None
         with self.lock:
             if (self.state['active'] or self.worker and self.worker.is_alive()
                     or any(d.get('playing') for d in (self.state.get('telemetry') or {}).get('decks',[]))):
                 raise ValueError('Pause playback and finish preparation before starting a fresh set.')
+            if verify_cleanup and ((self.state['id'],self._transport_generation)!=expected or self.state.get('resumeBlocked')):
+                raise playback_requests.FreshSetBlocked(playback_requests.native_start_block(self.state) or
+                    'The queue changed. Ask again to start a new set.')
             catalog=copy.deepcopy(self.state['candidates'])
             self.archive_call('boundary')
             cleanup={key:copy.deepcopy(self.state.get(key)) for key in ('resumeBlocked','cleanupPending')}
@@ -933,6 +983,9 @@ class DJSession:
             self.pending_cadence=None
             self.state['message']='Fresh set. Tell the DJ what you want to hear.'
             return self.snapshot()
+
+    def new_set_when_clean(self):
+        return self.new_set(verify_cleanup=True)
 
     def verify_analysis_receipts(self, report):
         if self.analysis_backend is not None:
@@ -1443,8 +1496,8 @@ class DJSession:
             if self.state.get('resumeBlocked'):sources.insert(0,self.state.get('cleanupPending'))
             self.state.update(resumeBlocked=True,cleanupPending=merge_cleanup_pending(*sources))
 
-    def retry_paused_cleanup(self, client):
-        """Explicit Stop retries retained cleanup, never Load, Play or Mix."""
+    def retry_paused_cleanup(self, client, *, fresh_set_decks=None):
+        """Retry retained automation only, without Load, Play or Mix."""
         snapshot=self.snapshot()
         if not snapshot.get('resumeBlocked'):return
         pending=merge_cleanup_pending(snapshot.get('cleanupPending'))
@@ -1461,32 +1514,38 @@ class DJSession:
             if name not in allowed or (separator and deck not in ('1','2','3','4')):
                 return  # Recovered data can never supply an arbitrary engine verb.
             stops.append(Action('cancel_ramp', int(deck) if separator else None, (name,)))
-        if stops:execute_playback(client, *stops)
+        if stops and fresh_set_decks is None:execute_playback(client, *stops)
         remaining=[];errors=[]
         for descriptor in pending.get('analysis',[]):
-            try:cleanup_analysis_deck(client,descriptor)
+            try:
+                if fresh_set_decks is None:cleanup_analysis_deck(client,descriptor)
+                else:cleanup_analysis_deck(client,descriptor,verify_only=True)
             except (BridgeError,OSError,ValueError) as exc:
                 descriptor['error']=str(exc)[:300];remaining.append(descriptor);errors.append(str(exc))
         retained_loops = []
         for descriptor in pending.get('loops', []):
-            handoff = NativeHandoff(self.q, self.send, self.sleep)
-            handoff.loop = descriptor
-            try:handoff.release_loop(client)
+            try:
+                if fresh_set_decks is None:
+                    handoff = NativeHandoff(self.q, self.send, self.sleep)
+                    handoff.loop = descriptor
+                    handoff.release_loop(client)
+                elif as_bool(read_playback(client, Reading('loop_active',descriptor['deck']))):
+                    raise BridgeError('A retained loop is still active. Stop explicitly before restarting.')
             except (BridgeError, OSError, ValueError) as exc:
                 retained_loops.append(descriptor)
                 errors.append(str(exc))
         unknown=bool(pending.get('unknown'))
-        result={'ramps':[],'unknown':unknown}
+        result={'ramps':names if fresh_set_decks is not None else [],'unknown':unknown}
         if remaining:result['analysis']=remaining
         if retained_loops:result['loops']=retained_loops
         # A final read timeout must retain the updated restoration stage, so a
         # later explicit Stop can verify success without overwriting controls.
         self.update(resumeBlocked=True,cleanupPending=pending)
-        if any(as_bool(read_playback(client, Reading('playing', deck))) for deck in self.decks):
+        if any(as_bool(read_playback(client, Reading('playing', deck))) for deck in (fresh_set_decks or self.decks)):
             result['unknown']=True
             self.update(resumeBlocked=True,cleanupPending=result)
             raise BridgeError('A deck started during automation cleanup; recovery remains blocked.')
-        blocked=unknown or bool(remaining or retained_loops)
+        blocked=unknown or bool(remaining or retained_loops or result['ramps'])
         self.update(resumeBlocked=blocked,cleanupPending=result if blocked else None)
         if errors:raise BridgeError('Native automation cleanup remains unconfirmed: '+'; '.join(errors))
 

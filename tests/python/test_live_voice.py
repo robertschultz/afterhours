@@ -42,6 +42,14 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(body['session']['audio']['output']['voice'],'gleam')
         self.assertEqual(self.voice.status()['voice'],'gleam')
 
+    def test_open_ended_music_is_delegated_before_progress_is_spoken(self):
+        self.start()
+        instructions=json.loads(self.requests[0].data)['session']['instructions']
+        self.assertIn('"Surprise me", "play something else", and "you pick"',instructions)
+        self.assertIn("Delegate the operator's original words once",instructions)
+        self.assertIn('only after the backend\nacknowledges the request as searching',instructions)
+        self.assertIn('give its specific reason',instructions)
+
     def test_only_voice_stop_passes_the_request_identity_to_playback(self):
         session = self.agent.session
         session.stop_voice = Mock()

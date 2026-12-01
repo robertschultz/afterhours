@@ -45,7 +45,7 @@ class SpeechDuckingTests(TestCase):
             self.assertEqual(target, ('127.0.0.1', 7474))
             self.assertIn(b'get_effect_name/2', data)
             self.assertIn(b'Hyphy/Engine/Speech/Duck', data)
-            self.assertIn(b"effect_string/'Hyphy/Engine/Speech/Duck'/1/", data)
+            self.assertIn(b"effect_string/2/1/", data)
             self.assertNotIn(b'master_volume', data)
             transport.bind.assert_not_called()
         self.assertIn("'123.0'", talk_duck_script(False, 2, 123))

@@ -171,7 +171,7 @@ def talk_duck_script(speaking, slot, sent_us):
     payload = f'{sent_us}.{int(speaking)}'
     return (
         f"param_equal `deck master get_effect_name {slot}` '{SPEECH_EFFECT}' ? "
-        f"(deck master effect_active {slot} ? deck master effect_string '{SPEECH_EFFECT}' 1 '{payload}' : nothing) : nothing"
+        f"(deck master effect_active {slot} ? deck master effect_string {slot} 1 '{payload}' : nothing) : nothing"
     )
 
 

@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from hyphy_engine import dj_agent, dj_discovery, queue_planning, tempo_planner
 from hyphy_engine.agent_loop import Lookups
@@ -3142,7 +3142,7 @@ class QueuePlanningTests(unittest.TestCase):
         deadline=agent.deadline
         result=agent.message('Play Daft Punk',source='voice',message_id='voice-fresh',approved=True)
         self.session.discover_more.assert_called_once_with(
-            'daft punk',opening_nonce=agent.playback_request['fastOpeningNonce'],search_services=True,opening_match=True)
+            'daft punk',opening_nonce=agent.playback_request['fastOpeningNonce'],search_services=True,opening_match=True,authorize=ANY)
         self.assertEqual(result['status'],'searching')
         provider.assert_not_called()
         self.session.update(phase='catalog-ready',catalogSearch={'status':'complete','matched':2})
@@ -3199,7 +3199,7 @@ class QueuePlanningTests(unittest.TestCase):
         agent.message('Play Around the World by Daft Punk',source='voice',message_id='title-by-artist',approved=True)
         search='around the world by daft punk; daft punk'
         nonce=agent.playback_request['fastOpeningNonce']
-        self.session.discover_more.assert_called_once_with(search,opening_nonce=nonce,search_services=True,opening_match=True)
+        self.session.discover_more.assert_called_once_with(search,opening_nonce=nonce,search_services=True,opening_match=True,authorize=ANY)
         candidates=[{**track('cover'),'title':'Around the World','artist':'Cover Artist'},
                     {**track('requested'),'title':'Around the World','artist':'Daft Punk'},
                     {**track('remix',bpm=125.2),'title':'Around the World','artist':'Daft Punk'},

@@ -218,6 +218,8 @@ class CatalogSearch:
             self.service_origin=current['id']
         if not self.service_roots:
             return False
+        if self.session.state.get('order'):
+            raise BridgeError('The queue changed before the new catalog search. The prepared queue was kept.')
         root=self.service_roots[self.service_index]
         if self.service_navigation is None and current['id']!=self.service_origin:
             raise BridgeError('The VirtualDJ folder changed before the next service search. No new search was sent.')
@@ -293,11 +295,8 @@ class CatalogSearch:
                 return s.send(client, script)
 
         browser_send = send if scoped else s.send
-        if self.search_services and self.folder is None:
-            if s.state.get('order'):
-                raise BridgeError('The queue changed before the new catalog search. The prepared queue was kept.')
-            if self.select_service_root(client,current_folder,now,browser_send):
-                return
+        if self.search_services and self.folder is None and self.select_service_root(client,current_folder,now,browser_send):
+            return
         if self.folder is None:
             self.folder=current_folder
             # Explicit Catalog search adopts the source the operator selected.

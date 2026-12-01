@@ -1387,7 +1387,7 @@ class DJAgent:
                     if redirect:
                         self.session.update(genreRedirect={**redirect,'canDiscover':change['value']})
                     message=('New music discovery is on for future choices. Current preparation stays in place.' if change['value'] else
-                             'New music discovery is off for future choices. Copilot draws from the saved crate; accepted searches and preparation can finish.')
+                             'New music discovery is off for future choices. Copilot draws from the saved crate; previously approved track preparation can finish.')
                 elif change['kind']=='pin':
                     if not hasattr(self.session,'set_pins'):raise ValueError('Pinned inclusion requests need the updated engine.')
                     tid=change['value']['trackId'];on=change['value']['on'];pins=list(self.settings.state['pins'])
@@ -2102,7 +2102,8 @@ class DJAgent:
                     search=f'{query}; {artist}' if artist and len(query)+len(artist)+2<=160 else query
                     nonce=uuid.uuid4().hex
                     try:
-                        self.session.discover_more(search,opening_nonce=nonce,search_services=True,opening_match=True)
+                        self.session.discover_more(search,opening_nonce=nonce,search_services=True,opening_match=True,
+                            authorize=self.general_catalog_authority(self.session.snapshot()))
                     except (ValueError,OSError,BridgeError) as exc:
                         self.fail_planning('Catalog search could not start: '+str(exc))
                         return self.snapshot()
@@ -2862,6 +2863,26 @@ class DJAgent:
                 rows=[{**r,'verdict':by_request.get(r['requestId'],{}).get('verdict','wait')} for r in packet['requestCandidates']]
                 self.guest_requests.submit('finish',s['id'],round_id,rows)
 
+    def general_catalog_authority(self, snapshot, external=None):
+        revision,generation=self.state['revision'],self.generation
+        epoch=dj_settings.selection_epoch(snapshot)
+
+        def authorize():
+            # The native worker holds the session lock. Never acquire the
+            # agent lock in the opposite order from a new operator request.
+            current=self.session.state
+            control=current.get('copilot') or {}
+            if (self.state['revision']!=revision or self.generation!=generation
+                    or current.get('id')!=snapshot['id'] or dj_settings.selection_epoch(current)!=epoch
+                    or not self.settings.state['discover'] or dj_settings.lead(current)!='all'
+                    or control.get('held') or (control.get('command') or {}).get('status')=='pending'
+                    or current.get('resumeBlocked') or current.get('order')):
+                raise BridgeError('The music request changed before the catalog search could continue.')
+            if external:
+                external.check()
+
+        return authorize
+
     def owns_opening_search(self, session, nonce):
         """Authorize the remaining search only for the current fresh Talk opening."""
         request=self.playback_request or {}
@@ -3089,9 +3110,11 @@ class DJAgent:
                 request=self.playback_request or {}
                 trajectory=request.get('genreTrajectory')
                 nonce=uuid.uuid4().hex if trajectory else None
-                self.session.discover_more(q['query'],q['artist'],q['genre'],q['bpmMin'],q['bpmMax'],search_services=True,
-                    **({'external_request_id':external.id,'authorize':external.check} if external else {}),
-                    **({'opening_nonce':nonce} if nonce else {}))
+                scope={'external_request_id':external.id,'authorize':external.check} if external else {}
+                if not s['active'] and not s['order']:
+                    scope['authorize']=self.general_catalog_authority(s,external)
+                if nonce:scope['opening_nonce']=nonce
+                self.session.discover_more(q['query'],q['artist'],q['genre'],q['bpmMin'],q['bpmMax'],search_services=True,**scope)
                 if nonce:
                     request['trajectoryCatalogNonce']=nonce
                 # Search completion still needs a selection decision under this

@@ -756,6 +756,147 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(replacement['protectedIds'],['a','b'])
         self.assertNotIn(miss,[item['id'] for item in replacement['tracks']])
 
+    def test_live_planner_draft_skips_only_an_exact_failed_track_after_cleanup(self):
+        from hyphy_engine import ai_mix, cue_planner
+        from hyphy_engine.audio_analysis import DecodedDurationMismatch
+        from hyphy_engine.background_analysis import BackgroundAnalysis, SpareStreamRejected
+        from hyphy_engine.preparation_pool import PreparationPool
+        from hyphy_engine.vdj_session import RecordingLookupIncomplete, RecordingUnavailable
+        from test_preparation_pool import PoolPeer
+        from test_cue_planner import fixture
+
+        cases = ('limited', 'stream', 'lookup', 'decode', 'unavailable', 'pinned sibling',
+                 'sole failed pick', 'foreign', 'uncertain',
+                 'operator', 'pinned', 'locked sibling', 'new direction', 'cleanup failure')
+        for case in cases:
+            with self.subTest(case=case):
+                self.setUp()
+                session = self.session
+                session.folder = {'id':locator_digest('fixture folder')}
+                _, full, review = fixture(count=6)
+                rows = [catalog_track(f'/Fixture/{key}.wav',key.upper(),f'Artist {key}',bpm=155) | {'camelot':'2A'}
+                        for key in 'abcdef']
+                ids = [row['id'] for row in rows]
+                a,b,c,d,e,f = ids
+                for evidence,row in zip(full['tracks'],rows):
+                    evidence.update(id=row['id'],title=row['title'],artist=row['artist'])
+                committed = {**full,'tracks':full['tracks'][:2]}
+                committed['fingerprint'] = cue_planner.fingerprint(committed['tracks'])
+                review['selections'] = [{**entry,'trackId':tid} for entry,tid in zip(review['selections'],ids[:2])]
+                review['transitions'] = [{**review['transitions'][0],'fromId':a,'toId':b}]
+                reviewed = ai_mix.validate_plan(review,committed,30)
+                plan = cue_planner.compile_plan(reviewed,committed,rows[:2],30)
+                session.update(candidates=rows)
+                session.plan(ids[:2],source='planner')
+                session.native_analysis = True
+                session.update(active=True,phase='playing',startedAt=100,index=1,rollingQueue={'status':'preparing'},
+                               analysis=committed,aiReview=reviewed,executionPlan={**plan,'applied':True},
+                               telemetry={'sampledAt':time.time(),'crossfader':1,
+                                          'decks':[{'deck':1,'id':a,'playing':False},
+                                                   {'deck':2,'id':b,'playing':True,
+                                                    'position':30,'beatPosition':77.5,'bpm':155}]})
+                picks = [a,b,d] if case=='sole failed pick' else [a,b,c,d,e]
+                session.revise_queue(picks,source='planner')
+                pending = session.state['queuedUpdate']
+                self.assertNotIn('rollingTrackIds',pending)
+                pending['sourceById'][e] = 'operator'
+                pending['mixTransitions'] = None if case=='sole failed pick' else [
+                    None,{'fromId':b,'toId':c,'technique':'short-handoff','blendBeats':8,'reason':'Verified pickup.'},
+                    None,None]
+                if case=='operator':pending['sourceById'][d]='operator'
+                if case=='pinned':session.state['setPins']=[d]
+                if case=='pinned sibling':session.state['setPins']=[e]
+                if case=='locked sibling':session.state['setlist']['lockedIds']=[e]
+                prepared = {c:{**full['tracks'][2],'preparationSeconds':30}}
+                pool = PreparationPool(session,pending['id'],[rows[3]],prepared)
+                child = BackgroundAnalysis(session,pending['id'],[rows[3]],deck=4)
+                peer = PoolPeer()
+                if case!='lookup':
+                    child.acquire(peer)
+                    child.load_dispatches = 1
+                    child.requested_load = child.loaded = rows[3]['engine']['selection_id']
+                    peer.values.update({'deck 4 loaded':True,'deck 4 get_filepath':'/Fixture/d.wav'})
+                if case=='foreign':
+                    child.loaded = rows[5]['engine']['selection_id']
+                    peer.values['deck 4 get_filepath'] = '/Fixture/f.wav'
+
+                if case=='stream':error=SpareStreamRejected('Native stream refused.')
+                elif case=='lookup':error=RecordingLookupIncomplete('Exact recording search did not return the row.')
+                elif case=='decode':error=DecodedDurationMismatch(rows[3]['engine']['selection_id'])
+                elif case=='uncertain':error=BridgeError('Native Load outcome unconfirmed.')
+                elif case=='unavailable':error=RecordingUnavailable('Exact recording was withdrawn.')
+                else:error=cue_planner.LimitedAudio('D has only 30 seconds of decoded audio available. It cannot fill this mix.')
+                amend = child.close
+                def close(client):
+                    amend(client)
+                    if case=='new direction':session.update(agentDirection='New direction')
+                    if case=='cleanup failure':raise BridgeError('Could not confirm spare cleanup.')
+                if case == 'limited':
+                    evidence={**full['tracks'][3],'points':[{'label':'realEnd','seconds':30}]}
+                    measured=[{'seconds':29.5,'duration':.5,'rmsDb':-14}]
+                    with (patch.object(DJSession,'analyze_deck',return_value=rows[3]),
+                          patch('hyphy_engine.background_analysis.track_analysis',return_value={'tracks':[evidence]}),
+                          patch('hyphy_engine.background_analysis.verified_waveform',return_value=True),
+                          patch.object(cue_planner,'measured_rows',return_value=measured)):
+                        child.run()
+                    self.assertIn('only 30 seconds of decoded audio',child.error)
+                else:
+                    with patch.object(DJSession,'analyze_deck',side_effect=error):
+                        child.run()
+                child.close = close
+                pool.jobs = [child]
+                pool.pending.clear()
+                with (patch('hyphy_engine.vdj_session.BackgroundAnalysis',return_value=pool),
+                      patch.object(session,'verify_analysis_receipts')):
+                    if case=='cleanup failure':
+                        with self.assertRaises(BridgeError):
+                            session.service_background(peer,35)
+                    else:
+                        session.service_background(peer,35)
+                    self.assertIsNone(session.background_job)
+                    self.assertEqual([row['id'] for row in session.state['order']],[a,b])
+                    self.assertEqual(session.state['executionPlan']['id'],plan['id'])
+                    self.assertTrue(all(command.startswith('deck 4 ') for command in peer.commands))
+                    updated = session.state['queuedUpdate']
+                    if case in ('foreign','uncertain','operator','pinned','locked sibling','new direction','cleanup failure'):
+                        self.assertIs(updated,pending)
+                        self.assertEqual(updated['status'],'blocked')
+                        self.assertEqual([row['id'] for row in updated['tracks']],picks)
+                        self.assertEqual(session.draft_preparation_misses(),())
+                    elif case=='sole failed pick':
+                        self.assertIsNone(updated)
+                        self.assertEqual(session.draft_preparation_misses(),(d,))
+                        self.assertEqual(session.state['rollingQueue']['status'],'ready')
+                        roller = RollingQueue(Mock(enabled=False))
+                        roller.tick(session,35)
+                        self.assertNotIn(d,[row['id'] for row in session.state['queuedUpdate']['tracks']])
+                    else:
+                        self.assertNotEqual(updated['id'],pending['id'])
+                        self.assertEqual([row['id'] for row in updated['tracks']],[a,b,c,e])
+                        self.assertEqual([row['id'] for row in updated['partialTracks']],[a,b,c])
+                        self.assertEqual(updated['sourceById'][e],'operator')
+                        self.assertEqual(updated['mixTransitions'][1]['toId'],c)
+                        self.assertIsNone(updated['mixTransitions'][2])
+                        self.assertEqual(updated['status'],'ready')
+                        self.assertEqual(session.analysis_cache[c],prepared[c])
+                        self.assertEqual(session.draft_preparation_misses(),(d,))
+                        self.assertEqual(session.state['lastQueueRepair']['skipped'][0]['trackId'],d)
+                        self.assertEqual(updated['partialPrepared']['executionPlan']['selections'][:2],plan['selections'][:2])
+                        adopted,_ = session.adopt_queue(1,expected_revision=updated['id'])
+                        self.assertEqual([row['id'] for row in adopted],[a,b,c])
+                        rest = session.state['queuedUpdate']
+                        self.assertEqual([row['id'] for row in rest['tracks']],[a,b,c,e])
+                        self.assertEqual(rest['sourceById'][e],'operator')
+                        if case=='lookup':
+                            self.assertIsNone(session.availability.blocked(d))
+                            for phase in ('mixing','loading'):
+                                session.update(phase=phase)
+                                with self.assertRaisesRegex(ValueError,'already failed preparation'):
+                                    session.revise_queue([a,b,c,d,e],source='planner')
+                                self.assertIs(session.state['queuedUpdate'],rest)
+                            session._transport_generation+=1
+                            self.assertEqual(session.draft_preparation_misses(),())
+
     def test_ordinary_tail_replaces_a_confirmed_missing_end_marker_with_runway_left(self):
         self.check_missing_end_marker_after_cleanup(pinned=False)
 

@@ -58,7 +58,7 @@ class BackgroundTests(unittest.TestCase):
             def __init__(self, takeover):
                 super().__init__()
                 self.takeover=takeover
-                self.receipt=0
+                self.receipt=None
                 self.foreign_controls={'deck 3 loaded':True,'deck 3 get_filepath':'operator recording',
                     'deck 3 volume':.71,'deck 3 pfl':True,'deck 3 get_effect_name 1':'Filter'}
                 if takeover=='effect':
@@ -66,11 +66,16 @@ class BackgroundTests(unittest.TestCase):
 
             def query(self,script,kind=None):
                 if script==f"get_var '{marker}'":
+                    if self.receipt is None:
+                        raise PlaybackReadTimeout('An unset marker has no response')
                     return self.receipt
                 return super().query(script,kind)
 
             def send(self,script):
-                applied = 4 if self.receipt in (2,3) else 2
+                if script.startswith(f"set_var '{marker}' "):
+                    self.receipt = int(script.rsplit(' ', 1)[1])
+                    return
+                applied = self.receipt + 1
                 reject = f"set_var '{marker}' {applied+1}"
                 prefix = f"deck 3 play ? ( {reject} ) : deck 3 loaded ? ( {reject} ) : ( "
                 suffix = f" & set_var '{marker}' {applied} )"

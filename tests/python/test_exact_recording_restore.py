@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 from hyphy_engine.background_analysis import BackgroundAnalysis
 from hyphy_engine.dj_bridge import BridgeError, VirtualDJ
 from hyphy_engine.native_recording import ExactRecording, NativeRecordings
+from hyphy_engine.playback import PlaybackReadTimeout
 from test_native_recording import database
 from hyphy_engine.vdj_catalog import (identity, paused_load_target, load_exact_recording, dispatch_exact_load,
                          ExactRestoreCleanupUnconfirmed)
@@ -32,6 +33,7 @@ class Peer:
         self.after_stage = None
         self.after_guards = None
         self.bad_stage = False
+        self.lost_gate_seed = False
         self.clear_failure = False
         self.reads = []
         self.wrong = False
@@ -50,22 +52,29 @@ class Peer:
         if self.lost and self.sent:
             raise BridgeError('Synthetic lost readback')
         if script.startswith('get_var '):
-            return self.variables.get(script.split("'")[1],0)
+            name = script.split("'")[1]
+            if name.startswith('$hyphy_engine_spare_gate_') and name not in self.variables:
+                raise PlaybackReadTimeout('An unset marker has no response')
+            return self.variables.get(name, 0)
         return self.values[script]
 
     def send(self, script):
         if script.startswith('set_var '):
             name = script.split("'")[1]
-            self.clears.append(script)
-            if not self.clear_failure:
-                self.variables[name] = '0.0'
+            if name.startswith('$hyphy_engine_spare_gate_'):
+                if not self.lost_gate_seed:
+                    self.variables[name] = int(script.rsplit(' ', 1)[1])
+            else:
+                self.clears.append(script)
+                if not self.clear_failure:
+                    self.variables[name] = '0.0'
         elif " & param_cast 'text' & " in script and ' load ) & ' in script:
             name = f'$hyphy_engine_restore_{self.deck}'
             clear = f"set_var '{name}' 0"
             literal = f"( get_var '{name}' & param_cast 'text' & deck {self.deck} load ) & {clear}"
             marker = f'$hyphy_engine_spare_gate_{self.deck}'
-            applied = 4 if float(self.variables.get(marker,0)) in (2,3) else 2
-            rejected = f"{clear} & set_var '{marker}' {applied+1}"
+            applied = int(self.variables[marker]) + 1 if marker in self.variables else None
+            rejected = f"{clear} & set_var '{marker}' {applied+1}" if applied is not None else None
             exact_spare = (f"deck {self.deck} play ? ( {rejected} ) : deck {self.deck} loaded ? ( {rejected} ) : "
                            f"( {literal} & set_var '{marker}' {applied} )")
             automatic = script == exact_spare
@@ -333,7 +342,7 @@ class ExactRestoreTests(unittest.TestCase):
                 peer,job,helper = self.background(session,native_lookup=True,track=track)
                 job.exact_preparation = session.loader.automatic_preparation_handle(track)
                 if scenario=='unavailable-before':
-                    peer.variables[marker] = 'invalid'
+                    peer.lost_gate_seed = True
                 else:
                     peer.variables[marker] = '2'
                     peer.after_send = lambda:peer.variables.update({marker:'2'})

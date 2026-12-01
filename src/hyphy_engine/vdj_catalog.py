@@ -5,6 +5,7 @@ use the verified provider roots. This module does not infer a streaming entitlem
 Wire behavior is tested with a simulated peer; live validation is separate.
 """
 import math
+import secrets
 import time
 
 from hyphy_engine.catalog import LoadCleanupUnconfirmed as ExactRestoreCleanupUnconfirmed
@@ -12,6 +13,7 @@ from hyphy_engine.catalog import locator_digest as identity, recording_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.track_metadata import vdj_track
 from hyphy_engine.native_recording import ExactRecording, RECORDINGS
+from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.native_sources import APPLE_MUSIC, BEATPORT, SOURCES, catalog_reference, linked_apple_recording
 
 
@@ -254,20 +256,29 @@ def dispatch_empty_spare(client, deck, action, *, dispatch, on_skip=None):
         except ValueError:
             return None
 
-    previous = receipt()
-    if previous not in (0,2,3,4,5):
-        raise BridgeError(f'The automatic preparation receipt on deck {deck} is unconfirmed.')
-    applied = 4 if previous in (2,3) else 2
-    skipped = applied+1
+    # VirtualDJ can omit the reply for an unset variable. Seed an operation
+    # receipt before sending a deck command and require its fresh readback.
+    ready = 3 * (secrets.randbelow(999_999) + 1)
+    client.send(f"set_var '{marker}' {ready}")
+    try:
+        seeded = receipt()
+    except PlaybackReadTimeout as exc:
+        raise BridgeError(f'The preparation receipt on deck {deck} is unconfirmed. No deck command was sent.') from exc
+    if seeded != ready:
+        raise BridgeError(f'The preparation receipt on deck {deck} is unconfirmed. No deck command was sent.')
+    applied, skipped = ready + 1, ready + 2
     reject = f"set_var '{marker}' {skipped}"
     if on_skip:
         reject = f'{on_skip} & {reject}'
     command = (f"deck {deck} play ? ( {reject} ) : deck {deck} loaded ? ( {reject} ) : "
                f"( {action} & set_var '{marker}' {applied} )")
     address = dispatch(command)
-    observed = receipt()
-    if observed not in (applied,skipped):
-        raise BridgeError(f'The automatic preparation command on deck {deck} remains unconfirmed.')
+    try:
+        observed = receipt()
+    except PlaybackReadTimeout as exc:
+        raise BridgeError(f'The preparation command on deck {deck} remains unconfirmed.') from exc
+    if observed not in (applied, skipped):
+        raise BridgeError(f'The preparation command on deck {deck} remains unconfirmed.')
     return address, observed==applied
 
 

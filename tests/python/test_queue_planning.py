@@ -3142,7 +3142,8 @@ class QueuePlanningTests(unittest.TestCase):
         deadline=agent.deadline
         result=agent.message('Play Daft Punk',source='voice',message_id='voice-fresh',approved=True)
         self.session.discover_more.assert_called_once_with(
-            'daft punk',opening_nonce=agent.playback_request['fastOpeningNonce'],search_services=True,opening_match=True,authorize=ANY)
+            'daft punk',opening_nonce=agent.playback_request['fastOpeningNonce'],search_services=True,
+            opening_match=True,authorize=ANY,opening_pick=ANY)
         self.assertEqual(result['status'],'searching')
         provider.assert_not_called()
         self.session.update(phase='catalog-ready',catalogSearch={'status':'complete','matched':2})

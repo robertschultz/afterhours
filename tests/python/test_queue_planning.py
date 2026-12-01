@@ -158,6 +158,19 @@ class QueuePlanningTests(unittest.TestCase):
         roller.tick(self.session, 30)
         self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],'d')
 
+    def test_era_run_does_not_queue_a_newer_song_even_if_genre_and_tempo_fit(self):
+        seed = {**track('a'), 'artist':'Seed', 'genre':'House', 'year':1996}
+        tail = {**track('b'), 'artist':'Tail', 'genre':'House', 'year':1997}
+        decoy = {**track('c'), 'artist':'Newer peer', 'genre':'House', 'year':2019}
+        match = {**track('d'), 'artist':'Release peer', 'genre':'House', 'year':1999}
+        self.session.update(candidates=[seed,tail,decoy,match])
+        self.session.plan(['a','b'])
+        self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},
+                            rollingEra={'kind':'era','startYear':1990,'genre':None},
+                            executionPlan={'id':'plan','applied':True,'targetBpm':125})
+        RollingQueue().tick(self.session,30)
+        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],'d')
+
     def test_tribute_suffix_cannot_borrow_a_partial_credit_from_the_seed(self):
         from hyphy_engine.rolling_queue import ordinary_affinity
         seed = {'artist':'Earth, Wind & Fire', 'genre':'Funk'}

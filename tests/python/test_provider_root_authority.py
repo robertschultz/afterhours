@@ -67,7 +67,7 @@ class ServiceRootAuthorityTests(unittest.TestCase):
 
         with patch('hyphy_engine.vdj_session.CatalogSearch', side_effect=capture_job), \
                 patch.object(session, '_launch', side_effect=lambda worker, phase: session.update(active=True, phase=phase)):
-            agent.message('Play The Orb', source='voice', message_id='one-record', approved=True)
+            agent.message('Play me some music by The Orb', source='voice', message_id='one-record', approved=True)
         job, = jobs
         peer = BrowserPeer('beatport:', {'beatport:': (
             ('netsearch://bp12', 'Different artist', 300_000, 'Orbital'),
@@ -79,6 +79,7 @@ class ServiceRootAuthorityTests(unittest.TestCase):
             if job.done:
                 break
         self.assertTrue(job.done)
+        self.assertEqual(job.terms,['the orb'])
         self.assertEqual(job.examined, 2)
         opener = session.snapshot()['catalogSearch']['firstPlayableId']
         self.assertEqual(next(row for row in session.snapshot()['candidates'] if row['id']==opener)['title'],

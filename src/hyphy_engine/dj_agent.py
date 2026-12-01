@@ -2943,11 +2943,13 @@ class DJAgent:
             self.fail_planning(blocked)
             return True
         startup_id=uuid.uuid4().hex
+        selector=playback_requests.opening_selector(request['intent'],candidates)
         try:
             with self.session.lock:
                 self.session.start_rolling_opening(identifier,startup_id=startup_id,
                     expected_session_id=snapshot['id'],expected_folder=folder)
-                self.session.update(agentDirection=request['intent'])
+                self.session.update(agentDirection=request['intent'],
+                    rollingEra=selector if selector and selector['kind']=='era' else None)
         except (ValueError,BridgeError,OSError) as exc:
             self.fail_planning(str(exc))
             return True
@@ -3235,6 +3237,12 @@ class DJAgent:
                                   and playback_requests.matches_opening_selector(row,selector)}
                         if chosen!=verified:
                             raise ValueError('VirtualDJ has not verified the requested release decade for the proposed tracks.')
+                era=s.get('rollingEra')
+                if not paused and era and not p.get('freshActiveSet') and not self.evaluation_from_turn:
+                    new_ids=set(p['trackIds'])-{track['id'] for track in current}
+                    if any(row['id'] in new_ids and not playback_requests.matches_opening_selector(row,era)
+                           for row in s['candidates']):
+                        raise ValueError('The automatic continuation needs tracks verified for this set’s release decade.')
                 same=p['trackIds']==[t['id'] for t in current]
                 if p.get('freshActiveSet') and (paused or same):
                     raise ValueError('A new future queue was not verified. Current playback and the queue were kept.')
@@ -3279,7 +3287,8 @@ class DJAgent:
                         self.settings.state['plan']=None
                         self.settings.state['revision']+=1
                     self.state.update(direction=p['direction'],deferredTracks=[])
-                    self.session.update(agentDirection=p['direction'],genreRedirect=None,genreTrajectory=None,timedContinuation=[])
+                    self.session.update(agentDirection=p['direction'],genreRedirect=None,genreTrajectory=None,timedContinuation=[],
+                                        rollingEra=None)
                 self.state['deferredTracks']=[t for t in self.state['deferredTracks'] if t['trackId'] not in p['trackIds']]
                 starting=bool(self.playback_request and self.playback_request['status']=='choosing')
                 if paused and not starting and not (latest.get('executionPlan') or {}).get('applied'):
@@ -3894,6 +3903,10 @@ class DJAgent:
         if trajectory:
             self.session.update(genreTrajectoryDiscover=self.settings.state['discover'])
             options['trajectory']=trajectory
+        if rolling:
+            selector=playback_requests.opening_selector(request.get('intent'),s.get('candidates',()))
+            if selector and selector['kind']=='era':
+                self.session.update(rollingEra=selector)
         try:self.session.start(initialize_mixer=True,immediate=True,**options)
         except (ValueError,OSError,BridgeError) as exc:return fail(str(exc))
         self.state.update(status='starting',message='Starting the opening recording. Waiting for deck confirmation.')

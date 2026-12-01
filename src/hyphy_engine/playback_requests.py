@@ -164,10 +164,10 @@ def explicit_talk_limit(text,catalog=(),*,clarification=False):
 def named_query(text, catalog=()):
     """Use the named portion of an explicit play request for a catalog lookup."""
     if intent(text) != 'select-and-start' or open_choice(text) or requested_decade(text, catalog):return None
-    match=re.fullmatch(r'(?:play|start playing)\s+(\S.*)',normalized_intent(text))
-    if not match:return None
-    query=re.sub(r'^(?:some|something (?:by|from)|a track (?:by|from))\s+', '', match[1])
-    query=re.sub(r'(?:,? now|,? right now)$', '', query).strip()
+    query=talk_music_query(normalized_intent(text))
+    if any(talk_track_matches(text,row) for row in catalog):
+        return query if 2<=len(query)<=120 and ';' not in query else None
+    query=re.sub(r'^(?:(?:some )?music (?:by|from)|something (?:by|from)|a track (?:by|from)|some)\s+', '', query).strip()
     return query if 2<=len(query)<=120 and ';' not in query else None
 
 

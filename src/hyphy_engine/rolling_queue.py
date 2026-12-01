@@ -10,7 +10,7 @@ from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.hyphy_curator_refill import RelatedArtist, hint_key
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, normalized, rank_candidates, set_slot, style_for
-from hyphy_engine.playback_requests import normalized_intent
+from hyphy_engine.playback_requests import matches_opening_selector, normalized_intent
 from hyphy_engine.queue_eligibility import automatic_scan_miss, ordinary_tail_scope
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
@@ -524,6 +524,7 @@ class RollingQueue:
             tail_credit = credit(tail.get('artist'))
             genre = normalized(tail.get('genre'))
             preferred_member = genre_trajectory.preferred_member(session.state,trajectory)
+            era = state.get('rollingEra')
 
             def score(candidate):
                 same_genre = bool(genre and genre == normalized(candidate.get('genre')))
@@ -550,6 +551,8 @@ class RollingQueue:
                           if track['id'] not in unavailable and track['id'] not in ids and track['id'] not in self.missed
                           and track['id'] not in self.measured_fit_misses
                           and song_identity(track)[0] not in titles
+                          and (not era or track['id'] in operator_deferred
+                               or matches_opening_selector(track,era))
                           and (track['id'] in operator_deferred or not repeats_work(track, used_work))
                           and finite(track.get('bpm')) and track['bpm'] > 0]
             if timed_set:

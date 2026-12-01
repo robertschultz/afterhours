@@ -55,6 +55,7 @@ class LiveVoice:
         self.cancel_connect=False
         self.lease_timer=None
         self.lease_deadline=None
+        self.on_close=lambda session_id: None
 
     def status(self):
         with self.lock:
@@ -221,6 +222,7 @@ No camera or direct music audio is supplied.'''
                 self.cancel_connect=True
                 return self.status()
             sid=self.state['sessionId'];self.state['status']='closing'
+            self.on_close(sid)
             if self.timer:self.timer.cancel()
             self.stop_lease()
             self.agent.disable(preserve_playback=True)
@@ -243,6 +245,7 @@ No camera or direct music audio is supplied.'''
             self.state['usageSeconds']=max(self.state.get('usageSeconds') or 0,seconds)
             if finalized is True:
                 self.state.update(status='closed',finalized=True)
+                self.on_close(sid)
                 if self.timer:self.timer.cancel()
                 self.stop_lease()
                 self.agent.disable(preserve_playback=True)

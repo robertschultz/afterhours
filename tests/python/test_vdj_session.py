@@ -1145,10 +1145,36 @@ class SessionTests(unittest.TestCase):
 
     def test_bounded_flat_tempo_recovery_needs_a_fresh_exact_matched_pair_and_exit(self):
         for evidence in ('matched','matched-background','unmatched','changed-deck','changed-fader',
-                         'unverified-cue','pending','pitch-limit'):
+                         'unverified-cue','pending','pitch-limit','linked','cleanup','late-cleanup'):
             with self.subTest(evidence=evidence):
                 self.simulate_run(30,8,128,bpms=[120]*4,control='flat-drift-'+evidence,
                                   background=evidence=='matched-background')
+
+    def test_recovered_pitch_write_is_native_guarded_if_pitch_link_changes_during_dispatch(self):
+        from hyphy_engine.playback import Reading
+        from hyphy_engine.virtualdj_playback import VirtualDJConnection
+        session=DJSession(threading.Lock())
+        recording={'id':'2','engine':{'selection_id':identity('2')}}
+        session.sleep=lambda _seconds:None
+
+        class Peer:
+            linked=False
+            writes=[]
+            def query(self,script,kind=None):
+                return {'pitch_lock':self.linked,'deck 2 play':False,'deck 2 get_filepath':'2',
+                        'deck 2 get_bpm absolute':120,'deck 2 is_fluid':False}[script]
+            def send(self,script):
+                self.linked=True  # Native state changed after the host's last read.
+                self.writes.append(script)
+                if not script.startswith('pitch_lock ? nothing :'):
+                    raise AssertionError('An unconditional pitch write would move the playing deck.')
+
+        peer=Peer()
+        client=VirtualDJConnection(peer)
+        with self.assertRaisesRegex(BridgeError,'unlinked pitch'):
+            session.match_tempo(client,recording,2,120.4,guarded_pitch=True)
+        self.assertEqual(peer.writes,['pitch_lock ? nothing : deck 2 play ? nothing : deck 2 pitch 100.333333%'])
+        self.assertTrue(client.read(Reading('linked_pitch')))
 
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False):
         """Deterministic peer simulation; this does not play or assess music."""
@@ -1330,6 +1356,9 @@ class SessionTests(unittest.TestCase):
                     if flat_drift=='changed-deck':decks[1]['id']='3'
                     if flat_drift=='changed-fader':cross[0]=.25
                     if flat_drift=='pending':s.state['copilot']['command']={'id':'operator','status':'pending'}
+                    if flat_drift=='cleanup':s.update(resumeBlocked=True,cleanupPending={'unknown':True})
+                elif len(flat_observations)==2 and flat_drift=='late-cleanup':
+                    s.update(resumeBlocked=True,cleanupPending={'unknown':True})
                 flat_observations.append(now[0])
                 decks[1]['position']=s.state['executionPlan']['selections'][1]['entrySeconds']
             if short_eq:
@@ -1451,7 +1480,8 @@ class SessionTests(unittest.TestCase):
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
-        def prepare(c,track,deck,target,cue=None,checked=None):
+        def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False):
+            if flat_drift and target==120.4:self.assertTrue(guarded_pitch)
             if quick_insert and track['id']=='3' and checked is None:
                 from hyphy_engine.vdj_session import TrackMetadataChanged
                 raise TrackMetadataChanged({**track,'camelot':'1A'})
@@ -1552,7 +1582,7 @@ class SessionTests(unittest.TestCase):
                     cross[0]=1
                 return cross[0]
             if script=='mixermode':return True
-            if script=='pitch_lock':return False
+            if script=='pitch_lock':return flat_drift=='linked' and len(flat_observations)>1
             if script in ('fake_eq','fake_mixer'):return False
             _,deck,key=script.split(maxsplit=2);deck=int(deck)
             if key=='masterdeck':return master[0]==deck
@@ -1902,7 +1932,8 @@ class SessionTests(unittest.TestCase):
             self.enterContext(patch.object(TransitionMixer,'verify_short_fade_controls',final_read))
         if control=='short-eq-source-loss':
             self.enterContext(patch('hyphy_engine.vdj_session.swap_for_cues',return_value=None))
-        wire = nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved else patch.object(s,'send',side_effect=send)
+        wire = (nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved or flat_drift=='late-cleanup'
+                else patch.object(s,'send',side_effect=send))
         with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),wire,patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
             if control in ('handback','paused-handback'):
                 from hyphy_engine.dj_agent import DJAgent
@@ -2059,7 +2090,10 @@ class SessionTests(unittest.TestCase):
                         self.assertTrue(revised[0] and scan_jobs)
                         self.assertEqual(s.state['lastQueueApplication']['trackIds'],['0','1','2','3'])
                 else:
-                    with self.assertRaises(FlatTempoChanged):s.start(**timed_options)
+                    if flat_drift=='late-cleanup':
+                        with self.assertRaisesRegex(BridgeError,'held for native cleanup'):s.start(**timed_options)
+                    else:
+                        with self.assertRaises(FlatTempoChanged):s.start(**timed_options)
                     self.assertTrue(decks[0]['playing'])
                     self.assertFalse(decks[1]['playing'])
                     self.assertEqual(sync_sources,[])

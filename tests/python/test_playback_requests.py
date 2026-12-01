@@ -8,7 +8,10 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from hyphy_engine.dj_agent import DJAgent, planning_request
-from hyphy_engine.playback_requests import explicit_talk_limit, intent, named_query, open_choice, talk_scope
+from hyphy_engine.playback_requests import (
+    explicit_talk_limit, fresh_voice_request, intent, matches_opening_selector, named_query,
+    open_choice, opening_selector, requested_decade, talk_scope,
+)
 from test_agent_scenarios import ScenarioSession
 from test_dj_agent import Session, decision, settled
 
@@ -66,6 +69,68 @@ class PlaybackSession(ScenarioSession):
 
 
 class PlaybackRequestTests(unittest.TestCase):
+    def test_simple_decade_requests_preserve_exact_dates_and_scope(self):
+        for text, expected_year, expected_genre in (
+            ('Play 90s music', 1990, None),
+            ('Hey Dot, play ‘90s dance music, please', 1990, 'dance'),
+            ('Start playing 1990s house music now', 1990, 'house'),
+            ('Put on dance music from the nineties', 1990, 'dance'),
+            ('Play the nineteen eighties', 1980, None),
+            ('Play 2000s electronic tracks', 2000, 'electronic'),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(requested_decade(text), expected_year)
+                self.assertEqual(talk_scope(text), 'ongoing')
+                self.assertEqual(intent(text), 'select-and-start')
+                self.assertIsNone(named_query(text))
+                self.assertTrue(fresh_voice_request(text, {'active':False}))
+                self.assertEqual(opening_selector(text), {
+                    'kind':'era', 'startYear':expected_year, 'genre':expected_genre,
+                })
+
+    def test_simple_decade_does_not_claim_a_literal_title_or_complex_direction(self):
+        catalog = [{'title':'90s Music', 'artist':'Fixture', 'year':2026}]
+        self.assertEqual(talk_scope('Play 90s music', catalog), 'finite')
+        self.assertEqual(named_query('Play 90s music', catalog), '90s music')
+        self.assertIsNone(requested_decade('Play 90s music', catalog))
+        self.assertIsNone(opening_selector('Play 90s music', catalog))
+        for text in (
+            'Play "90s Music"', 'Play 90s music by Fixture', 'Play 90s Alternative Set',
+            'Play 90s for an hour', 'Play 60 minutes of 90s music', 'Play three 90s songs',
+            'Play 90s music until midnight', 'Play 90s music then house',
+            'Play 90s dance; music', 'Play 90s dance. Music',
+        ):
+            with self.subTest(text=text):
+                self.assertIsNone(requested_decade(text))
+                self.assertIsNone(opening_selector(text))
+
+    def test_simple_opening_accepts_only_matching_catalog_metadata(self):
+        early_dance = {'title':'Original', 'artist':'Daft Punk & Guest', 'year':1990, 'genre':'Dance'}
+        late_dance = dict(early_dance, year=1999)
+        era = opening_selector('Play 1990s dance music')
+        self.assertTrue(matches_opening_selector(early_dance, era))
+        self.assertTrue(matches_opening_selector(late_dance, era))
+        for year in (None, True, '1995', 1995.0, 1989, 2000, 2019, 2026):
+            with self.subTest(year=year):
+                self.assertFalse(matches_opening_selector(dict(early_dance, year=year), era))
+        self.assertFalse(matches_opening_selector(dict(early_dance, provenance={'year':{'estimated':True}}), era))
+        self.assertFalse(matches_opening_selector(dict(early_dance, provenance={'year':'unknown'}), era))
+        self.assertFalse(matches_opening_selector(dict(early_dance, genre='House'), era))
+        artist = opening_selector('Play some music by Daft Punk', [early_dance])
+        self.assertEqual(artist, {'kind':'artist', 'value':'daft punk'})
+        self.assertTrue(matches_opening_selector(early_dance, artist))
+        self.assertFalse(matches_opening_selector(dict(early_dance, artist='Daft Punk Tribute'), artist))
+        above = dict(early_dance, artist='Above & Beyond')
+        joint_credit = opening_selector('Play Above & Beyond', [above])
+        self.assertTrue(matches_opening_selector(above, joint_credit))
+        self.assertFalse(matches_opening_selector(dict(above, artist='Above'), joint_credit))
+        self.assertIsNone(opening_selector('Play Daft Punk'))
+        self.assertIsNone(opening_selector('Play Original by Daft Punk', [early_dance]))
+        self.assertEqual(opening_selector('Play some dance music'), {'kind':'genre', 'value':'dance'})
+        self.assertIsNone(opening_selector('Play House', [{'title':'House', 'artist':'Fixture'}]))
+        self.assertIsNone(opening_selector('Play House', [{'title':'Original', 'artist':'House'}]))
+        self.assertIsNone(opening_selector(SHORT_OPENING))
+
     def test_spoken_limits_require_operator_words_or_exact_catalog_evidence(self):
         catalog = [
             {'title':'Get Lucky','artist':'Daft Punk','genre':'Disco'},

@@ -64,7 +64,7 @@ def ordinary_tail_catalog_witness(track):
 class CatalogSearch:
     def __init__(self, session, terms, artist, genre, bpm_min, bpm_max, clock=time.monotonic, recheck_missing=False,
                  external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
-                 opening_ready=None, search_services=False, opening_match=False):
+                 opening_ready=None, search_services=False, opening_match=False, opening_pick=None):
         self.session=session;self.terms=terms;self.clock=clock;self.folder=None
         self.external_request_id=external_request_id;self.authorize=authorize;self.external_finish=finish
         self.opening_nonce=opening_nonce;self.required_folder=required_folder
@@ -78,6 +78,8 @@ class CatalogSearch:
         self.service_origin=None
         self.service_searched=False
         self.opening_match=opening_match
+        self.opening_pick=opening_pick
+        self.first_playable=None
         self.service_opening_found=False
         title,requested_artist=named_recording(terms[0]) if opening_match else (None,None)
         self.opening_title=normalized(title)
@@ -150,6 +152,7 @@ class CatalogSearch:
             'term':self.terms[min(self.term_index,len(self.terms)-1)],'filters':copy.deepcopy(self.filters),
             'examined':self.examined,'added':self.added,'matched':self.matched,'latest':self.latest,
             'foundIds':list(self.opening_found) if self.opening_ready else sorted(found)[:32],
+            **({'firstPlayableId':self.first_playable} if self.first_playable else {}),
             'message':message,'updated':time.time()})
         if self.external_finish and status in ('complete','error'):
             self.external_finish('confirmed' if status=='complete' else 'blocked',
@@ -416,6 +419,10 @@ class CatalogSearch:
                     native = track.get('catalog') or {}
                     if (native.get('provider'), native.get('track_id')) == self.rolling_identity[-1]:
                         self.resolved_references[track['id']] = self.public_reference
+            if matches and self.opening_pick and track['id'] in self.seen and self.opening_pick(track):
+                self.first_playable=track['id']
+                self.finish('Found a playable opener. The rest of the set will be prepared while it plays.')
+                return
             self.publish('searching',f'{self.added} new recordings found. Existing queue kept.')
             if not repeated_page_row:self.position+=1
             progress=self.matched if self.reuse_matches else self.added
@@ -430,15 +437,17 @@ class CatalogSearch:
             else:
                 target_met=progress>=self.target
             usable_source=not self.opening_match or not self.service_roots or self.service_opening_found
-            target_met=target_met and usable_source
+            quota_ready=usable_source and self.opening_pick is None
+            target_met=target_met and quota_ready
             scan_done=self.examined>=self.max_rows if self.genre_page else self.position>=self.max_rows
             term_done=(self.repeated>=2 or scan_done
-                       or (not self.opening_ready and usable_source and self.per_term>=self.quota))
+                       or (not self.opening_ready and quota_ready and self.per_term>=self.quota))
             if term_done or target_met:
                 self.term_index+=1;self.position=0;self.per_term=0;self.repeated=0;self.last_id=None
                 if self.term_index>=len(self.terms) or target_met:
-                    usable_source=self.service_opening_found if self.opening_match else self.matched>0
-                    if not usable_source and self.service_roots and self.service_index+1<len(self.service_roots):
+                    matched_source=self.service_opening_found if self.opening_match else self.matched>0
+                    if ((self.opening_pick is not None or not matched_source) and self.service_roots
+                            and self.service_index+1<len(self.service_roots)):
                         self.service_index+=1
                         self.term_index=0
                         self.folder=None

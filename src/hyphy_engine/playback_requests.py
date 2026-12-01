@@ -93,6 +93,14 @@ OPENING_STYLES = frozenset((
     'pop', 'rock', 'reggae', 'techno', 'trance', 'garage', 'uk garage', 'drum and bass', 'breakbeat', 'broken beat',
     'no wave', 'ambient', 'downtempo',
 ))
+SIMPLE_STYLES = OPENING_STYLES | {'dance', 'electronic', 'electronica'}
+DECADE_WORDS = {
+    'thirties': 1930, 'forties': 1940, 'fifties': 1950, 'sixties': 1960,
+    'seventies': 1970, 'eighties': 1980, 'nineties': 1990, 'noughties': 2000,
+}
+DECADE = rf"(?P<decade>(?:(?:19|20)[0-9]0|'?[0-9]0)'?s|(?:nineteen )?(?:{'|'.join(DECADE_WORDS)}))"
+ERA_FIRST = re.compile(rf"(?:some )?(?:the )?{DECADE}(?: (?P<kind>.+))?")
+ERA_LAST = re.compile(rf"(?:some )?(?P<kind>.+) from (?:the )?{DECADE}")
 
 
 def supported_count(number):
@@ -153,9 +161,9 @@ def explicit_talk_limit(text,catalog=(),*,clarification=False):
         or SPOKEN_BOUND.search(value) or value.startswith('i only want ')))
 
 
-def named_query(text):
+def named_query(text, catalog=()):
     """Use the named portion of an explicit play request for a catalog lookup."""
-    if intent(text) != 'select-and-start' or open_choice(text):return None
+    if intent(text) != 'select-and-start' or open_choice(text) or requested_decade(text, catalog):return None
     match=re.fullmatch(r'(?:play|start playing)\s+(\S.*)',normalized_intent(text))
     if not match:return None
     query=re.sub(r'^(?:some|something (?:by|from)|a track (?:by|from))\s+', '', match[1])
@@ -209,6 +217,89 @@ def talk_music_query(value):
     return re.sub(r'(?:,? now|,? right now)$','',play[1] or play[2]) if play else ''
 
 
+def era_selector(query):
+    query = query.replace('‘', "'")
+    match = ERA_FIRST.fullmatch(query) or ERA_LAST.fullmatch(query)
+    if not match:
+        return None
+    kind = re.sub(r'(?:^| )(?:music|songs|tracks)$', '', match['kind'] or '')
+    style = genre_label(kind)
+    if kind and (not re.fullmatch(GENRE_WORDS, kind) or style not in SIMPLE_STYLES):
+        return None
+    decade = match['decade'].replace("'", '')
+    if decade[0].isdigit():
+        year = int(decade[:-1])
+        if year < 100:
+            year += 2000 if year <= 20 else 1900
+    else:
+        year = DECADE_WORDS[decade.removeprefix('nineteen ')]
+        if decade.startswith('nineteen ') and year >= 2000:
+            return None
+    return {'kind':'era', 'startYear':year, 'genre':style or None}
+
+
+def requested_decade(text, catalog=()):
+    """Return an explicit release decade unless the words name a known recording or artist."""
+    query = talk_music_query(normalized_intent(text))
+    selector = era_selector(query)
+    if not selector:
+        return None
+    wanted = normalized(query)
+    if any(wanted == normalized(row.get('title')) or exact_artist_credit(wanted, row) for row in catalog):
+        return None
+    return selector['startYear']
+
+
+def exact_artist_credit(artist, track):
+    names = track.get('artist')
+    return bool(artist) and (artist == normalized(names) or artist in credit(names))
+
+
+def opening_selector(text, catalog=()):
+    """Classify a simple opening only when its genre, era, or exact artist can be checked."""
+    value = normalized_intent(text) or ''
+    if intent(text) != 'select-and-start' or SPOKEN_BOUND.search(value) or OPENING_COUNT.search(value):
+        return None
+    query = talk_music_query(value)
+    if not query or any(char in query for char in ';!?"“”«»'):
+        return None
+    if any(talk_track_matches(text, row) for row in catalog):
+        return None
+    if requested_decade(text, catalog):
+        return era_selector(query)
+    clean = normalized(query)
+    artist = re.sub(r'^(?:(?:some music|something|music) (?:by|from) |some )', '', clean)
+    if named_recording(query)[0] and artist == clean:
+        return None
+    exact_artist = any(exact_artist_credit(artist, row) for row in catalog)
+    genre = re.sub(r'^some | music$', '', query)
+    style = genre_label(genre)
+    known_style = bool(re.fullmatch(GENRE_WORDS, genre) and style in SIMPLE_STYLES)
+    if exact_artist and not known_style:
+        return {'kind':'artist', 'value':artist}
+    if known_style and not exact_artist:
+        return {'kind':'genre', 'value':style}
+    return None
+
+
+def matches_opening_selector(track, selector):
+    """Match supplied native catalog metadata; the caller owns its recording proof."""
+    if selector['kind'] == 'artist':
+        return exact_artist_credit(selector['value'], track)
+    style = genre_label(track.get('genre'))
+    if selector['kind'] == 'genre':
+        return selector['value'] == style
+    if selector['kind'] == 'era':
+        year = track.get('year')
+        provenance = track.get('provenance') or {}
+        source = (provenance.get('year') or {}) if isinstance(provenance, dict) else None
+        start = selector['startYear']
+        return (type(year) is int and start <= year < start+10 and isinstance(source, dict)
+                and source.get('estimated') is not True
+                and (not selector['genre'] or style == selector['genre']))
+    return False
+
+
 def talk_track_matches(text, track):
     query=talk_music_query(normalized_intent(text))
     title,artist=named_recording(query)
@@ -231,6 +322,8 @@ def talk_scope(text,catalog=(),*,selected=()):
         return None
     if clean in titles or (' by ' in query and any(talk_track_matches(text,row) for row in catalog)):
         return 'finite'
+    if requested_decade(text, catalog):
+        return 'ongoing'
     if open_choice(text):
         return 'ongoing'
     if OPENING_COUNT.search(value):
@@ -317,7 +410,7 @@ def fresh_voice_request(text, snapshot):
     if opening_track_phase(command,snapshot.get('candidates',[])):return False
     meaning=intent(text)
     if meaning not in ('start','select-and-start','fresh-start'):return False
-    if meaning=='select-and-start' and not named_query(text):return False
+    if meaning=='select-and-start' and not (named_query(text) or requested_decade(text)):return False
     return idle_decks(snapshot)
 
 
@@ -352,5 +445,5 @@ def intent(text):
                  'start djing now','just play','just play music','just start playing'}:return 'start'
     # A request naming music must first pass normal discovery/selection. Never
     # start the old queue just because the sentence begins with "play".
-    if NAMED_PLAY.fullmatch(value):return 'select-and-start'
+    if NAMED_PLAY.fullmatch(value) or requested_decade(text):return 'select-and-start'
     return None

@@ -41,7 +41,7 @@ from hyphy_engine.mcp_receipts import ReceiptStore
 
 # A local candidate can reuse the installed workspace's profile/media and
 # conversation store, including the roster shared with the audience service.
-from hyphy_engine.paths import data_root
+from hyphy_engine.paths import data_root, setting
 
 ROOT = data_root()
 WEB = ROOT / "web"
@@ -86,6 +86,7 @@ DJ_AGENT.resolve_mentions = PROFILES.mentioned
 DJ_AGENT.roster_command = PROFILES.command
 DJ_AGENT.default_profile = lambda identifier: PROFILES.mutate('default',{'id':identifier})
 LIVE_VOICE = LiveVoice(DJ_AGENT)
+SPEECH_DUCKING = None
 TOKEN = secrets.token_urlsafe(32)
 MCP_CONTROL = None
 STATE = {"connected":False, "playing":False, "message":"Open the app and enable audio."}
@@ -287,7 +288,8 @@ class Handler(RuntimeStaticHandler):
                 return self.reply({"error":"Missing local session token"},403)
             return self.virtualdj({"action":read_actions[path.path]})
         if path.path == "/api/config":
-            return self.reply({"token":TOKEN,"version":"0.1.0","backend":"VirtualDJ","service":"hyphy-engine-music","guardedResume":True,"scopedSetStartStop":True})
+            return self.reply({"token":TOKEN,"version":"0.1.0","backend":"VirtualDJ","service":"hyphy-engine-music","guardedResume":True,"scopedSetStartStop":True,
+                               "nativeSpeechDucking":SPEECH_DUCKING is not None})
         if path.path == "/api/state":
             with LOCK:
                 state = dict(STATE, connected=time.time()-OWNER["seen"] < 5)
@@ -415,6 +417,20 @@ class Handler(RuntimeStaticHandler):
                     result=LIVE_VOICE.create(data.get('sdp'),data.get('requestId'),data.get('performer','nova'),data.get('approveRequest') is True,data.get('maxSeconds',120),voice=data.get('voice'),client_lease=data.get('clientLease') is True)
                 elif action=='end':result=LIVE_VOICE.end(data.get('sessionId'),transport_closed=data.get('transportClosed') is True)
                 elif action=='heartbeat':result=LIVE_VOICE.heartbeat(data.get('sessionId'))
+                elif action=='program-speech':
+                    if SPEECH_DUCKING is None:
+                        return self.reply({'available':False},501)
+                    if set(data)!={'action','sessionId','sequence','speaking','expiresAtMs'}:
+                        raise ValueError('Unknown Talk ducking fields.')
+                    with LIVE_VOICE.lock:
+                        LIVE_VOICE.require(data['sessionId'])
+                        now_ms=int(time.time()*1000)
+                        if type(data['expiresAtMs']) is not int or not now_ms <= data['expiresAtMs'] <= now_ms + 450:
+                            return self.reply({'accepted':False})
+                        try:
+                            result={'accepted':SPEECH_DUCKING.update(data['sessionId'],data['sequence'],data['speaking'])}
+                        except OSError:
+                            return self.reply({'error':'Direct music gain control is unavailable.'},503)
                 elif action=='usage':result=LIVE_VOICE.receipt(data.get('sessionId'),data.get('seconds'),data.get('finalized') is True)
                 else:raise ValueError('Unknown voice action.')
                 return self.reply(result)
@@ -570,7 +586,7 @@ class Handler(RuntimeStaticHandler):
 
 
 def main():
-    global MCP_CONTROL
+    global MCP_CONTROL, SPEECH_DUCKING
     parser=argparse.ArgumentParser()
     parser.add_argument('--port',type=int,default=8765)
     parser.add_argument('--vdj-port',type=int,default=7474)
@@ -610,6 +626,18 @@ def main():
         print('MCP control unavailable; saved receipts retained. Local DJ controls remain available.',flush=True)
     httpd.vdj_port=args.vdj_port
     DJ_SESSION.port=args.vdj_port
+    duck_slot = setting('VIRTUALDJ_TALK_DUCK_SLOT')
+    if duck_slot is not None:
+        if duck_slot not in ('1','2','3','4','5','6'):
+            parser.error('VIRTUALDJ_TALK_DUCK_SLOT must identify master effect slot 1 through 6.')
+        from hyphy_engine.speech_ducking import SpeechDucking
+        from hyphy_engine.virtualdj_playback import VirtualDJPlayback
+        adapter = VirtualDJPlayback(args.vdj_port)
+        SPEECH_DUCKING = SpeechDucking(lambda speaking: adapter.set_talk_speaking(speaking, int(duck_slot)))
+        def release_native_gain(session_id):
+            try:SPEECH_DUCKING.release(session_id)
+            except OSError:pass  # The native effect also expires without Engine.
+        LIVE_VOICE.on_close = release_native_gain
     if args.vdj_reply_port!=7475:
         from hyphy_engine.dj_bridge import VirtualDJ
         DJ_SESSION.factory=lambda *a,**kwargs:VirtualDJ(*a,reply_port=args.vdj_reply_port,**kwargs)

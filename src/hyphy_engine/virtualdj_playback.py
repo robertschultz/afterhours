@@ -1,9 +1,11 @@
 """Translate Hyphy Engine deck and mixer operations to VirtualDJ OSC."""
 from contextlib import contextmanager
+from socket import AF_INET, SOCK_DGRAM, socket
+from time import time_ns
 from hyphy_engine.paths import setting
 
 from hyphy_engine.catalog import locator_digest, recording_id
-from hyphy_engine.dj_bridge import VirtualDJ
+from hyphy_engine.dj_bridge import VirtualDJ, encode_osc
 from hyphy_engine.playback import PlaybackError
 
 LOOP_BACK_SETTING = "setting 'loopBackMode'"
@@ -158,12 +160,36 @@ def native_action(action):
     return prefix + ACTION_TEMPLATES[kind].format(*args)
 
 
+SPEECH_EFFECT = "Hyphy Engine Speech Duck"
+
+
+def talk_duck_script(speaking, slot, sent_us):
+    if type(slot) is not int or not 1 <= slot <= 6:
+        raise ValueError('Talk ducking needs an explicit master effect slot from 1 to 6.')
+    if type(speaking) is not bool or type(sent_us) is not int or not 0 < sent_us < 2**63:
+        raise ValueError('Invalid physical speech gain command.')
+    payload = f'{sent_us}.{int(speaking)}'
+    return (
+        f"param_equal `deck master get_effect_name {slot}` '{SPEECH_EFFECT}' ? "
+        f"(deck master effect_active {slot} ? deck master effect_string {slot} 1 '{payload}' : nothing) : nothing"
+    )
+
+
 class VirtualDJPlayback:
     name = 'VirtualDJ'
 
     def __init__(self, port=7474, client_factory=VirtualDJ):
         self.port = port
         self.client_factory = client_factory
+        self._last_speech_us = 0
+
+    def set_talk_speaking(self, speaking, slot):
+        # Speech renewals must never block or claim the transport owner's OSC
+        # reply socket. The action includes its own guarded native watchdog.
+        with socket(AF_INET, SOCK_DGRAM) as transport:
+            self._last_speech_us = max(time_ns() // 1000, self._last_speech_us + 1)
+            script = talk_duck_script(speaking, slot, self._last_speech_us)
+            transport.sendto(encode_osc('/vdj/' + VirtualDJ.path(script)), ('127.0.0.1', self.port))
 
     @contextmanager
     def connect(self, *, timeout, budget_seconds=None):

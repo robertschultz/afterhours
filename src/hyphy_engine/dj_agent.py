@@ -333,9 +333,8 @@ def _owns_confirmed_startup(request, session, startup):
             and bool(started_at) and startup.get('playingAt') == started_at)
 
 
-def _start_confirmed_after_queue_growth(request, session, order_ids):
+def _start_confirmed_after_queue_growth(request, session, order_ids, requested):
     """A native adoption can append to a confirmed opening before receipt polling."""
-    requested = request['orderIds']
     if (request['status'] != 'starting' or not requested or len(order_ids) <= len(requested)
             or order_ids[:len(requested)] != requested or len(set(order_ids)) != len(order_ids)
             or session.get('active') is not True or session.get('phase') not in ('playing', 'mixing')):
@@ -3530,10 +3529,15 @@ class DJAgent:
                 and startup.get('requestedIds')==request['orderIds'] and s.get('active') is False
                 and (error:=execution_error(s))):
             return fail(error)
-        if request['orderIds']!=actual and not _start_confirmed_after_queue_growth(request,s,actual):
+        selected=request['orderIds']
+        skip_codes={'limited-decoded-audio','recording-unavailable','provider-preview-only'}
+        if request.get('openingFallback') and startup.get('id')==request.get('startupId'):
+            skip_codes.update(('native-stream-rejected','recording-lookup-incomplete'))
+        if selected!=actual:
             skipped={r['trackId'] for r in startup.get('skipped',[])
-                     if r.get('code') in ('limited-decoded-audio','recording-unavailable','provider-preview-only')}
-            selected=[tid for tid in request['orderIds'] if tid not in skipped]
+                     if r.get('code') in skip_codes}
+            selected=[tid for tid in selected if tid not in skipped]
+        if request['orderIds']!=actual and not _start_confirmed_after_queue_growth(request,s,actual,selected):
             future=[t['id'] for t in (s.get('queuedUpdate') or {}).get('tracks',[])]
             recovery=startup.get('openingSuccessorRecovery') or startup.get('measuredRouteRecovery')
             if recovery and recovery['orderIds'][:1]==selected[:1]:
@@ -3579,6 +3583,8 @@ class DJAgent:
         options={}
         if not (s.get('executionPlan') or {}).get('applied'):
             request['startupId']=options['startup_id']=uuid.uuid4().hex
+            if request.get('source')=='voice' and request.get('scope')=='ongoing':
+                request['openingFallback']=options['opening_fallback']=True
         rolling=(request.get('source')=='voice' and request.get('scope')!='finite' and self.settings.state['discover']
                  and (request.get('scope')=='ongoing' or bool(request.get('fastOpeningQuery'))))
         trajectory=request.get('genreTrajectory')

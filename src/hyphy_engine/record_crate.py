@@ -188,6 +188,15 @@ class RecordCrate:
                 (start_year, start_year+9)).fetchall()
         return [json.loads(row['metadata']) for row in rows]
 
+    def opening_year_evidence(self, start_year, end_year):
+        """Bound the warm opening evidence independently of prior queue history."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT metadata FROM records WHERE json_extract(metadata, '$.year') BETWEEN ? AND ? "
+                "ORDER BY analysis_status='analyzed' DESC, last_seen DESC LIMIT 96",
+                (start_year, end_year)).fetchall()
+        return [json.loads(row['metadata']) for row in rows]
+
     def planner_facts(self, text, anchor, shift):
         # Bound JSON decoding while retrieving named, tempo-fit and recent tracks.
         named = self.search(text[:1600], limit=24) if text.strip() else []

@@ -8,6 +8,7 @@ from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.catalog import CatalogTemporarilyUnavailable, recording_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.dj_discovery import credit, normalized
+from hyphy_engine.native_sources import exact_native_catalog_reference
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
 from hyphy_engine.playback_requests import named_recording
 
@@ -64,7 +65,8 @@ def ordinary_tail_catalog_witness(track):
 class CatalogSearch:
     def __init__(self, session, terms, artist, genre, bpm_min, bpm_max, clock=time.monotonic, recheck_missing=False,
                  external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
-                 opening_ready=None, search_services=False, opening_match=False, opening_pick=None):
+                 opening_ready=None, search_services=False, opening_match=False, opening_pick=None,
+                 opening_picks=()):
         self.session=session;self.terms=terms;self.clock=clock;self.folder=None
         self.external_request_id=external_request_id;self.authorize=authorize;self.external_finish=finish
         self.opening_nonce=opening_nonce;self.required_folder=required_folder
@@ -79,6 +81,7 @@ class CatalogSearch:
         self.service_searched=False
         self.opening_match=opening_match
         self.opening_pick=opening_pick
+        self.opening_picks=opening_picks
         self.first_playable=None
         self.service_opening_found=False
         title,requested_artist=named_recording(terms[0]) if opening_match else (None,None)
@@ -120,7 +123,7 @@ class CatalogSearch:
             opening = not session.state.get('order') and not recheck_missing
         self.reuse_matches=opening
         self.target=3 if opening else 6
-        self.max_rows=12 if opening else 30
+        self.max_rows=6 if opening_picks else 12 if opening else 30
         self.seconds=CORRECTED_SEARCH_SECONDS if opening_nonce and required_folder else 25 if opening else 45
         self.quota=max(2,self.target//len(terms))
 
@@ -212,6 +215,20 @@ class CatalogSearch:
             return title==self.opening_title and self.opening_artist in artists
         return self.opening_literal==title or self.opening_literal in artists
 
+    def next_ranked_opening_search(self):
+        """Try the current lead in each service before moving to a lower rank."""
+        self.service_index += 1
+        if self.service_index == len(self.service_roots):
+            self.service_index = 0
+            self.term_index += 1
+        if self.term_index == len(self.terms):
+            self.finish('No proposed opening recording was verified in the available VirtualDJ services.')
+            return
+        self.folder = None
+        self.phase = 'begin'
+        self.position = self.per_term = self.repeated = 0
+        self.last_id = None
+
     def select_service_root(self, client, current, now, send):
         """Dispatch once, then verify the native folder before searching it."""
         catalog=self.session.catalog
@@ -220,6 +237,8 @@ class CatalogSearch:
             self.service_roots=choose_roots(catalog,client,current) if choose_roots else ()
             self.service_origin=current['id']
         if not self.service_roots:
+            if self.opening_picks:
+                raise BridgeError('No supported VirtualDJ service root could be verified. Check that a music service is enabled.')
             return False
         if self.session.state.get('order'):
             raise BridgeError('The queue changed before the new catalog search. The prepared queue was kept.')
@@ -242,6 +261,11 @@ class CatalogSearch:
         if now<deadline:
             return True
         self.service_navigation=None
+        if self.opening_picks:
+            if not self.service_searched and self.service_index + 1 == len(self.service_roots):
+                raise BridgeError('No supported VirtualDJ service root could be verified. Check that a music service is enabled.')
+            self.next_ranked_opening_search()
+            return True
         if self.service_index+1<len(self.service_roots):
             self.service_index+=1
             return True
@@ -329,7 +353,10 @@ class CatalogSearch:
             s.catalog.advance(client,self.position,send=browser_send);self.phase='read';return
         with guard:
             if scoped:authorize()
-        try:selected=s.catalog.selected(client,True)
+        empty_row = False
+        try:
+            selected = s.catalog.selected(client, True)
+            empty_row = selected is None
         except CatalogTemporarilyUnavailable:raise
         except BridgeDeadlineReached:
             if self.related_prefetch or self.genre_page or exact_peer:
@@ -357,6 +384,9 @@ class CatalogSearch:
                 matches=(not exceeds_scan_duration(track)
                          and (track.get('catalog') or {}).get('provider')==root['provider']
                          and (selected.get('folder') or {}).get('id')==root['id'])
+            if matches and self.opening_picks:
+                matches = (exact_native_catalog_reference(track['id'], track.get('catalog'))
+                           and self.opening_picks[self.term_index](track))
             if tail_retry and matches:
                 folder = selected.get('folder')
                 matches = (timed_catalog_identity(track,self.required_folder,s.loader.namespace)
@@ -372,7 +402,7 @@ class CatalogSearch:
                 if self.clock()>=self.deadline:
                     self.finish('The exact recording search window ended.' if exact_peer else
                                 'The related-artist search window ended.');return
-            if self.opening_ready and self.clock()>=self.deadline:
+            if (self.opening_ready or self.opening_picks) and self.clock()>=self.deadline:
                 self.finish('Search window ended. Keeping the recordings already found.')
                 return
             self.examined+=1
@@ -419,12 +449,16 @@ class CatalogSearch:
                     native = track.get('catalog') or {}
                     if (native.get('provider'), native.get('track_id')) == self.rolling_identity[-1]:
                         self.resolved_references[track['id']] = self.public_reference
-            if matches and self.opening_pick and track['id'] in self.seen and self.opening_pick(track):
+            if matches and track['id'] in self.seen and (
+                    self.opening_picks or (self.opening_pick and self.opening_pick(track))):
                 self.first_playable=track['id']
                 self.finish('Found a playable opener. The rest of the set will be prepared while it plays.')
                 return
             self.publish('searching',f'{self.added} new recordings found. Existing queue kept.')
             if not repeated_page_row:self.position+=1
+            if self.opening_picks and (empty_row or self.repeated >= 2 or self.position >= self.max_rows):
+                self.next_ranked_opening_search()
+                return
             progress=self.matched if self.reuse_matches else self.added
             if self.opening_ready:
                 if matches and self.opening_ready(tuple(self.opening_found)):

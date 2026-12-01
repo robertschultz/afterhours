@@ -52,7 +52,8 @@ TALK_LIMIT_COMMAND = re.compile(
     r"(?:play|start|put|hear|keep|stick|open|begin|kick off)\b"
 )
 OPENING_COUNT = re.compile(
-    rf"\b(?:(?:opening|first|initial)|(?:open|start|begin|kick off)(?: the set)? with) {COUNT_NUMBER}\b"
+    rf"\b(?:(?:opening|first|initial)|(?:open|start|begin|kick off)(?: the set)? with) "
+    rf"(?:{COUNT_NUMBER}(?: [\w'-]+){{0,6}} {TRACK_KIND}\b|{COUNT_NUMBER}(?=[,.;!?]|$))"
 )
 PLAY_PREFACE = re.compile(
     rf"(?:play(?: me)?(?: (?:a set|the set|{DURATION}|a (?:{WORD_NUMBER})-(?:minute|hour) set))?|"
@@ -295,7 +296,11 @@ def matches_opening_selector(track, selector):
         provenance = track.get('provenance') or {}
         source = (provenance.get('year') or {}) if isinstance(provenance, dict) else None
         start = selector['startYear']
-        return (type(year) is int and start <= year < start+10 and isinstance(source, dict)
+        if selector.get('genres'):
+            from hyphy_curator.opening import opening_genre_matches
+            if not opening_genre_matches(tuple(selector['genres']),(track.get('genre') or '',)):
+                return False
+        return (type(year) is int and start <= year <= selector.get('endYear',start+9) and isinstance(source, dict)
                 and source.get('estimated') is not True
                 and (not selector['genre'] or style == selector['genre']))
     return False

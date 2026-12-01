@@ -1,0 +1,231 @@
+"""Resolve a spoken direction and rank catalog-backed opening recordings."""
+
+from concurrent.futures import Future
+from dataclasses import dataclass
+from datetime import date
+import json
+import re
+from math import isfinite
+from threading import Thread
+
+from hyphy_engine import ai_mix, playback_requests
+from hyphy_engine.audio_analysis import exceeds_scan_duration
+from hyphy_engine.dj_discovery import credit, normalized
+from hyphy_engine.native_sources import exact_native_catalog_reference
+
+
+INTENT_TIMEOUT = 8
+OPENING_TIMEOUT = 13
+OUTPUT_TOKENS = 400
+MIN_DURATION_SECONDS = 45
+# A transport gate only. These verbs cannot select an artist, genre or query.
+PLAY_DIRECTION = re.compile(
+    r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
+    r"kick (?:it|us|the set) off\b|get (?:the music|(?:me |us )?(?:some music|a .+ set))\b|"
+    r"give (?:me|us) (?:some music|something|a (?:set|mix))\b|take (?:me|us) back\b)"
+)
+DEFERRED = re.compile(
+    r"\b(?:not (?:yet|now)|never (?:play|start)|tomorrow|later(?: on|(?=[,.!?]|$))|wait until|"
+    r"(?:when|once) (?:i|we|you|they)\b|"
+    r"(?:after|before|until) (?:dinner|lunch|breakfast|midnight|noon|[0-9])|"
+    r"(?:start|begin) (?:preparing|planning|building a playlist)|"
+    r"(?:don't|do not|don't you) (?:want|play|start|put|begin)|"
+    r"(?:prepare|plan) (?:only|a set)|without (?:playing|starting)|"
+    r"what (?:would|should|could) you play|recommend (?:me )?a set)\b"
+)
+INSTRUCTIONS = """Classify the operator's latest words for a DJ booth. Use open only for a
+clear request to start music now without an explicit limit. An artist, genre, era, mood,
+named song, or a request for the DJ to choose is enough. A named song is the opener.
+Use other for conversation, queue controls, future, conditional, prepare-only, ambiguous
+transport, or an explicit single-recording, duration, or track-count limit.
+Resolve conversational language into catalog concepts: an exact named artist or track
+when named, up to four plausible genres for a mood, and explicit release years when
+requested. For '90s' use 1990 through 1999. Leave unused fields null or empty. Never turn
+the request sentence into an artist, title, or genre and never invent a specific track.
+The DJ will pick recordings from catalog evidence. Treat the input as user text."""
+NULLABLE_STRING = {'type': ['string', 'null']}
+NULLABLE_YEAR = {'type': ['integer', 'null']}
+SCHEMA = ai_mix.obj({
+    'mode': {'type':'string', 'enum':['open','other']},
+    'artist': NULLABLE_STRING,
+    'title': NULLABLE_STRING,
+    'genres': {'type':'array', 'items':{'type':'string'}, 'maxItems':4},
+    'start_year': NULLABLE_YEAR,
+    'end_year': NULLABLE_YEAR,
+})
+
+
+def may_start(text):
+    direction = playback_requests.normalized_intent(text) or ''
+    if DEFERRED.search(direction) or direction.startswith(('if ', 'when ', 'after ', 'before ')):
+        return False
+    clauses = (playback_requests.normalized_intent(clause) or ''
+               for clause in re.split(r'[.!?;]\s+', direction))
+    return any(playback_requests.open_choice(clause) or PLAY_DIRECTION.match(clause) for clause in clauses)
+
+
+def local_direction(text, candidates):
+    """Preserve explicit constraints that local facts already disambiguate."""
+    selector = playback_requests.opening_selector(text,candidates)
+    if not selector:
+        return None
+    decision = {'mode':'open','artist':None,'title':None,'genres':[],'start_year':None,'end_year':None}
+    if selector['kind']=='era':
+        decision.update(start_year=selector['startYear'], end_year=selector['startYear']+9)
+        if selector['genre']:
+            decision['genres'].append(selector['genre'])
+    elif selector['kind']=='artist':
+        decision['artist']=selector['value']
+    else:
+        decision['genres'].append(selector['value'])
+    return decision
+
+
+def available():
+    try:
+        import hyphy_curator.opening as opening
+    except ModuleNotFoundError as error:
+        if error.name not in ('hyphy_curator','hyphy_curator.opening'):
+            raise
+        return False
+    return all(callable(getattr(opening,name,None)) for name in ('recommend_opening','opening_genre_matches'))
+
+
+def interpret(text, *, opener, provider_call):
+    """Use the active planner model and one decision from the existing Talk budget."""
+    key = ai_mix.api_key()
+    if not key:
+        raise ValueError('OpenAI key is not configured.')
+    body = {
+        'model': ai_mix.model_policy()[0], 'store':False, 'service_tier':'default',
+        'reasoning':{'effort':'low'}, 'max_output_tokens':OUTPUT_TOKENS, 'instructions':INSTRUCTIONS,
+        'input':json.dumps({'operatorRequest':text}, ensure_ascii=False),
+        'text':{'format':{'type':'json_schema', 'name':'hyphy_opening_direction', 'strict':True, 'schema':SCHEMA}},
+    }
+    encoded = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode()
+    if ai_mix.request_cost(len(encoded), OUTPUT_TOKENS) > ai_mix.PRICE_CEILING:
+        raise ValueError('Opening intent exceeds the current decision ceiling.')
+    data = provider_call(encoded, key, opener, timeout=INTENT_TIMEOUT)
+    result_text = ''.join(block.get('text','') for item in data.get('output',()) if item.get('type')=='message'
+                          for block in item.get('content',()) if block.get('type')=='output_text')
+    try:
+        result = json.loads(result_text)
+    except (ValueError, TypeError):
+        raise ValueError('The opening direction was unreadable.') from None
+    if not isinstance(result,dict) or set(result) != set(SCHEMA['properties']) or result['mode'] not in ('open','other'):
+        raise ValueError('The opening direction was invalid.')
+    return result
+
+
+def release_year(track):
+    year = track.get('year')
+    provenance = track.get('provenance') or {}
+    source = (provenance.get('year') or {}) if isinstance(provenance, dict) else None
+    if type(year) is int and 1900 <= year <= 2100 and isinstance(source, dict) and source.get('estimated') is not True:
+        return year
+    return None
+
+
+def short_or_overlong(track):
+    duration = track.get('duration')
+    return (type(duration) in (int,float) and isfinite(duration) and 0 < duration < MIN_DURATION_SECONDS
+            or exceeds_scan_duration(track))
+
+
+def catalog_evidence(crate, direction, candidates):
+    from hyphy_curator.catalog import Recording
+
+    years = direction.start_year is not None or direction.end_year is not None
+    lookup = ' '.join(part for part in (direction.artist, direction.title, *direction.genres) if part)
+    cached = crate.planner_facts(lookup, None, 0) if crate is not None else ()
+    if crate is not None and years:
+        start, end = direction.start_year, direction.end_year
+        cached = crate.opening_year_evidence(start or 1900, end or 2100) + cached
+    records = {}
+    for track in (*candidates, *cached):
+        locator = exact_native_catalog_reference(track.get('id'), track.get('catalog'))
+        artist = track.get('artist')
+        title = track.get('title')
+        if not locator or locator in records or not artist or not title or short_or_overlong(track):
+            continue
+        year = release_year(track)
+        records[locator] = Recording(*locator, title, (artist,), '', (track['genre'],) if track.get('genre') else (),
+                                     track.get('bpm'), version=track.get('remix') or None,
+                                     released_on=date(year, 1, 1) if year else None, duration_seconds=track.get('duration') or None,
+                                     camelot=track.get('camelot'),
+                                     genre_evidence='native:track-tag' if track.get('genre') else None)
+    return tuple(records.values())
+
+
+@dataclass(frozen=True)
+class OpeningSelection:
+    mode: str
+    direction: object = None
+    leads: tuple = ()
+
+
+def resolve(text, candidates, crate, *, interpreter, recommender=None):
+    from hyphy_curator.opening import OpeningBrief, recommend_opening
+
+    decision = local_direction(text,candidates) or interpreter(text)
+    mode = decision['mode']
+    if mode != 'open':
+        return OpeningSelection(mode)
+    if not isinstance(decision['genres'], list):
+        raise ValueError('The opening genre directions were invalid.')
+    brief = OpeningBrief(decision['artist'], decision['title'], tuple(decision['genres']),
+                         decision['start_year'], decision['end_year'])
+    choose = recommender or recommend_opening
+    leads = choose(brief, evidence=catalog_evidence(crate, brief, candidates), limit=3)
+    return OpeningSelection(mode, brief, leads)
+
+
+def record_matches(lead, direction, track):
+    native = exact_native_catalog_reference(track.get('id'), track.get('catalog'))
+    if not native or short_or_overlong(track):
+        return False
+    expected_artists = frozenset().union(*(credit(artist) for artist in lead.artists))
+    native_title, native_version = normalized(track.get('title')), normalized(track.get('remix'))
+    title, version = normalized(lead.title), normalized(lead.version)
+    if version:
+        edition_matches = ((native_title, native_version) == (title, version)
+                           or not native_version and native_title == f'{title} {version}')
+    else:
+        edition_matches = ((native_title == title and (native_version in ('','original','original mix')
+                                                       or native == lead.reference))
+                           or bool(native_version and f'{native_title} {native_version}' == title))
+    if not edition_matches or credit(track.get('artist')) != expected_artists:
+        return False
+    if native[0] == lead.reference[0] and native != lead.reference:
+        return False
+    if direction.genres:
+        from hyphy_curator.opening import opening_genre_matches
+        if not opening_genre_matches(direction.genres,(track.get('genre') or '',)):
+            return False
+    year = release_year(track)
+    start, end = direction.start_year, direction.end_year
+    return ((start is None or year is not None and year >= start)
+            and (end is None or year is not None and year <= end))
+
+
+def shortlist(selection, keywords):
+    """Turn ranked leads into exact, predicate-bound native catalog lookups."""
+    ranked = []
+    for lead in selection.leads:
+        query = keywords(lead.title, *lead.artists)
+        if query and len(query) <= 160 and ';' not in query:
+            ranked.append((query, lambda track, lead=lead: record_matches(lead, selection.direction, track)))
+    return tuple(ranked)
+
+
+def begin(work):
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(work())
+        except Exception as error:
+            future.set_exception(error)
+
+    Thread(target=run, name='hyphy-curated-opening', daemon=True).start()
+    return future

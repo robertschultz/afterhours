@@ -1,0 +1,243 @@
+[
+  {
+    "id": "artist-dom-dolla",
+    "category": "artist",
+    "prompt": "Could you kick us off with some Dom Dolla and keep the set going?",
+    "opener": {
+      "artist": "Dom Dolla"
+    }
+  },
+  {
+    "id": "artist-orb-natural",
+    "category": "artist",
+    "prompt": "Play me some music by The Orb.",
+    "opener": {
+      "artist": "The Orb"
+    }
+  },
+  {
+    "id": "artist-daft-punk",
+    "category": "artist",
+    "prompt": "Start us out with Daft Punk, then take it from there.",
+    "opener": {
+      "artist": "Daft Punk"
+    }
+  },
+  {
+    "id": "artist-forrest-frank",
+    "category": "artist",
+    "prompt": "Put on Forrest Frank and carry that sound into the rest of the set.",
+    "opener": {
+      "artist": "Forrest Frank"
+    }
+  },
+  {
+    "id": "artist-nina-simone",
+    "category": "artist",
+    "prompt": "Can we open with something by Nina Simone?",
+    "opener": {
+      "artist": "Nina Simone"
+    }
+  },
+  {
+    "id": "title-get-lucky",
+    "category": "title",
+    "prompt": "Put on Get Lucky by Daft Punk, then keep the music rolling.",
+    "opener": {
+      "title": "Get Lucky",
+      "artist": "Daft Punk"
+    }
+  },
+  {
+    "id": "title-one-more-time",
+    "category": "title",
+    "prompt": "Could you open the set with One More Time by Daft Punk?",
+    "opener": {
+      "title": "One More Time",
+      "artist": "Daft Punk"
+    }
+  },
+  {
+    "id": "title-levels",
+    "category": "title",
+    "prompt": "Let’s start with Levels by Avicii and build a set from there.",
+    "opener": {
+      "title": "Levels",
+      "artist": "Avicii"
+    }
+  },
+  {
+    "id": "title-lemonade",
+    "category": "title",
+    "prompt": "Start the set with LEMONADE by Forrest Frank. You can choose what comes after.",
+    "opener": {
+      "title": "LEMONADE",
+      "artist": "Forrest Frank"
+    }
+  },
+  {
+    "id": "title-music-sounds-better",
+    "category": "title",
+    "prompt": "I want to hear Stardust’s Music Sounds Better With You first. Keep mixing after it.",
+    "opener": {
+      "title": "Music Sounds Better With You",
+      "artist": "Stardust"
+    }
+  },
+  {
+    "id": "genre-uk-garage",
+    "category": "genre",
+    "prompt": "Could you put together a UK garage set and get it going?",
+    "opener": {
+      "genres": [
+        "UK Garage",
+        "Garage",
+        "UK Garage / Bassline"
+      ]
+    }
+  },
+  {
+    "id": "genre-deep-house",
+    "category": "genre",
+    "prompt": "Put on some deep house for us and keep it in the pocket.",
+    "opener": {
+      "genres": [
+        "Deep House"
+      ]
+    }
+  },
+  {
+    "id": "genre-jazz",
+    "category": "genre",
+    "prompt": "Start a jazz set. Whatever you think opens it best.",
+    "opener": {
+      "genres": [
+        "Jazz",
+        "Vocal Jazz",
+        "Contemporary Jazz"
+      ]
+    }
+  },
+  {
+    "id": "genre-techno",
+    "category": "genre",
+    "prompt": "Get a techno set rolling, please.",
+    "opener": {
+      "genres": [
+        "Techno",
+        "Techno (Peak Time / Driving)",
+        "Techno (Raw / Deep / Hypnotic)"
+      ]
+    }
+  },
+  {
+    "id": "genre-disco",
+    "category": "genre",
+    "prompt": "Let’s hear some disco. You pick the opener.",
+    "opener": {
+      "genres": [
+        "Disco",
+        "Nu Disco / Disco",
+        "Disco / Nu-Disco"
+      ]
+    }
+  },
+  {
+    "id": "era-nineties-dance",
+    "category": "era",
+    "prompt": "Can you go play a 90s dance music set?",
+    "opener": {
+      "startYear": 1990,
+      "genres": [
+        "Dance",
+        "Dance / Pop",
+        "House",
+        "Deep House",
+        "Tech House",
+        "Indie Dance",
+        "Trance",
+        "Hard Dance"
+      ]
+    }
+  },
+  {
+    "id": "era-nineties-general",
+    "category": "era",
+    "prompt": "Take us back to the nineties and keep it going for a while.",
+    "opener": {
+      "startYear": 1990
+    }
+  },
+  {
+    "id": "era-eighties-house",
+    "category": "era",
+    "prompt": "Play a house set from the eighties.",
+    "opener": {
+      "startYear": 1980,
+      "genres": [
+        "House",
+        "Acid House",
+        "Chicago House",
+        "Deep House"
+      ]
+    }
+  },
+  {
+    "id": "era-seventies-disco",
+    "category": "era",
+    "prompt": "Give me a set of seventies disco.",
+    "opener": {
+      "startYear": 1970,
+      "genres": [
+        "Disco",
+        "Nu Disco / Disco"
+      ]
+    }
+  },
+  {
+    "id": "era-early-electronic",
+    "category": "era",
+    "prompt": "Could you put on some electronic music from the 2000s?",
+    "opener": {
+      "startYear": 2000,
+      "genres": [
+        "Electronic",
+        "Electronica",
+        "Dance",
+        "House",
+        "Techno",
+        "Trance"
+      ]
+    }
+  },
+  {
+    "id": "mood-warmup",
+    "category": "mood",
+    "prompt": "It’s early and people are still arriving. Start warm and groovy, leave some room to build.",
+    "opener": {}
+  },
+  {
+    "id": "mood-late-vinyl",
+    "category": "mood",
+    "prompt": "Give me something for a small basement at two in the morning. Deep and a little strange.",
+    "opener": {}
+  },
+  {
+    "id": "mood-feel-good",
+    "category": "mood",
+    "prompt": "Can we get a feel-good set going? Plenty of bounce without turning it into a peak-hour festival.",
+    "opener": {}
+  },
+  {
+    "id": "mood-slow-morning",
+    "category": "mood",
+    "prompt": "Put together something mellow with a pulse for a slow Sunday morning.",
+    "opener": {}
+  },
+  {
+    "id": "mood-surprise",
+    "category": "mood",
+    "prompt": "Surprise me. You choose where to take the room.",
+    "opener": {}
+  }
+]

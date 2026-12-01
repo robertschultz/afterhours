@@ -19,7 +19,7 @@ from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.vdj_api import request as vdj_request
 from hyphy_engine.vdj_session import DJSession
 from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill
-from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.dj_agent import DJAgent, provider_call
 from hyphy_engine.live_voice import LiveVoice
 from hyphy_engine.agent_profiles import AgentProfiles
 from hyphy_engine.library_actions import library_action
@@ -35,7 +35,7 @@ from hyphy_engine.guest_protocol import GuestProtocol
 from hyphy_engine.guest_polls import GuestPolls
 from hyphy_engine.guest_poll_coordinator import PollCoordinator
 from hyphy_engine.web_runtime import LoopbackHTTPServer, RuntimeStaticHandler
-from hyphy_engine import mcp_http
+from hyphy_engine import curated_opening, mcp_http
 from hyphy_engine.mcp_control import MCPControl
 from hyphy_engine.mcp_receipts import ReceiptStore
 
@@ -52,8 +52,15 @@ RUN_ARCHIVE = RunArchive(RUNTIME/'recaps')
 DJ_SESSION = DJSession(VDJ_LOCK, availability=RecordingAvailability(RUNTIME/'recording-availability.json'),
                        crate=RecordCrate(RUNTIME/'record-crate.sqlite3'),archive=RUN_ARCHIVE,
                        discovery=HyphyCuratorRefill())
+def resolve_curated_opening(text, candidates, crate):
+    return curated_opening.resolve(text,candidates,crate,
+        interpreter=lambda direction:curated_opening.interpret(direction,
+            opener=DJ_AGENT.opener,provider_call=provider_call))
+
+
 DJ_AGENT = DJAgent(DJ_SESSION, RUNTIME/'dj-conversation.json',
-                   artist_resolver=DJ_SESSION.discovery.suggest_opening_artist if DJ_SESSION.discovery.enabled else None)
+                   artist_resolver=DJ_SESSION.discovery.suggest_opening_artist if DJ_SESSION.discovery.enabled else None,
+                   opening_resolver=resolve_curated_opening if DJ_SESSION.discovery.enabled and curated_opening.available() else None)
 TRACK_ARTWORK = TrackArtwork(on_refresh=DJ_SESSION.crate.refresh_artwork)
 PROFILES = AgentProfiles(ROOT)
 GUEST_LEDGER = GUEST_COORDINATOR = GUEST_PROTOCOL = GUEST_POLLS = POLL_COORDINATOR = None

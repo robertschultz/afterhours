@@ -2200,13 +2200,30 @@ class DJSession:
 
     def discover_more(self, query, artist='', genre='', bpm_min=40, bpm_max=300, recheck_missing=False,
                       external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
-                      opening_ready=None, search_services=False, opening_match=False, opening_pick=None):
-        terms=search_terms(query, self.catalog)
+                      opening_ready=None, search_services=False, opening_match=False, opening_pick=None,
+                      opening_shortlist=()):
+        # Curator may suggest exact search leads but never supplies a recording
+        # handle. Keep these ordered separately from ordinary catalog requests.
+        if opening_shortlist:
+            if (query is not None or not isinstance(opening_shortlist, tuple)
+                    or not 1 <= len(opening_shortlist) <= 3 or not search_services or required_folder is not None
+                    or opening_ready or opening_match or opening_pick or recheck_missing
+                    or not callable(authorize) or not isinstance(opening_nonce, str)
+                    or not re.fullmatch(r'[0-9a-f]{32}', opening_nonce)
+                    or any(not isinstance(lead, tuple) or len(lead) != 2
+                           or not isinstance(lead[0], str) or ';' in lead[0] or not callable(lead[1])
+                           for lead in opening_shortlist)):
+                raise ValueError('An opening shortlist needs one to three guarded exact catalog searches.')
+            terms = [search_terms(term, self.catalog)[0] for term, _ in opening_shortlist]
+        else:
+            terms = search_terms(query, self.catalog)
         if not isinstance(artist,str) or len(artist)>120 or not isinstance(genre,str) or len(genre)>80:
             raise ValueError('Invalid catalog filters.')
         if any(type(v) not in (int,float) or not math.isfinite(v) for v in (bpm_min,bpm_max)) or not 40<=bpm_min<=bpm_max<=300:
             raise ValueError('Choose a tempo range from 40 to 300 BPM.')
         with self.lock:
+            if opening_shortlist and (self.state['active'] or self.state['order']):
+                raise ValueError('An opening shortlist needs an idle booth with no selected queue.')
             job = self.catalog_job
             if (isinstance(getattr(job,'related_prefetch',None),RelatedArtist) and not job.done
                     and not job.related_prefetch_running):
@@ -2217,7 +2234,8 @@ class DJSession:
                               opening_nonce=opening_nonce,required_folder=required_folder,opening_ready=opening_ready,
                               search_services=(search_services and required_folder is None
                                                and not self.state['active'] and not self.state['order']),
-                              opening_match=opening_match,opening_pick=opening_pick)
+                              opening_match=opening_match,opening_pick=opening_pick,
+                              opening_picks=tuple(pick for _, pick in opening_shortlist))
             if self.state['active']:
                 if self.state['phase'] not in ('playing','mixing','loading'):
                     raise ValueError('Wait for current preparation to finish.')
@@ -4649,7 +4667,7 @@ class DJSession:
                 if not exact_native_catalog_reference(recording_id,candidate.get('catalog')):
                     raise ValueError('This recording cannot use the guarded service opening.')
             before={**state,'events':state['events'].copy()}
-            self.plan([recording_id],state['secondsPerTrack'],0,state['maxTempoShift'],'phrase',
+            self.plan([recording_id],state['secondsPerTrack'],0,state.get('maxTempoShift',8),'phrase',
                       _single_rolling_opener=True,_archive_boundary=False)
             try:
                 return self.start(immediate=True,initialize_mixer=True,rolling_queue=True,startup_id=startup_id,

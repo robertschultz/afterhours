@@ -2188,7 +2188,7 @@ class DJSession:
 
     def discover_more(self, query, artist='', genre='', bpm_min=40, bpm_max=300, recheck_missing=False,
                       external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
-                      opening_ready=None):
+                      opening_ready=None, search_services=False, opening_match=False):
         terms=search_terms(query, self.catalog)
         if not isinstance(artist,str) or len(artist)>120 or not isinstance(genre,str) or len(genre)>80:
             raise ValueError('Invalid catalog filters.')
@@ -2202,7 +2202,10 @@ class DJSession:
             if self.catalog_job and not self.catalog_job.done:raise ValueError('A crate search is already in progress.')
             job=CatalogSearch(self,terms,artist,genre,bpm_min,bpm_max,recheck_missing=recheck_missing,
                               external_request_id=external_request_id,authorize=authorize,finish=finish,
-                              opening_nonce=opening_nonce,required_folder=required_folder,opening_ready=opening_ready)
+                              opening_nonce=opening_nonce,required_folder=required_folder,opening_ready=opening_ready,
+                              search_services=(search_services and required_folder is None
+                                               and not self.state['active'] and not self.state['order']),
+                              opening_match=opening_match)
             if self.state['active']:
                 if self.state['phase'] not in ('playing','mixing','loading'):
                     raise ValueError('Wait for current preparation to finish.')

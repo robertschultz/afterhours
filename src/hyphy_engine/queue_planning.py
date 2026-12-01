@@ -3,6 +3,7 @@
 import math
 
 from hyphy_engine import session_curation
+from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.opening_recovery import NON_SPECIFIC_GENRES, genre_family
 from hyphy_engine.playback_requests import named_recording
@@ -48,7 +49,8 @@ def quick_opening(session, query, found, *, corrected_artist=None, requested_tit
     title,artist=normalized(title),normalized(artist)
     blocked={item['trackId'] for item in session.get('recordingAvailability',[])}
     candidates=[row for row in session.get('candidates',[])
-                if row['id'] in found and row['id'] not in blocked and finite(row.get('bpm')) and row['bpm']>0]
+                if row['id'] in found and row['id'] not in blocked and not exceeds_scan_duration(row)
+                and finite(row.get('bpm')) and row['bpm']>0]
     if phase_genres:
         from hyphy_engine.genre_trajectory import genre_label
         candidates = sorted((row for row in candidates if genre_label(row.get('genre')) in phase_genres),

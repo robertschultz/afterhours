@@ -298,6 +298,8 @@ class MCPTests(unittest.TestCase):
         self.provider.return_value=(decision(search=search),{'responseId':'synthetic-provider'})
         jobs=[]
         def discover(query,artist='',genre='',bpm_min=40,bpm_max=300,**kwargs):
+            if self.session.state.get('order'):
+                kwargs['search_services']=False
             job=CatalogSearch(self.session,[query],artist,genre,bpm_min,bpm_max,**kwargs)
             jobs.append(job);job.publish('queued','Synthetic search queued')
         self.session.catalog=VirtualDJCatalog()

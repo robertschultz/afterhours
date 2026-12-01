@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from hyphy_engine.dj_bridge import BridgeError, VirtualDJ, encode_osc, decode_osc
-from hyphy_engine.vdj_catalog import (catalog_search, catalog_status, count_value, identity,
+from hyphy_engine.vdj_catalog import (VirtualDJCatalog, catalog_search, catalog_status, count_value, identity,
                          load_selected, queue_selected, search_literal, selection)
 
 
@@ -179,6 +179,53 @@ class CatalogTests(unittest.TestCase):
             return original(script, kind)
         with patch.object(peer, "query", side_effect=query), self.assertRaises(BridgeError):
             selection(peer)
+
+    def test_online_search_roots_prioritize_a_provider_from_the_fresh_native_locator(self):
+        catalog = VirtualDJCatalog()
+        beatport = {'id':identity('beatport:'),'name':'Beatport','provider':'beatport'}
+        apple = {'id':identity('applemusic:'),'name':'Apple Music','provider':'apple-music'}
+        for locator, expected in (
+            ('beatport:/Top 100/Afro House',(beatport,apple)),
+            ('beatport:',(beatport,apple)),
+            ('applemusic:/Recommendations',(apple,beatport)),
+            ('applemusic:',(apple,beatport)),
+            ('/Music/Apple Music',(beatport,apple)),
+            ('applemusic:pretender',(beatport,apple)),
+        ):
+            with self.subTest(locator=locator):
+                peer = CatalogPeer()
+                peer.folder = locator
+                self.assertEqual(catalog.search_roots(peer,catalog.folder(peer)),expected)
+                self.assertEqual(peer.sent,[])
+
+    def test_online_search_refuses_stale_browser_scope_before_navigation(self):
+        catalog = VirtualDJCatalog()
+        peer = CatalogPeer()
+        current = catalog.folder(peer)
+        peer.folder = 'beatport:/Top 100'
+        with self.assertRaisesRegex(BridgeError,'folder changed'):
+            catalog.search_roots(peer,current)
+        self.assertEqual(peer.sent,[])
+
+    def test_only_exact_allowlisted_roots_reach_the_guarded_navigation_dispatch(self):
+        catalog = VirtualDJCatalog()
+        peer = CatalogPeer()
+        beatport,apple = catalog.search_roots(peer,catalog.folder(peer))
+        dispatched = []
+        def send(connection, command):
+            self.assertIs(connection,peer)
+            dispatched.append(command)
+            return 'simulated dispatch'
+
+        for invalid in ('beatport:/Top 100',{'id':beatport['id']},{**apple,'name':'Another folder'},
+                        {**beatport,'id':identity('beatport:/Top 100')},{**apple,'path':'deck 1 play'}):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError,'Unknown online catalog root'):
+                catalog.go_to_root(peer,invalid,send=send)
+        self.assertEqual(dispatched,[])
+        self.assertEqual(catalog.go_to_root(peer,beatport,send=send),'simulated dispatch')
+        self.assertEqual(catalog.go_to_root(peer,apple,send=send),'simulated dispatch')
+        self.assertEqual(dispatched,['browser_gotofolder "beatport:"','browser_gotofolder "applemusic:"'])
+        self.assertEqual(peer.sent,[])
 
     def test_search_refuses_a_different_folder(self):
         peer = CatalogPeer()

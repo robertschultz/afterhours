@@ -1249,19 +1249,22 @@ class DJSession:
             if (abs(number(cued.get('beatPosition'),-10000,100000)-chosen['entryBeat'])>.2
                     or abs(number(cued.get('position'),0,1200)-chosen['entrySeconds'])>.2):
                 raise failure()
-            return outgoing
+            return outgoing,cued
 
         try:
             with deadline(cutoff):
                 with self.lock:authorize()
-                original=verified_pair(reading)
+                original,_=verified_pair(reading)
                 if as_bool(self.read(client,'linked_pitch')):raise failure()
                 self.mixer.validate_armed(client,check_stems=False)
+                native_origins={deck:number(self.read(client,'original_bpm',deck),40,300) for deck in pair}
                 self.sleep(.06)
                 fresh=self.telemetry(client,clock_only=True)
-                current=verified_pair(fresh)
+                current,cued=verified_pair(fresh)
                 if (current['beatPosition']<=original['beatPosition']
-                        or abs(current['bpm']-original['bpm'])>.10):
+                        or abs(current['bpm']-original['bpm'])>.10
+                        or any(abs(deck['bpm']/native_origins[deck['deck']]-1)>ramp.row['maxPitchPercent']/100+1e-6
+                               for deck in (current,cued))):
                     raise failure()
                 goal=window['mixAtBeat']
                 repaired=copilot_commands.retime(snapshot,current,window['fadeBeats'],

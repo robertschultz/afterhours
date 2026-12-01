@@ -1144,7 +1144,8 @@ class SessionTests(unittest.TestCase):
         self.assertIn('Automatic mixing is paused',session.state['message'])
 
     def test_bounded_flat_tempo_recovery_needs_a_fresh_exact_matched_pair_and_exit(self):
-        for evidence in ('matched','matched-background','unmatched','changed-deck','changed-fader','unverified-cue','pending'):
+        for evidence in ('matched','matched-background','unmatched','changed-deck','changed-fader',
+                         'unverified-cue','pending','pitch-limit'):
             with self.subTest(evidence=evidence):
                 self.simulate_run(30,8,128,bpms=[120]*4,control='flat-drift-'+evidence,
                                   background=evidence=='matched-background')
@@ -1600,7 +1601,8 @@ class SessionTests(unittest.TestCase):
                 elif control=='short-eq-endpoint-pause-receipt-expired' and len(endpoint_attempts)==3:
                     sleep(.35)
             if key=='get_bpm':return decks[deck-1]['bpm']
-            if key=='get_bpm absolute':return pool[int(decks[deck-1]['id'])]['bpm']
+            if key=='get_bpm absolute':
+                return 111.3 if flat_drift=='pitch-limit' and flat_observations else pool[int(decks[deck-1]['id'])]['bpm']
             if key=='get_filepath':return decks[deck-1]['id']
             if key=='pitch_range':return .08
             if key=='pitch':return .5+(decks[deck-1]['bpm']/pool[int(decks[deck-1]['id'])]['bpm']-1)/.16

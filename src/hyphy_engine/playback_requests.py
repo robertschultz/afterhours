@@ -434,6 +434,7 @@ def intent(text):
                  'pause', 'pause it', 'pause playback', 'pause the set', 'pause the track', 'pause this',
                  'stop it', 'stop the track', 'stop playback', 'stop this', 'hold the music'}:return 'stop'
     if (re.search(r"\b(?:not|never|later|tomorrow|tonight|after|when|until|unless|before|once|if|don't|dont)\b",value)
+            or re.search(r'\bnext (?:week|month|year|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b',value)
             or re.search(r'\bin (?:\d+|a|an|one|two|three|four|five|ten|fifteen|twenty|thirty|sixty) (?:seconds?|minutes?|hours?|days?)\b',value)):
         return None
     existing=queue_intent(value)

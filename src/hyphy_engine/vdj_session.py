@@ -7,6 +7,7 @@ no load, start, or transition is automatically replayed after uncertainty.
 from contextlib import contextmanager, nullcontext
 import copy
 from hashlib import sha256
+import logging
 import os
 from hyphy_engine.paths import setting
 import math
@@ -1860,6 +1861,7 @@ class DJSession:
                     self.state['startup']['status']='blocked'
             self.event(str(exc), 'error')
         except Exception:
+            logging.getLogger(__name__).exception('Unexpected set worker error')
             self.update(phase='error', message=f'Session stopped after an internal error. Inspect {self.backend_name} before restarting.',
                         lastError=f'Session stopped after an internal error. Inspect {self.backend_name} before restarting.')
             self.event('Internal session error; commands were not replayed.', 'error')

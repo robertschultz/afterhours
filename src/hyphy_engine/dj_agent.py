@@ -2223,7 +2223,7 @@ class DJAgent:
             if self.worker and self.worker.is_alive():return
             if self.advance_preparation():return
             if self.advance_playback():return
-            if self.advance_curated_opening(self.session.snapshot()):return
+            if self.curated_job is not None and self.advance_curated_opening(self.session.snapshot()):return
             if self.awaiting_catalog and self.settle_opening_search(self.session.snapshot()):return
             if self.catalog_browser.active():return
             pending=self.state['status']=='pending'

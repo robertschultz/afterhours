@@ -1,7 +1,6 @@
 """Optional background discovery for the native rolling queue."""
 
 from concurrent.futures import Future
-import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import logging
@@ -209,16 +208,15 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
                  for row in plan.selections[len(order):])
 
 
-def propose_era(order, era, *, style, tempo, max_shift, candidates=(), crate=None, excluded=(),
-                unavailable_ids=(), constraints=PlaybackConstraints()):
+def propose_era(order, era, *, tempo, max_shift, excluded=(), constraints=PlaybackConstraints()):
     """Find dated successors without importing modern artist-radio candidates."""
     from hyphy_curator.curation import valid_bpm
     from hyphy_curator.opening import OpeningBrief, recommend_opening
-    from hyphy_engine.curated_opening import catalog_evidence, release_year
-    from hyphy_engine.vdj_mixing import camelot_compatible
 
     start, end, genres = era
-    brief = OpeningBrief(genres=genres or ((style,) if style else ()), start_year=start, end_year=end)
+    # Keep the same catalog query as an opener without a requested genre.
+    # Musical fit is checked against the measured playing deck below.
+    brief = OpeningBrief(genres=genres, start_year=start, end_year=end)
     aliases = dict(constraints.public_references)
     unavailable_refs = constraints.unavailable_recordings | frozenset(
         ref for row in order for ref in (recording_ref(row), aliases.get(row['id'], recording_ref(row))))
@@ -238,20 +236,9 @@ def propose_era(order, era, *, style, tempo, max_shift, candidates=(), crate=Non
                 and not repeats_work({'title':track.title,'artist':artist,'remix':track.version}, history)
                 and (target is None or not valid_bpm(bpm) or target / (1 + shift) <= bpm <= target / (1 - shift)))
 
-    def fit(track):
-        key = order[-1].get('camelot')
-        known_tempo = valid_bpm(track.bpm)
-        distance = abs(track.bpm - target) if known_tempo and target is not None else float('inf')
-        return not known_tempo, not camelot_compatible(key, track.camelot), distance
-
-    year_lookup = getattr(crate, 'opening_year_evidence', None)
-    warm = tuple(year_lookup(start, end)) if callable(year_lookup) else ()
-    native = catalog_evidence(None, brief, (row for row in (*candidates, *warm)
-                                            if row['id'] not in unavailable_ids
-                                            and start <= (release_year(row) or 0) <= end))
-    leads = recommend_opening(brief, evidence=sorted(native, key=fit), limit=3, eligible=eligible)
+    leads = recommend_opening(brief, limit=3, eligible=eligible)
     return tuple({'artist':', '.join(lead.artists), 'title':lead.title, 'version':lead.version,
-                  'public_reference':lead.reference, 'source_url':lead.source_url}
+                  'public_reference':lead.reference, 'source_url':lead.source_url, 'recording_lead':lead}
                  for lead in leads)
 
 
@@ -346,7 +333,7 @@ class HyphyCuratorRefill:
             self.pending_key = None
             self.key = None
 
-    def renew_expired_hints(self, state, order, style, *, activity=None, searched=(), crate=None):
+    def renew_expired_hints(self, state, order, style, *, activity=None, searched=()):
         """Start a new request only for the exact expired reservation."""
         key = hint_key(state, order, style)
         age = self.clock() - self.requested_at
@@ -360,10 +347,10 @@ class HyphyCuratorRefill:
         self.retire_pending_hints()
         self.future = None
         self.scope = None
-        self.hints(state, order, style, (), activity=activity, searched=searched, crate=crate)
+        self.hints(state, order, style, (), activity=activity, searched=searched)
         return self.future
 
-    def hints(self, state, order, style, neighbors, *, activity=None, searched=(), crate=None):
+    def hints(self, state, order, style, neighbors, *, activity=None, searched=()):
         era = requested_era(state)
         if not self.enabled or not order or (not style and not era):
             return ()
@@ -426,18 +413,14 @@ class HyphyCuratorRefill:
         phase_genres = (state.get('curatorGenrePhase') or {}).get('genres')
         phase_options = {'phase_genres':phase_genres} if phase_genres else {}
         if era:
-            candidates = tuple(copy.deepcopy(state.get('candidates', ())))
-            unavailable = frozenset(row['trackId'] for row in state.get('recordingAvailability', ())
-                                    if row.get('code') in KNOWN_UNAVAILABLE_CODES)
             tempo = state.get('quickTargetBpm') or snapshot[-1].get('bpm')
             max_shift = state.get('maxTempoShift', 8)
 
         def work():
             try:
                 if era:
-                    rows = propose_era(snapshot, era, style=style, tempo=tempo, max_shift=max_shift,
-                                       candidates=candidates, crate=crate, excluded=excluded, unavailable_ids=unavailable,
-                                       constraints=constraints)
+                    rows = propose_era(snapshot, era, tempo=tempo, max_shift=max_shift,
+                                       excluded=excluded, constraints=constraints)
                 else:
                     rows = self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded,
                                        constraints=constraints, **phase_options)

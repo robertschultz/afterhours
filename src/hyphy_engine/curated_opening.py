@@ -19,6 +19,10 @@ INTENT_TIMEOUT = 8
 OPENING_TIMEOUT = 13
 OUTPUT_TOKENS = 400
 MIN_DURATION_SECONDS = 45
+# A later carrier can reissue unchanged audio. Allow small mastering and
+# provider rounding differences but do not equate a different edit.
+REISSUE_DURATION_TOLERANCE_SECONDS = 4
+REMASTER_SUFFIX = re.compile(r' (?:[0-9]{4} )?remaster(?:ed)?(?: [0-9]{4})?$')
 # A transport gate only. These verbs cannot select an artist, genre or query.
 PLAY_DIRECTION = re.compile(
     r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
@@ -140,11 +144,11 @@ def catalog_evidence(crate, direction, candidates):
     from hyphy_curator.catalog import Recording
 
     years = direction.start_year is not None or direction.end_year is not None
+    if years:
+        # This cache holds edition and file tags, not first-release facts.
+        return ()
     lookup = ' '.join(part for part in (direction.artist, direction.title, *direction.genres) if part)
     cached = crate.planner_facts(lookup, None, 0) if crate is not None else ()
-    if crate is not None and years:
-        start, end = direction.start_year, direction.end_year
-        cached = crate.opening_year_evidence(start or 1900, end or 2100) + cached
     records = {}
     for track in (*candidates, *cached):
         track_id = track.get('id')
@@ -190,13 +194,35 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
     return OpeningSelection(mode, brief, leads)
 
 
+def release_receipt(lead):
+    proof = getattr(lead, 'release_evidence', None)
+    if (proof is None or proof.recording_reference != lead.reference
+            or proof.first_released_on != lead.released_on or proof.source_url != lead.source_url):
+        return None
+    return {'year':proof.first_released_on.year, 'sourceUrl':proof.source_url,
+            'recordingReference':list(proof.recording_reference), 'precision':proof.precision}
+
+
 def record_matches(lead, direction, track):
+    start, end = direction.start_year, direction.end_year
+    historical = start is not None or end is not None
+    proof = release_receipt(lead) if historical else None
+    if historical and (not proof or (start is not None and proof['year'] < start)
+                       or (end is not None and proof['year'] > end)):
+        return False
     native = exact_native_catalog_reference(track.get('id'), track.get('catalog'))
     if not native or short_or_overlong(track):
         return False
     expected_artists = frozenset().union(*(credit(artist) for artist in lead.artists))
     native_title, native_version = normalized(track.get('title')), normalized(track.get('remix'))
     title, version = normalized(lead.title), normalized(lead.version)
+    observed_year = release_year(track)
+    if historical and not version:
+        # A remaster can retain the underlying recording. A named remix,
+        # extended mix or edit still needs independently matching evidence.
+        native_title = REMASTER_SUFFIX.sub('', native_title)
+        if REMASTER_SUFFIX.fullmatch(' ' + native_version):
+            native_version = ''
     if version:
         edition_matches = ((native_title, native_version) == (title, version)
                            or not native_version and native_title == f'{title} {version}')
@@ -212,10 +238,18 @@ def record_matches(lead, direction, track):
         from hyphy_curator.opening import opening_genre_matches
         if not opening_genre_matches(direction.genres,(track.get('genre') or '',)):
             return False
-    year = release_year(track)
-    start, end = direction.start_year, direction.end_year
-    return ((start is None or year is not None and year >= start)
-            and (end is None or year is not None and year <= end))
+    if historical and native != lead.reference:
+        source_length = getattr(lead, 'duration_seconds', None)
+        native_length = track.get('duration')
+        have_lengths = all(type(value) in (int, float) and isfinite(value) and value > 0
+                           for value in (source_length, native_length))
+        if have_lengths:
+            return abs(source_length - native_length) <= REISSUE_DURATION_TOLERANCE_SECONDS
+        # A catalog date on its own cannot bind an undated or out-of-era
+        # provider edition. Exact title, full credit and in-era tag can.
+        return (observed_year is not None and (start is None or observed_year >= start)
+                and (end is None or observed_year <= end))
+    return True
 
 
 def shortlist(selection, keywords):

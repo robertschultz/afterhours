@@ -4,10 +4,10 @@ from itertools import combinations
 from time import monotonic
 import re
 
-from hyphy_engine import copilot_commands, dj_settings, genre_redirect, genre_trajectory
+from hyphy_engine import copilot_commands, curated_opening, dj_settings, genre_redirect, genre_trajectory
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, locator_digest, recording_id
 from hyphy_engine.curation_feedback import playback_feedback_scope
-from hyphy_engine.hyphy_curator_refill import RelatedArtist, hint_key
+from hyphy_engine.hyphy_curator_refill import RelatedArtist, hint_key, requested_era
 from hyphy_engine.native_sources import SOURCES, catalog_reference
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, normalized, rank_candidates, set_slot, style_for
@@ -251,6 +251,8 @@ class RollingQueue:
         self.measured_fit_misses = set()
         self.feedback_scope = None
         self.verified_references = {}
+        self.era_scope = None
+        self.era_leads = {}
         self.related_attempt = None
         self.related_searched = set()
         self.related_artist_ids = set()
@@ -526,6 +528,15 @@ class RollingQueue:
             genre = normalized(tail.get('genre'))
             preferred_member = genre_trajectory.preferred_member(session.state,trajectory)
             era = state.get('rollingEra')
+            strict_era = bool(requested_era(state) and self.hyphy_curator.enabled)
+            era_scope = (state['id'], state.get('startedAt'), requested_era(state)) if strict_era else None
+            if era_scope != self.era_scope:
+                self.era_scope = era_scope
+                self.era_leads.clear()
+            if strict_era and getattr(catalog, 'era_scope', None) == era_scope:
+                self.era_leads.update(dict.fromkeys(catalog.seen, catalog.era_recording))
+                while len(self.era_leads) > MAX_VERIFIED_REFERENCES:
+                    self.era_leads.pop(next(iter(self.era_leads)))
 
             def score(candidate):
                 same_genre = bool(genre and genre == normalized(candidate.get('genre')))
@@ -551,9 +562,11 @@ class RollingQueue:
             def eligible(track):
                 identity = track['id']
                 operator = identity in operator_deferred
+                if strict_era and not operator and not self.matches_era(era, self.era_leads.get(identity), track):
+                    return False
                 return (identity not in unavailable and identity not in ids and identity not in self.missed
                         and identity not in self.measured_fit_misses and song_identity(track)[0] not in titles
-                        and (not era or operator or (matches_opening_selector(track,era)
+                        and (not era or operator or ((strict_era or matches_opening_selector(track,era))
                                                     and not tail_credit & credit(track.get('artist'))))
                         and (operator or not repeats_work(track,used_work))
                         and finite(track.get('bpm')) and track['bpm']>0)
@@ -605,9 +618,8 @@ class RollingQueue:
                     if callable(ready) and not trajectory:
                         curator_leads,reserved_until = ready(state,order,style,searched=self.searched)
                 else:
-                    era_options = {'crate':session.crate} if era else {}
                     curator_leads = self.hyphy_curator.hints(state,order,style,related_artists,
-                                                            activity=session.event,searched=self.searched,**era_options)
+                                                            activity=session.event,searched=self.searched)
                 if era and not (trajectory or ordinary_reservation):
                     cached = self.recall_exact_era_leads(session,curator_leads,
                                                         set(ids)|{row['id'] for row in candidates})
@@ -709,6 +721,10 @@ class RollingQueue:
                 if timed_set:
                     self.staged_native_supply = set(selected)
                 queued = session.state['queuedUpdate']
+                if strict_era:
+                    for row in queued['tracks']:
+                        if row['id'] in selected and row['id'] in self.era_leads:
+                            row['firstRelease'] = curated_opening.release_receipt(self.era_leads[row['id']])
                 if selected[0] not in operator_deferred:
                     queued['rollingTrackId'] = selected[0]
                     if len(selected) > 1:
@@ -795,12 +811,21 @@ class RollingQueue:
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
 
+    @staticmethod
+    def matches_era(era, lead, track):
+        if lead is None:
+            return False
+        from hyphy_curator.opening import OpeningBrief
+        direction = OpeningBrief(genres=tuple(era.get('genres') or ([era['genre']] if era.get('genre') else [])),
+                                 start_year=era['startYear'], end_year=era.get('endYear', era['startYear'] + 9))
+        return curated_opening.record_matches(lead, direction, track)
+
     def recall_exact_era_leads(self, session, leads, keep):
         """Remember proven native IDs so the spare can verify them without browsing."""
         loader = getattr(session,'loader',None)
         if getattr(loader,'supports_exact_automatic_preparation',False) is not True:
             return ()
-        ids = []
+        ids = {}
         for lead in leads:
             reference = lead.get('public_reference')
             if not isinstance(reference,tuple) or len(reference)!=2:
@@ -814,11 +839,17 @@ class RollingQueue:
                 continue
             identity = recording_id('virtualdj',locator_digest(locator))
             if identity not in keep and not session.availability.blocked(identity):
-                ids.append(identity)
+                ids[identity] = lead.get('recording_lead')
         if not ids:
             return ()
-        rows = session.hydrate_records(ids,keep=keep)
-        return [row for row in rows if loader.automatic_preparation_handle(row) is not None]
+        era = session.state['rollingEra']
+        verified = []
+        for row in session.hydrate_records(list(ids),keep=keep):
+            lead = ids.get(row['id'])
+            if loader.automatic_preparation_handle(row) is not None and self.matches_era(era, lead, row):
+                self.era_leads[row['id']] = lead
+                verified.append(row)
+        return verified
 
     def start_ordinary_tail_retry(self, session, state, order, style, runway):
         minimum = TIMED_CATALOG_RESERVE_SECONDS + ORDINARY_TAIL_CATALOG_SECONDS
@@ -831,8 +862,7 @@ class RollingQueue:
                 or getattr(session.loader,'supports_scoped_load',False) is not True
                 or EXPLICIT_ROTATION_LIMIT.search(normalized(state.get('agentDirection')))):
             return False
-        era_options = {'crate':session.crate} if state.get('rollingEra') else {}
-        future = renew(state,order,style,activity=session.event,searched=self.searched,**era_options)
+        future = renew(state,order,style,activity=session.event,searched=self.searched)
         if future is None:
             return False
         deadline = self.hyphy_curator.clock()+runway-TIMED_CATALOG_RESERVE_SECONDS
@@ -1329,9 +1359,8 @@ class RollingQueue:
         excluded = self.searched | genre_window['searched'] if genre_request else self.searched
         leads = () if trajectory_member is not None else only_leads
         if leads is None:
-            era_options = {'crate':session.crate} if dated_curator else {}
             leads = () if exact_subject or (not timed_set and not ordinary_curator_allowed(state)) else self.hyphy_curator.hints(
-                state, order, style, sourced, activity=session.event, searched=excluded,**era_options)
+                state, order, style, sourced, activity=session.event, searched=excluded)
         previous = credit(tail.get('artist'))
         if trajectory or dated_curator:
             leads = tuple(lead for lead in leads if not previous & credit(lead['artist']))
@@ -1388,11 +1417,15 @@ class RollingQueue:
             job = session.catalog_job
             job.rolling = True
             if not kind and (lead := identified.get(term)):
-                linked = session.catalog.linked_reference(lead)
-                job.feedback_scope = playback_feedback_scope(state)
-                job.set_rolling_seed(lead['artist'], lead['title'], version=lead.get('version'),
-                                     exact_credits=True, linked_provider_reference=linked,
-                                     public_reference=lead.get('public_reference'))
+                if dated_curator:
+                    job.era_scope = (state['id'], state.get('startedAt'), requested_era(state))
+                    job.era_recording = lead.get('recording_lead')
+                else:
+                    linked = session.catalog.linked_reference(lead)
+                    job.feedback_scope = playback_feedback_scope(state)
+                    job.set_rolling_seed(lead['artist'], lead['title'], version=lead.get('version'),
+                                         exact_credits=True, linked_provider_reference=linked,
+                                         public_reference=lead.get('public_reference'))
             if genre_request:
                 genre_window['attempts'] += 1
                 self.authorize_genre_catalog(session,job,genre_request,state,genre_window)
@@ -1472,7 +1505,9 @@ class RollingQueue:
                               'hyphy-curator-discovery',stage=reason['reason'])
             if era:
                 scope_match = job.rolling_accepts
-                job.rolling_accepts = lambda row: (matches_opening_selector(row,era)
+                job.rolling_accepts = lambda row: (
+                    (self.matches_era(era, job.era_recording, row)
+                     if dated_curator else matches_opening_selector(row,era))
                     and (not dated_curator or not previous & credit(row.get('artist')))
                     and (scope_match is None or scope_match(row)))
             if dated_curator:

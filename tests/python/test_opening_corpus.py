@@ -53,43 +53,44 @@ class GenreSearchPeer(ExactSearchPeer):
 
 @unittest.skipUnless(HAS_CURATOR_OPENING, 'Optional Hyphy Curator opener package is not installed.')
 class CuratorOpeningCorpusTests(unittest.TestCase):
-    def test_dated_refill_recalls_only_exact_native_handles(self):
-        queue=RollingQueue(Mock(enabled=True))
-        original='virtualdj:'+identity('netsearch://bp77')
-        stale='virtualdj:'+identity('netsearch://bp78')
-        rows=[{'id':original},{'id':stale}]
-        session=Mock()
-        session.loader.supports_exact_automatic_preparation=True
-        session.loader.automatic_preparation_handle.side_effect=['exact-handle',None]
-        session.hydrate_records.return_value=rows
-        session.availability.blocked.return_value=False
-        leads=[{'public_reference':('beatport','77')},{'public_reference':('beatport','78')},
-               {'public_reference':('native-crate','some-cache-row')},
-               {'public_reference':('musicbrainz','arbitrary-mbid')}]
-        self.assertEqual(queue.recall_exact_era_leads(session,leads,{'playing'}),[rows[0]])
-        session.hydrate_records.assert_called_once_with([original,stale],keep={'playing'})
+    @staticmethod
+    def dated_recording(number, title, artist, year, genre, *, duration=300):
+        from hyphy_curator.opening import DatedRecording, ReleaseEvidence
+        identifier = f'10000000-0000-0000-0000-{number:012d}'
+        ref = ('musicbrainz',identifier)
+        url = f'https://musicbrainz.org/recording/{identifier}'
+        day = date(year,1,1)
+        return DatedRecording(*ref,title,(artist,),url,(genre,),122,released_on=day,
+                              duration_seconds=duration,release_evidence=ReleaseEvidence(ref,day,url,'year'))
 
-    def test_dated_refill_searches_ranked_recordings_and_rejects_newer_editions(self):
+    def test_dated_refill_search_binds_first_release_to_the_exact_edition(self):
+        from hyphy_curator.opening import OpeningBrief, recommend_opening
+
         session=DJSession(Lock(),client_factory=Mock(side_effect=AssertionError('No native host')))
         self.addCleanup(session.crate.close)
         opener={'id':'opener','title':'Opener','artist':'First Artist','bpm':130}
         session.update(order=[opener],active=True,phase='playing',
                        rollingEra={'kind':'era','startYear':1990,'endYear':1999,'genre':None,'genres':['dance']})
-        curator=Mock()
-        curator.enabled=True
-        curator.hints.return_value=({'title':'Fallback title','artist':'Second Artist','version':None},)
+        curator=Mock(enabled=True)
+        brief=OpeningBrief(genres=('dance',),start_year=1990,end_year=1999)
+        candidate=self.dated_recording(1,'Fallback title','Second Artist',1997,'Dance')
+        lead, = recommend_opening(brief,evidence=(candidate,),limit=1,discover=None)
+        curator.hints.return_value=({'title':'Fallback title','artist':'Second Artist','version':None,
+                                    'recording_lead':lead},)
         queue=RollingQueue(curator)
-        state=session.snapshot()
-        self.assertTrue(queue.search(session,state,[opener],'house',False,low_reserve=True))
+        self.assertTrue(queue.search(session,session.snapshot(),[opener],'house',False,low_reserve=True))
         self.assertEqual(session.catalog_job.terms,['Fallback title'])
-        self.assertTrue(session.catalog_job.matches_rolling_seed(
-            {'title':'Fallback title','artist':'Second Artist'}))
-        row={'title':'Fallback title','artist':'Second Artist','genre':'Dance','year':1997}
-        self.assertTrue(session.catalog_job.rolling_accepts(row))
-        self.assertFalse(session.catalog_job.rolling_accepts({**row,'year':2024}))
-        self.assertFalse(session.catalog_job.rolling_accepts({**row,'genre':'Gospel'}))
-        self.assertFalse(session.catalog_job.rolling_accepts({**row,'artist':'First Artist'}))
-        self.assertIs(curator.hints.call_args.kwargs['crate'],session.crate)
+        accepts=session.catalog_job.rolling_accepts
+        row={'id':'virtualdj:'+identity('netsearch://bp77'),'title':'Fallback title','artist':'Second Artist',
+             'genre':'Dance','year':1997,'duration':300,'catalog':{'provider':'beatport','track_id':'77'}}
+        self.assertTrue(accepts(row))
+        self.assertTrue(accepts({**row,'year':2024,'title':'Fallback title (2024 Remaster)'}))
+        self.assertFalse(accepts({**row,'year':2024,'remix':'2024 Club Remix'}))
+        self.assertFalse(accepts({**row,'year':2024,'duration':330}))
+        self.assertFalse(accepts({**row,'genre':'Gospel'}))
+        self.assertFalse(accepts({**row,'artist':'First Artist'}))
+        session.catalog_job.era_recording=None
+        self.assertFalse(accepts(row))
 
     def test_all_twenty_five_spoken_prompts_rank_and_admit_one_provider_recording(self):
         cases = json.loads(CASES.read_text())
@@ -123,10 +124,10 @@ class CuratorOpeningCorpusTests(unittest.TestCase):
             'start_year':start, 'end_year':start + 9 if start else None,
         }
         classifier = Mock(return_value=shape)
-        catalog_row = Recording('beatport', ordinal, title, (artist,), '', (style,), 122,
-                                released_on=date(year,1,1), duration_seconds=300)
-        preview = Recording('beatport', '3999', title, (artist,), '', (style,), 122,
-                            released_on=date(year,1,1), duration_seconds=30)
+        catalog_row = (self.dated_recording(int(ordinal),title,artist,year,style) if start else
+                       Recording('beatport',ordinal,title,(artist,),'',(style,),122,duration_seconds=300))
+        preview = (self.dated_recording(3999,title,artist,year,style,duration=30) if start else
+                   Recording('beatport','3999',title,(artist,),'',(style,),122,duration_seconds=30))
         discovery = Mock(return_value=(preview,catalog_row))
 
         def rank(brief, **kwargs):

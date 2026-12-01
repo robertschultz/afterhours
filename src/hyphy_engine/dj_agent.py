@@ -2373,7 +2373,9 @@ class DJAgent:
             recheck=(s.get('active') and s.get('phase')=='playing' and upcoming>=3 and
                      not s.get('queuedUpdate') and self.seen_context is not None and key!=self.seen_context)
             if not pending and not catalog_ready and (self.playback_request or {}).get('scope')=='finite':return
-            if not pending and not catalog_ready and genre_trajectory.refill_target(s):return
+            strict_era = (s.get('active') and s.get('rollingQueue') and s.get('rollingEra')
+                          and getattr(getattr(self.session, 'discovery', None), 'enabled', False) is True)
+            if not pending and not catalog_ready and (strict_era or genre_trajectory.refill_target(s)):return
             if not pending and not catalog_ready and not refill and not recheck and not guest_work:return
             if not pending and not catalog_ready and not self.state['direction']:return
             if use_curation and (s.get('copilot') or {}).get('held'):return
@@ -2965,7 +2967,7 @@ class DJAgent:
             'firstRecordDeadline':self.clock()+35,
             'curatedOpening':True, 'message':'Verifying the top opening recordings in VirtualDJ.',
         }
-        self.curated_opening_match=(nonce,tuple(predicate for _,predicate in searches),opening.direction)
+        self.curated_opening_match=(nonce,tuple(predicate for _,predicate in searches),opening)
         try:
             self.session.discover_more(None,opening_shortlist=searches,
                 opening_nonce=nonce, search_services=True, authorize=self.general_catalog_authority(snapshot))
@@ -3087,13 +3089,18 @@ class DJAgent:
             return True
         startup_id=uuid.uuid4().hex
         selector=playback_requests.opening_selector(request['intent'],candidates) if not curated else None
-        if match and (match[2].start_year is not None or match[2].end_year is not None):
-            selector={'kind':'era','startYear':match[2].start_year or 1900,'endYear':match[2].end_year or 2100,
-                      'genre':None,'genres':list(match[2].genres)}
+        proof = None
+        if match and (brief := match[2].direction) and (brief.start_year is not None or brief.end_year is not None):
+            selector={'kind':'era','startYear':brief.start_year or 1900,'endYear':brief.end_year or 2100,
+                      'genre':None,'genres':list(brief.genres)}
+            lead = next(candidate for candidate in match[2].leads
+                        if curated_opening.record_matches(candidate, brief, track))
+            proof = curated_opening.release_receipt(lead)
         try:
             with self.session.lock:
                 self.session.start_rolling_opening(identifier,startup_id=startup_id,
-                    expected_session_id=snapshot['id'],expected_folder=folder)
+                    expected_session_id=snapshot['id'],expected_folder=folder,
+                    **({'first_release':proof} if proof else {}))
                 self.session.update(agentDirection=request['intent'],
                     rollingEra=selector if selector and selector['kind']=='era' else None)
         except (ValueError,BridgeError,OSError) as exc:
@@ -3387,6 +3394,8 @@ class DJAgent:
                 era=s.get('rollingEra')
                 if not paused and era and not p.get('freshActiveSet') and not self.evaluation_from_turn:
                     new_ids=set(p['trackIds'])-{track['id'] for track in current}
+                    if new_ids and getattr(getattr(self.session, 'discovery', None), 'enabled', False) is True:
+                        raise ValueError('Curator is selecting successors with verified first-release dates for this set.')
                     if any(row['id'] in new_ids and not playback_requests.matches_opening_selector(row,era)
                            for row in s['candidates']):
                         raise ValueError('The automatic continuation needs tracks verified for this set’s release decade.')

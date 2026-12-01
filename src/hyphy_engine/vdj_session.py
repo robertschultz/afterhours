@@ -4648,7 +4648,8 @@ class DJSession:
                 self.state['scopedStartCleanup'] = receipt
             raise
 
-    def start_rolling_opening(self, recording_id, *, startup_id, expected_session_id, expected_folder):
+    def start_rolling_opening(self, recording_id, *, startup_id, expected_session_id, expected_folder,
+                              first_release=None):
         """Admit one exact recording for a fresh already-authorized rolling start."""
         from hyphy_engine.native_sources import exact_native_catalog_reference
         from hyphy_engine.vdj_catalog import VirtualDJCatalog
@@ -4671,6 +4672,8 @@ class DJSession:
             before={**state,'events':state['events'].copy()}
             self.plan([recording_id],state['secondsPerTrack'],0,state.get('maxTempoShift',8),'phrase',
                       _single_rolling_opener=True,_archive_boundary=False)
+            if first_release:
+                state['order'][0]['firstRelease'] = copy.deepcopy(first_release)
             try:
                 return self.start(immediate=True,initialize_mixer=True,rolling_queue=True,startup_id=startup_id,
                                   _single_rolling_opener=True)

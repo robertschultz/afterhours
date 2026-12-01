@@ -1,13 +1,14 @@
 import json
 import unittest
 from pathlib import Path
+from datetime import date
 from types import SimpleNamespace
 from concurrent.futures import Future
 from threading import Lock
 from unittest.mock import Mock, patch
 
 from hyphy_engine import curated_opening
-from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.dj_agent import DJAgent, context_key
 from hyphy_engine.playback import Reading
 from hyphy_engine.virtualdj_playback import VirtualDJConnection
 from hyphy_engine.vdj_discovery import CatalogSearch
@@ -23,12 +24,17 @@ def completed(value):
 
 def opening():
     brief = SimpleNamespace(start_year=1990, end_year=1999, genres=())
-    tracks = (
-        SimpleNamespace(title='Exact opener', artists=('The Fixture',), version='Club Mix',
-                        reference=('musicbrainz','one')),
-        SimpleNamespace(title='An alternate', artists=('Another Artist',), version=None,
-                        reference=('musicbrainz','two')),
-    )
+    def dated(title, artist, version, key):
+        ref = ('musicbrainz', key)
+        released = date(1998,1,1)
+        url = f'https://musicbrainz.org/recording/{key}'
+        proof = SimpleNamespace(recording_reference=ref, first_released_on=released,
+                                source_url=url, precision='year')
+        return SimpleNamespace(title=title, artists=(artist,), version=version, reference=ref,
+                               source_url=url, released_on=released, duration_seconds=300,
+                               release_evidence=proof)
+    tracks = (dated('Exact opener','The Fixture','Club Mix','one'),
+              dated('An alternate','Another Artist',None,'two'))
     return curated_opening.OpeningSelection('open', brief, tracks)
 
 
@@ -69,7 +75,7 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual(job.terms, ['Exact opener', 'An alternate'])
         root = 'beatport:'
         peer = BrowserPeer(root, {root:(
-            ('netsearch://bp11', 'Exact opener (Club Mix)', 300_000, 'The Fixture', 2024),
+            ('netsearch://bp11', 'Exact opener (Club Mix)', 320_000, 'The Fixture', 2024),
             ('netsearch://bp12', 'Exact opener (Dub Mix)', 300_000, 'The Fixture', 1998),
             ('netsearch://bp14', 'Exact opener (Club Mix)', 30_000, 'The Fixture', 1998),
             ('netsearch://bp13', 'Exact opener (Club Mix)', 300_000, 'The Fixture', 1998),
@@ -88,9 +94,26 @@ class CuratedOpeningTests(unittest.TestCase):
             self.agent.tick(force=True)
         start.assert_called_once()
         self.assertEqual(start.call_args.args,(job.first_playable,))
+        self.assertEqual(start.call_args.kwargs['first_release']['year'],1998)
         self.assertEqual(self.agent.playback_request['status'],'starting')
         self.assertEqual(self.session.state['rollingEra']['endYear'],1999)
         self.planner.assert_not_called()
+
+    def test_background_model_cannot_add_a_track_on_its_native_era_tag(self):
+        current={'id':'playing','title':'Current','artist':'Fixture','bpm':124,'year':1996}
+        candidate={'id':'tag-only','title':'Wrong Era','artist':'Other','bpm':124,'year':1998}
+        self.session.update(active=True,phase='playing',index=0,order=[current],candidates=[current,candidate],
+                            rollingEra={'kind':'era','startYear':1990,'endYear':1999})
+        self.session.discovery=Mock(enabled=True)
+        revision=self.agent.state['revision']
+        self.agent.evaluation_from_turn=False
+        self.agent.state['proposal']={'revision':revision,'contextKey':context_key(self.session.snapshot()),
+            'status':'ready','search':None,'trackIds':['playing','tag-only'],'reason':'Catalog tag'}
+        with (patch('hyphy_engine.dj_agent.validate_decision'),
+              patch.object(self.session,'revise_queue') as revise,
+              self.assertRaisesRegex(ValueError,'verified first-release dates')):
+            self.agent.apply(revision)
+        revise.assert_not_called()
 
     def test_opening_authority_across_model_generated_speech(self):
         path=Path(__file__).resolve().parents[1]/'fixtures'/'curator-opening-prompts.json'

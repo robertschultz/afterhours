@@ -154,44 +154,37 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         self.assertIn('lead for Hyphy Engine to verify', activity.call_args.args[0])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
-    def test_dated_continuation_ranks_warm_and_public_recordings_against_the_full_queue(self):
+    def test_dated_continuation_filters_incompatible_and_unsupported_candidates(self):
         from hyphy_curator.catalog import Recording
-        from hyphy_curator.opening import recommend_opening
+        from hyphy_curator.opening import DatedRecording, ReleaseEvidence, recommend_opening
 
-        def dated(number, title, artist, *, year=1997, genre='house', bpm=126, key='8A', estimated=False):
-            digest = locator_digest(f'netsearch://bp{number}')
-            return {'id':f'virtualdj:{digest}', 'title':title, 'artist':artist, 'year':year,
-                    'genre':genre, 'bpm':bpm, 'camelot':key, 'duration':300,
-                    'provenance':{'year':{'estimated':estimated}},
-                    'catalog':{'provider':'beatport','track_id':str(number)},
-                    'engine':{'name':'virtualdj','selection_id':digest}}
+        def fact(index, title, artist, *, year=1997, genre='house', bpm=130):
+            key=f'10000000-0000-0000-0000-{index:012d}'
+            ref=('musicbrainz',key)
+            link=f'https://musicbrainz.org/recording/{key}'
+            year_start=date(year,1,1)
+            return DatedRecording(*ref,title,(artist,),link,(genre,),bpm,released_on=year_start,
+                                  release_evidence=ReleaseEvidence(ref,year_start,link,'year'))
 
-        order = [dated(1, 'Already Heard', 'Prior Artist'), dated(2, 'Current', 'Current Artist', bpm=130)]
-        blocked = dated(3, 'Bad Decode', 'Unplayable Artist')
-        warm = [dated(4, 'Already Heard', 'Prior Artist'), dated(5, 'Current (Radio Edit)', 'Current Artist'),
-                dated(6, 'Same Act', 'Current Artist'), dated(7, 'Modern', 'Other', year=2016),
-                dated(8, 'Wrong Genre', 'Other', genre='gospel'), dated(9, 'Tempo Mismatch', 'Other', bpm=95),
-                dated(10, 'Searched', 'Other'), blocked, dated(11, 'Farther Warm', 'Other', bpm=122),
-                dated(12, 'Closer Warm', 'New Artist', bpm=128), dated(13, 'Estimated Year', 'Other', estimated=True)]
-        crate = Mock(opening_year_evidence=Mock(return_value=warm))
+        order = [{'id':'prior','title':'Already Heard','artist':'Prior Artist'},
+                 {'id':'playing','title':'Current','artist':'Current Artist'}]
+        blocked = fact(1,'Bad Decode','Unplayable Artist')
         public = (
-            Recording('musicbrainz', 'current', 'Another Current Track', ('Current Artist',), '', ('house',),
-                      128, released_on=date(1998, 1, 1)),
-            Recording('musicbrainz', 'blocked', 'Third Control', ('Third Artist',), '', ('house',),
-                      127, released_on=date(1994, 1, 1)),
-            Recording('musicbrainz', 'fresh', 'Verified Era', ('Fresh Artist',), '', ('house',),
-                      None, released_on=date(1996, 1, 1)),
+            blocked, fact(2,'Already Heard','Prior Artist'), fact(3,'Same Act','Current Artist'),
+            fact(4,'Modern','Other',year=2016), fact(5,'Wrong Genre','Other',genre='gospel'),
+            fact(6,'Tempo Mismatch','Other',bpm=95), fact(7,'Searched','Other'),
+            Recording('beatport','11','Tag Only',('Other',),'',('house',),released_on=date(1997,1,1)),
+            fact(8,'Verified Era','Fresh Artist'),
         )
-        discover = Mock(return_value=public)
+        discover=Mock(return_value=public)
         with patch('hyphy_curator.opening.recommend_opening',
-                   side_effect=lambda brief, **kwargs: recommend_opening(brief, discover=discover, **kwargs)):
-            result = propose_era(order, (1990, 1999, ('dance',)), style='tech house', tempo=130, max_shift=8,
-                                 crate=crate, excluded={'other searched'}, unavailable_ids={blocked['id']},
-                                 constraints=PlaybackConstraints(frozenset({('musicbrainz','blocked')})))
-        crate.opening_year_evidence.assert_called_once_with(1990, 1999)
-        self.assertEqual([row['title'] for row in result], ['Closer Warm','Farther Warm','Verified Era'])
-        brief = discover.call_args.args[0]
-        self.assertEqual((brief.genres, brief.start_year, brief.end_year), (('dance',), 1990, 1999))
+                   side_effect=lambda brief, **kwargs: recommend_opening(brief,discover=discover,**kwargs)):
+            result=propose_era(order,(1990,1999,('dance',)),tempo=130,max_shift=8,excluded={'other searched'},
+                               constraints=PlaybackConstraints(frozenset({blocked.ref})))
+        self.assertEqual([row['title'] for row in result],['Verified Era'])
+        self.assertEqual(result[0]['recording_lead'].release_evidence.first_released_on.year,1997)
+        brief=discover.call_args.args[0]
+        self.assertEqual((brief.genres,brief.start_year,brief.end_year),(('dance',),1990,1999))
 
     def test_era_owns_its_work_and_refreshes_after_native_search_exclusions(self):
         opener = exact_track('a', 'Opener', 'beatport', '100')
@@ -201,19 +194,17 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         backup = {'artist':'Alternate','title':'Next'}
         generic = Mock(side_effect=AssertionError('No generic artist-radio continuation'))
         worker = HyphyCuratorRefill(generic, enabled=True, clock=lambda:0)
-        crate = object()
         with patch('hyphy_engine.hyphy_curator_refill.propose_era', side_effect=((wanted,), (backup,))) as choices:
-            self.assertFalse(worker.hints(state, [opener], 'house', ('Related',), crate=crate))
+            self.assertFalse(worker.hints(state, [opener], 'house', ('Related',)))
             initial = worker.future
             initial.result(timeout=2)
-            self.assertEqual(worker.hints(state, [opener], 'house', ('Different Related',), crate=crate), (wanted,))
+            self.assertEqual(worker.hints(state, [opener], 'house', ('Different Related',)), (wanted,))
             moved = dict(state, rollingEra={**era, 'startYear':2000, 'endYear':2009})
             self.assertFalse(worker.pending_hints(moved, [opener], 'house'))
-            self.assertFalse(worker.hints(state, [opener], 'house', (), searched={'choice first'}, crate=crate))
+            self.assertFalse(worker.hints(state, [opener], 'house', (), searched={'choice first'}))
             self.assertIsNot(worker.future, initial)
             self.assertEqual(worker.future.result(timeout=2), (backup,))
         generic.assert_not_called()
-        self.assertIs(choices.call_args.kwargs['crate'], crate)
         self.assertEqual(choices.call_args.kwargs['excluded'], {'choice first'})
 
     def test_apple_reference_requires_the_same_id_on_the_public_track_link(self):

@@ -27,6 +27,11 @@ class RampWindowMissed(BridgeError):
     def __init__(self):
         super().__init__('The tempo ramp window was missed. No compressed ramp was sent.')
 
+class FlatTempoChanged(BridgeError):
+    """A solo track moved off its flat planned tempo without an active ramp."""
+    def __init__(self):
+        super().__init__('Tempo changed outside the prepared route. Take over or prepare again.')
+
 
 def ramp_start_bar(start, beat):
     delay = beat - start
@@ -180,10 +185,25 @@ class TempoRamp(PlaybackAutomation):
     def __init__(self,q,send,event=lambda *a,**k:None):
         self.q=q;self.send=send;self.event=event;self.running=False;self.done=False
         self.row=None;self.samples=[];self.reserved_exit=None;self.reserved_owner=None
+        self.observed_flat=False;self.original_target=None
     def arm(self,track,deck,row,entry):
         self.track=track;self.deck=deck;self.row=dict(row);self.entry=entry
         self.running=False;self.done=not row['durationBeats'];self.samples=[]
         self.reserved_exit=None;self.reserved_owner=None
+        self.observed_flat=False
+        self.original_target=row['toBpm']
+
+    def accept_observed_flat(self, current):
+        bpm=current['bpm']
+        self.observed_flat=True
+        self.row={**self.row,'fromBpm':bpm,'toBpm':bpm,
+                  'reason':'Held the verified native tempo on the unchanged playing recording.'}
+        self.samples=[{'beat':current['beatPosition'],'bpm':bpm}]
+
+    def observed_tempo_for_flat_row(self,row):
+        if self.observed_flat and not row['durationBeats'] and abs(row['fromBpm']-self.original_target)<=.001:
+            return self.row['toBpm']
+        return None
     def tick(self,client,current,incoming,*,handoff_beat=None):
         if not self.row:return None
         row=self.row;beat=current['beatPosition'];start=self.entry+row['startOffsetBeats']
@@ -192,8 +212,13 @@ class TempoRamp(PlaybackAutomation):
         if self.running and incoming and incoming.get('playing'):
             self.cancel(client);raise BridgeError('The other deck started during a solo tempo ramp. Scheduling stopped.')
         if self.done:
-            if abs(current['bpm']-row['toBpm'])>.2:raise BridgeError('Tempo changed outside the prepared route. Take over or prepare again.')
-            return {'status':'complete','targetBpm':row['toBpm']}
+            if abs(current['bpm']-row['toBpm'])>.2:
+                if not row['durationBeats'] and not self.observed_flat:raise FlatTempoChanged()
+                raise BridgeError('Tempo changed outside the prepared route. Take over or prepare again.')
+            result={'status':'complete','targetBpm':row['toBpm']}
+            if self.observed_flat:
+                result.update(plannedBpm=self.original_target,basis='verified-flat-recovery')
+            return result
         if not self.running:
             if abs(current['bpm']-row['fromBpm'])>.2:raise BridgeError('Playing tempo changed before its ramp. No tempo command sent.')
             if beat<start:return {'status':'waiting','targetBpm':row['toBpm']}

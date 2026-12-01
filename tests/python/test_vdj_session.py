@@ -1143,8 +1143,16 @@ class SessionTests(unittest.TestCase):
         self.assertIn('signal was below the verification floor',session.state['message'])
         self.assertIn('Automatic mixing is paused',session.state['message'])
 
+    def test_bounded_flat_tempo_recovery_needs_a_fresh_exact_matched_pair_and_exit(self):
+        for evidence in ('matched','matched-background','unmatched','changed-deck','changed-fader','unverified-cue','pending'):
+            with self.subTest(evidence=evidence):
+                self.simulate_run(30,8,128,bpms=[120]*4,control='flat-drift-'+evidence,
+                                  background=evidence=='matched-background')
+
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False):
         """Deterministic peer simulation; this does not play or assess music."""
+        flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
+        flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
         pre_fader = short_eq and control.startswith('short-eq-prefader-')
         final_runway = short_eq and control.startswith('short-eq-final-runway-')
@@ -1310,6 +1318,19 @@ class SessionTests(unittest.TestCase):
                 if key=='pitch':
                     d=decks[deck-1];d['bpm']=pool[int(d['id'])]['bpm']*(1+(controls[deck][key]-.5)*.16)
         def telemetry(c,**kwargs):
+            if flat_drift=='matched-background' and s.state['index']==3:
+                s.update(rollingQueue=None)  # End the finite witness after the staged queue adopts.
+            if flat_drift and s.state['phase']=='playing' and s.state['index']==0 and s.state.get('timing'):
+                if not flat_observations:
+                    decks[0]['bpm']=120.4
+                    if flat_drift!='unmatched':decks[1]['bpm']=120.4
+                    if flat_drift=='unverified-cue':s.state['analysis']['tracks'][0]['cueCandidates']=[]
+                elif len(flat_observations)==1:
+                    if flat_drift=='changed-deck':decks[1]['id']='3'
+                    if flat_drift=='changed-fader':cross[0]=.25
+                    if flat_drift=='pending':s.state['copilot']['command']={'id':'operator','status':'pending'}
+                flat_observations.append(now[0])
+                decks[1]['position']=s.state['executionPlan']['selections'][1]['entrySeconds']
             if short_eq:
                 for deck in decks:
                     deck['phaseClock']=now[0]
@@ -2020,6 +2041,26 @@ class SessionTests(unittest.TestCase):
                 controls[2].update(eq_low_freq=.5,eq_mid_freq=.5)
                 from hyphy_engine.vdj_mixing import TransitionMixer
                 TransitionMixer(s.q,s.send).preflight(Peer())
+                return
+            elif flat_drift:
+                from hyphy_engine.tempo_planner import FlatTempoChanged
+                if flat_drift in ('matched','matched-background'):
+                    s.start(rolling_queue=background,**timed_options)
+                    recovered=[row for row in s.state['events'] if row.get('observedBpm')==120.4
+                               and row.get('previousBpm')==120]
+                    self.assertEqual(len(recovered),1)
+                    self.assertEqual(s.state['executionPlan']['tempoSchedule'][0]['toBpm'],120)
+                    self.assertEqual(s.state['transitions'][0]['tempoPlan']['toBpm'],120.4)
+                    self.assertEqual(sync_sources,[(2,1),(1,2),(2,1)])
+                    self.assertFalse(any('deck 1 pitch' in cmd for cmd,_,_ in sent))
+                    if background:
+                        self.assertTrue(revised[0] and scan_jobs)
+                        self.assertEqual(s.state['lastQueueApplication']['trackIds'],['0','1','2','3'])
+                else:
+                    with self.assertRaises(FlatTempoChanged):s.start(**timed_options)
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertFalse(decks[1]['playing'])
+                    self.assertEqual(sync_sources,[])
                 return
             elif control in ('slow-mixer-expired','slow-mixer-fader','slow-mixer-cue','slow-mixer-spare','slow-mixer-side'):
                 from hyphy_engine.vdj_session import RollingContinuationHeld

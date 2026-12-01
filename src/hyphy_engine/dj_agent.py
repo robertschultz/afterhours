@@ -3028,6 +3028,8 @@ class DJAgent:
                             if 'tempo_targets' not in tempo and targets is not None:tempo['tempo_targets']=copy.deepcopy(targets)
                     self.session.revise_queue(p['trackIds'],reason=p['reason'],mix_transitions=blends,**tempo)
                     message=self.session.snapshot()['message']
+                elif (error:=execution_error(s)):
+                    message='The order stayed in place. Automatic mixing is held. '+error
                 else:message='The DJ kept the current order. Existing mix preparation is preserved.'
                 latest=self.session.snapshot()
                 self.state['deferredTracks']=[t for t in self.state['deferredTracks'] if t['trackId'] not in p['trackIds']]

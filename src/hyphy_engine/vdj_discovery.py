@@ -4,16 +4,19 @@ from contextlib import nullcontext
 import re
 import time
 from hyphy_engine import dj_settings
+from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.catalog import CatalogTemporarilyUnavailable, recording_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
+from hyphy_engine.playback_requests import named_recording
 
 
 TIMED_CATALOG_RESERVE_SECONDS = 18
 RELATED_PREFETCH_START_SECONDS = 24
 RELATED_PREFETCH_YIELD_SECONDS = 20
 CATALOG_RETRY_DELAYS = (1, 2, 4)
+SERVICE_ROOT_NAVIGATION_SECONDS = .8
 
 
 class RollingCatalogRevoked(BridgeError):
@@ -61,13 +64,25 @@ def ordinary_tail_catalog_witness(track):
 class CatalogSearch:
     def __init__(self, session, terms, artist, genre, bpm_min, bpm_max, clock=time.monotonic, recheck_missing=False,
                  external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
-                 opening_ready=None):
+                 opening_ready=None, search_services=False, opening_match=False):
         self.session=session;self.terms=terms;self.clock=clock;self.folder=None
         self.external_request_id=external_request_id;self.authorize=authorize;self.external_finish=finish
         self.opening_nonce=opening_nonce;self.required_folder=required_folder
         self.provisional_opening=required_folder is not None and authorize is not None
         self.opening_ready=opening_ready if self.provisional_opening else None
         self.recheck_missing=recheck_missing
+        self.search_services=search_services
+        self.service_roots=None
+        self.service_index=0
+        self.service_navigation=None
+        self.service_origin=None
+        self.service_searched=False
+        self.opening_match=opening_match
+        self.service_opening_found=False
+        title,requested_artist=named_recording(terms[0]) if opening_match else (None,None)
+        self.opening_title=normalized(title)
+        self.opening_artist=normalized(requested_artist)
+        self.opening_literal=normalized(terms[0])
         self.artist=[v.strip().casefold() for v in artist.split(';') if v.strip()]
         self.genre=re.sub(r'[^a-z0-9]','',genre.casefold())
         self.bpm_min=bpm_min;self.bpm_max=bpm_max
@@ -187,13 +202,56 @@ class CatalogSearch:
         self.publish('error',message)
         self.session.event(message,'catalog')
 
+    def matches_opening_literal(self, track):
+        title=normalized(track.get('title'))
+        artists=credit(track.get('artist'))
+        if self.opening_title and self.opening_artist:
+            return title==self.opening_title and self.opening_artist in artists
+        return self.opening_literal==title or self.opening_literal in artists
+
+    def select_service_root(self, client, current, now, send):
+        """Dispatch once, then verify the native folder before searching it."""
+        catalog=self.session.catalog
+        if self.service_roots is None:
+            choose_roots=getattr(type(catalog),'search_roots',None)
+            self.service_roots=choose_roots(catalog,client,current) if choose_roots else ()
+            self.service_origin=current['id']
+        if not self.service_roots:
+            return False
+        root=self.service_roots[self.service_index]
+        if self.service_navigation is None and current['id']!=self.service_origin:
+            raise BridgeError('The VirtualDJ folder changed before the next service search. No new search was sent.')
+        if current['id']==root['id']:
+            self.service_navigation=None
+            self.service_origin=current['id']
+            self.service_searched=True
+            return False
+        if self.service_navigation is None:
+            catalog.go_to_root(client,root,send=send)
+            self.service_navigation=(current['id'],now+SERVICE_ROOT_NAVIGATION_SECONDS)
+            self.publish('searching',f'Opening the full {root["name"]} catalog.')
+            return True
+        previous,deadline=self.service_navigation
+        if current['id']!=previous:
+            raise BridgeError('The VirtualDJ browser changed before the service root was verified. No catalog rows were used.')
+        if now<deadline:
+            return True
+        self.service_navigation=None
+        if self.service_index+1<len(self.service_roots):
+            self.service_index+=1
+            return True
+        if not self.service_searched:
+            raise BridgeError('No supported VirtualDJ service root could be verified. Check that a music service is enabled.')
+        self.finish('No playable matches were found in the available VirtualDJ service catalogs.')
+        return True
+
     def step(self,client):
         """One bounded browser operation; the music worker chooses a safe gap."""
         s=self.session;now=self.clock();s.check()
         if self.done:return
         tail_retry = getattr(self,'ordinary_tail_retry',False) is True
         exact_peer = getattr(self,'ordinary_curator_peer',False) is True or tail_retry
-        scoped = self.rolling or self.timed_scope is not None or self.provisional_opening
+        scoped = self.rolling or self.timed_scope is not None or self.provisional_opening or (self.search_services and self.authorize is not None)
         guard = s.lock if scoped else nullcontext()
 
         def authorize():
@@ -229,6 +287,17 @@ class CatalogSearch:
             if self.rolling:
                 raise RollingCatalogRevoked()
             raise BridgeError('The opening catalog source changed before the artist correction could be verified.')
+        def send(client, script):
+            with s.lock:
+                authorize()
+                return s.send(client, script)
+
+        browser_send = send if scoped else s.send
+        if self.search_services and self.folder is None:
+            if s.state.get('order'):
+                raise BridgeError('The queue changed before the new catalog search. The prepared queue was kept.')
+            if self.select_service_root(client,current_folder,now,browser_send):
+                return
         if self.folder is None:
             self.folder=current_folder
             # Explicit Catalog search adopts the source the operator selected.
@@ -242,19 +311,13 @@ class CatalogSearch:
         elif current_folder['id']!=self.folder['id']:
             raise BridgeError('Catalog folder changed during discovery. The queue was kept.')
         term=self.terms[self.term_index]
-
-        def send(client, script):
-            with s.lock:
-                authorize()
-                return s.send(client, script)
-
-        browser_send = send if scoped else s.send
         if self.phase=='begin':
             self.latest=None
             s.catalog.search(client, term, send=browser_send);self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
             with guard:
                 if scoped:authorize()
-                self.publish('searching',f'Looking through {term}. Keeping the current queue.')
+                source = f' in the full {self.service_roots[self.service_index]["name"]} catalog' if self.service_roots else ''
+                self.publish('searching',f'Looking for {term}{source}. Keeping the current queue.')
             return
         if self.phase=='settle':
             s.catalog.reset(client,send=browser_send)
@@ -287,6 +350,11 @@ class CatalogSearch:
             matches=matches and type(bpm) in (int,float) and self.bpm_min<=bpm<=self.bpm_max
             matches=matches and (self.rolling_accepts is None or self.rolling_accepts(track))
             matches=matches and not s.availability.blocked(track['id'])
+            if self.service_roots and matches:
+                root=self.service_roots[self.service_index]
+                matches=(not exceeds_scan_duration(track)
+                         and (track.get('catalog') or {}).get('provider')==root['provider']
+                         and (selected.get('folder') or {}).get('id')==root['id'])
             if tail_retry and matches:
                 folder = selected.get('folder')
                 matches = (timed_catalog_identity(track,self.required_folder,s.loader.namespace)
@@ -317,6 +385,8 @@ class CatalogSearch:
             if selected:
                 self.repeated=self.repeated+1 if selected['id']==self.last_id else 0;self.last_id=selected['id']
                 self.latest={key:str(track.get(key) or '')[:120] for key in ('title','artist')}
+                if matches and self.opening_match and self.matches_opening_literal(track):
+                    self.service_opening_found=True
                 if matches and track['id'] not in self.seen:
                     usable = True
                     if self.related_prefetch or exact_peer or getattr(self,'genre_redirect',None) or self.genre_page:
@@ -360,11 +430,24 @@ class CatalogSearch:
                 target_met=False
             else:
                 target_met=progress>=self.target
+            usable_source=not self.opening_match or not self.service_roots or self.service_opening_found
+            target_met=target_met and usable_source
             scan_done=self.examined>=self.max_rows if self.genre_page else self.position>=self.max_rows
-            term_done=self.repeated>=2 or scan_done or (not self.opening_ready and self.per_term>=self.quota)
+            term_done=(self.repeated>=2 or scan_done
+                       or (not self.opening_ready and usable_source and self.per_term>=self.quota))
             if term_done or target_met:
                 self.term_index+=1;self.position=0;self.per_term=0;self.repeated=0;self.last_id=None
-                if self.term_index>=len(self.terms) or target_met:self.finish();return
+                if self.term_index>=len(self.terms) or target_met:
+                    usable_source=self.service_opening_found if self.opening_match else self.matched>0
+                    if not usable_source and self.service_roots and self.service_index+1<len(self.service_roots):
+                        self.service_index+=1
+                        self.term_index=0
+                        self.folder=None
+                        self.seen.clear()
+                        self.matched=0
+                    else:
+                        self.finish()
+                        return
                 self.phase='begin'
                 return
         s.catalog.advance(client, 1, send=browser_send)

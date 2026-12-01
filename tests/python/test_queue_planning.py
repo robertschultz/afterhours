@@ -887,7 +887,15 @@ class QueuePlanningTests(unittest.TestCase):
                         rest = session.state['queuedUpdate']
                         self.assertEqual([row['id'] for row in rest['tracks']],[a,b,c,e])
                         self.assertEqual(rest['sourceById'][e],'operator')
-                        if case=='lookup':self.assertIsNone(session.availability.blocked(d))
+                        if case=='lookup':
+                            self.assertIsNone(session.availability.blocked(d))
+                            for phase in ('mixing','loading'):
+                                session.update(phase=phase)
+                                with self.assertRaisesRegex(ValueError,'already failed preparation'):
+                                    session.revise_queue([a,b,c,d,e],source='planner')
+                                self.assertIs(session.state['queuedUpdate'],rest)
+                            session._transport_generation+=1
+                            self.assertEqual(session.draft_preparation_misses(),())
 
     def test_ordinary_tail_replaces_a_confirmed_missing_end_marker_with_runway_left(self):
         self.check_missing_end_marker_after_cleanup(pinned=False)

@@ -2590,20 +2590,28 @@ class DJSession:
         replacement.update(sourceById=sources, mixTransitions=transitions, standingStyle=pending.get('standingStyle'))
         return replacement
 
+    def draft_playback_scope(self):
+        state = self.state
+        folder = (self.folder or {}).get('id')
+        if (not state['active'] or not state.get('startedAt') or not folder
+                or state['phase'] not in ('playing','mixing','loading')):
+            return None
+        return (state['id'], state['startedAt'], self._transport_generation, folder)
+
     def draft_failure_scope(self):
+        playback = self.draft_playback_scope()
         state = self.state
         control = state['copilot']
         command = control.get('command') or {}
-        folder = (self.folder or {}).get('id')
-        if (self.cancel.is_set() or not folder or not state.get('startedAt') or not state['active']
-                or state['phase'] != 'playing' or not state.get('rollingQueue') or state.get('resumeBlocked')
+        if (not playback or self.cancel.is_set() or state['phase'] != 'playing'
+                or not state.get('rollingQueue') or state.get('resumeBlocked')
                 or control.get('mode') != 'leading' or control.get('held') or command.get('status') == 'pending'):
             return None
-        return (state['id'], state['startedAt'], self._transport_generation, folder, state.get('agentDirection'),
-                control.get('selectionEpoch'), command.get('id'), command.get('status'))
+        return (*playback, state.get('agentDirection'), control.get('selectionEpoch'),
+                command.get('id'), command.get('status'))
 
     def draft_preparation_misses(self):
-        return self._draft_failure_ids if self._draft_failure_scope == self.draft_failure_scope() else ()
+        return self._draft_failure_ids if self._draft_failure_scope == self.draft_playback_scope() else ()
 
     def repair_failed_draft_track(self, pending, job, reason, progress):
         """Omit one conclusively failed, uncommitted planner pick from its live draft."""
@@ -2671,7 +2679,7 @@ class DJSession:
         self.analysis_cache.update(job.cache)
         self.analysis_cache.pop(track_id,None)
         self._draft_failure_ids = (*self.draft_preparation_misses(),track_id)[-32:]
-        self._draft_failure_scope = scope
+        self._draft_failure_scope = self.draft_playback_scope()
         state['lastQueueRepair'] = {'id':uuid.uuid4().hex,'queueRevision':(state.get('queuedUpdate') or {}).get('id'),
             'previousRevision':pending['id'],'requestedIds':ids,'retainedIds':kept,'skipped':[failure],
             'at':time.time(),'basis':'exact-background-preparation-failure'}

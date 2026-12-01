@@ -4719,7 +4719,8 @@ class DJSession:
                 candidate = {**pending, 'analysis': prepared['analysis'], 'executionPlan': candidate_plan}
                 rows=candidate_plan.get('tempoSchedule')
                 current_flat_tempo=(self.tempo_ramp.observed_tempo_for_flat_row(rows[index])
-                    if rows and self.tempo_ramp and not prepared['analysis'].get('tempoTargets') else None)
+                    if rows and getattr(self.tempo_ramp,'observed_flat',False) is True
+                    and not prepared['analysis'].get('tempoTargets') else None)
                 guarded_pitch={'guarded_pitch':True} if current_flat_tempo is not None else {}
                 next_track = tracks[index+1]
                 next_recipe = copy.deepcopy(candidate_plan['transitions'][index])
@@ -4933,7 +4934,7 @@ class DJSession:
                     if not self.tempo_ramp:self.tempo_ramp=tempo_planner.TempoRamp(self.q,self.send,self.event)
                     if not self.tempo_ramp.row or self.tempo_ramp.track['id']!=track['id']:
                         self.tempo_ramp.arm(track,active,tempo_row,planned['selections'][index]['entryBeat'])
-                    if self.tempo_ramp.observed_flat:tempo_row=self.tempo_ramp.row
+                    if getattr(self.tempo_ramp,'observed_flat',False) is True:tempo_row=self.tempo_ramp.row
                     target=tempo_row['toBpm']
                 if not final:
                     expected = order[index+1]
@@ -4953,7 +4954,7 @@ class DJSession:
                     if not already_armed and abs(t['decks'][incoming-1]['bpm']-incoming_target) > .15:
                         if not tempo_row and abs(incoming_target/target-1)>.02:
                             raise BridgeError('Playing deck tempo moved outside the set range. No transition was sent.')
-                        guarded_pitch=bool(tempo_row and self.tempo_ramp.observed_flat)
+                        guarded_pitch=bool(tempo_row and getattr(self.tempo_ramp,'observed_flat',False) is True)
                         self.match_tempo(client,expected,incoming,incoming_target,
                                          **({'guarded_pitch':True} if guarded_pitch else {}))
                         t=self.telemetry(client)
@@ -5362,7 +5363,7 @@ class DJSession:
                             order,planned=revised
                             if final and index+1<len(order):
                                 effective_tempo=(self.tempo_ramp.observed_tempo_for_flat_row(planned['tempoSchedule'][index])
-                                    if not self.state.get('tempoTargets') and self.tempo_ramp
+                                    if not self.state.get('tempoTargets') and getattr(self.tempo_ramp,'observed_flat',False) is True
                                     and planned and planned.get('tempoSchedule') else None)
                                 preload_following(client,incoming,target,index+1,effective_tempo=effective_tempo)
                                 t=self.telemetry(client)
@@ -5943,7 +5944,7 @@ class DJSession:
                     # A confirmed incoming deck carries the actual sync
                     # tempo into its next flat interval. The compiled route
                     # and previously measured cue both keep their identity.
-                    if not self.state.get('tempoTargets'):
+                    if not self.state.get('tempoTargets') and getattr(ramp,'observed_flat',False) is True:
                         effective_tempo=ramp.observed_tempo_for_flat_row(next_row)
                     ramp.arm(order[index+1],active,next_row,planned['selections'][index+1]['entryBeat'])
                 if index+2 < len(order):

@@ -98,6 +98,8 @@ class CuratedOpeningTests(unittest.TestCase):
                  'Could you put together a set without playing it?', 'Play house later',
                  'Play house after dinner', 'Play house when I ask again',
                  'Start preparing a house set for later', 'Give me information about this set',
+                 'Play house in 5 minutes', 'Play house tonight', 'Play house if I tell you to',
+                 'Play house after the show', 'Play house unless the stream is running', 'Play house next week',
                  'Open with three house tracks, then move into techno')
         with patch.object(self.session,'discover_more') as discover:
             for text in texts:

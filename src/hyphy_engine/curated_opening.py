@@ -25,9 +25,12 @@ PLAY_DIRECTION = re.compile(
     r"give (?:me|us) (?:some music|something|a (?:set|mix))\b|take (?:me|us) back\b)"
 )
 DEFERRED = re.compile(
-    r"\b(?:not (?:yet|now)|never (?:play|start)|tomorrow|later(?: on|(?=[,.!?]|$))|wait until|"
-    r"(?:when|once) (?:i|we|you|they)\b|"
-    r"(?:after|before|until) (?:dinner|lunch|breakfast|midnight|noon|[0-9])|"
+    r"\b(?:not (?:yet|now)|never (?:play|start)|tomorrow|tonight|later|wait until|"
+    r"next (?:week|month|year|(?:mon|tues|wednes|thurs|fri|satur|sun)day)|"
+    r"(?:when|once|if) (?:i|we|you|they)\b|unless\b|"
+    r"in (?:[0-9]+|a|an|one|two|three|four|five|ten|fifteen|twenty|thirty|sixty) (?:seconds?|minutes?|hours?|days?)\b|"
+    r"(?:after|before|until) (?:(?:the|my|our|your) (?:show|event|party|set|meeting)|"
+    r"dinner|lunch|breakfast|midnight|noon|[0-9])|"
     r"(?:start|begin) (?:preparing|planning|building a playlist)|"
     r"(?:don't|do not|don't you) (?:want|play|start|put|begin)|"
     r"(?:prepare|plan) (?:only|a set)|without (?:playing|starting)|"

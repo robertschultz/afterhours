@@ -1,7 +1,7 @@
 """Experimental catalog operations through the documented VirtualDJ OSC interface.
 
-The user signs into a provider and selects its folder in VirtualDJ first.
-This module does not fetch protected audio or infer a streaming entitlement.
+The user signs in to the provider in VirtualDJ. General music searches may
+use the verified provider roots. This module does not infer a streaming entitlement.
 Wire behavior is tested with a simulated peer; live validation is separate.
 """
 import math
@@ -12,7 +12,17 @@ from hyphy_engine.catalog import locator_digest as identity, recording_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.track_metadata import vdj_track
 from hyphy_engine.native_recording import ExactRecording, RECORDINGS
-from hyphy_engine.native_sources import SOURCES, catalog_reference, linked_apple_recording
+from hyphy_engine.native_sources import APPLE_MUSIC, BEATPORT, SOURCES, catalog_reference, linked_apple_recording
+
+
+_SEARCH_ROOTS = (
+    ('beatport:', BEATPORT.id, 'Beatport'),
+    ('applemusic:', APPLE_MUSIC.id, 'Apple Music'),
+)
+
+
+def _search_root_descriptor(locator, provider, name):
+    return {'id':identity(locator),'provider':provider,'name':name}
 
 
 def text_value(value):
@@ -395,6 +405,22 @@ class VirtualDJCatalog:
 
     def folder(self, connection):
         return folder_state(connection)
+
+    def search_roots(self, connection, current_folder):
+        """Return opaque service roots for music search; the selected provider goes first."""
+        locator = text_value(connection.query('get_browsed_folder_path','text'))
+        if not locator or not isinstance(current_folder,dict) or identity(locator)!=current_folder.get('id'):
+            raise BridgeError('The browser folder changed before choosing an online catalog.')
+        ordered = sorted(_SEARCH_ROOTS, key=lambda root: not
+                         (locator == root[0] or locator.startswith(root[0]+'/')))
+        return tuple(_search_root_descriptor(*root) for root in ordered)
+
+    def go_to_root(self, connection, root, *, send):
+        """Request one allowlisted navigation; the worker must verify the new folder ID."""
+        for known in _SEARCH_ROOTS:
+            if root == _search_root_descriptor(*known):
+                return send(connection,f'browser_gotofolder "{known[0]}"')
+        raise ValueError('Unknown online catalog root.')
 
     def selected(self, connection, include_details=False):
         return selection(connection, True) if include_details else selection(connection)

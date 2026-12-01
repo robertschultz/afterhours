@@ -821,7 +821,7 @@ class OpeningTests(unittest.TestCase):
                 runtime_connect=session.connect
 
                 class Peer:
-                    marker=0
+                    marker=None
                     scratch=None
                     locator=expected_locator
                     folder='applemusic:' if outcome=='changed native folder' else source
@@ -830,8 +830,10 @@ class OpeningTests(unittest.TestCase):
                         if script=='get_browsed_folder_path':return self.folder
                         if script=='deck 1 get_filepath':return self.locator
                         if script=='deck 1 level':return .7
-                        if script=="get_var '$hyphy_engine_service_opening_gate'":return self.marker
-                        if script=="get_var '$hyphy_engine_service_opening_recording'":return self.scratch
+                        if script=="get_var '$hyphy_og'":
+                            assert self.marker is not None
+                            return self.marker
+                        if script=="get_var '$hyphy_or'":return self.scratch
                         raise AssertionError(script)
 
                     def send_text(self,script,value):
@@ -841,6 +843,12 @@ class OpeningTests(unittest.TestCase):
                         return VirtualDJConnection(self).guarded_service_opening(**kwargs)
 
                     def send(self,script):
+                        if script.startswith("set_var '$hyphy_og' "):
+                            self.marker=int(script.split()[-1])
+                            return
+                        if script=="set_var '$hyphy_or' 0":
+                            self.scratch='0'
+                            return
                         if not script.startswith('( param_equal `get_decks` 4'):
                             return raw.send(script)
                         cue='deck 1 goto_first_beat' in script
@@ -848,12 +856,11 @@ class OpeningTests(unittest.TestCase):
                             self.locator='netsearch://bp999'
                         if outcome=='folder before Play' and not cue:
                             self.folder='applemusic:'
-                        assert "param_equal `deck 1 get_filepath` `get_var '$hyphy_engine_service_opening_recording'`" in script
+                        assert "param_equal `deck 1 get_filepath` `get_var '$hyphy_or'`" in script
                         assert 'param_equal `get_browsed_folder_path` "beatport:"' in script
                         assert all(f'deck {deck} play ?' in script for deck in (1,2,3,4))
                         applied=self.locator.casefold()==self.scratch.casefold() and self.folder.casefold()==source
-                        self.marker=(4 if self.marker in (2,3) else 2)+int(not applied)
-                        self.scratch='0'
+                        self.marker+=1 if applied else 2
                         if applied:
                             if cue:
                                 raw.send('deck 1 goto_first_beat')

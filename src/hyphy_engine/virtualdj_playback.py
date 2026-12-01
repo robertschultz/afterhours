@@ -1,6 +1,7 @@
 """Translate Hyphy Engine deck and mixer operations to VirtualDJ OSC."""
 from contextlib import contextmanager
 import math
+import secrets
 from hyphy_engine.paths import setting
 
 from hyphy_engine.catalog import locator_digest, recording_id
@@ -225,8 +226,8 @@ class VirtualDJConnection:
         if folder!=root:
             raise PlaybackError('The browser folder changed before opening Play.')
 
-        marker='$hyphy_engine_service_opening_gate'
-        slot='$hyphy_engine_service_opening_recording'
+        marker='$hyphy_og'
+        slot='$hyphy_or'
         lookup=f"get_var '{slot}'"
         clear=f"set_var '{slot}' 0"
 
@@ -237,14 +238,14 @@ class VirtualDJConnection:
             except ValueError:
                 return None
 
-        previous=receipt()
-        if previous not in (0,2,3,4,5):
+        ready=3*(secrets.randbelow(999_999)+1)
+        client.send(f"set_var '{marker}' {ready}")
+        if receipt()!=ready:
             raise PlaybackError('The native opening guard receipt could not be verified.')
-        accepted=4 if previous in (2,3) else 2
-        rejected=accepted+1
-        reject=f"( {clear} & set_var '{marker}' {rejected} )"
+        accepted,rejected=ready+1,ready+2
+        reject=f"set_var '{marker}' {rejected}"
         action=' & '.join(native_action(action) for action in (actions or (Action('start',1),)))
-        command=f"( {action} & {clear} & set_var '{marker}' {accepted} )"
+        command=f"( {action} & set_var '{marker}' {accepted} )"
         # VirtualDJ compares text case-insensitively. A native service reference
         # has only a fixed scheme/provider token and a numeric track ID. This
         # is never used as authority over a case-sensitive local filename.
@@ -254,10 +255,8 @@ class VirtualDJConnection:
             'mixermode',
             f'param_equal `crossfader` {expected_fader*100:.8g}%',
             f"param_equal `deck 1 get_filepath` `{lookup}`",
-            f'param_bigger `deck 1 level` {(level-.025)*100:.8g}%',
+            f'param_equal `deck 1 level` {level*100:.8g}%',
         )
-        if level+.025<1:
-            predicates += (f'param_smaller `deck 1 level` {(level+.025)*100:.8g}%',)
         forbidden=['automix','fake_eq','fake_mixer','deck 1 deck_has_error']
         forbidden.extend(f'deck {deck} play' for deck in range(1,deck_count+1))
         for condition in reversed(forbidden):
@@ -272,13 +271,10 @@ class VirtualDJConnection:
             if client.query(lookup,'text')!=locator:
                 raise PlaybackError('The exact streaming recording guard could not be staged.')
             native_level=client.query('deck 1 level')
-            if (type(native_level) not in (float,int) or not math.isfinite(native_level)
-                    or abs(native_level-level)>.025):
+            if type(native_level) not in (float,int) or native_level!=level:
                 raise PlaybackError('The opening channel level changed before Play.')
             dispatch(f'( {command} )')
             outcome=receipt()
-            if outcome in (accepted,rejected):
-                staged=False
             if outcome==rejected:
                 raise PlaybackError('The native opening guard saw a folder, deck or mixer change.')
             if outcome!=accepted:

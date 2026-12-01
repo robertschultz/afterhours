@@ -800,6 +800,111 @@ class OpeningTests(unittest.TestCase):
             self.assertEqual(receipt(),'failed')
             s.stop();s.worker.join(2)
 
+    def test_one_record_starts_before_analysis_then_reuses_the_rolling_worker(self):
+        for outcome in ('refill','unmeasurable opener','physical spare busy','late physical spare'):
+            with self.subTest(outcome=outcome):
+                session,report,trace,_,_,_,_=self.forrest_opening()
+                first,second=copy.deepcopy(report['tracks'][0]),copy.deepcopy(report['tracks'][2])
+                session.update(order=[],candidates=[first],phase='catalog-ready')
+                session.choose_rotation=Mock(return_value=(1,2))
+                telemetry=session.telemetry
+                native_read=session.read
+
+                def read(client,field,deck=None,argument=None):
+                    if field=='deck_count':return 4
+                    if field=='deck_number':return deck
+                    if field=='automix':return False
+                    if field=='playing' and deck==4:
+                        return (outcome=='physical spare busy'
+                                or outcome=='late physical spare' and 'crossfader 0%' in trace)
+                    return native_read(client,field,deck,argument)
+
+                session.read=read
+
+                def readback(client,*,clock_only=False):
+                    value=telemetry(client)
+                    value['sampledAt']=time.time()
+                    value['decks'][0]['loaded']=True
+                    value['decks'][1]['loaded']=bool(value['decks'][1]['id'])
+                    session.update(telemetry=value)
+                    return value
+
+                session.telemetry=readback
+                active_receipts=[]
+                def analyze(owner,revision,tracks,_cache):
+                    self.assertIs(threading.current_thread(),owner.worker)
+                    self.assertEqual([row['id'] for row in tracks],[first['id']])
+                    self.assertEqual(trace.count('deck 1 play'),1)
+                    self.assertTrue(owner.snapshot()['telemetry']['decks'][0]['playing'])
+                    startup=owner.snapshot()['startup']
+                    self.assertEqual(startup['status'],'analyzing')
+                    self.assertEqual(startup['requestedIds'],[first['id']])
+                    active_receipts.append(startup)
+                    trace.append('measure-opener')
+                    if outcome=='unmeasurable opener':
+                        return Mock(done=True,error='No measured exit could be verified.',cache={},result=[],
+                                    snapshot=Mock(return_value={'status':'blocked','message':'No measured exit'}))
+                    return Mock(done=True,error=None,cache={},result=[copy.deepcopy(first)],
+                                snapshot=Mock(return_value={'message':'Checked','status':'ready'}))
+
+                ticks=[]
+                real_tick=RollingQueue.tick
+                def tick(roller,owner,slack,**options):
+                    self.assertIs(threading.current_thread(),owner.worker)
+                    state=owner.snapshot()
+                    self.assertEqual([row['id'] for row in state['order']],[first['id']])
+                    self.assertTrue(state['executionPlan']['applied'])
+                    self.assertEqual(state['executionPlan']['transitions'],[])
+                    owner.update(candidates=[first,second])
+                    real_tick(roller,owner,slack,**options)
+                    ticks.append(owner.snapshot()['queuedUpdate'])
+                    owner.cancel.set()
+
+                with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analyze),
+                      patch('hyphy_engine.opening_playback.TransitionMixer',return_value=Mock(baselines={})),
+                      patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(RollingQueue,'tick',tick)):
+                    session.start_rolling_opening(first['id'],startup_id='a'*32,
+                        expected_session_id=session.state['id'],expected_folder=session.folder['id'])
+                    session.worker.join(2)
+                    self.assertFalse(session.worker.is_alive(),session.snapshot()['message'])
+                state=session.snapshot()
+                if outcome.endswith('spare') or outcome=='physical spare busy':
+                    self.assertFalse(active_receipts)
+                    self.assertNotIn('deck 1 play',trace)
+                    self.assertIn('opening start was cancelled',state['message'])
+                    if outcome=='physical spare busy':self.assertFalse(trace)
+                    continue
+                self.assertEqual(len(active_receipts),1, (state['message'],trace))
+                self.assertEqual(trace.count('deck 1 play'),1)
+                self.assertLess(trace.index('deck 1 play'),trace.index('measure-opener'))
+                self.assertFalse(any('deck 1 goto' in cmd for cmd in trace[trace.index('deck 1 play')+1:]))
+                self.assertFalse(any('deck 1 pause' in cmd for cmd in trace))
+                self.assertTrue(state['telemetry']['decks'][0]['playing'])
+                if outcome=='refill':
+                    self.assertEqual(state['startup']['status'],'ready')
+                    self.assertEqual(len(ticks),1, (state['message'],trace))
+                    self.assertEqual([row['id'] for row in ticks[0]['tracks']],[first['id'],second['id']])
+                    self.assertEqual(ticks[0]['protectedIds'],[first['id']])
+                else:
+                    self.assertFalse(ticks)
+                    self.assertEqual(state['startup']['status'],'handoff-held')
+                    self.assertIn('No measured exit could be verified',state['message'])
+
+    def test_one_record_path_requires_exact_unowned_catalog_and_does_not_change_manual_plan_rules(self):
+        session,report,trace,*_=self.forrest_opening()
+        first=report['tracks'][0]
+        session.update(order=[],candidates=[first],phase='catalog-ready')
+        with self.assertRaisesRegex(ValueError,'2–12 distinct'):
+            session.plan([first['id']])
+        for options in (
+            {'expected_session_id':'replaced session','expected_folder':session.folder['id']},
+            {'expected_session_id':session.state['id'],'expected_folder':identity('replaced folder')},
+        ):
+            with self.assertRaisesRegex(ValueError,'cannot start'):
+                session.start_rolling_opening(first['id'],startup_id='a'*32,**options)
+        self.assertEqual(session.snapshot()['order'],[])
+        self.assertEqual(trace,[])
+
     def test_play_precedes_analysis_and_only_opening_pair_blocks_first_handoff(self):
         self.check_opening('leading')
 

@@ -197,13 +197,87 @@ def confirm_ready_alternate(session, client, candidate, plan, opener, authorize)
         return None
 
 
-def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True):
+def prepare_rolling_opener(session, client, snapshot, startup, order, observe):
+    """Verify the already playing opener's exits, then release it to rolling refill."""
+    s=session
+    first=order[0]
+    owner=(snapshot['id'],startup['id'],startup['playingAt'])
+    def authorize():
+        s.check()
+        with s.lock:
+            state=s.state
+            control=state['copilot']
+            if (not state['active'] or state['phase']!='playing' or state.get('resumeBlocked')
+                    or not state.get('rollingQueue') or control.get('mode')!='leading' or control.get('held')
+                    or (control.get('command') or {}).get('status')=='pending'
+                    or (state['id'],(state.get('startup') or {}).get('id'),state.get('startedAt'))!=owner
+                    or [row['id'] for row in state['order']]!=[first['id']] or state.get('queuedUpdate')):
+                raise OpeningHandoffHeld('The opening preparation lost its current playback authority.')
+
+    try:
+        authorize()
+        job=BackgroundAnalysis(s,startup['id'],[first],s.analysis_cache)
+        s.background_job=job
+        if getattr(s.loader,'supports_scoped_load',False) is True:
+            job.authorize=authorize
+        previous=None
+        while not job.done:
+            authorize()
+            _,remaining=observe()
+            if remaining<12:
+                raise OpeningHandoffHeld('The opening track is nearly finished and its measured exits are unavailable.')
+            job.step(client,remaining)
+            progress=job.snapshot()
+            s.update(backgroundAnalysis=progress)
+            if progress['message']!=previous:
+                previous=progress['message']
+                s.event(previous,'analysis')
+            s.sleep(.04)
+        s.analysis_cache.update(job.cache)
+        try:
+            job.close(client)
+        except (BridgeError,OSError,ValueError):
+            s.remember_cleanup_failure('background',job)
+            raise
+        s.background_job=None
+        if job.error or len(job.result)!=1 or job.result[0]['id']!=first['id']:
+            raise OpeningHandoffHeld(job.error or 'The opening recording has no verified cue measurement.')
+        measured=job.result[0]
+        first.update(bpm=measured['bpm'],camelot=measured.get('camelot'),engineChecked=True)
+        current,_=observe()
+        if abs(current['bpm']-startup['targetBpm'])>.15:
+            raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+        prepared=measured_plan({**snapshot,'startup':startup},order,job.result,current)
+        cue_planner.verify_receipts(prepared['analysis'])
+        current,_=observe()
+        t=s.state['telemetry']
+        plan=prepared['executionPlan']
+        plan['applied']=True
+        window=cue_planner.execution_window(plan['selections'][0],current['beatPosition'],0,final=True)
+        window.update(entryBeat=startup['entryBeat'],entrySeconds=startup['entrySeconds'],
+                      segmentBeats=window['endBeat']-startup['entryBeat'])
+        with s.lock:
+            authorize()
+            startup.update(status='ready',preparedAt=time.time())
+            s.update(order=order,**prepared,startup=copy.deepcopy(startup),mixPlans=[],
+                     backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening cue verified. Finding the next track.'})
+        s.event('Opening cue verified while music played. Searching for the next compatible recording.','queue-ready')
+        return order,plan,t,window
+    except (BridgeError,ValueError,OSError) as exc:
+        with s.lock:
+            if (s.state.get('startup') or {}).get('id')==startup['id']:
+                startup['status']='handoff-held'
+                s.update(startup=copy.deepcopy(startup))
+        raise OpeningHandoffHeld(str(exc)) from exc
+
+
+def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True,single=False):
     from hyphy_engine.vdj_session import RecordingUnavailable,TrackMetadataChanged,number,validate_order
     s=session;snapshot=s.snapshot();order=copy.deepcopy(requested);skipped=[]
     startup={'id':startup_id or uuid.uuid4().hex,'status':'loading','requestedIds':[t['id'] for t in order],
              'requestedAt':time.time(),'skipped':skipped}
     try:
-        omission=preview_tail(s.availability,snapshot,order,min(2,len(order)))
+        omission=None if single else preview_tail(s.availability,snapshot,order,min(2,len(order)))
         if omission:
             order=validate_order(omission['retainedIds'],omission['tracks'],snapshot.get('maxTempoShift',8),
                                  snapshot['secondsPerTrack'],omission['tempoTargets'])
@@ -220,6 +294,22 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             'requestedIds':omission['requestedIds'],'retainedIds':omission['retainedIds'],
             'skipped':copy.deepcopy(skipped),'at':time.time(),'basis':'known-provider-preview-only'})
         s.event(skipped_message(skipped),'queue-skipped',skipped=copy.deepcopy(skipped))
+    single_roster=()
+    if single:
+        count=number(s.read(client,'deck_count'),2,4)
+        if count not in (2,4) or count<max(s.decks):
+            raise BridgeError('The physical deck roster could not be verified before opening playback.')
+        single_roster=tuple(range(1,int(count)+1))
+        if any(number(s.read(client,'deck_number',deck),1,4)!=deck for deck in single_roster):
+            raise BridgeError('The physical deck roster could not be verified before opening playback.')
+
+    def require_paused_opening():
+        roster=single_roster or (1,2)
+        if ((single and as_bool(s.read(client,'automix')))
+                or any(as_bool(s.read(client,'playing',deck)) for deck in roster)):
+            raise BridgeError('A deck started manually or Automix is active. The opening start was cancelled.')
+
+    if single:require_paused_opening()
     policy=snapshot.get('setlist') or {}
     can_omit=policy.get('allowReorder',True) and not policy.get('lockedIds')
     mixing_only=(snapshot.get('copilot') or {}).get('mode')=='mix'
@@ -251,7 +341,9 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             skipped.append({'trackId':first['id'],'code':'recording-unavailable','reason':str(exc)})
             order.pop(0)
     first=order[0]
-    if any(as_bool(s.read(client, 'playing', deck)) for deck in (1,2)):
+    if single:
+        require_paused_opening()
+    elif any(as_bool(s.read(client, 'playing', deck)) for deck in (1,2)):
         raise BridgeError('A deck started manually. The opening start was cancelled.')
     # The opening is the only audible deck. Start at native speed and use
     # the running deck's measured tempo when preparing the first handoff.
@@ -266,6 +358,10 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                    openingId=first['id'],targetBpm=number(before['decks'][0]['bpm'],40,300),status='starting')
     s.update(order=order,startup=copy.deepcopy(startup),mixerBaselines=copy.deepcopy(s.mixer.baselines))
     s.availability.require_track(first)
+    if single:
+        require_paused_opening()
+        if not s.matches_recording(client,first,1):
+            raise BridgeError('The exact opening recording changed before Play.')
     s.execute(client, Action('start', 1))
     try:t=confirm_started(s,client,1,first['id'],startup['entryBeat'])
     except BridgeError:
@@ -308,6 +404,9 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             raise BridgeError('The opening decks changed. Background preparation yielded to manual control.')
         incoming_readback = incoming
         return current,duration-current['position']
+
+    if single:
+        return prepare_rolling_opener(s,client,snapshot,startup,order,observe)
 
     def require_recovery(successor_id=None):
         try:

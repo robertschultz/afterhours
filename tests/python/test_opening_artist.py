@@ -86,6 +86,43 @@ class OpeningArtistTests(unittest.TestCase):
         self.assertNotIn('openingArtistCorrection',agent.playback_request)
         agent.evaluator.assert_not_called()
 
+    def test_known_oversize_live_recording_is_omitted_before_starting_the_same_artist(self):
+        agent=self.agent()
+        self.speak(agent,'Play The Orb')
+        compilation={**self.row('long','Artist compilation','The Orb'), 'duration':3210}
+        opener={**self.row('first','Little Fluffy Clouds','The Orb'), 'duration':285}
+        second={**self.row('next','Towers of Dub','The Orb'), 'duration':1200}
+        self.complete([compilation,opener,second])
+        with patch.object(self.session,'plan',wraps=self.session.plan) as plan:
+            agent.tick(force=True)
+        self.assertEqual(plan.call_args.args[0],[opener['id'],second['id']])
+        self.assertEqual([row['id'] for row in self.session.snapshot()['order']],[opener['id'],second['id']])
+        self.session.start.assert_called_once()
+        agent.evaluator.assert_not_called()
+        self.assertEqual(self.session.discover_more.call_count,1)
+
+    def test_oversize_reselection_requires_owned_live_exact_artist_and_eligible_rows(self):
+        agent=self.agent()
+        self.speak(agent,'Play The Orb')
+        rows=[{**self.row('long','Artist compilation','The Orb'),'duration':3210},
+              {**self.row('first','Little Fluffy Clouds','The Orb'),'duration':285},
+              {**self.row('next','Towers of Dub','The Orb'),'duration':1200}]
+        self.complete(rows)
+        ids=[row['id'] for row in rows]
+        original=decision(ids[:2])
+        legitimate=self.session.snapshot()
+        revised=agent.reselect_oversize_opening(original,legitimate,ids)
+        self.assertEqual(revised['trackIds'],ids[1:])
+        for alteration,catalog_ids in (({'setPins':[ids[0]]},ids),({},ids[:2]),
+                                      ({'catalogSearch':{**legitimate['catalogSearch'],'openingNonce':'stale'}},ids)):
+            with self.subTest(alteration=alteration,offered=len(catalog_ids)):
+                self.assertIs(agent.reselect_oversize_opening(original,{**legitimate,**alteration},catalog_ids),original)
+        for result in ({**original,'tempoTargets':[{'trackId':ids[0],'bpm':120}]},
+                       {**original,'sessionScope':{'mode':'finite','message':'Only this recording.'}}):
+            self.assertIs(agent.reselect_oversize_opening(result,legitimate,ids),result)
+        agent.playback_request['intent']='Play Artist compilation'
+        self.assertIs(agent.reselect_oversize_opening(original,legitimate,ids),original)
+
     def test_existing_exact_artist_is_not_replaced_when_second_track_is_missing(self):
         agent=self.agent()
         self.speak(agent)

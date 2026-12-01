@@ -202,7 +202,7 @@ def context_key(s):
     """Only meaningful changes, never waveform frames, trigger evaluation."""
     data=[s.get('id'),s.get('index'),s.get('phase')=='takeover',
           dj_settings.lead(s),dj_settings.selection_epoch(s),
-          [(t.get('id'),t.get('bpm'),t.get('camelot')) for t in s.get('candidates',[])],
+          [(t.get('id'),t.get('bpm'),t.get('camelot'),t.get('duration')) for t in s.get('candidates',[])],
           [t.get('id') for t in s.get('order',[])],s.get('setlist'),
           s.get('setPins',[]),s.get('setPlayedPins',[]),
           [t.get('id') for t in (s.get('queuedUpdate') or {}).get('tracks',[])],
@@ -712,7 +712,7 @@ def crate_rows(records, working, anchor, limit, blocked=lambda track_id:None):
     rows=[]
     for t in records:
         tid=t.get('id')
-        if not isinstance(tid,str) or tid in known or blocked(tid):continue
+        if not isinstance(tid,str) or tid in known or blocked(tid) or exceeds_scan_duration(t):continue
         key=song_identity(t)[0]
         if key in songs:continue
         songs.add(key);known.add(tid)
@@ -2102,7 +2102,7 @@ class DJAgent:
                     search=f'{query}; {artist}' if artist and len(query)+len(artist)+2<=160 else query
                     nonce=uuid.uuid4().hex
                     try:
-                        self.session.discover_more(search,opening_nonce=nonce)
+                        self.session.discover_more(search,opening_nonce=nonce,search_services=True,opening_match=True)
                     except (ValueError,OSError,BridgeError) as exc:
                         self.fail_planning('Catalog search could not start: '+str(exc))
                         return self.snapshot()
@@ -2358,6 +2358,11 @@ class DJAgent:
             if refill and not pending and not catalog_ready:
                 self.last_refill=refill_key;self.search_rounds=0
             found_enough=(catalog.get('matched',catalog.get('added',len(s.get('candidates',[]))))>=2)
+            if catalog_ready and request.get('status')=='choosing' and catalog.get('foundIds'):
+                found=set(catalog['foundIds'])
+                if any(track['id'] in found and exceeds_scan_duration(track) for track in s.get('candidates',[])):
+                    found_enough=found_enough and sum(track['id'] in found and track['id'] not in unavailable
+                        and not exceeds_scan_duration(track) for track in s.get('candidates',[]))>=2
             can_search=(self.settings.state['discover'] and not mixing_only and self.search_rounds<2
                         and (not catalog_ready or not found_enough or bool(opening_miss)))
             if queue_control or ((self.text_turn and not use_curation) and catalog_ready):can_search=False
@@ -2624,6 +2629,8 @@ class DJAgent:
                      'deferredTracks':None,'requestVerdicts':None,'direction':packet.get('direction',''),
                      'reply':'Mixing only is on. Your chosen records stay in order; Copilot times the blends.',
                      'reason':'Track selection stays with the operator in Mixing only.'}
+            if packet['reason']=='choose from catalog results' and not external:
+                raw=self.reselect_oversize_opening(raw,s,supplied_ids)
             try:result=validate_decision(raw,s)
             except TempoFitError as exc:
                 # A model can make a poor proposal. Preserve the working set,
@@ -2894,6 +2901,35 @@ class DJAgent:
                 and catalog.get('openingNonce')==request['fastOpeningNonce']
                 and dj_discovery.normalized(catalog.get('query'))==dj_discovery.normalized(request['fastOpeningSearch']))
 
+    def reselect_oversize_opening(self, result, session, supplied_ids):
+        """Use another already found pair only for an owned open artist request."""
+        if not isinstance(result,dict) or not isinstance(result.get('trackIds'),list):return result
+        scope=result.get('sessionScope')
+        if (any(result.get(key) for key in ('search','trackInsertion','mixTransitions','cueChoices','tempoTargets',
+                                           'crowdChoice','playbackAction'))
+                or scope is not None and (not isinstance(scope,dict) or scope.get('mode')!='ongoing')
+                or session.get('setPins') or (session.get('setlist') or {}).get('lockedIds')):
+            return result
+        selected=result['trackIds']
+        if not all(isinstance(tid,str) for tid in selected):
+            return result
+        too_long={track['id'] for track in session.get('candidates',[]) if exceeds_scan_duration(track)}
+        if not too_long.intersection(selected):return result
+        with self.lock:
+            request=self.playback_request or {}
+            nonce=request.get('fastOpeningNonce')
+            if (not self.owns_opening_search(session,nonce) or request.get('openingArtistCorrection')
+                    or request.get('scope')=='finite'
+                    or self.talk_scope(request['intent'],session,selected)!='ongoing'):
+                return result
+            catalog=session['catalogSearch']
+            eligible=set(catalog.get('foundIds',())).intersection(supplied_ids)
+            pair=queue_planning.quick_opening(session,request['fastOpeningQuery'],eligible,prefer_distinct=False)
+        if not pair:return result
+        return {**result,'trackIds':pair,'selectionReview':None,
+                'reply':'That recording is too long for measured mixing. Preparing another matching opening.',
+                'reason':'Continued the same artist request using two eligible recordings from the live search.'}
+
     def corrected_opening_pair(self, snapshot, correction, found):
         links={tuple(link) for link in correction.get('recordingLinks',())}
         source=None if links else correction['source']
@@ -3053,7 +3089,7 @@ class DJAgent:
                 request=self.playback_request or {}
                 trajectory=request.get('genreTrajectory')
                 nonce=uuid.uuid4().hex if trajectory else None
-                self.session.discover_more(q['query'],q['artist'],q['genre'],q['bpmMin'],q['bpmMax'],
+                self.session.discover_more(q['query'],q['artist'],q['genre'],q['bpmMin'],q['bpmMax'],search_services=True,
                     **({'external_request_id':external.id,'authorize':external.check} if external else {}),
                     **({'opening_nonce':nonce} if nonce else {}))
                 if nonce:

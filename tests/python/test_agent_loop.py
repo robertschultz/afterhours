@@ -632,6 +632,13 @@ class CrateReachTests(unittest.TestCase):
         self.assertEqual((gem['pitchAtSetTempo'],gem['withinTempoLimit'],gem['fromCrate']),(round((125/128-1)*100,2),True,True))
         self.assertEqual((rows[1]['pitchAtSetTempo'],rows[1]['withinTempoLimit']),(None,None))
 
+    def test_oversize_cached_edition_cannot_hide_a_measurable_recording(self):
+        compilation={**track(60,128,'8A',title='Album Cut'),'duration':1200.01}
+        song={**track(61,128,'8A',title='Album Cut'),'duration':1200}
+        unknown=track(62,128,'8A',title='Unmeasured Duration')
+        rows=dj_agent.crate_rows([compilation,song,unknown],[],125,8)
+        self.assertEqual([row['id'] for row in rows],['t61','t62'])
+
     def test_a_search_reaches_the_crate_and_says_how_much_it_looked_through(self):
         session=snapshot();working=music_context(session,full=True)['catalog']
         stored=dj_agent.crate_rows([track(900+i,125,'8A',title='Crate Only '+'bcdfg'[i%5]*3+str(i)) for i in range(300)],session['candidates'],125,8)

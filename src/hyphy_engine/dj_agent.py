@@ -44,6 +44,7 @@ from hyphy_engine import guest_coordinator
 from hyphy_engine import crowd_choice
 from hyphy_engine.agent_mentions import validate_handoff
 from hyphy_engine.mcp_receipts import ExternalGrant
+from hyphy_engine.native_sources import exact_native_catalog_reference
 from hyphy_engine.voice_stop_requests import MESSAGES as VOICE_STOP_MESSAGES, VoiceStopRequests
 
 # A typed turn includes discovery plus one selection, not an unbounded agent.
@@ -2913,7 +2914,7 @@ class DJAgent:
 
     @staticmethod
     def matches_first_record(request, candidates, track):
-        if exceeds_scan_duration(track):
+        if exceeds_scan_duration(track) or not exact_native_catalog_reference(track.get('id'),track.get('catalog')):
             return False
         intent=request.get('intent')
         selector=playback_requests.opening_selector(intent,(*candidates,track))

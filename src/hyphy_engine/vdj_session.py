@@ -3408,7 +3408,7 @@ class DJSession:
             raise
         return (None, target) if prefer_restored else None
 
-    def load(self, client, track, deck, *, reuse_selected=False, measured_rearm=False):
+    def load(self, client, track, deck, *, reuse_selected=False, measured_rearm=False, opening_dispatch=None):
         self.availability.require_track(track)
         authorize = getattr(self._preparation_authority, 'authorize', None)
         dispatch = {}
@@ -3416,6 +3416,7 @@ class DJSession:
             if getattr(self.loader, 'supports_scoped_load', False) is not True:
                 raise OpeningHandoffHeld('The recording loader cannot fence that provisional handoff.')
             dispatch['dispatch'] = lambda script: self.send(client, script)
+        if opening_dispatch is not None:dispatch['dispatch']=opening_dispatch
         restored = None
         folder = self.folder['id']
         if measured_rearm:

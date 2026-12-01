@@ -19,6 +19,7 @@ from test_analysis_cleanup import CleanupPeer
 from test_cue_planner import fixture
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import Cancelled,DJSession,RecordingLookupIncomplete,TrackMetadataChanged
+from hyphy_engine.virtualdj_playback import VirtualDJConnection
 
 
 class OpeningTests(unittest.TestCase):
@@ -151,7 +152,8 @@ class OpeningTests(unittest.TestCase):
 
     def test_automatic_opening_advances_only_after_a_proven_preplay_failure(self):
         for failure in ('recover', 'unconfirmed', 'identity', 'pin', 'manual', 'manual-play',
-                        'different-fader', 'different-recording', 'disabled', 'bounded'):
+                        'different-fader', 'different-recording', 'late-roster', 'late-four-deck',
+                        'unsafe-layout', 'disabled', 'bounded'):
             with self.subTest(failure=failure):
                 s,report,trace,*_=self.forrest_opening(retained_tail=True)
                 rows=report['tracks']
@@ -159,6 +161,7 @@ class OpeningTests(unittest.TestCase):
                 selected=None
                 current=None
                 playing=False
+                operator_deck=None
                 errored=False
                 load_attempts=[]
                 lookup_attempts=[]
@@ -177,6 +180,7 @@ class OpeningTests(unittest.TestCase):
                     nonlocal current,errored
                     before_dispatch()
                     self.assertEqual(selected['engine']['selection_id'],digest)
+                    if dispatch:dispatch('deck 1 play ? nothing : deck 1 load')
                     load_attempts.append(selected['id'])
                     current=selected
                     errored=selected['id']==ids[0]
@@ -186,10 +190,13 @@ class OpeningTests(unittest.TestCase):
                     return {'verified':not errored,'sent':True}
 
                 def read(client,field,deck=None,argument=None):
+                    nonlocal operator_deck
                     if field=='automix':return False
-                    if field=='crossfader':return .5 if failure=='different-fader' else 0
+                    if field=='crossfader':return .5 if failure=='different-fader' and errored else 0
+                    if field=='deck_count':return 4 if failure=='late-four-deck' else 2
+                    if field=='deck_number':return 1 if failure=='unsafe-layout' else deck
                     if field=='playing':
-                        return playing if deck==1 else failure=='manual-play' and errored and deck==2
+                        return playing if deck==1 else deck==operator_deck or failure=='manual-play' and errored and deck==2
                     if deck==1:
                         if field=='loaded':return current is not None
                         if field=='selection_id':return current['engine']['selection_id'] if current else None
@@ -208,13 +215,43 @@ class OpeningTests(unittest.TestCase):
                     return native
 
                 class Peer:
+                    receipt=0
+                    locator=None
                     def status(self):return {'automix':False,'decks':[{'playing':False},{'playing':False}]}
                     def native_deadline(self,_deadline):return nullcontext()
+                    def guarded_opening_dispatch(self,*args,**kwargs):
+                        return VirtualDJConnection(self).guarded_opening_dispatch(*args,**kwargs)
+                    def query(self,script,kind=None):
+                        nonlocal operator_deck
+                        if script=="get_var '$hyphy_engine_opening_gate'":return self.receipt
+                        if script=="get_var '$hyphy_engine_opening_recording'":return self.locator
+                        if script=='deck 1 get_filepath':
+                            if s.state['startup']['status']=='starting' and failure in ('late-roster','late-four-deck'):
+                                operator_deck=4 if failure=='late-four-deck' else 2
+                            return 'netsearch://bp123789'
+                        raise AssertionError(script)
+                    def send_text(self,script,value):
+                        self.assert_selection_slot(script)
+                        self.locator=value
+                    def assert_selection_slot(self,script):
+                        assert script=="set_var '$hyphy_engine_opening_recording'"
                     def send(self,script):
                         nonlocal playing
                         trace.append(script)
-                        if script=='deck 1 play':playing=True
+                        if not script.startswith('param_equal `get_decks`'):return
+                        count=read(self,'deck_count')
+                        self_case.assertTrue(script.startswith(f'param_equal `get_decks` {count} ?'))
+                        self_case.assertTrue(all(f'deck {deck} play ?' in script for deck in range(1,count+1)))
+                        self_case.assertIn('param_equal `crossfader` 0%',script)
+                        self_case.assertIn('automix ?',script)
+                        self.receipt=4 if self.receipt in (2,3) else 2
+                        if operator_deck is not None:self.receipt+=1
+                        elif "( deck 1 play &" in script:
+                            self_case.assertIn('param_equal `deck 1 get_filepath`',script)
+                            playing=True
+                        self.locator=None
 
+                self_case=self
                 if failure=='manual':
                     s.update(setlist={**s.state['setlist'],'sourceById':{**s.state['setlist']['sourceById'],ids[0]:'operator'}})
                 s.connect=lambda **kwargs:nullcontext(Peer())
@@ -239,7 +276,8 @@ class OpeningTests(unittest.TestCase):
                     self.assertTrue(analysis_started.is_set(), (state['message'],lookup_attempts,trace))
                     self.assertEqual(lookup_attempts,ids[:3])
                     self.assertEqual(load_attempts,[ids[0],ids[2]])
-                    self.assertEqual(trace.count('deck 1 play'),1)
+                    self.assertEqual(sum("( deck 1 play &" in cmd for cmd in trace),1)
+                    self.assertNotIn('crossfader 0%',trace)
                     self.assertEqual(state['startup']['openingId'],ids[2])
                     self.assertEqual(state['startup']['requestedIds'],ids)
                     self.assertEqual([(skip['trackId'],skip['code']) for skip in state['startup']['skipped']],
@@ -249,7 +287,8 @@ class OpeningTests(unittest.TestCase):
                 else:
                     self.assertFalse(analysis_started.is_set())
                     self.assertNotIn('deck 1 play',trace)
-                    changed= failure in ('different-fader','different-recording')
+                    self.assertFalse(playing)
+                    changed=failure in ('different-recording','late-roster','late-four-deck')
                     self.assertEqual(load_attempts,[ids[0],ids[2]] if changed else ids[:1])
                     self.assertEqual(lookup_attempts,ids[:3] if changed or failure=='bounded' else ids[:1])
 

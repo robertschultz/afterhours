@@ -230,11 +230,14 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
     planned_ids=[row['id'] for row in order]
     controls=snapshot['copilot']
     deadline=getattr(client,'native_deadline',None)
+    guard_dispatch=getattr(client,'guarded_opening_dispatch',None)
     recovery_allowed=(opening_fallback is True and can_omit and controls.get('mode')=='leading'
         and not pinned and not snapshot.get('tempoTargets') and callable(deadline)
+        and callable(guard_dispatch)
         and getattr(s.loader,'supports_scoped_load',False) is True
         and all(policy.get('sourceById',{}).get(tid)=='planner' for tid in planned_ids))
     recovery_until=None
+    deck_count=None
 
     def authorize_fallback():
         s.check()
@@ -252,8 +255,13 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                 raise BridgeError('The opening fallback expired or its authority changed. Playback was not started.')
 
     def require_paused_roster():
-        if as_bool(s.read(client,'automix')) or any(as_bool(s.read(client,'playing',deck)) for deck in s.decks):
+        if (number(s.read(client,'deck_count'),2,4)!=deck_count
+                or number(s.read(client,'crossfader'),0,1)!=0 or as_bool(s.read(client,'automix'))
+                or any(as_bool(s.read(client,'playing',deck)) for deck in range(1,deck_count+1))):
             raise BridgeError('Playback changed during the opening fallback. No further transport was sent.')
+
+    def guarded_opening(script, selection_id=None):
+        return guard_dispatch(deck_count,script,selection_id=selection_id,dispatch=lambda wire:s.send(client,wire))
 
     @contextmanager
     def fallback_scope():
@@ -288,14 +296,26 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             with fallback_scope():
                 same=(as_bool(s.read(client, 'loaded', 1)) and
                       s.read(client, 'selection_id', 1)==first['engine']['selection_id'])
-                if not same:s.load(client,first,1,reuse_selected=True)
+                if not same:
+                    s.load(client,first,1,reuse_selected=True,
+                           **({'opening_dispatch':guarded_opening} if recovery_until is not None else {}))
                 if as_bool(s.read(client, 'load_error', 1)):raise BridgeError('The opening recording could not be loaded.')
                 if recovery_until is not None:authorize_fallback()
             break
         except (NativeStreamRejected, RecordingLookupIncomplete) as exc:
             if not recovery_allowed or not can_advance():
                 raise
-            if recovery_until is None:recovery_until=time.monotonic()+OPENING_RECOVERY_SECONDS
+            if recovery_until is None:
+                recovery_until=time.monotonic()+OPENING_RECOVERY_SECONDS
+                with deadline(recovery_until):
+                    native_count=number(s.read(client,'deck_count'),2,4)
+                    if native_count not in (2,4) or native_count<max(s.decks):
+                        raise BridgeError('The native opening deck roster could not be verified.')
+                    deck_count=int(native_count)
+                    for deck in range(1,deck_count+1):
+                        if number(s.read(client,'deck_number',deck),1,4)!=deck:
+                            raise BridgeError('The native opening deck roster could not be verified.')
+                    require_paused_roster()
             authorize_fallback()
             code='recording-lookup-incomplete'
             if isinstance(exc,NativeStreamRejected):
@@ -319,9 +339,16 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             raise BridgeError('A deck started manually. The opening start was cancelled.')
         # The opening is the only audible deck. Start at native speed and use
         # the running deck's measured tempo when preparing the first handoff.
-        s.execute(client, Action('reset_pitch', 1), Action('key_lock', 1), Action('seek_first_beat', 1))
-        s.execute(client, Action('set_crossfader', args=(0,)))
-        s.mixer=TransitionMixer(s.q,s.send);s.mixer.initialize_opening(client)
+        preparation=(Action('reset_pitch',1),Action('key_lock',1),Action('seek_first_beat',1))
+        if recovery_until is None:
+            s.execute(client,*preparation)
+            s.execute(client,Action('set_crossfader',args=(0,)))
+            s.mixer=TransitionMixer(s.q,s.send)
+            s.mixer.initialize_opening(client)
+        else:
+            s.mixer=TransitionMixer(s.q,s.send)
+            s.mixer.preflight(client)
+            guarded_opening(preparation,first['engine']['selection_id'])
         before=s.telemetry(client)
         if before['crossfader']>.02 or before['decks'][0].get('id')!=first['id'] or any(d.get('playing') for d in before['decks']):
             raise BridgeError('The opening recording and paused mixer could not be confirmed.')
@@ -331,12 +358,13 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
         s.update(startup=copy.deepcopy(startup),mixerBaselines=copy.deepcopy(s.mixer.baselines),
                  **({'order':order} if recovery_until is None else {}))
         s.availability.require_track(first)
-        if recovery_until is not None:
+        if recovery_until is None:
+            s.execute(client,Action('start',1))
+        else:
             require_paused_roster()
-            if (number(s.read(client,'crossfader'),0,1)>.02
-                    or as_bool(s.read(client,'load_error',1)) or not s.matches_recording(client,first,1)):
+            if as_bool(s.read(client,'load_error',1)) or not s.matches_recording(client,first,1):
                 raise BridgeError('The fallback opening changed before Play. Playback was not started.')
-        s.execute(client, Action('start', 1))
+            guarded_opening((Action('start',1),),first['engine']['selection_id'])
     try:t=confirm_started(s,client,1,first['id'],startup['entryBeat'])
     except BridgeError:
         startup['status']='blocked';s.update(startup=copy.deepcopy(startup));raise

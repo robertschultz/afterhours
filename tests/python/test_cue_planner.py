@@ -251,6 +251,38 @@ class CueTests(unittest.TestCase):
                 else:
                     self.assertEqual(route,baseline['tempoSchedule'])
 
+    def test_wall_clock_preview_prefers_one_bar_shorter_when_it_fits(self):
+        _, report, review = fixture(5, seconds=60)
+        order = report['tracks']
+        for track, rate in zip(order,(121,121,121,121,124)):
+            track['bpm'] = rate
+        for transition in review['transitions']:
+            transition['blendBeats'] = 16
+        source = order[3]
+        first = source['cueCandidates'][0]
+        source['cueCandidates'].append({
+            **first,'id':'verified-close-exit','exitBeat':188,'endBeat':204,
+            'exitSeconds':188*60/121,'endSeconds':204*60/121,'maxBlendBeats':16,'replayVerified':True,
+        })
+        report.update(targetBpm=121,entryCadence=[30,60],fingerprint=cp.fingerprint(order))
+        review = ai_mix.validate_plan(review,report,60)
+        original = cp.compile_plan(review,report,order,60)
+        report['frozenTempo'] = original['tempoSchedule'][:3]
+        self.assertEqual(original['tempoSchedule'][3]['durationBeats'],96)
+        self.assertLess(cp._verified_cadence_error(original,3,source['cueCandidates'],60,ramp_margin=2),2)
+        prefix = cp._cadence_tempo_prefix(original,report,order,eligible={source['id']},retained=set(),anchor=0)
+        self.assertIsNotNone(prefix)
+        observed = cp._verified_cadence_error(original,3,source['cueCandidates'],60,ramp_margin=2,wall_clock=True)
+        self.assertAlmostEqual(observed,2.770559,places=5)
+        self.assertEqual(prefix[:3],original['tempoSchedule'][:3])
+        self.assertEqual(prefix[3]['durationBeats'],92)
+        self.assertEqual(prefix[3]['toBpm'],123.875)
+        report['frozenTempo'] = prefix
+        changed = cp.compile_plan(review,report,order,60)
+        self.assertEqual(changed['selections'],original['selections'])
+        self.assertEqual(changed['transitions'],original['transitions'])
+        self.assertLess(cp._verified_cadence_error(changed,3,source['cueCandidates'],60,ramp_margin=2,wall_clock=True),2)
+
     def test_rolling_tempo_is_fitted_once_after_the_measured_cue_search(self):
         state, order, queued = self.rolling_tail_fixture((64,80,96,128,160,272),0)
         tail, following = order[2:]

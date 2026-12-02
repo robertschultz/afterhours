@@ -33,6 +33,20 @@ class FlatTempoChanged(BridgeError):
         super().__init__('Tempo changed outside the prepared route. Take over or prepare again.')
 
 
+def ramp_seconds(row, beats, *, start_delay=0):
+    """Estimate elapsed seconds over an entry tempo and a linear per-beat ramp."""
+    entry_tempo, exit_tempo = row['fromBpm'], row['toBpm']
+    duration = row['durationBeats']
+    if not duration or entry_tempo == exit_tempo:
+        return beats * 60 / entry_tempo
+    before = min(beats,row['startOffsetBeats']+start_delay)
+    during = min(beats-before,duration)
+    slope = (exit_tempo-entry_tempo) / duration
+    elapsed = before * 60 / entry_tempo
+    elapsed += 60 / slope * math.log1p(slope*during/entry_tempo)
+    return elapsed + (beats-before-during) * 60 / exit_tempo
+
+
 def ramp_start_bar(start, beat):
     delay = beat - start
     if delay > MAX_LATE_START_BEATS:

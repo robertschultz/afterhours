@@ -391,7 +391,7 @@ def complete_background_queue(snapshot, order, measured, reason, protected, tran
         return result
 
 
-def _verified_cadence_error(plan, index, exits, interval, *, fade_beats=None, ramp_margin=0):
+def _verified_cadence_error(plan, index, exits, interval, *, fade_beats=None, ramp_margin=0, wall_clock=False):
     from hyphy_engine.copilot_commands import HANDOFF_LEAD_BEATS, NoVerifiedHandoff, verified_outro
 
     row = plan['tempoSchedule'][index]
@@ -411,6 +411,10 @@ def _verified_cadence_error(plan, index, exits, interval, *, fade_beats=None, ra
         exit_cue = verified_outro(exits, earliest, target, fade_beats, allow_bar_shift=True)
     except NoVerifiedHandoff:
         return math.inf
+    if wall_clock and row['durationBeats']:
+        span = exit_cue['exitBeat']-entry
+        return max(abs(tempo_planner.ramp_seconds(row,span,start_delay=delay)-interval)
+                   for delay in (0,ramp_margin))
     return abs(exit_cue['exitBeat'] - target) * 60 / bpm
 
 
@@ -424,33 +428,47 @@ def _cadence_tempo_prefix(plan, report, order, *, eligible, retained, anchor):
     through = None
     exits = {row['id']:row['cueCandidates'] for row in report['tracks']}
 
-    def cadence_error(candidate, index):
+    def cadence_error(candidate, index, *, wall_clock=False):
         interval = cadence_interval(cadence,index,anchor)
         return _verified_cadence_error({**plan,'tempoSchedule':candidate},index,exits[order[index]['id']],interval,
-                                      ramp_margin=tempo_planner.LATE_START_TOLERANCE_BEATS)
+                                      ramp_margin=tempo_planner.LATE_START_TOLERANCE_BEATS,wall_clock=wall_clock)
 
     for index, track in enumerate(order[frozen:-1],start=frozen):
         row = route[index]
-        if (track['id'] not in eligible or not row['durationBeats']
-                or cadence_error(route,index) <= TIMED_CUE_FIT_SECONDS):
+        if track['id'] not in eligible or not row['durationBeats']:
+            continue
+        nominal = cadence_error(route,index)
+        clock_late = cadence_error(route,index,wall_clock=True) > TIMED_CUE_FIT_SECONDS
+        if nominal <= TIMED_CUE_FIT_SECONDS and not clock_late:
             continue
         flat = {**row,'toBpm':row['fromBpm'],'startOffsetBeats':0,'durationBeats':0,
                 'reason':'Hold the entry tempo for an on-time verified handoff.'}
-        try:
-            candidate = tempo_planner.schedule(order,plan['selections'],plan['transitions'],plan['targetBpm'],
-                                               row['maxPitchPercent'],frozen=[*route[:index],flat])
-        except ValueError:
-            continue
-        if cadence_error(candidate,index) > TIMED_CUE_FIT_SECONDS:
-            continue
-        # Keep any downstream locked or operator tempo row exactly as compiled.
-        if any(row['trackId'] in retained and row != candidate[i] for i,row in enumerate(route)):
-            continue
-        # A local improvement cannot push another measured handoff outside cadence.
-        if any(cadence_error(route,i) <= TIMED_CUE_FIT_SECONDS < cadence_error(candidate,i)
-               for i in range(index+1,len(order)-1)):
-            continue
-        route,through = candidate,index+1
+        options = []
+        if nominal <= TIMED_CUE_FIT_SECONDS and clock_late:
+            direction = math.copysign(1,row['toBpm']-row['fromBpm'])
+            for duration in (row['durationBeats']-4,row['durationBeats']-8):
+                if duration >= 4:
+                    bpm = round(row['fromBpm']+direction*duration*tempo_planner.BPM_PER_BEAT,6)
+                    options.append({**row,'toBpm':bpm,'durationBeats':duration,
+                                    'reason':'Shorten the tempo ramp to keep the verified handoff on time.'})
+        for replacement in (*options,flat):
+            try:
+                candidate = tempo_planner.schedule(order,plan['selections'],plan['transitions'],plan['targetBpm'],
+                                                   row['maxPitchPercent'],frozen=[*route[:index],replacement])
+            except ValueError:
+                continue
+            if any(cadence_error(candidate,index,wall_clock=clock) > TIMED_CUE_FIT_SECONDS for clock in (False,True)):
+                continue
+            # Keep any downstream locked or operator tempo row exactly as compiled.
+            if any(row['trackId'] in retained and row != candidate[i] for i,row in enumerate(route)):
+                continue
+            # A local improvement cannot push another measured handoff outside cadence.
+            if any(cadence_error(route,i,wall_clock=clock) <= TIMED_CUE_FIT_SECONDS
+                   < cadence_error(candidate,i,wall_clock=clock)
+                   for i in range(index+1,len(order)-1) for clock in (False,True)):
+                continue
+            route,through = candidate,index+1
+            break
     return route[:through] if through is not None else None
 
 

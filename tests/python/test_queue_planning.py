@@ -2698,6 +2698,52 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],row(39)['id'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_regular_timed_explicit_genre_page_and_exact_lead_share_admission_counts(self):
+        session = self.session
+
+        def recording(key, provider, number, **fields):
+            prefix = 'bp' if provider == 'beatport' else 'ap'
+            return {**track(key),'artist':f'Diagnostic Artist {key}','genre':'Funky House','duration':300,
+                    'catalog':{'provider':provider,'track_id':str(number)},
+                    'engine':{'selection_id':locator_digest(f'netsearch://{prefix}{number}')},**fields}
+
+        for phase in ('page','exact'):
+            with self.subTest(phase=phase):
+                session.update(active=False)
+                rows = [recording(key,provider,number,**fields)
+                        for number,(key,provider,fields) in enumerate((
+                            ('a','beatport',{}),('b','beatport',{}),('c','beatport',{}),
+                            ('d','beatport',{'genre':None}),('e','beatport',{'genre':'Tech House'}),
+                            ('f','apple-music',{}),('g','beatport',{}),
+                        ),1)]
+                native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+                session.update(curatorOpeningGenres=['funky house'])
+                exact = {'artist':native['c']['artist'],'title':native['c']['title'],
+                         'genres':['Funky House'],'native_reference':('beatport','3')}
+                roller = RollingQueue(Mock(enabled=True,hints=Mock(return_value=(exact,) if phase=='exact' else ())))
+                if phase=='page':
+                    roller.timed_scope = timed_catalog_scope(session.snapshot(),session.folder)
+                    roller.exact_native_misses = 2
+                roller.tick(session,45)
+                job = session.catalog_job
+                self.assertIsNone(job.timed_tail_retry_scope)
+                self.assertEqual(job.timed_opening_genre_page(),phase=='page')
+                job.phase = 'read'
+                if phase=='page':
+                    observed = [native['d'],native['e'],native['c']]
+                    expected = {'genreMissing':1,'genreMismatch':1}
+                else:
+                    observed = [native['f'],native['g'],{**native['c'],'artist':'Different Credit'},native['c']]
+                    expected = {'provider':1,'recordingIdentity':1,'exactLead':1}
+                self.read_timed_catalog_rows(observed,exact=True)
+                self.assertTrue(job.done)
+                self.assertEqual(job.seen,{native['c']['id']})
+                event = session.state['events'][-1]
+                self.assertEqual(event['nativeRejections'],expected)
+                self.assertEqual((event['rowsExamined'],event['eligibleRows']),(len(observed),1))
+                self.assertNotIn('Diagnostic Artist',str(event))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_explicit_retry_yields_when_physical_runway_collapses_before_nominal_goal(self):
         from hyphy_engine.copilot_commands import continuation_runway
         session = self.session

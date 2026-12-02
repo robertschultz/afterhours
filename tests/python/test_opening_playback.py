@@ -905,6 +905,15 @@ class OpeningTests(unittest.TestCase):
 
                 session.telemetry=readback
                 active_receipts=[]
+                def prefetch(_roller,owner):
+                    state=owner.snapshot()
+                    self.assertIs(threading.current_thread(),owner.worker)
+                    self.assertEqual(state['startup']['status'],'analyzing')
+                    self.assertTrue(state['telemetry']['decks'][0]['playing'])
+                    self.assertIsNone(state['executionPlan'])
+                    self.assertIsNone(state['queuedUpdate'])
+                    trace.append('prefetch-successor')
+
                 def analyze(owner,revision,tracks,_cache):
                     self.assertIs(threading.current_thread(),owner.worker)
                     self.assertEqual([row['id'] for row in tracks],[first['id']])
@@ -936,7 +945,8 @@ class OpeningTests(unittest.TestCase):
 
                 with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analyze),
                       patch('hyphy_engine.opening_playback.TransitionMixer',return_value=Mock(baselines={1:{'level':.7}})),
-                      patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(RollingQueue,'tick',tick)):
+                      patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(RollingQueue,'tick',tick),
+                      patch.object(RollingQueue,'prefetch_opening_hints',prefetch)):
                     session.start_rolling_opening(first['id'],startup_id='a'*32,
                         expected_session_id=session.state['id'],expected_folder=session.folder['id'])
                     session.worker.join(2)
@@ -951,17 +961,20 @@ class OpeningTests(unittest.TestCase):
                     self.assertFalse(active_receipts)
                     self.assertIn('native opening guard saw',state['message'])
                     self.assertNotIn('deck 1 play',trace)
+                    self.assertNotIn('prefetch-successor',trace)
                     if outcome=='foreign before cue':self.assertEqual(trace,[])
                     continue
                 if outcome.endswith('spare') or outcome=='physical spare busy':
                     self.assertFalse(active_receipts)
                     self.assertNotIn('deck 1 play',trace)
+                    self.assertNotIn('prefetch-successor',trace)
                     self.assertIn('opening start was cancelled',state['message'])
                     if outcome=='physical spare busy':self.assertFalse(trace)
                     continue
                 self.assertEqual(len(active_receipts),1, (state['message'],trace))
                 self.assertEqual(trace.count('deck 1 play'),1)
-                self.assertLess(trace.index('deck 1 play'),trace.index('measure-opener'))
+                self.assertLess(trace.index('deck 1 play'),trace.index('prefetch-successor'))
+                self.assertLess(trace.index('prefetch-successor'),trace.index('measure-opener'))
                 self.assertFalse(any('deck 1 goto' in cmd for cmd in trace[trace.index('deck 1 play')+1:]))
                 self.assertFalse(any('deck 1 pause' in cmd for cmd in trace))
                 self.assertTrue(state['telemetry']['decks'][0]['playing'])

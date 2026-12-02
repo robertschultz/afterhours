@@ -23,13 +23,14 @@ def handoff(started_at, from_id, to_id, elapsed):
 
 
 class NativeRehearsalObserverTests(unittest.TestCase):
-    def observe(self, *arguments, count=1, seconds=105, restart=False, final_verified=True, launch=False):
+    def observe(self, *arguments, count=1, seconds=105, restart=False, final_verified=True,
+                launch=False, cadence=(30, 60), second_entry=90):
         spec = spec_from_file_location('verify_timed_set', SCRIPT)
         script = module_from_spec(spec)
         spec.loader.exec_module(script)
         started = 1000
         tracks = ('one', 'two', 'three')
-        transitions = [handoff(started, 'one', 'two', 30), handoff(started, 'two', 'three', 90)]
+        transitions = [handoff(started, 'one', 'two', 30), handoff(started, 'two', 'three', second_entry)]
         transitions[1]['verified'] = final_verified
         offsets = iter(range(seconds+1) if launch else [0, *range(seconds+1)])
         previous_start = started - 400
@@ -58,7 +59,7 @@ class NativeRehearsalObserverTests(unittest.TestCase):
             return {
                 'id': 'rehearsal', 'active': True, 'phase': 'playing',
                 'startedAt': started + int(restart and elapsed > 0),
-                'index': finished, 'entryCadence': [30, 60],
+                'index': finished, 'entryCadence': list(cadence),
                 'order': [{'id': item, 'title': item} for item in tracks],
                 'telemetry': {'sampledAt': started + elapsed, 'decks': [
                     {'id': tracks[finished], 'playing': True, 'level': .5}
@@ -110,6 +111,15 @@ class NativeRehearsalObserverTests(unittest.TestCase):
     def test_restarted_run_with_same_session_id_invalidates_observation(self):
         with self.assertRaisesRegex(RuntimeError, 'different run'):
             self.observe(restart=True)
+
+    def test_fixed_cadence_requires_the_live_configuration_and_matching_entries(self):
+        with self.assertRaisesRegex(RuntimeError, 'requested entry cadence'):
+            self.observe('--entry-interval', '30')
+        options = ('--entry-interval', '30', '--entry-tolerance', '2', '--minimum-handoffs', '2')
+        result, receipt = self.observe(*options, cadence=(30,), second_entry=61, count=2, seconds=72)
+        self.assertEqual((result, receipt['passedHandoffs']), (0, 2))
+        result, receipt = self.observe(*options, cadence=(30,), second_entry=33, count=2, seconds=72)
+        self.assertEqual((result, receipt['passedHandoffs']), (1, 1))
 
     def test_start_waits_for_new_playing_run_before_counting_retained_receipts(self):
         result, receipt = self.observe('--start', '--minimum-handoffs', '2', count=2, launch=True)

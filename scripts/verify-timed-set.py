@@ -23,7 +23,7 @@ def request(path, body=None, token=None):
         raise RuntimeError(json.load(exc).get('error', exc.reason)) from None
 
 
-def handoff_checks(row, previous, requested_interval, loop_strategy="outgoing"):
+def handoff_checks(row, previous, requested_interval, loop_strategy="outgoing", *, tolerance=10):
     samples = row.get('samples', [])
     controls = row.get('mixerSamples', [])
     incoming_loop = loop_strategy == 'incoming'
@@ -45,7 +45,7 @@ def handoff_checks(row, previous, requested_interval, loop_strategy="outgoing"):
         loop_verified = loop_verified and loop.get('status') == 'landed'
     checks = {
         'transport': row.get('verified') is True,
-        'timing': abs(interval - requested_interval) <= 10,
+        'timing': abs(interval - requested_interval) <= tolerance,
         'beatmatch': len(samples) >= 4 and phase <= .125 and bpm <= .15,
         'loop': loop_strategy == 'none' or loop_verified,
         'eq': band_readback and lead_readback,
@@ -74,6 +74,10 @@ def main():
     parser.add_argument('--minimum-handoffs', type=int, default=1,
                         help='Require this many verified handoffs in addition to the cadence minimum.')
     parser.add_argument('--start', action='store_true', help='Start the already selected queue with alternating 60/30 seconds.')
+    parser.add_argument('--entry-interval', type=int, choices=(30, 60),
+                        help='Start or verify a fixed cadence instead of the default alternating cadence.')
+    parser.add_argument('--entry-tolerance', type=float, default=10,
+                        help='Maximum difference from each requested entry interval in seconds.')
     parser.add_argument('--prepare', action='store_true', help='Verify the opening buffer while paused before starting.')
     parser.add_argument('--loop-strategy', choices=('outgoing', 'incoming', 'none'),
                         help='Choose and verify a loop policy on a new run, or expect it when observing.')
@@ -86,6 +90,9 @@ def main():
         parser.error('Observe at least 30 seconds.')
     if args.minimum_handoffs < 1:
         parser.error('Require at least one verified handoff.')
+    if not 0 < args.entry_tolerance <= 10:
+        parser.error('Entry tolerance must be greater than zero and at most 10 seconds.')
+    requested_cadence = [args.entry_interval] if args.entry_interval else None
     expected_sources = tuple(source.strip() for source in args.provider_sequence.split(',')) if args.provider_sequence else ()
     if len(expected_sources) > 12 or not all(expected_sources):
         parser.error('Supply up to twelve nonempty provider IDs in order.')
@@ -95,8 +102,9 @@ def main():
         if state['active'] or any(d.get('playing') for d in (state.get('telemetry') or {}).get('decks', [])):
             raise ValueError('The decks are already in use.')
         token = request('/api/config')['token']
+        start_cadence = requested_cadence or [60, 30]
         if args.prepare:
-            state = request(SESSION, {'action': 'prepare-analysis', 'entryCadence': [60, 30]}, token)
+            state = request(SESSION, {'action': 'prepare-analysis', 'entryCadence': start_cadence}, token)
             preparation_deadline = time.monotonic() + 15*60
             previous = None
             while state['active']:
@@ -111,7 +119,7 @@ def main():
                 raise RuntimeError(state['message'])
         loop_options = {'loopStrategy': args.loop_strategy} if args.loop_strategy else {'loopHandoffs': True}
         state = request(SESSION, {'action': 'start', 'prepareWhilePlaying': True, 'rollingQueue': True,
-                                  'entryCadence': [60, 30], **loop_options}, token)
+                                  'entryCadence': start_cadence, **loop_options}, token)
     session = state['id']
     started_at = confirmed_start(state, previous_start)
     loop_strategy = args.loop_strategy or state.get('loopStrategy') or 'outgoing'
@@ -138,6 +146,8 @@ def main():
             if started_at is not None:
                 cadence = state.get('entryCadence') or [60, 30]
                 loop_strategy = args.loop_strategy or state.get('loopStrategy') or 'outgoing'
+        if started_at is not None and requested_cadence and state.get('entryCadence') != requested_cadence:
+            raise RuntimeError('The running set does not have the requested entry cadence.')
         order = state['order']
         ordered_ids = tuple(t['id'] for t in order)
         titles = {t['id']: t.get('title') for t in order}
@@ -166,7 +176,8 @@ def main():
                 raise ValueError('A verified handoff used a different or unclassified provider.')
             if tuple(provider_sequence[:len(expected_sources)]) != expected_sources[:len(provider_sequence)]:
                 raise ValueError('The heard provider sequence diverged from the expected opening.')
-            checks = handoff_checks(row, last_entry, cadence[counts['handoffs'] % len(cadence)], loop_strategy)
+            checks = handoff_checks(row, last_entry, cadence[counts['handoffs'] % len(cadence)], loop_strategy,
+                                    tolerance=args.entry_tolerance)
             heard.update((row['from'], row['to']))
             counts['handoffs'] += 1
             counts['passedHandoffs'] += int(all(checks['checks'].values()))
@@ -187,8 +198,8 @@ def main():
                 # Do not disturb the running set when observation finishes.
                 required = 0
                 latest = 0
-                while latest + cadence[required % len(cadence)] + 10 < args.seconds:
-                    latest += cadence[required % len(cadence)] + 10
+                while latest + cadence[required % len(cadence)] + args.entry_tolerance < args.seconds:
+                    latest += cadence[required % len(cadence)] + args.entry_tolerance
                     required += 1
                 required = max(args.minimum_handoffs, required)
                 passed = (counts['handoffs'] == counts['passedHandoffs'] and counts['handoffs'] >= required

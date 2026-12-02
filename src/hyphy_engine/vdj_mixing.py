@@ -596,6 +596,7 @@ class TransitionMixer(PlaybackAutomation):
         self.lead_mode = None
         self.armed = None
         self.arm_readback = None
+        self._held_eq_arm = None
         self.resume_controls = {}
         self.signal_pair = None
 
@@ -719,6 +720,7 @@ class TransitionMixer(PlaybackAutomation):
 
     def arm(self, client, outgoing, incoming, recipe):
         self.arm_readback = None
+        self._held_eq_arm = None
         if as_bool(self.read_field(client, 'playing', incoming)):
             raise BridgeError('Incoming deck started manually; EQ was not changed.')
         self.outgoing,self.incoming,self.recipe = outgoing,incoming,recipe
@@ -792,6 +794,11 @@ class TransitionMixer(PlaybackAutomation):
         self.execute(client, Action('ramp', clock, (f'hyphy_engine_{name}', control, deck, start, end, beats)))
 
     def begin(self, client):
+        if (self.arm_readback is not None and self.lead_mode=='frequency-eq'
+                and self.recipe['fadeBeats']==SHORT_EQ_FADE_BEATS):
+            before,_ = self.arm_readback
+            self._held_eq_arm = ((self.outgoing,self.incoming),tuple(before[band] for band in CONTROLS[:2]),
+                                 tuple(self.armed[self.incoming][band] for band in CONTROLS[:2]))
         self.arm_readback = None
         level=self.baselines[self.incoming]['level']
         beats=self.recipe['fadeBeats']
@@ -974,6 +981,7 @@ class TransitionMixer(PlaybackAutomation):
         self.set_controls(client,deck,self.baselines[deck])
         if deck == self.incoming:
             self.arm_readback = None
+            self._held_eq_arm = None
 
     def cancel_ramps(self, client):
         # Direct sends intentionally ignore the session cancel flag so takeover

@@ -2667,7 +2667,11 @@ class DJSession:
                 message = str(error)
             with self.lock:
                 if self.catalog_job is job and not job.done:
-                    job.finish(message)
+                    if job.timed_opening_genre_page() is True and isinstance(error, (
+                            BridgeDeadlineReached, CatalogTemporarilyUnavailable, PlaybackReadTimeout)):
+                        job.finish_unavailable_genre_page(timed_out=not isinstance(error,CatalogTemporarilyUnavailable))
+                    else:
+                        job.finish(message)
         finally:
             with self.lock:
                 job.related_prefetch_running=False

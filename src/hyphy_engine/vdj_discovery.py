@@ -26,7 +26,7 @@ OPENING_GENRE_RECOVERY_ROWS = 8
 MAX_OPENING_ATTEMPTS = 9  # Three ranks in two services, two cache probes and genre recovery.
 OPENING_DIAGNOSTIC_PROVIDERS = frozenset(source.id for source in SOURCES.values())
 CACHED_OPENING_SECONDS = 5
-CACHED_OPENING_FIRST_SECONDS = 2.35  # Leave the alternate time for the normal page settle and locator recovery.
+CACHED_OPENING_FIRST_SECONDS = CACHED_OPENING_SECONDS / 2
 GENRE_PAGE_EMPTY_RECHECK_SECONDS = .2
 
 
@@ -713,6 +713,11 @@ class CatalogSearch:
             return
         with guard:
             if scoped:authorize()
+            if (self.cached_opening_attempt_deadline is not None
+                    and self.clock()>=self.cached_opening_attempt_deadline):
+                self.end_opening_attempt('deadline')
+                self.next_ranked_opening_search()
+                return
         empty_row = False
         try:
             selected = s.catalog.selected(client, True)
@@ -853,11 +858,15 @@ class CatalogSearch:
                 if self.recovery_rows is not None:self.finish_opening_recovery(client,authorize,timed_out=True)
                 else:self.finish('Search window ended. Keeping the recordings already found.',opening_outcome='deadline')
                 return
-            if (self.cached_opening_attempt_deadline is not None
-                    and self.clock()>=self.cached_opening_attempt_deadline):
-                self.end_opening_attempt('deadline')
-                self.next_ranked_opening_search()
-                return
+            if self.cached_opening_attempt_deadline is not None:
+                observed_at = self.clock()
+                # Keep an exact row from the read already in flight at the split.
+                # The shared cutoff still prevents publication of expired proof.
+                if observed_at>=self.cached_opening_attempt_deadline and (
+                        not matches or observed_at>=self.cached_opening_deadline):
+                    self.end_opening_attempt('deadline')
+                    self.next_ranked_opening_search()
+                    return
             self.examined+=1
             repeated_page_row = False
             if self.genre_page:

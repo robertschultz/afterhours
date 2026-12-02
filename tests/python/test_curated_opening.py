@@ -1335,8 +1335,11 @@ class CuratedOpeningTests(unittest.TestCase):
                                                self.session.availability, alternate=True)
         self.assertEqual([row['id'] for row in cached_records],[primary['id'],alternate['id']])
 
+        primary_hits = ('primary-hit','recorded-primary','late-primary')
+        primary_exact = ('single','hard-cutoff',*primary_hits)
+        proof_times = {'recorded-primary':12.447,'late-primary':12.58,'hard-cutoff':15.0}
         for fault in ('success','primary-invisible','both-invisible','both-miss','provider-outage',
-                      'stop','root-changed','cutoff','primary-hit','single'):
+                      'stop','root-changed','cutoff',*primary_hits,'hard-cutoff','single'):
             with self.subTest(fault=fault):
                 session = DJSession(Lock(), client_factory=Mock(side_effect=AssertionError('No native host')))
                 self.addCleanup(session.crate.close)
@@ -1354,6 +1357,7 @@ class CuratedOpeningTests(unittest.TestCase):
                 class Peer(ExactSearchPeer):
                     term = None
                     late = False
+                    metadata_read = False
 
                     def send(self, script):
                         if script=='browser_scroll +1' and self.index==-1:
@@ -1361,6 +1365,7 @@ class CuratedOpeningTests(unittest.TestCase):
                         super().send(script)
                         if script.startswith('search '):
                             self.term = script.split('"')[1]
+                            self.metadata_read = False
                         if script.startswith('browser_window ') and self.term in queries:
                             self.index = -1
 
@@ -1369,21 +1374,25 @@ class CuratedOpeningTests(unittest.TestCase):
                             self.late = False
                             test.now = 15
                         if script=='get_browsed_filepath' and self.term==queries[0] and fault=='provider-outage':
-                            test.now = 12.4
+                            test.now = 12.6
                             raise CatalogTemporarilyUnavailable('The current provider is unavailable.')
                         if script=='get_browsed_filepath' and self.index==-1:
                             test.now += .2
                             raise PlaybackReadTimeout('The result header has no locator.')
+                        if (script=='get_browsed_filepath' and self.term==queries[0] and self.metadata_read
+                                and fault in proof_times):
+                            test.now = max(test.now,proof_times[fault])
                         if script=='get_browsed_filepath' and ((self.term == queries[0] and fault=='primary-invisible')
                                                                or (self.term in queries and fault=='both-invisible')):
                             raise PlaybackReadTimeout('The cache probe still has no locator after one scroll.')
                         if script=='get_browsed_genre' and self.rows:
-                            return 'Dance' if self.term==queries[0] and fault not in ('single','primary-hit') else 'Disco'
+                            self.metadata_read = True
+                            return 'Dance' if self.term==queries[0] and fault not in primary_exact else 'Disco'
                         return super().query(script,kind)
 
                 peer = Peer(root,{
                     (root,queries[0]):tuple((f'netsearch://ap{number}',primary['title'],300_000,primary['artist'])
-                                            for number in ((202,) if fault in ('single','primary-hit') else range(210,218))),
+                                            for number in ((202,) if fault in primary_exact else range(210,218))),
                     (root,queries[1]):((f"netsearch://ap{204 if fault=='both-miss' else 203}",
                                        alternate['title'],300_000,alternate['artist']),),
                     (root,'Public rank'):(('netsearch://ap12','Public rank',300_000,'The Fixture'),),
@@ -1407,18 +1416,21 @@ class CuratedOpeningTests(unittest.TestCase):
                                       job.cached_opening_attempt_deadline),(1,15,15))
                     step_until(lambda:job.done)
                     self.assertEqual(job.first_playable,primary['id'])
-                elif fault=='primary-hit':
+                elif fault in primary_hits:
                     step_until(lambda:job.done)
                     self.assertEqual(job.first_playable,primary['id'])
                     self.assertEqual([script for _,script in peer.commands if script.startswith('search ')],
                                      [f'search "{queries[0]}"'])
-                    self.assertLess(self.now,job.cached_opening_attempt_deadline)
-                elif fault=='provider-outage':
+                    if fault=='late-primary':
+                        self.assertGreater(self.now,job.cached_opening_attempt_deadline)
+                    self.assertLess(self.now,job.cached_opening_deadline)
+                elif fault in ('provider-outage','hard-cutoff'):
                     step_until(lambda:job.done)
                     self.assertEqual(job.first_playable,'virtualdj:'+identity('netsearch://ap12'))
                     self.assertEqual([script for _,script in peer.commands if script.startswith('search ')],
                                      [f'search "{queries[0]}"','search "Public rank"'])
-                    self.assertEqual(job.opening_attempts[0]['outcome'],'unavailable')
+                    self.assertEqual(job.opening_attempts[0]['outcome'],
+                                     'unavailable' if fault=='provider-outage' else 'deadline')
                 else:
                     step_until(lambda:job.terms[0]==queries[1])
                     self.assertEqual((job.cached_opening_terms,job.cached_opening_deadline,

@@ -452,7 +452,8 @@ class HyphyCuratorRefill:
                 return ()
             same_owner = self.key and self.key[0] == key and self.requested_command == command
             if (self.requested_native_only and same_owner
-                    and 0 <= now-self.requested_at < PENDING_LOOKUP_SECONDS):
+                    and 0 <= now-self.requested_at < PENDING_LOOKUP_SECONDS
+                    and not self.future.cancelled() and self.future.exception() is None and self.future.result()):
                 return ()  # A native-only result belongs to the muted preparation route.
             prior = self.key[0] if self.key else None
             phase_append = 0 <= now-self.requested_at < PENDING_LOOKUP_SECONDS and phase_hint_current(prior,key)

@@ -960,7 +960,7 @@ class CuratedOpeningTests(unittest.TestCase):
         interpret.assert_called_once_with(text)
 
         named = 'Start with Sunlit Opener by Forrest Frank, then stay in contemporary Christian pop.'
-        interpret.return_value = {**model,'artist':'Other Artist','title':'Other Song'}
+        interpret.return_value = {**model,'artist':None,'title':None}
         choice = curated_opening.resolve(named,(opener,),None,interpreter=interpret,recommender=rank)
         self.assertEqual((choice.direction.artist,choice.direction.title),('Forrest Frank','Sunlit Opener'))
         self.assertEqual(choice.continuation_genres,('contemporary christian pop',))
@@ -973,11 +973,13 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual(choice.leads,())
         self.assertIsNone(choice.continuation_genres)
         reference = {**self.native_opening('New Opener','netsearch://bp12'),'artist':'New Artist','genre':'Disco'}
-        correction = 'Play Sunlit Opener by Forrest Frank. Actually, start with New Opener by New Artist.'
-        interpret.return_value = {**model,'artist':'New Artist','title':'New Opener','continuation_genres':None}
-        choice = curated_opening.resolve(correction,(opener,reference),None,interpreter=interpret,recommender=rank)
-        self.assertEqual((choice.direction.artist,choice.direction.title),('New Artist','New Opener'))
-        self.assertEqual(len(choice.leads),1)
+        for continuation,suffix in ((None,'.'),(['Disco'],', then stay in disco.')):
+            correction = 'Play Sunlit Opener by Forrest Frank. Actually, start with New Opener by New Artist'+suffix
+            interpret.return_value = {**model,'artist':'New Artist','title':'New Opener','continuation_genres':continuation}
+            choice = curated_opening.resolve(correction,(opener,reference),None,interpreter=interpret,recommender=rank)
+            self.assertEqual((choice.direction.artist,choice.direction.title),('New Artist','New Opener'))
+            self.assertEqual(choice.continuation_genres,('disco',) if continuation else None)
+            self.assertEqual(len(choice.leads),1)
         with self.assertRaisesRegex(ValueError,'continuation genre'):
             curated_opening.resolve(text,(opener,),None,interpreter=Mock(return_value={**model,'continuation_genres':'House'}),
                                     recommender=Mock(side_effect=AssertionError('Do not search on malformed intent')))

@@ -252,15 +252,21 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
     continuation = decision.get('continuation_genres')
     if continuation is not None and not isinstance(continuation,list):
         raise ValueError('The continuation genre directions were invalid.')
-    if not local and continuation is not None:
-        first, *following = FOLLOWING_CLAUSE.split(playback_requests.normalized_intent(text) or '', maxsplit=1)
-        # A structured follow-up keeps any independently verified first clause.
-        if following and (seed := local_direction(first,candidates)):
-            fields = ('artist','title','genres','start_year','end_year')
-            decision = {**decision, **{field:seed[field] for field in fields if seed[field]}}
     brief = OpeningBrief(decision['artist'], decision['title'], tuple(decision['genres']),
                          decision['start_year'], decision['end_year'])
     downstream = OpeningBrief(genres=tuple(continuation)).genres if continuation is not None else None
+    if not local and downstream is not None:
+        first, *following = FOLLOWING_CLAUSE.split(playback_requests.normalized_intent(text) or '', maxsplit=1)
+        if following and (seed := local_direction(first,candidates)):
+            # Fill missing fields from a compatible first clause. An explicit
+            # correction in the full request supersedes that earlier clause.
+            known = OpeningBrief(seed['artist'],seed['title'],tuple(seed['genres']),seed['start_year'],seed['end_year'])
+            fields = ('artist','title','genres','start_year','end_year')
+            values = [(field,getattr(brief,field),getattr(known,field)) for field in fields]
+            compatible = all(not current or not fact or (normalized(current)==normalized(fact)
+                             if field in ('artist','title') else current==fact) for field,current,fact in values)
+            if compatible:
+                brief = replace(brief,**{field:fact for field,current,fact in values if fact and not current})
     choose = recommender or recommend_opening
     leads = choose(brief, evidence=catalog_evidence(crate, brief, candidates), limit=3)
     return OpeningSelection(mode, brief, leads, downstream)

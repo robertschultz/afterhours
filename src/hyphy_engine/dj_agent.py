@@ -1353,7 +1353,7 @@ class DJAgent:
             if mode_action in ('on','mix','off') and dj_settings.selection_epoch(result)!=dj_settings.selection_epoch(before):
                 receipt=result['copilot']['command']
                 self.invalidate_selection('Copilot mode changed before a new track decision was accepted.')
-                if mode_action=='off':self.disable()
+                if mode_action=='off':self.disable(preserve_voice_allowance=True)
                 self.settings.confirmed(request_id,{'kind':'lead','value':{'on':'all','mix':'mix','off':'off'}[mode_action]},
                     settings_expected,result,self.state['revision'],self.clock(),receipt['message'],receipt['status'])
                 self.state.update(message=receipt['message'],copilotControl=copy.deepcopy(receipt))
@@ -1647,8 +1647,10 @@ class DJAgent:
             self.seen_context=context_key(self.session.snapshot())
             return self.snapshot()
 
-    def disable(self,preserve_playback=False):
+    def disable(self,preserve_playback=False,*,preserve_voice_allowance=False):
         with self.lock:
+            keep_voice=(preserve_voice_allowance and not self._external_allowance and not self.text_turn
+                        and not self.background_allowance and self.remaining>0 and self.clock()<self.deadline)
             self.cancel_cadence_turn(voice_only=preserve_playback)
             request=self.queue_control_request
             if preserve_playback and request and request['source']=='voice':
@@ -1671,7 +1673,8 @@ class DJAgent:
                 self.background_allowance=True
                 self.save();return self.snapshot()
             committed=preserve_playback and self.playback_request and self.playback_request['status']=='preparing' and self.pipeline and 'reviewRemaining' in self.pipeline
-            self.generation+=1;self.deadline=0;self.remaining=0
+            self.generation+=1
+            if not keep_voice:self.deadline=0;self.remaining=0
             self.background_allowance=False
             self.planner.cancel_evaluating('Evaluation ended before the decision was accepted.')
             if not committed:
@@ -1793,6 +1796,7 @@ class DJAgent:
             voice_start=(source=='voice' and not self.text_turn and not self.background_allowance
                          and self.remaining>0 and self.clock()<self.deadline)
             voice_choice=source=='voice' and playback_requests.open_choice(text)
+            manual_opening=False
             active_fresh=False
             if source=='voice':
                 current=self.session.snapshot()
@@ -1820,9 +1824,6 @@ class DJAgent:
                     return self.hold_start(text,message_id,current,queue_mode,source,
                         'That also matches a track title in the crate. Name its artist, or say “surprise me” to let me choose.')
                 if queue_mode=='fresh-start' or (voice_choice and playback_requests.idle_decks(current)):
-                    if dj_settings.lead(current)=='off':
-                        return self.hold_start(text,message_id,current,queue_mode,source,
-                            'The booth is in manual mode. Turn on automatic selection and mixing before starting a new set.')
                     if voice_choice and (blocked:=playback_requests.native_start_block(current)):
                         prepare=getattr(self.session,'prepare_fresh_set',None)
                         if not callable(prepare):
@@ -1831,12 +1832,22 @@ class DJAgent:
                             prepare(expected_session_id=current['id'])
                         except playback_requests.FreshSetBlocked as error:
                             return self.hold_start(text,message_id,self.session.snapshot(),queue_mode,source,str(error))
-            if source=='typed' and (queue_mode=='fresh-start' or playback_requests.intent(text)=='select-and-start'
-                                    or playback_requests.open_choice(text)):
+            if source in ('typed','voice') and surface is None and queue_mode in ('steer','fresh-start'):
                 current=self.session.snapshot()
-                if dj_settings.lead(current)=='off':
+                manual_opening=(dj_settings.lead(current)=='off' and approved is True
+                                and (voice_start or source=='typed' and approve_preparation is True)
+                                and curated_opening.may_start(text)
+                                and not playback_requests.queue_intent(playback_requests.normalized_intent(text) or ''))
+                if manual_opening and not playback_requests.idle_decks(current):
                     return self.hold_start(text,message_id,current,queue_mode,source,
-                        'The booth is in manual mode. Turn on automatic selection and mixing before starting a new set.')
+                        f'{getattr(self.session,"backend_name","The DJ app")} is playing under manual control. Pause playback before starting a new set.')
+                if manual_opening:
+                    if source=='typed' and approve_session_curation is True:
+                        return self.hold_start(text,message_id,current,queue_mode,source,
+                            'Turn on automatic selection and mixing before starting a set with session curation.')
+                    # Resolve the user's words while manual mode still owns the
+                    # booth. A question or a failed selection cannot change it.
+                    queue_mode='steer'
             if external:external.check()
             character=self.roster_command(text) if queue_mode=='steer' else None
             if external and (character or native_settings.intent(text)):
@@ -1987,7 +1998,7 @@ class DJAgent:
                     self.state.update(status='held',message=continuation_message)
                     transport='status'
                 else:transport='start'
-            if transport in ('start','stop','status'):
+            if transport in ('start','stop','status') and not manual_opening:
                 if transport=='status':
                     current=self.session.snapshot()
                     message=continuation_message or execution_error(current) or current.get('message') or self.state['message']
@@ -2193,10 +2204,12 @@ class DJAgent:
             typed_opening = (source=='typed' and self.text_turn and approve_preparation is True
                              and not approve_session_curation)
             if (approved is True and (voice_start or typed_opening) and surface is None and not followup
-                    and transport in (None,'fresh-start','select-and-start')
+                    and (transport in (None,'fresh-start','select-and-start') or manual_opening)
                     and not self.queue_control_request and not self.cadence_request
                     and not self.genre_redirect_request and not self.mentioned_agents):
-                self.begin_curated_opening(text,message_id,self.session.snapshot(),source=source)
+                self.begin_curated_opening(text,message_id,self.session.snapshot(),source=source,manual=manual_opening)
+                if manual_opening and (self.curated_job or {}).get('id')!=message_id:
+                    self.fail_curated_opening(message_id,'A curated opening is unavailable. The booth is still in manual mode.')
             self.save()
         self.tick(force=True)
         return self.snapshot()
@@ -2227,8 +2240,11 @@ class DJAgent:
                 return
             self.settle_interrupted_start(s)
             if (s.get('copilot') or {}).get('mode')=='off':
-                if self.remaining or self.pipeline or self.state['status'] in ('pending','evaluating'):
-                    self.disable()
+                if self.curated_job is not None and self.curated_job.get('manual'):
+                    if self.advance_curated_opening(self.session.snapshot()):return
+                if ((self.remaining and (self.text_turn or self.background_allowance or external))
+                        or self.pipeline or self.state['status'] in ('pending','evaluating')):
+                    self.disable(preserve_voice_allowance=True)
                 return
             self.reconcile_playback(s)
             if self.background_allowance and (not self.playback_owns_session(s) or self.clock()>=self.deadline):
@@ -2904,10 +2920,10 @@ class DJAgent:
                 rows=[{**r,'verdict':by_request.get(r['requestId'],{}).get('verdict','wait')} for r in packet['requestCandidates']]
                 self.guest_requests.submit('finish',s['id'],round_id,rows)
 
-    def begin_curated_opening(self, text, message_id, snapshot, *, source='voice'):
+    def begin_curated_opening(self, text, message_id, snapshot, *, source='voice', manual=False):
         if (self.opening_resolver is None or not self.remaining or not self.turn_budget
                 or not curated_opening.may_start(text)
-                or not playback_requests.idle_decks(snapshot) or dj_settings.lead(snapshot)!='all'
+                or not playback_requests.idle_decks(snapshot) or dj_settings.lead(snapshot)!=('off' if manual else 'all')
                 or not self.settings.state['discover'] or self.catalog_browser.active()
                 or not getattr(self.session,'native_analysis',False)):
             return
@@ -2924,7 +2940,9 @@ class DJAgent:
             self.remaining-=1
             self.turn_budget-=1
         self.curated_job={
-            'requireNewOpening':bool(known_direction or (self.playback_request or {}).get('freshQueue')),
+            'requireNewOpening':bool(manual or known_direction or (self.playback_request or {}).get('freshQueue')),
+            'manual':manual,
+            'controlContext':copilot_commands.context(snapshot) if manual else None,
             'id':message_id, 'source':source, 'revision':self.state['revision'], 'generation':self.generation,
             'selectionEpoch':dj_settings.selection_epoch(snapshot), 'sessionId':snapshot['id'],
             'expiresAt':min(self.deadline,self.clock()+curated_opening.OPENING_TIMEOUT),
@@ -2939,8 +2957,9 @@ class DJAgent:
         if job['revision']!=self.state['revision'] or job['generation']!=self.generation:
             self.curated_job=None
             return False
+        manual=job.get('manual',False)
         if (job['sessionId']!=snapshot['id'] or job['selectionEpoch']!=dj_settings.selection_epoch(snapshot)
-                or not playback_requests.idle_decks(snapshot) or dj_settings.lead(snapshot)!='all'
+                or not playback_requests.idle_decks(snapshot) or dj_settings.lead(snapshot)!=('off' if manual else 'all')
                 or not self.settings.state['discover']):
             self.curated_job=None
             self.fail_curated_opening(job['id'],'Deck or control state changed while choosing the opener.')
@@ -2973,7 +2992,11 @@ class DJAgent:
             return False
         if request.get('id')!=job['id'] or not request.get('freshQueue') or snapshot.get('order'):
             try:
+                if manual:
+                    self.session.verify_manual_opening(job['controlContext'],job['selectionEpoch'])
                 self.fresh(preserve_voice=True)
+                if manual:
+                    self.session.restore_lead_mode('all')
             except (OSError,ValueError,BridgeError) as error:
                 self.fail_curated_opening(job['id'],str(error))
                 return True
@@ -3789,7 +3812,8 @@ class DJAgent:
                 'message':message}
         self.state['messages'].extend([
             {'id':message_id,'role':'user','source':'voice','text':text.strip(),'at':now,'queueMode':queue_mode},
-            {'id':message_id+'-reply','role':'assistant','source':'engine','text':message,'at':now}])
+            {'id':message_id+'-reply','role':'assistant','source':'engine','text':message,'at':now,
+             'playbackStatus':'blocked'}])
         self.state['messages']=self.state['messages'][-24:]
         self.state.update(status='held',message=message)
         self.save()
@@ -3814,7 +3838,8 @@ class DJAgent:
                 'message':message}
         self.state['messages'].extend([
             {'id':message_id,'role':'user','source':source,'text':text.strip(),'at':now,'queueMode':queue_mode},
-            {'id':message_id+'-reply','role':'assistant','source':'engine','text':message,'at':now}])
+            {'id':message_id+'-reply','role':'assistant','source':'engine','text':message,'at':now,
+             'playbackStatus':'blocked'}])
         self.state['messages']=self.state['messages'][-24:]
         self.state.update(status='held',message=message)
         self.save()

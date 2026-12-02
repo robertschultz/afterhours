@@ -564,6 +564,31 @@ class DJSession:
             if state['mode'] != requested:
                 state.update(mode=requested, held=False, selectionEpoch=state.get('selectionEpoch', 0)+1)
 
+    def verify_manual_opening(self, expected, selection_epoch):
+        """Read all native deck play flags before taking an idle manual booth."""
+        if not self.control_lock.acquire(timeout=.35):
+            raise ValueError(f'{self.backend_name} is busy. Try the set again after its current check.')
+        try:
+            with self.lock:
+                state = self.state
+                copilot_commands.check_context(state, expected)
+                if (dj_settings.lead(state)!='off' or dj_settings.selection_epoch(state)!=selection_epoch
+                        or (state['copilot'].get('command') or {}).get('status')=='pending'
+                        or not playback_requests.idle_decks(state) or self.worker and self.worker.is_alive()):
+                    raise ValueError('The booth changed. Check the decks before starting another set.')
+                try:
+                    with self.connect(timeout=.5, budget_seconds=2) as client:
+                        native_count = number(self.read(client,'deck_count'),2,4) if self.playback is None else len(self.decks)
+                        if native_count not in (2,4):
+                            raise BridgeError('The deck layout could not be confirmed.')
+                        playing = any(as_bool(self.read(client,'playing',deck)) for deck in range(1,int(native_count)+1))
+                except (BridgeError,OSError,ValueError) as error:
+                    raise ValueError(f'{self.backend_name} could not confirm that all decks are paused. Check the decks and try again.') from error
+                if playing:
+                    raise ValueError(f'{self.backend_name} is playing under manual control. Pause playback before starting a new set.')
+        finally:
+            self.control_lock.release()
+
     def request_cadence(self, intervals, request_id, expected):
         """Schedule a measured cadence change after the current prepared handoff."""
         pattern = validate_entry_cadence(intervals)

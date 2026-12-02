@@ -2413,7 +2413,7 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertIsNone(page.genre_page_unavailable)
         self.assertEqual(session.state['phase'],'playing')
 
-    def exhausted_explicit_genre_tail(self):
+    def exhausted_explicit_genre_tail(self, *, penultimate=False):
         session = self.session
         rows = [{**track(key),'artist':artist,'genre':genre,'duration':300,
                  'catalog':{'provider':provider,'track_id':str(number)},
@@ -2426,7 +2426,7 @@ class QueuePlanningTests(unittest.TestCase):
                     ('x','Wrong Provider','Funky House','apple-music','ap'),
                 ),1)]
         rows[1]['label'] = 'Current Label'
-        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=0 if penultimate else 1)
         session.update(curatorOpeningGenres=['funky house'],mixStyle='phrase',analysis={'tracks':[
             {'id':native['b']['id'],'duration':300,'cueCandidates':[
                 {'exitBeat':400,'endBeat':432,'maxBlendBeats':32,'replayVerified':True}]}]})
@@ -2441,6 +2441,48 @@ class QueuePlanningTests(unittest.TestCase):
             session.service_catalog(client,45)
         self.assertTrue(page.genre_page_exhausted)
         return roller,native,page
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_penultimate_hold_carries_into_short_tail_and_rearms_from_measured_exit(self):
+        from hyphy_engine.copilot_commands import continuation_runway
+        session = self.session
+        roller,native,page = self.exhausted_explicit_genre_tail(penultimate=True)
+        roller.tick(session,45)
+        self.assertEqual(session.state['rollingQueue'],{'status':'held'})
+        session.update(index=1)
+        # Final track is already on air and has 11.2 nominal seconds left.
+        current = {'id':native['b']['id'],'position':43.039,'beatPosition':88.667,'bpm':125,'playing':True}
+        nominal = (111.999 - current['beatPosition']) * 60 / current['bpm']
+        exit_runway = continuation_runway(session.state['analysis'],current)
+        self.assertLess(nominal,18)
+        self.assertGreater(exit_runway,100)
+        self.assertEqual(session.final_preparation_runway(native['b'],1,current),0)
+        clock = [47.]
+        with (patch('hyphy_engine.rolling_queue.monotonic',side_effect=lambda:clock[0]),
+              patch.object(session,'send') as send):
+            self.assertFalse(roller.rearm_held_explicit_genre_tail(session,{**current,'id':native['a']['id']},exit_runway))
+            self.assertFalse(roller.rearm_held_explicit_genre_tail(session,current,0))
+            self.assertFalse(roller.rearm_held_explicit_genre_tail(session,{
+                **current,'controls':{'durationMs':45_000}},exit_runway))
+            correct_folder = page.folder
+            page.folder = {'id':locator_digest('old folder')}
+            self.assertFalse(roller.rearm_held_explicit_genre_tail(session,current,exit_runway))
+            page.folder = correct_folder
+            self.assertTrue(roller.rearm_held_explicit_genre_tail(session,current,exit_runway))
+            self.assertEqual(session.state['rollingQueue'],{'status':'searching','reason':'native-genre-tail-retry'})
+            self.assertIs(session.catalog_job,page)
+            self.assertIsNone(session.state['queuedUpdate'])
+            self.assertGreater(session.final_preparation_runway(native['b'],1,current),100)
+            self.assertFalse(roller.rearm_held_explicit_genre_tail(session,current,exit_runway))
+            clock[0] += 12
+            current.update(position=55.039,beatPosition=113.667)
+            exit_runway = continuation_runway(session.state['analysis'],current)
+            roller.tick(session,min(session.final_preparation_runway(native['b'],1,current),exit_runway),
+                        tail_runway=exit_runway)
+            self.assertEqual(session.catalog_job.terms,['Current Label'])
+            self.assertIsNot(session.catalog_job,page)
+            self.assertIsNone(session.state['queuedUpdate'])
+            send.assert_not_called()
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_exhausted_explicit_genre_keeps_verified_runway_after_nominal_goal(self):

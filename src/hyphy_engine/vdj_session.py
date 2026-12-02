@@ -3422,11 +3422,16 @@ class DJSession:
                 replaceable = len(quarantined) == 1 and (replaceable or queued.get('analysisMissId'))
             if not staged and not (rolling and (not queued or replaceable)):
                 return 0
+            return self.recording_preparation_runway(track['id'],current)
+
+    def recording_preparation_runway(self, track_id, current):
+        """Physical playback runway independent of the queue status."""
+        with self.lock:
             # Native console controls can temporarily omit duration during
             # background waveform work. Replay-verified analysis for this
             # exact recording remains valid when that optional read drops.
             measured=next((row.get('duration') for row in (self.state.get('analysis') or {}).get('tracks',[])
-                           if row['id']==track['id']),None)
+                           if row['id']==track_id),None)
         position=current.get('position')
         if type(position) not in (int,float) or not math.isfinite(position) or position<0:
             return 0
@@ -6088,6 +6093,9 @@ class DJSession:
                     discovery_slack = min(slack, exit_runway) if final_rolling else slack
                     if rolling:
                         clock_elapsed = time.monotonic()-observed_at
+                        if (timed_rolling and can_budget_catalog
+                                and self.state.get('curatorOpeningGenres')):
+                            rolling.rearm_held_explicit_genre_tail(self,current,max(0,exit_runway-clock_elapsed))
                         options = {'lookahead_seconds':lookahead_slack-clock_elapsed}
                         if (can_budget_catalog and final_rolling and has_rolling_lease
                                 and (not timed_rolling or self.state.get('curatorOpeningGenres'))):

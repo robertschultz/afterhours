@@ -4879,6 +4879,9 @@ class QueuePlanningTests(unittest.TestCase):
         curator = Mock(enabled=True)
         curator.related_artists.return_value = ()
         roller = RollingQueue(curator)
+        peer_row = {**native['c'], 'artist':'Verified Peer'}
+        manual_program = {**peer_row, 'id':'previous-deck-recording', 'title':'Former Opener'}
+        roller.remember_manual_program(manual_program)
         self.exhaust_timed_exact_leads(roller, (
             {'artist':'Lead A','title':'Missing A'}, {'artist':'Lead B','title':'Missing B'},
         ))
@@ -4892,6 +4895,9 @@ class QueuePlanningTests(unittest.TestCase):
         job = session.catalog_job
         self.assertEqual(job.terms,['Verified Peer'])
         self.assertEqual(session.snapshot()['rollingQueue']['reason'],'native-related-artist-after-exact-misses')
+        self.assertTrue(job.rolling_accepts(peer_row))
+        self.assertFalse(job.rolling_accepts({**peer_row,'title':manual_program['title']}))
+        self.assertFalse(job.rolling_accepts(native['c']))
         job.finish()
         self.exhaust_timed_exact_leads(roller, (
             {'artist':'Lead C','title':'Missing C'}, {'artist':'Lead D','title':'Missing D'},

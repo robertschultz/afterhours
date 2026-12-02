@@ -2317,8 +2317,9 @@ class RollingQueue:
 
                 job.rolling_accepts = matches_scope
                 if kind:
-                    accepts = self.fresh_native_supply(state,order,style,scope[2],session.loader.namespace)
-                    job.rolling_accepts = lambda row: (accepts(row) and (not direction_limit or direction_limit.matches(row))
+                    accepts_native = self.fresh_native_supply(state,order,style,scope[2],session.loader.namespace)
+                    job.rolling_accepts = lambda row: (accepts_native(row)
+                        and (not direction_limit or direction_limit.matches(row))
                         and (kind=='genre' or artist_matches(row,term)))
                 if genres and early_authority:
                     self.early_native_slot = early_authority[0]
@@ -2361,14 +2362,14 @@ class RollingQueue:
                 job.target = job.quota = 1
                 job.max_rows = 12
             if self.manual_program_id is not None:
-                accepts = job.rolling_accepts
+                accepts_before_manual_exclusion = job.rolling_accepts
 
                 def accepts_after_manual_program(row):
                     if self.repeats_manual_program(row):
                         if job.explicit_timed_genre_diagnostics:
                             job.last_rolling_rejection = 'duplicateManualProgram'
                         return False
-                    return accepts is None or accepts(row)
+                    return accepts_before_manual_exclusion is None or accepts_before_manual_exclusion(row)
 
                 job.rolling_accepts = accepts_after_manual_program
             if not lookahead:

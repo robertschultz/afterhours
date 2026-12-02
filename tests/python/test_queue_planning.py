@@ -2612,14 +2612,14 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertTrue(job.done)
 
 
-    def generic_timed_reserve(self, *, committed_count=2, explicit=False):
+    def generic_timed_reserve(self, *, committed_count=2, explicit=False, genre='Tech House'):
         from hyphy_engine import ai_mix, cue_planner
         from test_cue_planner import fixture
 
         committed = 'ab' + 'fghi'[:committed_count-2]
-        stock = [(key, f'Prepared Artist {key}', 'Tech House') for key in committed]
-        stock.extend((('c','Other Genre','Gospel'), ('d','Reserve Artist One','Tech House'),
-                      ('e','Reserve Artist Two','Tech House')))
+        stock = [(key, f'Prepared Artist {key}', genre) for key in committed]
+        stock.extend((('c','Other Genre','Gospel'), ('d','Reserve Artist One',genre),
+                      ('e','Reserve Artist Two',genre)))
         rows = [{**track(key,'2A',155),'artist':artist,'genre':genre,'duration':240,
                   'catalog':{'provider':'beatport','track_id':str(index+1)}}
                 for index,(key,artist,genre) in enumerate(stock)]
@@ -2643,7 +2643,7 @@ class QueuePlanningTests(unittest.TestCase):
         plan = cue_planner.compile_plan(approved,prefix,order,30)
         session.update(analysis=prefix, aiReview=approved, executionPlan={**plan,'applied':True},
                        entryCadence=[60,30] if explicit else [30], secondsPerTrack=30,
-                       curatorOpeningGenres=['tech house'] if explicit else None,
+                       curatorOpeningGenres=[genre.casefold()] if explicit else None,
                        telemetry={'sampledAt':time.time(),'crossfader':0,'decks':[
                            {'deck':1,'id':ids[0],'playing':True,'loaded':True},
                            {'deck':2,'id':ids[1],'playing':False,'loaded':True}]})
@@ -2696,11 +2696,12 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
-    def test_explicit_alternating_reserve_prepares_two_same_root_genre_recordings(self):
-        session, native, ids, full, roller = self.generic_timed_reserve(committed_count=3,explicit=True)
+    def test_explicit_funky_house_reserve_prepares_only_matching_native_recordings(self):
+        session, native, ids, full, roller = self.generic_timed_reserve(
+            committed_count=3,explicit=True,genre='Funky House')
         roller.tick(session,23,lookahead_seconds=23)
         first = session.catalog_job
-        self.assertEqual(first.terms,['tech house'])
+        self.assertEqual(first.terms,['funky house'])
         self.assertEqual((first.target,first.max_rows),(2,8))
         self.assertIsNotNone(first.timed_reserve_scope)
         self.assertEqual(first.required_folder,session.folder['id'])
@@ -2734,6 +2735,11 @@ class QueuePlanningTests(unittest.TestCase):
             session.service_background(Mock(),22)
         self.assertEqual(session.state['queuedUpdate']['status'],'ready')
         self.assertCountEqual(session.state['queuedUpdate']['prepared']['executionPlan']['orderIds'][-2:],ids[-2:])
+        session.update(curatorOpeningGenres=['house'])
+        self.assertFalse(session.queue_revision_authorized(session.state['queuedUpdate']))
+        session.retire_stale_queue_revision()
+        self.assertIsNone(session.state['queuedUpdate'])
+        self.assertEqual([row['id'] for row in session.state['order']],ids[:3])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_explicit_reserve_requires_enough_verified_runway_for_the_remaining_queue(self):

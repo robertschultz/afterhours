@@ -763,10 +763,11 @@ class RollingQueue:
             bootstrap = upcoming==1 and not candidates and lookahead_seconds>=EXPLICIT_RESERVE_BOOTSTRAP_SECONDS
             explicit_reserve = (timed_genres and len(genre_brief)==1 and cadence_max<=60
                                 and (2<=upcoming<=5 or bootstrap))
-            inferred_reserve = not timed_genres and cadence_max<=30 and 1<=upcoming<=5
+            inferred_reserve = (not timed_genres and style in NATIVE_FALLBACK_GENRES
+                                and cadence_max<=30 and 1<=upcoming<=5)
             reserve_allowed = (timed_set and (explicit_reserve or inferred_reserve)
                                and not (era or trajectory or redirect or direction_limit)
-                               and discovery_allowed and style in NATIVE_FALLBACK_GENRES
+                               and discovery_allowed
                                and lookahead_seconds > RELATED_PREFETCH_YIELD_SECONDS)
             if reserve_allowed and upcoming >= (2 if timed_genres else 3) and len(candidates) < 2 and not operator_deferred:
                 active_page = (catalog and not catalog.done
@@ -1521,7 +1522,7 @@ class RollingQueue:
         strict_reserve = reserve_supply and bool(opening_genres)
         if reserve_supply:
             if (not timed_set or not early_authority or era or trajectory or genre_request or direction_limit
-                    or style not in NATIVE_FALLBACK_GENRES):
+                    or (not strict_reserve and style not in NATIVE_FALLBACK_GENRES)):
                 return False
             if strict_reserve:
                 if (len(opening_genres)!=1 or max(state['entryCadence']) > 60
@@ -1767,7 +1768,7 @@ class RollingQueue:
                             or (reserve_supply and (not current['order'] or requested_era(current)
                                 or genre_redirect.active(current)
                                 or timed_reserve_scope(current,session.folder) != job.timed_reserve_scope
-                                or timed_style(current,current['order'][-1]) != style))
+                                or (not strict_reserve and timed_style(current,current['order'][-1]) != style)))
                             or dj_settings.selection_epoch(current) != selection_epoch
                             or (current['copilot'].get('command') or {}).get('id') != command_id
                             or (session.folder or {}).get('id') != folder):

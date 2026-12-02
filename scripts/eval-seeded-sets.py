@@ -14,8 +14,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import traceback
-from threading import Lock
+from threading import Event, Lock, RLock, local
 from time import perf_counter, sleep
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import NAMESPACE_OID, uuid5
 
@@ -135,13 +136,14 @@ class Catalog:
 
 
 class SeededSet:
-    def __init__(self, case, handoffs, drop_after, *, audio_mode='semantic'):
+    def __init__(self, case, handoffs, drop_after, *, audio_mode='semantic', scheduled=False):
         from hyphy_curator.artist_relations import ArtistRelationCache
         from hyphy_engine.dj_agent import DJAgent
         from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill
         from hyphy_engine.vdj_session import DJSession
         from seeded_analysis import DecodedEvidence
         from seeded_decks import FixtureTransport
+        from seeded_work import FixtureWorkSchedule
 
         self.case, self.handoffs, self.drop_after = case, handoffs, drop_after
         self.entry_seconds = case.get('entrySeconds', 30)
@@ -152,9 +154,14 @@ class SeededSet:
         self.catalog = Catalog(self.rows)
         self.audio_frames = [] if audio_mode == 'synthesized-pcm' else None
         self.decks = FixtureTransport(self.rows,audio_frames=self.audio_frames)
-        self.decoded = DecodedEvidence(self.rows, cadence=self.cadence if case.get('fixtureCadenceCoverage') else ())
+        self.work_schedule = FixtureWorkSchedule(self.decks.monotonic) if scheduled else None
+        self.decks.work_schedule = self.work_schedule
+        self.decoded = DecodedEvidence(self.rows, cadence=self.cadence if case.get('fixtureCadenceCoverage') else (),
+                                       scheduled=scheduled)
         self.curator = HyphyCuratorRefill(enabled=True, clock=self.decks.monotonic,
-                                         artist_relations=ArtistRelationCache(lookup=self.artist_radio))
+            wall_clock=self.fixture_wall_clock if scheduled else None,
+            artist_relations=ArtistRelationCache(lookup=self.artist_radio,**(
+                {'clock':self.fixture_wall_clock} if scheduled else {})))
         self.session = DJSession(Lock(), playback=self.decks, catalog=self.decks, loader=self.decks,
                                  discovery=self.curator)
         self.session.native_analysis = True
@@ -168,6 +175,9 @@ class SeededSet:
         self.offered_decoys = set()
         self.covered_at = None
         self.timed_policy_samples = set()
+
+    def fixture_wall_clock(self):
+        return datetime.fromtimestamp(self.decks.time(),timezone.utc)
 
     def opening(self, text, candidates, crate):
         from hyphy_curator.opening import recommend_opening
@@ -214,9 +224,14 @@ class SeededSet:
         self.decks.sleep(seconds)
         # A scoped lookup can read SQLite on a separate worker. Give the
         # worker CPU time before advancing a synthetic deadline.
-        if (self.catalog.dated or self.session.state.get('curatorOpeningGenres')) and (
+        if self.work_schedule is None and (self.catalog.dated or self.session.state.get('curatorOpeningGenres')) and (
                 self.curator.future and not self.curator.future.done()):
             sleep(.002)
+        if self.work_schedule is not None and self.agent.playback_pending():
+            # Reconcile the opening at a transport checkpoint before the
+            # worker can reach the end of the synthetic set.
+            with self.agent.lock:
+                self.agent.advance_playback()
         with self.session.lock:
             state = self.session.state
             if (self.case.get('timedOpening') and state['phase'] in ('playing','mixing')
@@ -276,17 +291,45 @@ class SeededSet:
             stack.enter_context(patch.object(opening, '_musicbrainz_recordings', self.catalog.historical_page))
             stack.enter_context(patch.object(opening, '_HISTORICAL_CATALOG', opening._HistoricalCatalog()))
             stack.enter_context(patch.object(vdj_session, 'track_seconds', lambda: self.entry_seconds))
+            if self.work_schedule is not None:
+                self.schedule_workers(stack)
             if self.case.get('timedOpening'):
                 stack.enter_context(patch.dict(os.environ,
                     {'HYPHY_ENGINE_ROLLING_ENTRY_CADENCE':','.join(map(str, self.cadence))}))
             self.session.state['secondsPerTrack'] = self.entry_seconds
             return self.drive(timeout)
 
+    def schedule_workers(self, stack):
+        from hyphy_engine import (curated_opening, dj_agent, hyphy_curator_refill, opening_playback,
+                                  opening_recovery, opening_successor, rolling_queue, vdj_mixing, vdj_session)
+
+        schedule = self.work_schedule
+        for module in (curated_opening,hyphy_curator_refill):
+            stack.enter_context(patch.object(module,'Thread',schedule.thread))
+        threading = SimpleNamespace(Thread=schedule.thread,Event=Event,RLock=RLock,local=local)
+        for module in (dj_agent,vdj_session):
+            stack.enter_context(patch.object(module,'threading',threading))
+        stack.enter_context(patch.object(opening_playback,'threading',
+                                         SimpleNamespace(Thread=schedule.cache_comparison_thread)))
+        for module in (opening_recovery,opening_successor,vdj_mixing):
+            stack.enter_context(patch.object(module,'time',self.decks))
+        stack.enter_context(patch.object(rolling_queue,'monotonic',self.decks.monotonic))
+        wall_clock = self.fixture_wall_clock
+
+        class FixtureDatetime(datetime):
+            @classmethod
+            def now(cls,tz=None):
+                return wall_clock().astimezone(tz) if tz is not None else wall_clock().replace(tzinfo=None)
+
+        stack.enter_context(patch.object(hyphy_curator_refill,'datetime',FixtureDatetime))
+
     def drive(self, timeout):
         if self.request_source == 'voice':
             self.agent.enable(True, seconds=240, requests=6)
         self.agent.message(self.case['prompt'], source=self.request_source, message_id=self.case['id'],
                            approved=True, approve_preparation=True)
+        if self.work_schedule is not None:
+            return self.drive_scheduled(timeout)
         deadline = perf_counter()+timeout
         quiet_since = None
         while perf_counter() < deadline:
@@ -307,6 +350,19 @@ class SeededSet:
         if self.session.worker:
             self.session.worker.join(timeout=1)
         return self.result()
+
+    def drive_scheduled(self, timeout):
+        schedule = self.work_schedule
+        deadline = perf_counter()+timeout  # Host watchdog, never an outcome clock.
+        for _ in range(128):
+            if perf_counter()>=deadline:
+                break
+            self.agent.tick()
+            if schedule.next_ready_at is not None:
+                self.decks.sleep(max(0,schedule.next_ready_at-self.decks.monotonic()))
+            elif not (self.agent.curated_job or self.agent.awaiting_catalog or self.agent.playback_pending()):
+                return self.result()
+        raise RuntimeError('The scheduled fixture did not settle within its control budget.')
 
     def result(self):
         from hyphy_engine.dj_discovery import credit, normalized
@@ -440,6 +496,9 @@ class SeededSet:
             'statusMessage':state['message'], 'finishReason':self.stop_reason or 'engine settled',
             'checks':scope_checks,
         }
+        if self.work_schedule is not None:
+            from seeded_work import policy
+            result['fixtureWorkClock'] = policy()
         if self.audio_frames is not None:
             from hyphy_engine.fixture_pcm import review
 
@@ -465,6 +524,8 @@ def main():
     parser.add_argument('--jsonl', type=Path, help='Save completed receipts and a private run manifest beside the file.')
     parser.add_argument('--resume', action='store_true', help='Continue the matching JSONL run without repeating completed cases.')
     parser.add_argument('--drop-after',type=int,help='Drop the active stream once after this many handoffs.')
+    parser.add_argument('--scheduled-fixture-work',action='store_true',
+                        help='Use simulated completion times for fixture discovery and decode.')
     parser.add_argument('--audio-metrics',dest='audio_mode',action='store_const',const='synthesized-pcm',default='semantic',
                         help='Measure rendered synthetic PCM from the executed fixture handoffs.')
     parser.add_argument('--timeout',type=float,default=90)
@@ -517,7 +578,8 @@ def main():
             parser.error('A worker runs exactly one case.')
         with test_environment():
             try:
-                run = SeededSet(corpus[selection[0]], options.handoffs, options.drop_after,audio_mode=options.audio_mode)
+                run = SeededSet(corpus[selection[0]],options.handoffs,options.drop_after,audio_mode=options.audio_mode,
+                                scheduled=options.scheduled_fixture_work)
                 score = run.run(options.timeout)
                 print(json.dumps(score, allow_nan=False), flush=True)
             except BaseException:
@@ -538,6 +600,8 @@ def main():
             command += ['--timed-opening']
         if options.drop_after is not None:
             command += ['--drop-after', str(options.drop_after)]
+        if options.scheduled_fixture_work:
+            command += ['--scheduled-fixture-work']
         if options.audio_mode == 'synthesized-pcm':
             command += ['--audio-metrics']
         try:

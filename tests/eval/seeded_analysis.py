@@ -3,17 +3,19 @@ from math import floor
 
 from hyphy_engine import cue_planner
 from seeded_decks import digest
+from seeded_work import DECODE_POLL_SLICE, DECODE_SECONDS
 
 
 class DecodedEvidence:
     """Deterministic decoded-feature fixtures. No file or plugin is read."""
 
-    def __init__(self, rows, *, cadence=()):
+    def __init__(self, rows, *, cadence=(), scheduled=False):
         self.rows = {t['engine']['selection_id']: t for t in rows}
         self.cadence = cadence
         self.scans = {}
         self.reports = {}
         self.generated = 0
+        self.decode_seconds = DECODE_SECONDS if scheduled else 0
 
     def read_scan(self, selection_digest):
         selection_digest = selection_digest.removeprefix('fixture:')
@@ -81,10 +83,23 @@ class FixturePreparation:
         self.analysis_timed_out = False
         self.catalog_miss = None
         self.analysis_miss = None
+        self.decode_remaining = evidence.decode_seconds
+        self.previous_service_at = None
 
     def step(self, connection, seconds):
         if seconds < 12 or self.done:
+            self.previous_service_at = None
             return
+        if self.decode_remaining > 1e-9:
+            at = connection.monotonic()
+            if self.previous_service_at is not None:
+                elapsed = at-self.previous_service_at
+                # A gap while the scheduler owns playback earns no scan work.
+                if 0 < elapsed <= DECODE_POLL_SLICE+1e-9:
+                    self.decode_remaining -= elapsed
+            self.previous_service_at = at
+            if self.decode_remaining > 1e-9:
+                return
         self.done = True
         self.result = [self.evidence.report(track) for track in self.tracks]
         self.cache.update((row['id'], row) for row in self.result)

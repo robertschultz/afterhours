@@ -2422,12 +2422,13 @@ class QueuePlanningTests(unittest.TestCase):
                  'catalog':{'provider':provider,'track_id':str(number)},
                  'engine':{'selection_id':locator_digest(f'netsearch://{prefix}{number}')}}
                 for number,(key,artist,genre,provider,prefix) in enumerate((
-                    ('a','Opener','Funky House','beatport','bp'),
-                    ('b','Current','Funky House','beatport','bp'),
+                    ('a','Opener feat. Guest, Another','Funky House','beatport','bp'),
+                    ('b','CURRENT LABEL','Funky House','beatport','bp'),
                     ('c','Replacement','Funky House','beatport','bp'),
                     ('d','Wrong Genre','Tech House','beatport','bp'),
                     ('x','Wrong Provider','Funky House','apple-music','ap'),
                 ),1)]
+        rows[0]['label'] = 'Opener Label'
         rows[1]['label'] = 'Current Label'
         native = self.timed_set(['a','b'],rows=rows,seen=[],index=0 if penultimate else 1)
         session.update(curatorOpeningGenres=['funky house'],mixStyle='phrase',analysis={'tracks':[
@@ -2533,9 +2534,22 @@ class QueuePlanningTests(unittest.TestCase):
             self.assertIs(session.catalog_job,page)
             clock[0] += .2
             post_nominal_tick()
+            first = session.catalog_job
+            self.assertIsNot(first,page)
+            self.assertEqual(first.terms,['Current Label'])
+            post_nominal_tick()
+            self.assertIs(session.catalog_job,first)
+            first.phase = 'read'
+            client = Mock(catalog_step_budget=lambda _:nullcontext())
+            with (patch.object(session.catalog,'folder',return_value=session.folder),
+                  patch.object(session.catalog,'selected',return_value=None)):
+                session.service_catalog(client,45,explicit_retry_deadline=time.monotonic()+45)
+            self.assertTrue(first.done)
+            self.assertFalse(first.timed_reserve_witnesses)
+            post_nominal_tick()
             retry = session.catalog_job
-            self.assertIsNot(retry,page)
-            self.assertEqual(retry.terms,['Current Label'])
+            self.assertIsNot(retry,first)
+            self.assertEqual(retry.terms,['Opener Label'])
             self.assertEqual(retry.required_folder,session.folder['id'])
             self.assertFalse(retry.rolling_accepts(native['d']))
             self.assertFalse(retry.rolling_accepts(native['x']))
@@ -2556,7 +2570,7 @@ class QueuePlanningTests(unittest.TestCase):
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_explicit_genre_tail_retry_is_bounded_and_requires_runway_and_authority(self):
         session = self.session
-        for stop in ('no-exit','expired-exit','operator','spent'):
+        for stop in ('no-exit','expired-exit','operator','spent','lost-between-pages','folder-changed'):
             with self.subTest(stop=stop):
                 session.state['active'] = False
                 session.state['copilot']['mode'] = 'leading'
@@ -2569,15 +2583,29 @@ class QueuePlanningTests(unittest.TestCase):
                     if stop=='operator':
                         session.state['copilot']['mode'] = 'off'
                     roller.tick(session,45,tail_runway=12 if stop in ('no-exit','expired-exit') else 45)
-                    if stop=='spent':
-                        retry = session.catalog_job
-                        self.assertIsNot(retry,page)
-                        retry.genre_page_exhausted = True
-                        retry.finish()
-                        for _ in range(3):
+                    if stop in ('spent','lost-between-pages','folder-changed'):
+                        last = page
+                        terms = []
+                        for _ in range(4 if stop=='spent' else 1):
+                            retry = session.catalog_job
+                            self.assertIsNot(retry,last)
+                            terms.extend(term.casefold() for term in retry.terms)
+                            if stop=='folder-changed':
+                                client = Mock(catalog_step_budget=lambda _:nullcontext())
+                                with patch.object(session.catalog,'folder',return_value={'id':locator_digest('new folder')}):
+                                    session.service_catalog(client,45,explicit_retry_deadline=time.monotonic()+45)
+                                self.assertTrue(retry.done)
+                                self.assertTrue(retry.timed_tail_retry_revoked)
+                            else:
+                                retry.finish()
+                            last = retry
                             clock[0] += 9
-                            roller.tick(session,45,tail_runway=45)
-                            self.assertIs(session.catalog_job,retry)
+                            roller.tick(session,45,tail_runway=12 if stop=='lost-between-pages' else 45)
+                        if stop=='spent':
+                            self.assertEqual(terms,['current label','opener label','opener','guest'])
+                        clock[0] += 9
+                        roller.tick(session,45,tail_runway=45)
+                        self.assertIs(session.catalog_job,last)
                         self.assertEqual(session.state['rollingQueue']['status'],'held')
                     else:
                         self.assertIs(session.catalog_job,page)

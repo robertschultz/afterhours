@@ -8,7 +8,7 @@ from secrets import randbelow
 from hyphy_engine import deck_rotation
 from hyphy_engine.catalog import locator_digest, recording_digest
 from hyphy_engine.native_sources import catalog_reference, exact_native_catalog_reference
-from hyphy_engine.playback import Action, PlaybackError, as_bool
+from hyphy_engine.playback import Action, PlaybackError, Reading, as_bool, read_playback
 from hyphy_engine.virtualdj_playback import native_action
 from hyphy_engine.vdj_mixing import CONTROLS, TransitionMixer
 
@@ -20,6 +20,10 @@ MIXER_EPSILON = .003
 GUARD = '$hyphy_manual_open'
 SLOTS = ('$hyphy_manual_old', '$hyphy_manual_new')
 SERVICE_ROOTS = {'beatport': 'beatport:', 'apple-music': 'applemusic:'}
+
+
+class OpenerAudioFailed(PlaybackError):
+    """A definite loss of signal or advancement on the requested opener."""
 
 
 def number(value, low, high, label):
@@ -114,12 +118,17 @@ class NativeGuard:
     folder_id: str
     root: str
     authorize: object
+    authorize_safety: object = None
 
     @property
     def pair(self):
         return self.witness['deck'], self.witness['incomingDeck']
 
     def dispatch(self, script, ids, *, playing, cross, incoming_level=None, prepare=False):
+        return self._dispatch(script, ids, playing=playing, cross=cross,
+                              incoming_level=incoming_level,prepare=prepare)
+
+    def _dispatch(self, script, ids, *, playing, cross, incoming_level=None, prepare=False, recovery=False):
         """Use an atomic native predicate so a stale read cannot pause a changed deck."""
         first, second = self.pair
         count = self.witness['deckCount']
@@ -143,7 +152,9 @@ class NativeGuard:
             require.append(f"deck {deck} cross_assign '{side}'")
             forbid.append(f"deck {deck} cross_assign '{deck_rotation.side(3-deck)}'")
         if incoming_level is not None:
-            forbid.extend((f'deck {second} deck_has_error', f'deck {second} loop'))
+            forbid.append(f'deck {second} loop')
+            if not recovery:
+                forbid.append(f'deck {second} deck_has_error')
             if not prepare:
                 forbid.append(f'deck {second} pfl')
                 require.append(f'deck {second} key_lock')
@@ -154,15 +165,23 @@ class NativeGuard:
         for predicate in reversed(require):
             command = f'{predicate} ? ( {command} ) : {reject}'
 
+        authority = self.authorize_safety if recovery else self.authorize
+        if authority is None:
+            raise PlaybackError('The transport does not own this recovery.')
         with self.session.lock:
-            self.authorize()
+            authority()
             if self.session.catalog.folder(self.client)['id'] != self.folder_id:
                 raise PlaybackError('The verified provider root changed before the manual handoff.')
             self.client.send(f"set_var '{GUARD}' {ready}")
             if _receipt(self.client) != ready:
                 raise PlaybackError('The native manual handoff receipt could not be staged.')
-            self.authorize()
-            address = self.session.send(self.client, f'( {command} )')
+            authority()
+            # The same native worker still holds the transport when a planning
+            # lease expires. It may undo its own output without starting music.
+            if recovery:
+                address = self.client.send(f'( {command} )')
+            else:
+                address = self.session.send(self.client, f'( {command} )')
         receipt = _receipt(self.client)
         if receipt == skipped:
             raise PlaybackError('A deck, mixer control, or provider root changed before the manual handoff command.')
@@ -170,7 +189,18 @@ class NativeGuard:
             raise PlaybackError('The manual handoff command is unconfirmed. No repeat was sent.')
         return address
 
-    def actions(self, actions, ids, *, prepare=False, **expected):
+    def actions(self, actions, ids, *, prepare=False, recovery=False, **expected):
+        if recovery:
+            incoming = self.pair[1]
+            pause = Action('pause', incoming)
+            original = self.witness['crossfader']
+            restore = (Action('set_crossfader', args=(original,)), Action('set_control', incoming, ('level', 0)))
+            muted_pause = tuple(actions) == (pause,) and expected['cross'] == original and expected['incoming_level'] == 0
+            if prepare or not (muted_pause or tuple(actions) in (restore, (*restore, pause))):
+                raise PlaybackError('Recovery can only restore the original route or pause the exact incoming deck.')
+            commands = [f'crossfader {original*100:.8g}%' if action.kind=='set_crossfader' else native_action(action)
+                        for action in actions]
+            return self._dispatch(' & '.join(commands), ids, recovery=True, **expected)
         commands = [native_action(action) for action in actions]
         if prepare:
             commands.append(f'deck {self.pair[1]} pfl off')
@@ -204,8 +234,42 @@ def _load(session, client, guard, first):
         raise PlaybackError('The requested opener load was not verified. No Play was sent.')
 
 
+def _restore_manual_route(guard, ids, cross, incoming_level, *, faded):
+    client = guard.client
+    outgoing, incoming = guard.pair
+    original = guard.witness['crossfader']
+    read = lambda field, deck=None, arg=None: read_playback(client, Reading(field, deck, arg))
+    matches = lambda: tuple(read('recording_id', deck) for deck in guard.pair) == ids
+    guard.authorize_safety()
+    if (not matches() or not as_bool(read('playing', outgoing))
+            or abs(number(read('crossfader'), 0, 1, 'crossfader') - cross) > MIXER_EPSILON
+            or abs(number(read('control', incoming, 'level'), 0, 1, 'incoming level') - incoming_level) > MIXER_EPSILON
+            or abs(number(read('control', outgoing, 'level'), 0, 1, 'manual channel level') -
+                   guard.witness['outgoingLevel']) > MIXER_EPSILON):
+        raise PlaybackError('The native pair or mixer changed before recovery.')
+    still_playing = as_bool(read('playing', incoming))
+    actions = []
+    if faded:
+        if number(read('pre_fader_signal_level', outgoing), 0, 1, 'original source signal') < SIGNAL_FLOOR:
+            raise PlaybackError('The original recording no longer supplies signal.')
+        actions.extend((Action('set_crossfader', args=(original,)), Action('set_control', incoming, ('level', 0))))
+    if still_playing:
+        actions.append(Action('pause', incoming))
+    if actions:
+        guard.actions(actions, ids, playing=guard.pair if still_playing else (outgoing,),
+                      cross=cross, incoming_level=incoming_level, recovery=True)
+    if (not matches() or not as_bool(read('playing', outgoing)) or as_bool(read('playing', incoming))
+            or abs(number(read('crossfader'), 0, 1, 'restored crossfader') - original) > MIXER_EPSILON
+            or number(read('control', incoming, 'level'), 0, 1, 'muted incoming level') > MIXER_EPSILON):
+        raise PlaybackError('Recovery was dispatched but the original route and muted deck could not be confirmed.')
+    if faded and number(read('signal_level', outgoing), 0, 1, 'restored manual signal') < SIGNAL_FLOOR:
+        raise PlaybackError('The restored route did not confirm audible manual signal.')
+
+
 def replace(session, client, outgoing, first, folder_id, authorize):
     """Prepare an addressed opener, then crossfade without moving the manual playhead."""
+    from hyphy_engine.vdj_session import Cancelled
+
     if (not callable(getattr(client, 'send_text', None))
             or not callable(getattr(client, 'query', None))
             or getattr(client, 'supports_pre_fader_signal', False) is not True
@@ -218,7 +282,21 @@ def replace(session, client, outgoing, first, folder_id, authorize):
             or (first.get('engine') or {}).get('folder_id') != folder_id):
         raise PlaybackError('The opener no longer belongs to its verified streaming catalog.')
     witness = capture(session, client, outgoing)
-    guard = NativeGuard(session, client, witness, folder_id, root, authorize)
+
+    def owner():
+        state = session.state
+        return state['id'], (state.get('startup') or {}).get('id'), session._transport_generation
+
+    with session.lock:
+        scope = owner()
+
+    def authorize_safety():
+        with session.lock:
+            state = session.state
+            if owner() != scope or not state['active'] or state['phase'] != 'loading':
+                raise PlaybackError('Another transport owns the booth. No recovery was sent.')
+
+    guard = NativeGuard(session, client, witness, folder_id, root, authorize, authorize_safety)
     previous, incoming = guard.pair
     first_id = first['id']
     if witness['id'] == first_id:
@@ -235,6 +313,7 @@ def replace(session, client, outgoing, first, folder_id, authorize):
     previous_beat = number(read('beat_position', previous), -10000, 100000, 'manual beat clock')
     start_confirmed = False
     fade_dispatched = False
+    observed_level = 0.
     with _stage_locators(client, guard.pair, ids):
         original_level = number(read('control', incoming, 'level'), 0, 1, 'incoming channel level')
         controls = {**bands, 'filter': .5, 'level': 0}
@@ -260,23 +339,23 @@ def replace(session, client, outgoing, first, folder_id, authorize):
             for _ in range(12):
                 session.sleep(.17)
                 authorize()
-                if (read('recording_id', incoming) != first_id or not as_bool(read('playing', incoming))
-                        or as_bool(read('load_error', incoming))):
-                    raise PlaybackError('The requested opener changed or failed before fading.')
+                if read('recording_id', incoming) != first_id:
+                    raise PlaybackError('The requested opener changed before fading.')
+                if not as_bool(read('playing', incoming)) or as_bool(read('load_error', incoming)):
+                    raise OpenerAudioFailed('The requested opener stopped before fading.')
                 position = number(read('position_ms', incoming), -3_600_000, 3_600_000, 'incoming playhead')
                 signal = number(read('pre_fader_signal_level', incoming), 0, 1, 'incoming signal')
                 if position > entry_seconds * 1000 + 25 and signal >= SIGNAL_FLOOR:
                     advancing = True
                     break
             if not advancing:
-                raise PlaybackError('The muted opener did not advance with signal. No crossfade was sent.')
-            observed_level = 0.
+                raise OpenerAudioFailed('The muted opener did not advance with signal. No crossfade was sent.')
             for step in range(1, FADE_STEPS + 1):
                 fraction = step / FADE_STEPS
                 next_cross = round((witness['crossfader'] + (destination - witness['crossfader']) * fraction) * 100) / 100
                 next_level = round(level * min(1, fraction * 2), 6)
                 if number(read('pre_fader_signal_level', incoming), 0, 1, 'incoming signal') < SIGNAL_FLOOR:
-                    raise PlaybackError('The requested opener lost signal during the manual handoff.')
+                    raise OpenerAudioFailed('The requested opener lost signal during the manual handoff.')
                 fade_dispatched = True
                 guard.actions([Action('set_control', incoming, ('level', next_level)),
                                Action('set_crossfader', args=(next_cross,))], ids,
@@ -284,18 +363,26 @@ def replace(session, client, outgoing, first, folder_id, authorize):
                 cross, observed_level = next_cross, next_level
                 position = number(read('position_ms', incoming), -3_600_000, 3_600_000, 'incoming playhead')
                 session.sleep(FADE_STEP_SECONDS)
-            if (abs(number(read('crossfader'), 0, 1, 'crossfader') - destination) > MIXER_EPSILON
-                    or number(read('position_ms', incoming), -3_600_000, 3_600_000, 'incoming playhead') <= position + 25
+            if abs(number(read('crossfader'), 0, 1, 'crossfader') - destination) > MIXER_EPSILON:
+                raise PlaybackError('The crossfader changed before the manual record could be released.')
+            if (number(read('position_ms', incoming), -3_600_000, 3_600_000, 'incoming playhead') <= position + 25
                     or number(read('signal_level', incoming), 0, 1, 'routed opener signal') < SIGNAL_FLOOR):
-                raise PlaybackError('The requested opener route and signal were not confirmed. The manual deck was not paused.')
+                raise OpenerAudioFailed('The routed opener stopped advancing or supplying signal.')
             guard.actions([Action('pause', previous)], ids, playing=guard.pair, cross=destination,
                           incoming_level=observed_level)
-        except (PlaybackError, OSError, ValueError):
-            if start_confirmed and not fade_dispatched:
+        except (PlaybackError, OSError, ValueError, Cancelled) as error:
+            if start_confirmed and (not fade_dispatched or isinstance(error, OpenerAudioFailed)):
                 try:
-                    guard.actions([Action('pause', incoming)], ids, playing=guard.pair, cross=cross, incoming_level=0)
+                    _restore_manual_route(guard, ids, cross, observed_level, faded=fade_dispatched)
                 except (PlaybackError, OSError, ValueError):
-                    pass
+                    message = str(error) or 'The manual handoff was interrupted.'
+                    route = 'The manual handoff route is unsettled.' if fade_dispatched else 'The muted incoming deck could not be confirmed paused.'
+                    raise PlaybackError(f'{message} {route} Check VirtualDJ; no command was repeated.') from error
+                if fade_dispatched:
+                    raise PlaybackError(f'{error} The original manual route was restored and the opener is paused.') from error
+            elif fade_dispatched:
+                message = str(error) or 'The manual handoff was interrupted.'
+                raise PlaybackError(f'{message} The manual handoff route is unsettled. Check VirtualDJ; no command was repeated.') from error
             raise
     authorize()
     baseline = mixer.read(client, incoming)

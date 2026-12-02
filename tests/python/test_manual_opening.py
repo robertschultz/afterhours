@@ -48,6 +48,8 @@ class Peer:
         self.log = []
         self.variables = {}
         self.lock = RLock()
+        self.state = {'id':'session', 'startup':{'id':'startup'}, 'phase':'loading', 'active':True}
+        self._transport_generation = 1
         self.catalog = SimpleNamespace(folder=lambda client:{'id': FOLDER})
         self.availability = SimpleNamespace(require_track=lambda track:None)
         self.loader = self
@@ -81,7 +83,9 @@ class Peer:
             value for value in receipts if int(value) == int(self.variables[opening.GUARD]) + 1)
         return 'sent'
 
-    def read(self, client, field, deck=None, argument=None):
+    def read(self, client, field=None, deck=None, argument=None):
+        if isinstance(client, opening.Reading):
+            field, deck, argument = client.field, client.deck, client.argument
         row = self.decks.get(deck)
         if field in ('automix', 'eq_bypassed', 'mixer_bypassed','linked_pitch','load_error','loop_active'):
             return False
@@ -144,9 +148,9 @@ class Peer:
         return opening.capture(self,self)
 
 
-def semantic_actions(guard, actions, ids, *, playing, cross, incoming_level, prepare=False):
+def semantic_actions(guard, actions, ids, *, playing, cross, incoming_level, prepare=False, recovery=False):
     peer = guard.client
-    guard.authorize()
+    (guard.authorize_safety if recovery else guard.authorize)()
     assert tuple(peer.decks[deck].id for deck in guard.pair) == ids
     assert set(playing) == {deck for deck, row in peer.decks.items() if row.playing}
     assert peer.cross == cross
@@ -239,6 +243,22 @@ class ManualOpeningTests(unittest.TestCase):
         self.assertTrue(peer.decks[1].playing)
         self.assertEqual(peer.cross,.5)
         self.assertEqual(peer.decks[2].volume['level'],0)
+        self.assertFalse(any(row[0]=='set_crossfader' for row in peer.log))
+        self.assertEqual([row for row in peer.log if row[0]=='pause'],[('pause',2,())])
+
+    def test_transport_takeover_does_not_allow_muted_cleanup(self):
+        peer = Peer(1,.5,True)
+
+        def authorize():
+            if peer.decks[2].playing:
+                peer._transport_generation += 1
+                raise PlaybackError('transport was taken over')
+
+        with patch.object(opening.NativeGuard,'actions',semantic_actions):
+            with self.assertRaisesRegex(PlaybackError,'muted incoming deck could not be confirmed paused'):
+                self.replace(peer,authorize=authorize)
+        self.assertTrue(peer.decks[1].playing)
+        self.assertEqual(peer.cross,.5)
         self.assertFalse(any(row[0] in ('set_crossfader','pause') for row in peer.log))
 
     def test_requested_record_can_already_be_cued_but_is_never_loaded_twice(self):
@@ -249,19 +269,69 @@ class ManualOpeningTests(unittest.TestCase):
         self.assertFalse(any(row[0]=='load' for row in peer.log))
         self.assertEqual([row for row in peer.log if row[0]=='start'],[('start',2,())])
 
-    def test_route_without_routed_signal_never_pauses_the_manual_record(self):
+    def test_mid_fade_or_endpoint_audio_loss_restores_exact_manual_route(self):
+        for loss in ('pre_fader_signal_level','signal_level'):
+            with self.subTest(loss=loss):
+                peer = Peer(1,.337,True)
+                read = peer.read
+
+                def signal(client, field=None, deck=None, argument=None):
+                    if field==loss and deck==2 and peer.cross>.6:
+                        return 0.
+                    return read(client,field,deck,argument)
+
+                with (patch.object(opening.NativeGuard,'actions',semantic_actions),
+                      patch.object(peer,'read',side_effect=signal)):
+                    with self.assertRaisesRegex(PlaybackError,'original manual route was restored'):
+                        self.replace(peer)
+                self.assertEqual(peer.cross,.337)
+                self.assertTrue(peer.decks[1].playing)
+                self.assertFalse(peer.decks[2].playing)
+                self.assertEqual(peer.decks[1].volume['level'],.72)
+                self.assertEqual(peer.decks[2].volume['level'],0)
+                self.assertEqual([row for row in peer.log if row[0] in ('start','pause')],
+                                 [('start',2,()),('pause',2,())])
+                self.assertIsNone(peer.mixer)
+
+    def test_changed_route_identity_or_outgoing_signal_prevents_recovery(self):
+        for change in ('route','identity','signal'):
+            with self.subTest(change=change):
+                peer = Peer(1,.5,True)
+                read = peer.read
+
+                def signal(client, field=None, deck=None, argument=None):
+                    if field=='signal_level' and deck==2:
+                        if change=='route':
+                            peer.cross = .78
+                        elif change=='identity':
+                            peer.decks[2].locator = 'netsearch://bp99'
+                        else:
+                            peer.decks[1].signal = 0.
+                        return 0.
+                    return read(client,field,deck,argument)
+
+                with (patch.object(opening.NativeGuard,'actions',semantic_actions),
+                      patch.object(peer,'read',side_effect=signal)):
+                    with self.assertRaisesRegex(PlaybackError,'route is unsettled'):
+                        self.replace(peer)
+                self.assertTrue(peer.decks[1].playing)
+                self.assertFalse(any(row[0]=='pause' for row in peer.log))
+                self.assertEqual(peer.cross,.78 if change=='route' else 1.)
+
+    def test_uncertain_fade_dispatch_does_not_repeat_or_drive_recovery(self):
         peer = Peer(1,.5,True)
-        read = peer.read
+        attempts = []
 
-        def signal(client, field, deck=None, argument=None):
-            if field=='signal_level' and deck==2:
-                return 0.
-            return read(client,field,deck,argument)
+        def actions(guard, changes, ids, **expected):
+            if any(action.kind=='set_crossfader' for action in changes):
+                attempts.append(expected.get('recovery',False))
+                raise PlaybackError('Native fade dispatch was unconfirmed.')
+            return semantic_actions(guard,changes,ids,**expected)
 
-        with (patch.object(opening.NativeGuard,'actions',semantic_actions),
-              patch.object(peer,'read',side_effect=signal)):
-            with self.assertRaisesRegex(PlaybackError,'was not paused'):
+        with patch.object(opening.NativeGuard,'actions',actions):
+            with self.assertRaisesRegex(PlaybackError,'route is unsettled'):
                 self.replace(peer)
+        self.assertEqual(attempts,[False])
         self.assertTrue(peer.decks[1].playing)
         self.assertFalse(any(row[0]=='pause' for row in peer.log))
 

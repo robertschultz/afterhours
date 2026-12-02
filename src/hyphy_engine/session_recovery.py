@@ -227,8 +227,8 @@ def _restore_tail(saved, tail, history, ids):
 
 def _compact_explicit_snapshot(session, state, order):
     """Project a paused runtime snapshot onto the durable recovery window."""
-    if state.get('active') is not False or state.get('phase') not in ('stopped', 'completed'):
-        raise ValueError('A long saved set must have a confirmed stopped or completed boundary.')
+    if state.get('active') is not False or state.get('phase') != 'stopped':
+        raise ValueError('A long saved set must have a confirmed stopped boundary.')
     if 'recoveryHistoryTruncated' in state and type(state['recoveryHistoryTruncated']) is not bool:
         raise ValueError('The recovery history retention marker is invalid.')
     catalog = state.get('candidates')

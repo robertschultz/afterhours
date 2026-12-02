@@ -154,6 +154,17 @@ class RecoveryTests(unittest.TestCase):
             restore_explicit_set(target,forged)
         self.assertEqual(target.snapshot(),before)
 
+    def test_explicit_completed_long_snapshot_does_not_recover_last_played_record(self):
+        source = self.long_session(index=12, size=13, extras=0)
+        target = session()
+        self.addCleanup(source.crate.close)
+        self.addCleanup(target.crate.close)
+        source.update(active=False, phase='completed', telemetry=None)
+        before = target.snapshot()
+        with self.assertRaisesRegex(ValueError,'confirmed stopped boundary'):
+            restore_explicit_set(target,source.snapshot())
+        self.assertEqual(target.snapshot(),before)
+
     def test_explicit_paused_long_snapshot_retains_one_final_record_in_catalog(self):
         source = self.long_session(index=12, size=13, extras=0)
         target = session()

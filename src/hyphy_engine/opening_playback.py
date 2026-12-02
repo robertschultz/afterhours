@@ -699,6 +699,8 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
     except BridgeError:
         startup['status']='blocked';s.update(startup=copy.deepcopy(startup));raise
     target=number(t['decks'][0]['bpm'],40,300)
+    if single:
+        startup['deck'] = 1
     startup.update(status='analyzing',playingAt=time.time(),targetBpm=target,skipped=copy.deepcopy(skipped))
     s.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,phase='playing',
              message=f'Playing {first["title"]}. Preparing the next handoff on muted spare decks.')

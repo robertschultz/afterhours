@@ -422,6 +422,61 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertNotIn('openingRecovery',self.session.snapshot()['catalogSearch'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cached_probe_browser_transients_leave_public_order_and_deadline_intact(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.catalog import CatalogTemporarilyUnavailable
+        from hyphy_engine.dj_bridge import BridgeDeadlineReached
+        from hyphy_engine.playback import PlaybackReadTimeout
+
+        chosen = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        recovery = curated_opening.native_genre_recovery(chosen,self.session.catalog.keywords)
+        cached = {**self.native_opening('Recent Disco','netsearch://bp202'),'genre':'Disco'}
+        self.session.crate.upsert(cached,source='analysis',analysis='analyzed')
+        root = 'beatport:'
+        public_terms = ['Public first rank','Public second rank']
+        faults = (('search',CatalogTemporarilyUnavailable),('reset',BridgeDeadlineReached),
+                  ('advance',PlaybackReadTimeout))
+
+        for method, exc in faults:
+            with self.subTest(method=method):
+                self.now = 10
+                peer = ExactSearchPeer(root,{
+                    (root,'Recent Disco'):(('netsearch://bp203','Wrong cached row',300_000),),
+                    (root,'Public second rank'):(('netsearch://bp12','Public second rank',300_000),),
+                })
+                job = CatalogSearch(self.session,public_terms[:], '', '', 40, 300, clock=lambda:self.now,
+                    authorize=lambda:None,search_services=True,opening_nonce='test',
+                    opening_picks=(lambda row:False,lambda row:row['title']=='Public second rank'),
+                    opening_recovery=recovery)
+                browser_method = getattr(self.session.catalog,method)
+                failures = []
+
+                def fail_on_cached_probe(*args, **kwargs):
+                    if job.cached_opening_deadline is not None:
+                        failures.append(job.phase)
+                        raise exc('Temporary catalog failure.')
+                    return browser_method(*args, **kwargs)
+
+                with patch.object(self.session.catalog,method,side_effect=fail_on_cached_probe):
+                    for _ in range(60):
+                        job.step(peer)
+                        if job.done:
+                            break
+                        self.now += .25
+
+                self.assertEqual(len(failures),1)
+                self.assertTrue(job.done)
+                self.assertEqual(job.first_playable,'virtualdj:'+identity('netsearch://bp12'))
+                self.assertEqual(job.deadline,35)
+                self.assertEqual(job.terms,public_terms)
+                self.assertEqual(len(job.opening_picks),len(public_terms))
+                self.assertEqual([(folder,script) for folder,script in peer.commands
+                                  if script.startswith('search "Public')],
+                    [(root,'search "Public first rank"'),('applemusic:','search "Public first rank"'),
+                     (root,'search "Public second rank"')])
+                self.assertNotIn('openingRecovery',self.session.snapshot()['catalogSearch'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_cached_probe_rechecks_the_native_folder_before_sending_its_exact_search(self):
         from hyphy_curator.opening import OpeningBrief
 

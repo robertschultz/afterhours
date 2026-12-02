@@ -11,6 +11,7 @@ from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.native_sources import exact_native_catalog_reference
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
+from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.playback_requests import named_recording
 
 
@@ -257,7 +258,8 @@ class CatalogSearch:
         """Try the current lead in each service before moving to a lower rank."""
         if self.cached_opening_deadline is not None:
             self.cached_opening_deadline = None
-            self.term_index += 1
+            self.terms = self.terms[1:]
+            self.opening_picks = self.opening_picks[1:]
         else:
             self.service_index += 1
             if self.service_index == len(self.service_roots):
@@ -404,6 +406,24 @@ class CatalogSearch:
                 return s.send(client, script)
 
         browser_send = send if scoped else s.send
+
+        def abandon_cached_probe():
+            if self.cached_opening_deadline is None:
+                return False
+            with guard:
+                authorize()
+                self.next_ranked_opening_search()
+            return True
+
+        def browser_step(operation, *args):
+            try:
+                operation(client,*args,send=browser_send)
+            except (CatalogTemporarilyUnavailable, BridgeDeadlineReached, PlaybackReadTimeout):
+                if not abandon_cached_probe():
+                    raise
+                return False
+            return True
+
         if self.search_services and self.folder is None and self.select_service_root(client,current_folder,now,browser_send):
             return
         if self.folder is None:
@@ -421,7 +441,8 @@ class CatalogSearch:
         term=self.terms[self.term_index]
         if self.phase=='begin':
             self.latest=None
-            s.catalog.search(client, term, send=browser_send);self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
+            if not browser_step(s.catalog.search,term):return
+            self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
             with guard:
                 if scoped:authorize()
                 source = f' in the full {self.service_roots[self.service_index]["name"]} catalog' if self.service_roots else ''
@@ -447,11 +468,12 @@ class CatalogSearch:
                         self.genre_page_exhausted = True
                         self.finish('The current catalog search has no further rows.')
                     return
-            s.catalog.reset(client,send=browser_send)
-            self.phase='seek' if self.genre_page and self.position else 'read'
+            if browser_step(s.catalog.reset):
+                self.phase='seek' if self.genre_page and self.position else 'read'
             return
         if self.phase=='seek':
-            s.catalog.advance(client,self.position,send=browser_send);self.phase='read';return
+            if browser_step(s.catalog.advance,self.position):self.phase='read'
+            return
         with guard:
             if scoped:authorize()
         empty_row = False
@@ -459,12 +481,11 @@ class CatalogSearch:
             selected = s.catalog.selected(client, True)
             empty_row = selected is None
         except CatalogTemporarilyUnavailable:
-            if self.cached_opening_deadline is None:
-                raise
-            self.next_ranked_opening_search()
-            return
-        except BridgeDeadlineReached:
-            if self.related_prefetch or self.genre_page or exact_peer:
+            if abandon_cached_probe():return
+            raise
+        except (BridgeDeadlineReached, PlaybackReadTimeout) as error:
+            if abandon_cached_probe():return
+            if self.genre_page or exact_peer or (self.related_prefetch and isinstance(error,BridgeDeadlineReached)):
                 raise
             selected=None
         except BridgeError:
@@ -622,7 +643,7 @@ class CatalogSearch:
                         return
                 self.phase='begin'
                 return
-        s.catalog.advance(client, 1, send=browser_send)
+        browser_step(s.catalog.advance,1)
 
 
 class CrateDig:

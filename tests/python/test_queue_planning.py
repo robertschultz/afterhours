@@ -1315,6 +1315,96 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertNotEqual(self.session.state['queuedUpdate']['rollingTrackId'], miss)
         self.assertEqual(self.session.state['queuedUpdate']['protectedIds'], [native[key]['id'] for key in ('a','b')])
 
+    def test_timed_batch_recovers_exact_measured_tempo_rejection_during_final_record(self):
+        from test_cue_planner import fixture
+
+        session = self.session
+        rows = [{**track(label), 'artist':f'Artist {label}'} for label in ('a','b','c','d')]
+        self.timed_set(['a','b'], rows=rows)
+        roller = RollingQueue()
+        roller.tick(session, 30)
+        draft = session.state['queuedUpdate']
+        playing, rejected, sibling = draft['tracks'][1:]
+        self.assertEqual(len(draft['rollingTrackIds']), 2)
+        committed = draft['protectedIds']
+        original_plan = session.state['executionPlan']
+        _, report, review = fixture()
+        measured = [{**sample, **row} for sample, row in zip(report['tracks'],draft['tracks'])]
+        measured[2]['bpm'] = 137
+        for selection, row in zip(review['selections'], measured):
+            selection['trackId'] = row['id']
+        review['transitions'] = [{**review['transitions'][0], 'fromId':committed[0],
+                                  'toId':committed[1], 'blendBeats':8}]
+        review['secondsBetweenEntries'] = 30
+        original_plan['orderIds'] = committed[:]
+        session.update(index=1, secondsPerTrack=30, analysis={**report,'tracks':measured[:2]}, aiReview=review,
+                       rollingQueue={'status':'held'})
+        draft['status'] = 'analyzing'
+        job = Mock(revision=draft['id'], done=True, error=None, result=measured[2:], cache={})
+        job.snapshot.return_value = {'message':'Both spare recordings measured.'}
+        session.native_analysis = True
+        session.background_job = job
+        peer = Mock()
+
+        session.service_background(peer, 30)
+
+        peer.assert_not_called()
+        job.close.assert_called_once_with(peer)
+        blocked = session.state['queuedUpdate']
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertIn('cannot join the protected tempo route', blocked['error'])
+        self.assertEqual(blocked['measuredFitMissId'], rejected['id'])
+        self.assertGreater(session.final_preparation_runway(playing,1,{'position':70}), 30)
+        edition = {**rejected, 'id':'virtualdj:'+locator_digest('rejected edit'),
+                   'title':rejected['title']+' (Extended Mix)', 'remix':'Extended Mix',
+                   'engine':{**rejected['engine'],'selection_id':locator_digest('rejected edit')}}
+        session.state['candidates'].append(edition)
+        session.catalog_job.seen.add(edition['id'])
+
+        roller.tick(session, 30)
+
+        replacement = session.state['queuedUpdate']
+        self.assertEqual(replacement['protectedIds'], committed)
+        self.assertEqual(replacement['rollingTrackId'], sibling['id'])
+        self.assertEqual([row['id'] for row in replacement['tracks'][2:]], [sibling['id']])
+        self.assertEqual(roller.measured_fit_misses, {rejected['id']})
+        self.assertFalse(roller.missed)
+        self.assertEqual([row['id'] for row in session.state['order']], committed)
+        self.assertIs(session.state['executionPlan'], original_plan)
+
+        session.update(queuedUpdate=None, candidates=[*session.state['order'], rejected],
+                       executionPlan={**original_plan, 'id':'different route'})
+        roller.tick(session, 30)
+        self.assertFalse(roller.measured_fit_misses)
+        self.assertFalse(roller.measured_fit_works)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'], rejected['id'])
+
+    def test_timed_batch_keeps_a_pinned_sibling_or_an_unattributed_failure(self):
+        for reason in ('pinned sibling','protected rejection','generic error'):
+            with self.subTest(reason=reason):
+                session = self.session
+                session.update(active=False, queuedUpdate=None, setPins=[])
+                self.timed_set(['a','b'])
+                roller = RollingQueue()
+                roller.tick(session, 30)
+                pending = session.state['queuedUpdate']
+                protected, rejected, sibling = pending['tracks'][1:]
+                if reason == 'pinned sibling':
+                    session.update(setPins=[sibling['id']])
+                failure = (ValueError(reason) if reason == 'generic error' else tempo_planner.TempoRouteError(
+                    protected if reason == 'protected rejection' else rejected, reason))
+                job = Mock(revision=pending['id'], done=True, error=None, result=[rejected,sibling], cache={})
+                job.snapshot.return_value = {'message':'Both spare recordings measured.'}
+                session.native_analysis = True
+                session.background_job = job
+                with patch.object(session,'fit_background_tracks',side_effect=failure):
+                    session.service_background(Mock(), 30)
+                roller.tick(session, 30)
+                held = session.state['queuedUpdate']
+                self.assertEqual(held['id'], pending['id'])
+                self.assertEqual(held['status'], 'blocked')
+                self.assertNotIn('measuredFitMissId', held)
+
     def test_ordinary_phrase_refill_replaces_only_a_measured_route_failure(self):
         self.session.plan(['a', 'b'])
         self.session.update(index=1, active=True, phase='playing', rollingQueue={'status': 'ready'},

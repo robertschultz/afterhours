@@ -53,7 +53,8 @@ from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RE
                                         timed_catalog_scope, timed_refill_allowed, timed_reserve_scope, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import (
-    automatic_scan_miss, ordinary_tail_draft_authorized, unprotected_automatic_choice, preview_tail, preview_failure,
+    automatic_measured_fit_miss, automatic_scan_miss, ordinary_tail_draft_authorized, unprotected_automatic_choice,
+    preview_tail, preview_failure,
     QueueEligibilityHeld, require_distinct_artist_additions, skipped_message,
 )
 
@@ -3239,8 +3240,17 @@ class DJSession:
                     pending.pop('endMarkerMissId', None)
                     pending.pop('durationMissId', None)
                     pending.pop('exactLoadMissId', None)
+                    pending.pop('measuredFitMissId', None)
                     staged_ids = pending.get('rollingTrackIds') or [pending.get('rollingTrackId')]
-                    fit_miss = staged_ids[0] if fitting and isinstance(exc,ValueError) and len(staged_ids)==1 else None
+                    fit_miss = None
+                    if fitting and isinstance(exc,tempo_planner.TempoRouteError):
+                        rejected = exc.track['id']
+                        if any(row['id'] == rejected for row in job.result):
+                            fit_miss = rejected
+                    elif fitting and isinstance(exc,ValueError) and len(staged_ids)==1:
+                        fit_miss = staged_ids[0]
+                    if not unprotected_automatic_choice(self.state,pending,fit_miss,keep_siblings=True):
+                        fit_miss = None
                     recheck = pending.get('metadataRecheckId')
                     if recheck:
                         for field in ('catalogMissId','analysisMissId','measuredFitMissId','metadataMissId'):
@@ -3288,6 +3298,7 @@ class DJSession:
             q.pop('endMarkerMissId', None)
             q.pop('durationMissId', None)
             q.pop('exactLoadMissId', None)
+            q.pop('measuredFitMissId', None)
             q.pop('metadataMissId', None)
             self.event('Background analysis retry requested. Playback keeps priority.','analysis')
             return self.snapshot()
@@ -3372,13 +3383,16 @@ class DJSession:
             staged=(queued.get('status') in ('needs-analysis','analyzing','ready')
                     and len(tracks)>index+1 and tracks[index]['id']==track['id']
                     and self.queue_revision_authorized(queued))
+            fit_miss = automatic_measured_fit_miss(self.state) if self.queue_revision_authorized(queued) else None
+            rolling_status = (self.state.get('rollingQueue') or {}).get('status')
             rolling=(dj_settings.lead(self.state)=='all' and self.state['setlist']['allowReorder']
-                     and (self.state.get('rollingQueue') or {}).get('status') in ('ready','preparing','searching'))
+                     and (rolling_status in ('ready','preparing','searching')
+                          or (rolling_status=='held' and fit_miss is not None)))
             quarantined = self.quarantined_preparation_decks()
             if self.state.get('resumeBlocked') and not quarantined:
                 return 0
-            replaceable = queued.get('catalogMissId') or automatic_scan_miss(self.state) or (self.state.get('entryCadence') and
-                (queued.get('measuredFitMissId') or queued.get('analysisMissId')))
+            replaceable = (queued.get('catalogMissId') or automatic_scan_miss(self.state) or fit_miss
+                           or (self.state.get('entryCadence') and queued.get('analysisMissId')))
             if recheck := queued.get('metadataRecheckId'):
                 replaceable = recheck == queued.get('metadataMissId') == automatic_scan_miss(self.state)
             elif quarantined:

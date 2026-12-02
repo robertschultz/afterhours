@@ -824,6 +824,60 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(staged['protectedIds'],['a','b'])
         self.assertEqual(staged['status'],'needs-analysis')
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_artist_profile_requires_new_native_match_and_preserves_measured_tempo(self):
+        from hyphy_curator.catalog import Recording
+
+        records = [
+            {**track('a'), 'title':'Define', 'artist':'Go Freek, Dom Dolla', 'genre':'Mainstage'},
+            {**track('b'), 'title':'Make Me Feel', 'artist':'John Summit', 'genre':'Tech House'},
+            {**track('c'), 'title':'Make Me Feel', 'artist':'John Summit', 'genre':'Mainstage'},
+            {**track('d',bpm=150), 'title':'Make Me Feel', 'artist':'John Summit', 'genre':'Tech House'},
+        ]
+        for number,record in enumerate(records,100):
+            record.update(catalog={'provider':'beatport','track_id':str(number)},
+                          engine={'selection_id':locator_digest(f'netsearch://bp{number}')})
+        native = self.timed_set(['a','b'],rows=records,seen=[])
+        session = self.session
+        session.update(order=[native['a']],curatorOpeningArtist='Dom Dolla',
+                       agentDirection='Play Dom Dolla and related tracks')
+        session.catalog_job = None
+        order = session.state['order']
+        artists = ('Dom Dolla','John Summit')
+        catalog = Mock(spec=['search_artist'])
+        catalog.search_artist.side_effect = lambda artist, **_: (
+            (Recording('itunes-store','1','Named Work 1',(artists[0],),'',('House',),125),
+             Recording('itunes-store','2','Named Work 2',(artists[0],),'',('House',),125)) if artist == artists[0]
+            else (Recording('itunes-store','3','Make Me Feel',(artists[1],),'',('Tech House',),125),))
+        edge = RelatedArtist(artists[1],'00000000-0000-0000-0000-000000000002',
+            'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
+            artists[0],datetime.now(timezone.utc))
+        curator = HyphyCuratorRefill(enabled=True)
+        roller = RollingQueue(curator)
+        with (patch('hyphy_curator.sources.public_catalog_search',return_value=catalog),
+              patch.object(curator,'related_artists',return_value=(edge,)),
+              patch.object(session.catalog,'linked_reference',return_value=('apple-music','3'))):
+            curator.hints(session.rolling_queue_snapshot(),order,'mainstage',(edge,))
+            self.assertEqual(curator.future.result(timeout=2)[0]['title'],'Make Me Feel')
+            roller.tick(session,30)
+            job = session.catalog_job
+            self.assertEqual(job.terms,['John Summit Make Me Feel'])
+            self.assertIsNone(job.rolling_identity[-1])
+            self.assertEqual(job.bpm_min,112.5)
+            self.assertAlmostEqual(job.bpm_max,138.75)
+            job.authorize()
+            job.phase = 'read'
+            wrong_folder = {**native['b'],'engine':{**native['b']['engine'],'folder_id':'other'}}
+            wrong_provider = {**native['b'],'catalog':{'provider':'apple-music','track_id':'3'}}
+            self.read_timed_catalog_rows([wrong_folder,wrong_provider,native['c'],native['d'],native['b']])
+            self.assertEqual((job.examined,job.matched),(5,1))
+            self.assertEqual(job.seen,{native['b']['id']})
+            job.finish()
+            roller.tick(session,30)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['b']['id'])
+        self.assertEqual(session.state['queuedUpdate']['status'],'needs-analysis')
+        self.assertIs(session.state['order'],order)
+
     def test_rolling_replaces_only_its_failed_catalog_lookup_after_cleanup(self):
         self.session.plan(['a','b'])
         self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},

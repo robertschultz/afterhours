@@ -5,7 +5,7 @@ from time import monotonic
 import logging
 import re
 
-from hyphy_engine import copilot_commands, curated_opening, dj_settings, genre_redirect, genre_trajectory, tempo_planner
+from hyphy_engine import copilot_commands, curated_opening, deck_rotation, dj_settings, genre_redirect, genre_trajectory, tempo_planner
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, locator_digest, recording_id
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.hyphy_curator_refill import (CHRISTIAN_GENRES, DIRECTED_GENRES, EXPLICIT_ROTATION_LIMIT, GENRE_REDIRECT,
@@ -15,7 +15,7 @@ from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, credited_names, normalized, rank_candidates, set_slot, style_for
 from hyphy_engine.playback_requests import matches_opening_selector, normalized_intent
 from hyphy_engine.queue_eligibility import (automatic_measured_fit_miss, automatic_scan_miss, ordinary_tail_scope,
-                                            requires_distinct_artist_rotation)
+                                            requires_distinct_artist_rotation, unprotected_automatic_choice)
 from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         RollingCatalogRevoked, ordinary_tail_catalog_witness, related_catalog_witness,
@@ -797,6 +797,14 @@ class RollingQueue:
                                 session,state,staged,style,related,pending['id']):
                             return
                     if len(available) < 2:
+                        if (len(requested)==1 and max(state['entryCadence'])<=60
+                                and lookahead_seconds>=EXPLICIT_RESERVE_BOOTSTRAP_SECONDS
+                                and not (trajectory or requested_era(state) or genre_redirect.active(state))
+                                and self.start_timed_reserve_page(session,state,order,style,genre_peers,
+                                                                  draft_id=pending['id'])):
+                            session.event('Looking up future tracks while the next track is being verified.',
+                                          'hyphy-curator-discovery',stage='native-reserve-during-analysis')
+                            return
                         self.search(session, state, staged, style, timed_set, lookahead=True, relations=related_artists,
                                     direction_limit=direction_limit)
                 return
@@ -2120,13 +2128,13 @@ class RollingQueue:
             backoff = job.genre_page_index, retry_at, job.clock
         self.opening_genre_pages[job.genre_page] = offset, backoff
 
-    def start_timed_reserve_page(self, session, state, order, style, relations=()):
-        authority = self.early_native_authority(session, reserve_page=True)
+    def start_timed_reserve_page(self, session, state, order, style, relations=(), *, draft_id=None):
+        authority = self.early_native_authority(session, reserve_page=True,draft_id=draft_id)
         return bool(authority and authority[0] != self.early_native_slot
                     and self.search(session,state,order,style,True,early_authority=authority,reserve_supply=True,
-                                    relations=relations))
+                                    relations=relations,draft_reserve_id=draft_id))
 
-    def early_native_authority(self, session, *, single_successor=False, reserve_page=False):
+    def early_native_authority(self, session, *, single_successor=False, reserve_page=False, draft_id=None):
         """Bind an early catalog step to the fresh native pair and the prepared route."""
         state = session.state
         if (not timed_refill_allowed(state) or state['phase'] != 'playing' or state.get('resumeBlocked')
@@ -2135,7 +2143,7 @@ class RollingQueue:
         index = state['index']
         upcoming = tuple(row['id'] for row in state['order'][index:])
         plan = session.state.get('executionPlan') or {}
-        eligible_count = range(2,7) if reserve_page else (2, 3) if single_successor else (3,)
+        eligible_count = (1,2) if draft_id else range(2,7) if reserve_page else (2,3) if single_successor else (3,)
         if len(upcoming) not in eligible_count or not plan.get('applied') or tuple(plan.get('orderIds', ())[index:]) != upcoming:
             return None
         try:
@@ -2145,10 +2153,34 @@ class RollingQueue:
         if reserve_page and requested_opening_genres(state) and (
                 current.get('loaded') is not True or cued.get('loaded') is not True):
             return None
+        draft_scope = ()
+        if draft_id:
+            draft = state.get('queuedUpdate') or {}
+            pool = session.background_job
+            tracks = draft.get('tracks') or ()
+            committed = tuple(row['id'] for row in state['order'])
+            staged = tuple(row['id'] for row in tracks)
+            genres = requested_opening_genres(state)
+            if (not reserve_page or session.decks!=deck_rotation.TWO or index<1 or len(genres)!=1
+                    or max(state['entryCadence'])>60 or draft.get('id')!=draft_id or draft.get('status')!='analyzing'
+                    or not draft.get('timedScope') or not session.queue_revision_authorized(draft)
+                    or not pool or pool.revision!=draft_id or not pool.navigation_idle()
+                    or len(staged)!=len(committed)+1 or staged[:-1]!=committed
+                    or not unprotected_automatic_choice(state,draft,staged[-1],keep_siblings=True)
+                    or (len(upcoming)==1 and cued.get('id')!=committed[index-1])):
+                return None
+            folder = (session.folder or {}).get('id')
+            provider = timed_reserve_provider(state['order'],folder)
+            track = tracks[-1]
+            reference = exact_native_catalog_reference(track['id'],track.get('catalog'))
+            if (not reference or reference[0]!=provider or not timed_catalog_identity(track,folder,session.loader.namespace)
+                    or not curated_opening.rolling_native_genre_matches(genres,track)):
+                return None
+            draft_scope = (draft_id,staged[-1],ordinary_tail_catalog_witness(track),cued.get('id'),id(pool))
         slot = timed_catalog_scope(state,session.folder),index,upcoming
         command = state['copilot'].get('command') or {}
         return (slot,plan.get('id'),current['deck'],cued['deck'],command.get('id'),command.get('status'),
-                tuple(state['entryCadence']),state.get('entryCadenceAnchor'),state.get('entryCadenceRevision'))
+                tuple(state['entryCadence']),state.get('entryCadenceAnchor'),state.get('entryCadenceRevision'),*draft_scope)
 
     def pending_curator(self, state, order, style, timed_set, low_reserve):
         if not timed_set and (not low_reserve or state['mixStyle']!='phrase'
@@ -2169,7 +2201,7 @@ class RollingQueue:
                low_reserve=False, direction_limit=None, ordinary_reservation=False,
                genre_request=None, genre_window=None, early_authority=None, trajectory_only=False, only_leads=None,
                trajectory_member=None, reserve_supply=False, inferred_genre_page=False, tail_retry=None,
-               resumed_attempt=None, displaced=None):
+               resumed_attempt=None, displaced=None, draft_reserve_id=None):
         tail = order[-1]
         tempo_scope = discovery_genre_tempo(state,order)
         handoff,(low,high) = tempo_scope
@@ -2192,7 +2224,7 @@ class RollingQueue:
                 return False
             if strict_reserve:
                 if (len(opening_genres)!=1 or max(state['entryCadence']) > 60
-                        or len(order)-state['index']-1 < 1 or requested_era(state)):
+                        or (len(order)-state['index']-1 < 1 and not draft_reserve_id) or requested_era(state)):
                     return False
             else:
                 genres = (style,)
@@ -2255,7 +2287,8 @@ class RollingQueue:
                 return True
             if not style:
                 return False
-        previous = credit(tail.get('artist'))
+        reserve_draft = (session.state['queuedUpdate']['tracks'][-1],) if draft_reserve_id else ()
+        previous = credit((reserve_draft[0] if reserve_draft else tail).get('artist'))
         if trajectory or dated_curator or genres:
             leads = tuple(lead for lead in leads if not previous & credit(lead['artist']))
         if genres and not reserve_supply:
@@ -2396,8 +2429,8 @@ class RollingQueue:
             if genres:
                 native_reference = identified.get(term, {}).get('native_reference')
                 folder = (state.get('catalogFolder') or {}).get('id')
-                used = {row['id'] for row in order}
-                used_works = work_history(order)
+                used = {row['id'] for row in (*order,*reserve_draft)}
+                used_works = work_history((*order,*reserve_draft))
                 job.target = job.quota = 1
                 job.reuse_matches = True
                 job.max_rows = 8
@@ -2541,7 +2574,8 @@ class RollingQueue:
                             raise BridgeError('The native fallback lost its playback window. The playing queue was kept.')
                         if ((kind or genres) and early_authority
                                 and self.early_native_authority(session, single_successor=bool(genres),
-                                                               reserve_page=reserve_supply) != early_authority):
+                                                               reserve_page=reserve_supply,
+                                                               draft_id=draft_reserve_id) != early_authority):
                             raise RollingCatalogRevoked()
 
                 job.authorize = authorize

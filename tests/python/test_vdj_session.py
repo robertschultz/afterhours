@@ -163,26 +163,30 @@ class SessionTests(unittest.TestCase):
         self.enterContext(patch.object(session,'sleep'))
         evidence = {'id':track['id'],'title':track['title'],'duration':420,'points':[],
                     'energyMap':{'reportDigest':'fixture'},'variableTempo':False}
-        native_entry = {'entryBeat':84.0,'entrySeconds':6.25}
-        for interval, duration in ((210,420),(300,420),(300,178)):
+        for interval, duration, entry_beat, applied_bpm in (
+                (210,420,84,124),(300,420,84,124),(300,309,72,120),(300,178,84,124)):
             with self.subTest(interval=interval,duration=duration):
+                native_entry = {'entryBeat':entry_beat,'entrySeconds':.25+(entry_beat-72)/2}
                 rows = [{'seconds':index*.5,'duration':.5,'rmsDb':-14,'lowDb':-20,'highDb':-24,'crestDb':8}
                         for index in range(duration*2)]
                 peer = self.fraction_peer(track,locator,scale=duration,offset=72,anchor=.25)
-                scope = cue_planner.long_cadence_cue_scope([interval],{'entryBeat':84.0,'targetBpm':124.0})
+                scope = cue_planner.long_cadence_cue_scope([interval],{'entryBeat':entry_beat,'targetBpm':applied_bpm})
                 with patch.object(cue_planner,'measured_rows',return_value=rows):
                     cues = session.measure_cues(peer,track,{**evidence,'duration':duration},120,30,
                                                 timed=True,cadence_scope=scope)
                 self.assertLessEqual(len([cmd for cmd in peer.commands if cmd.endswith('%')]),10)
                 self.assertTrue(cues and all(cue['replayVerified'] for cue in cues))
-                current = {'id':track['id'],'beatPosition':102.0,'bpm':124.0}
+                current = {'id':track['id'],'beatPosition':entry_beat+18,'bpm':applied_bpm}
                 plan = {'applied':True,'selections':[{'id':cues[0]['id'],'trackId':track['id']}]}
                 state = {'index':0,'executionPlan':plan,
                          'analysis':{'tracks':[{**evidence,'duration':duration,'cueCandidates':cues}]}}
                 result = copilot_commands.retime(state,current,16,entry_interval=interval,actual_entry=native_entry)
                 self.assertEqual(result['requestedEntryInterval'],interval)
                 self.assertEqual(result['fadeBeats'],16)
-                if duration == 420:
+                if duration == 309:
+                    self.assertEqual(result['plannedEntryInterval'],300)
+                    self.assertAlmostEqual((result['endBeat']-72)/2+.25,308.25)
+                elif duration == 420:
                     self.assertAlmostEqual(result['plannedEntryInterval'],interval,delta=2)
                 else:
                     self.assertLess(result['plannedEntryInterval'],duration)

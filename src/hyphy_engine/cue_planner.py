@@ -184,11 +184,14 @@ def propose_offsets(evidence, rows, anchor_seconds, bpm, target_bpm, seconds, li
         # A confirmed live opener uses its captured grid cursor. Unplayed
         # candidates begin with two ordinary early entries for the fitter.
         origin = ranked[0] if cadence_entry is None else cadence_entry
+        # The requested beat may be inside a valid outro even when a full
+        # measured excerpt beginning there would end after the recording.
+        last_cue_bar = 4 * math.floor(((end-.5-anchor_seconds)/period - span - blend)/4)
         for distance in cadence_targets:
             if len(ranked) >= limit:
                 break
             target = origin + distance
-            bar = 4 * round((target-span)/4)
+            bar = min(4 * round((target-span)/4), last_cue_bar)
             nearby = (offset for offset in (bar-4, bar, bar+4) if 0 <= offset < last_offset)
             eligible = possibilities + [(score, offset) for offset in nearby
                                         if (score := signal_score(offset)) is not None]

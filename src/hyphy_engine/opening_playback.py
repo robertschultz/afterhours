@@ -261,7 +261,7 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         with s.lock:
             authorize()
             if rolling is not None:
-                rolling.prefetch_opening_hints(s)
+                rolling.prefetch_opening_hints(s, verified_opener=True)
         job=BackgroundAnalysis(s,startup['id'],[first],s.analysis_cache)
         s.background_job=job
         if getattr(s.loader,'supports_scoped_load',False) is True:

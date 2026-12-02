@@ -928,8 +928,9 @@ class OpeningTests(unittest.TestCase):
 
                 session.telemetry=readback
                 active_receipts=[]
-                def prefetch(_roller,owner):
+                def prefetch(_roller,owner,*,verified_opener=False):
                     state=owner.snapshot()
+                    self.assertTrue(verified_opener)
                     self.assertIs(threading.current_thread(),owner.worker)
                     self.assertEqual(state['startup']['status'],'analyzing')
                     self.assertTrue(state['telemetry']['decks'][0]['playing'])

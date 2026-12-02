@@ -162,9 +162,38 @@ def short_or_overlong(track):
             or exceeds_scan_duration(track))
 
 
-def catalog_evidence(crate, direction, candidates, *, excluded_ids=(), style_aliases=()):
+def catalog_recording(track, locator):
     from hyphy_curator.catalog import Recording
 
+    artist, title = track.get('artist'), track.get('title')
+    if not artist or not title or short_or_overlong(track):
+        return None
+    artists = tuple(credited_names(artist).values())
+    if not artists:
+        return None
+    year = release_year(track)
+    return Recording(*locator, title, artists, '', (track['genre'],) if track.get('genre') else (),
+                     track.get('bpm'), version=track.get('remix') or None,
+                     released_on=date(year, 1, 1) if year else None, duration_seconds=track.get('duration') or None,
+                     camelot=track.get('camelot'), genre_evidence='native:track-tag' if track.get('genre') else None)
+
+
+def observe_native_opener(track):
+    """Send detached exact catalog facts to the optional Curator observer."""
+    locator = exact_native_catalog_reference(track.get('id'), track.get('catalog'))
+    duration = track.get('duration')
+    if not locator or type(duration) not in (int,float) or not isfinite(duration) or duration < MIN_DURATION_SECONDS:
+        return
+    from hyphy_curator import opening
+
+    observe = getattr(opening,'observe_opening_context',None)
+    if callable(observe):
+        recording = catalog_recording(track,locator)
+        if recording is not None:
+            observe(recording)
+
+
+def catalog_evidence(crate, direction, candidates, *, excluded_ids=(), style_aliases=()):
     years = direction.start_year is not None or direction.end_year is not None
     lookup = ' '.join(part for part in (direction.artist, direction.title, *direction.genres) if part)
     cached = crate.planner_facts(lookup, None, 0) if crate is not None else ()
@@ -188,19 +217,10 @@ def catalog_evidence(crate, direction, candidates, *, excluded_ids=(), style_ali
             # Older crate rows are still useful as leads. Their cache IDs
             # cannot authorize a provider search result or a native move.
             locator = ('native-crate',track_id)
-        artist = track.get('artist')
-        title = track.get('title')
-        if not locator or locator in records or not artist or not title or short_or_overlong(track):
-            continue
-        year = release_year(track)
-        artists = tuple(credited_names(artist).values())
-        if not artists:
-            continue
-        records[locator] = Recording(*locator, title, artists, '', (track['genre'],) if track.get('genre') else (),
-                                     track.get('bpm'), version=track.get('remix') or None,
-                                     released_on=date(year, 1, 1) if year else None, duration_seconds=track.get('duration') or None,
-                                     camelot=track.get('camelot'),
-                                     genre_evidence='native:track-tag' if track.get('genre') else None)
+        if locator and locator not in records:
+            recording = catalog_recording(track,locator)
+            if recording is not None:
+                records[locator] = recording
     return tuple(records.values())
 
 

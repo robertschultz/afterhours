@@ -189,6 +189,31 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         self.assertEqual([call.kwargs['stage'] for call in activity.call_args_list], ['searching','leads'])
         self.assertIn('lead for Hyphy Engine to verify', activity.call_args.args[0])
 
+    def test_opening_prefetch_reuses_exact_genre_future_after_cue_measurement(self):
+        opener = exact_track('a','Opening Artist','beatport','100')
+        lead = {'artist':'Different Artist','title':'Next Record'}
+        lookup = Mock(return_value=(lead,))
+        curator = HyphyCuratorRefill(lookup, enabled=True)
+        roller = RollingQueue(curator)
+        state = {'id':'set','startedAt':1,'index':0,'entryCadence':[30,60],
+                 'order':[opener],'catalogFolder':{'id':'active'},'setlist':{'allowReorder':True},
+                 'curatorOpeningGenres':['funky house']}
+        session = Mock()
+        session.rolling_queue_snapshot.return_value = state
+        with patch('hyphy_engine.hyphy_curator_refill.propose_native_genre',return_value=()):
+            roller.prefetch_opening_hints(session)
+            future = curator.future
+            future.result(timeout=2)
+            measured = {**state,'order':[{**opener,'engineChecked':True}],
+                        'executionPlan':{'id':'measured','applied':True}}
+            self.assertEqual(curator.hints(measured,measured['order'],'funky house',(),crate=session.crate),(lead,))
+        self.assertIs(curator.future,future)
+        self.assertEqual(curator.requested_plan,'measured')
+        lookup.assert_called_once()
+        self.assertEqual(lookup.call_args.kwargs['phase_genres'],('funky house',))
+        session.discover_more.assert_not_called()
+        session.start.assert_not_called()
+
     @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
     def test_dated_continuation_filters_incompatible_and_unsupported_candidates(self):
         from hyphy_curator.catalog import Recording

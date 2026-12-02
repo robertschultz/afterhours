@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from itertools import combinations
 from time import monotonic
+import logging
 import re
 
 from hyphy_engine import copilot_commands, curated_opening, dj_settings, genre_redirect, genre_trajectory
@@ -23,6 +24,7 @@ from hyphy_engine.vdj_session import song_identity
 from hyphy_engine.track_metadata import repeats_work, work_history
 
 
+LOG = logging.getLogger(__name__)
 MAX_VERIFIED_REFERENCES = 128
 NATIVE_MISSES_BEFORE_FALLBACK = 2
 ORDINARY_RELATED_SEARCH_SECONDS = 4
@@ -279,6 +281,34 @@ class RollingQueue:
         self.ordinary_peer_attempt = None
         self.ordinary_peer_window = None
         self.ordinary_tail_retry = None
+
+    def prefetch_opening_hints(self, session):
+        """Start read-only discovery while the isolated opener scan is running."""
+        if not self.hyphy_curator.enabled:
+            return
+        state = session.rolling_queue_snapshot()
+        order = state['order']
+        direction = normalized(state.get('agentDirection'))
+        if (len(order) != 1 or not state['setlist']['allowReorder']
+                or EXPLICIT_ROTATION_LIMIT.search(direction) or genre_redirect.active(state)):
+            return
+        genres, era = requested_opening_genres(state), requested_era(state)
+        if state.get('entryCadence'):
+            style = genres[0] if genres else timed_style(state, order[0])
+        else:
+            style = ordinary_style(state, order, genres[0] if genres else ordinary_requested_style(state))
+        options = {'crate':session.crate} if era or genres else {}
+        try:
+            neighbors = ()
+            related = getattr(self.hyphy_curator, 'related_artists', None)
+            if not (genres or era) and callable(related):
+                neighbors = tuple(edge for edge in related(tuple(order))
+                    if isinstance(edge, RelatedArtist) and edge.public_seed_id() and artist_matches(order[0], edge.anchor))
+            self.hyphy_curator.hints(state, order, style, neighbors, activity=session.event,
+                                    searched=self.searched, **options)
+        except (BridgeError, OSError, RuntimeError, ValueError) as error:
+            # The opener still owns transport. The normal refill can retry.
+            LOG.debug('Opening discovery prefetch unavailable: %s', type(error).__name__)
 
     def refresh_verified_references(self, state, catalog):
         scope = playback_feedback_scope(state)

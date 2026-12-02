@@ -412,6 +412,13 @@ class HyphyCuratorRefill:
         excluded = frozenset(searched)
         now = self.clock()
         if self.future is not None:
+            plan = state.get('executionPlan') or {}
+            command = ((state.get('copilot') or {}).get('command') or {}).get('id')
+            if (self.pending_key == key and self.requested_plan is None and self.requested_command == command
+                    and plan.get('applied') is True):
+                # A read-only prefetch may precede the opening cue plan. Bind
+                # its retry lease once the same run has a measured plan.
+                self.requested_plan = plan.get('id')
             if not self.future.done():
                 return ()
             prior = self.key[0] if self.key else None

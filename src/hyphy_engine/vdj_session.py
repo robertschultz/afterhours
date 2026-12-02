@@ -5165,7 +5165,7 @@ class DJSession:
             if immediate:
                 from hyphy_engine.opening_playback import start_and_prepare
                 order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id,
-                    opening_variety=opening_variety,**({'single':True} if single else {}),
+                    opening_variety=opening_variety,**({'single':True,'rolling':rolling} if single else {}),
                     **({'replaces_rejected':_replaces_rejected} if _replaces_rejected else {}))
                 target=planned['targetBpm'];active,index=1,0
             elif resume:

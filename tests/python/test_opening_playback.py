@@ -826,7 +826,7 @@ class OpeningTests(unittest.TestCase):
             s.stop();s.worker.join(2)
 
     def test_one_record_starts_before_analysis_then_reuses_the_rolling_worker(self):
-        for outcome in ('refill','unmeasurable opener','physical spare busy','late physical spare',
+        for outcome in ('refill','unmeasurable opener','physical spare busy','late physical spare','automix active',
                         'changed native folder','foreign before cue','foreign before Play','folder before Play'):
             with self.subTest(outcome=outcome):
                 session,report,trace,_,_,_,_=self.forrest_opening()
@@ -919,7 +919,7 @@ class OpeningTests(unittest.TestCase):
                     if field=='deck_number':return deck
                     if field=='crossfader':return 0
                     if field=='crossfader_side' and deck==1:return argument=='left'
-                    if field=='automix':return False
+                    if field=='automix':return outcome=='automix active'
                     if field=='selection_id' and deck==1:return identity(peer.locator)
                     if field=='recording_id' and deck==1:return 'virtualdj:'+identity(peer.locator)
                     if field=='playing' and deck==4:
@@ -1009,12 +1009,16 @@ class OpeningTests(unittest.TestCase):
                     self.assertNotIn('prefetch-successor',trace)
                     if outcome=='foreign before cue':self.assertEqual(trace,[])
                     continue
-                if outcome.endswith('spare') or outcome=='physical spare busy':
+                if outcome in ('physical spare busy','late physical spare','automix active'):
                     self.assertFalse(active_receipts)
                     self.assertNotIn('deck 1 play',trace)
                     self.assertNotIn('prefetch-successor',trace)
                     self.assertIn('opening start was cancelled',state['message'])
-                    if outcome=='physical spare busy':self.assertFalse(trace)
+                    if outcome=='automix active':
+                        self.assertIn('VirtualDJ Automix is active',state['message'])
+                    else:
+                        self.assertIn('VirtualDJ deck 4 is playing',state['message'])
+                    if outcome!='late physical spare':self.assertFalse(trace)
                     continue
                 self.assertEqual(len(active_receipts),1, (state['message'],trace))
                 self.assertEqual(trace.count('deck 1 play'),1)

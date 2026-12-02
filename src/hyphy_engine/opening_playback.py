@@ -614,9 +614,11 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                 s.event('The opening catalog changed before the next native action.', 'opening-folder',
                         stage=stage, expectedRoot=search_root_class(folder_id), observedRoot=search_root_class(observed))
             raise BridgeError('The browser folder changed before the opening. The selected recording was kept paused.')
-        if (as_bool(s.read(client,'automix'))
-                or any(as_bool(s.read(client,'playing',deck)) for deck in single_roster)):
-            raise BridgeError('A deck started manually or Automix is active. The opening start was cancelled.')
+        if as_bool(s.read(client,'automix')):
+            raise BridgeError('VirtualDJ Automix is active. The opening start was cancelled.')
+        for deck in single_roster:
+            if as_bool(s.read(client,'playing',deck)):
+                raise BridgeError(f'VirtualDJ deck {deck} is playing. The opening start was cancelled.')
 
     def authorize_solo_opening():
         s.check()

@@ -41,7 +41,7 @@ class FixtureTransport:
     supports_stems = False
     supports_continuous_loops = True
 
-    def __init__(self, rows):
+    def __init__(self, rows, *, audio_frames=None):
         self.rows = rows
         self.scope = digest('fixture-catalog')
         self.by_digest = {t['engine']['selection_id']: t for t in rows}
@@ -60,6 +60,7 @@ class FixtureTransport:
         self.dropped_recording = None
         self.first_on_air_sample = 0
         self.catalog_budget = local()
+        self.audio_frames = audio_frames
 
     def time(self):
         return 1_795_970_000 + self.seconds
@@ -67,10 +68,19 @@ class FixtureTransport:
     def monotonic(self):
         return self.seconds
 
+    def audio_frame(self):
+        decks = tuple((deck.track['id'], deck.track['bpm'], deck.position, deck.ratio, deck.loop_start, deck.loop_beats,
+                       tuple(deck.controls[key] for key in ('eq_low_freq','eq_mid_freq','eq_high_freq','level')))
+                      if deck.playing and deck.track else None for deck in (self.decks[1],self.decks[2]))
+        return self.seconds, self.crossfader, decks
+
     def sleep(self, duration):
         if duration < 0:
             raise ValueError('Cannot advance a negative duration.')
         with self.lock:
+            capture = self.audio_frames is not None and duration > 0
+            if capture:
+                before = self.audio_frame()
             self.seconds += duration
             if any(self.decks[number].playing for number in (1, 2)):
                 self.playback_seconds += duration
@@ -91,6 +101,8 @@ class FixtureTransport:
             signal = any((1 - self.crossfader if n == 1 else self.crossfader) *
                          self.decks[n].controls['level'] > .02 for n in active)
             self.timeline.append((round(self.seconds, 3), signal))
+            if capture:
+                self.audio_frames.append((before,self.audio_frame()))
         yield_thread(0)
 
     @contextmanager
@@ -161,6 +173,7 @@ class FixtureTransport:
                     and deck.track['id'] == pending['recordingId'] and deck.clock > pending['clock'] + .001):
                 self.advancing_starts.append({
                     'commandAt': pending['commandAt'], 'firstAdvancingReadAt': round(self.seconds, 4),
+                    **({'fixturePlaySeconds': pending['fixturePlaySeconds']} if self.audio_frames is not None else {}),
                     'recordingId': pending['recordingId'], 'deck': number,
                     'activePlaybackAt': round(self.playback_seconds, 4),
                     'advanceBeats': round(deck.clock - pending['clock'], 4),
@@ -205,7 +218,7 @@ class FixtureTransport:
                         deck.synced = True
                     deck.playing = True
                     deck.start_observation = {'commandAt': round(self.seconds, 4), 'clock': deck.clock,
-                                              'recordingId': deck.track['id']}
+                                              'recordingId': deck.track['id'], 'fixturePlaySeconds': self.seconds}
                 elif kind == 'pause':
                     deck.playing = False
                 elif kind in ('unload', 'unload_if_paused'):

@@ -392,6 +392,36 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertNotIn('openingRecovery',self.session.snapshot()['catalogSearch'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cached_probe_unavailable_does_not_hide_the_public_shortlist(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.catalog import CatalogTemporarilyUnavailable
+
+        chosen = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        cached = {**self.native_opening('Recent Disco','netsearch://bp202'),'genre':'Disco'}
+        self.session.crate.upsert(cached,source='analysis',analysis='analyzed')
+        job = CatalogSearch(self.session,['Public rank'], '', '', 40, 300, clock=lambda:self.now,
+            authorize=lambda:None,search_services=True,opening_nonce='test',opening_picks=(lambda row:True,),
+            opening_recovery=curated_opening.native_genre_recovery(chosen,self.session.catalog.keywords))
+        root = 'beatport:'
+        peer = ExactSearchPeer(root,{(root,'Public rank'):(('netsearch://bp12','Public rank',300_000),)})
+        native_selected = self.session.catalog.selected
+
+        def selected(*args,**kwargs):
+            if job.cached_opening_deadline is not None:
+                raise CatalogTemporarilyUnavailable()
+            return native_selected(*args,**kwargs)
+
+        with patch.object(self.session.catalog,'selected',side_effect=selected):
+            for _ in range(45):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .25
+        self.assertTrue(job.done)
+        self.assertEqual(job.first_playable,'virtualdj:'+identity('netsearch://bp12'))
+        self.assertNotIn('openingRecovery',self.session.snapshot()['catalogSearch'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_cached_probe_rechecks_the_native_folder_before_sending_its_exact_search(self):
         from hyphy_curator.opening import OpeningBrief
 

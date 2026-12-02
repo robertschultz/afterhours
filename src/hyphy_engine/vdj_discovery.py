@@ -458,7 +458,11 @@ class CatalogSearch:
         try:
             selected = s.catalog.selected(client, True)
             empty_row = selected is None
-        except CatalogTemporarilyUnavailable:raise
+        except CatalogTemporarilyUnavailable:
+            if self.cached_opening_deadline is None:
+                raise
+            self.next_ranked_opening_search()
+            return
         except BridgeDeadlineReached:
             if self.related_prefetch or self.genre_page or exact_peer:
                 raise

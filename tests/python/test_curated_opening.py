@@ -1,5 +1,6 @@
 import json
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from datetime import date
 from types import SimpleNamespace
@@ -49,13 +50,133 @@ class CuratedOpeningTests(unittest.TestCase):
         self.resolver = Mock(return_value=opening())
         self.planner = Mock(side_effect=AssertionError('Do not use the legacy planner for a curated opening'))
         self.agent = DJAgent(self.session, clock=lambda:self.now, opening_resolver=self.resolver, evaluator=self.planner)
-        self.agent.enable(True, seconds=60, requests=5)
+        self.agent.enable(True, seconds=60, requests=5, talk=True)
 
     def test_native_adapter_reads_automix_for_the_guarded_opener(self):
         peer=Mock()
         peer.query.return_value=False
         self.assertIs(VirtualDJConnection(peer).read(Reading('automix')),False)
         peer.query.assert_called_once_with('automix','bool')
+
+    def test_typed_funky_house_uses_the_curated_opening_from_an_idle_manual_booth(self):
+        text='play a funky house set'
+        self.agent.disable()
+        self.session.restore_lead_mode('off')
+        selections=opening()
+        self.resolver.return_value=curated_opening.OpeningSelection('open',
+            SimpleNamespace(start_year=None,end_year=None,genres=('funky house',)),selections.leads)
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'verify_manual_opening') as verify,
+              patch.object(self.session,'discover_more') as discover,
+              patch.object(self.session,'start_rolling_opening') as start):
+            state=self.agent.message(text,source='typed',message_id='curated-house',
+                                     approved=True,approve_preparation=True)
+            request=state['playbackRequest']
+            self.assertEqual((request['id'],request['source'],request['status']),
+                             ('curated-house','typed','choosing'))
+            self.assertTrue(request['curatedOpening'])
+            self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'all')
+            verify.assert_called_once()
+            self.assertTrue(state['allowance']['typedTurn'])
+            self.assertEqual(state['allowance']['remaining'],2)
+            self.assertIsNone(state['curation'])
+            self.resolver.assert_called_once()
+            discover.assert_called_once()
+            self.assertTrue(discover.call_args.kwargs['search_services'])
+            self.assertEqual([term for term,_ in discover.call_args.kwargs['opening_shortlist']],
+                             ['Exact opener','An alternate'])
+            witness={**self.native_opening(), 'genre':'Funky House'}
+            folder=witness['engine']['folder_id']
+            self.session.folder={'id':folder,'name':'Beatport'}
+            self.session.update(phase='catalog-ready',candidates=[witness],catalogSearch={
+                'status':'complete','folder':folder,'openingNonce':request['firstRecordSearch'],
+                'firstPlayableId':witness['id'],'foundIds':[witness['id']]})
+            self.agent.tick(force=True)
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args,(witness['id'],))
+            self.assertEqual(self.agent.playback_request['status'],'starting')
+            self.assertEqual(self.session.state['curatorOpeningGenres'],['funky house'])
+        self.planner.assert_not_called()
+
+    def test_talk_keeps_its_budget_while_manual_and_waits_for_curator_before_taking_over(self):
+        self.session.restore_lead_mode('off')
+        self.agent.tick(force=True)
+        self.assertEqual(self.agent.snapshot()['allowance']['remaining'],5)
+        future=Future()
+        with (patch('hyphy_engine.curated_opening.begin',return_value=future),
+              patch.object(self.session,'connect',return_value=nullcontext(object())),
+              patch.object(self.session,'read',side_effect=lambda _client,field,deck=None:4 if field=='deck_count' else False) as read,
+              patch.object(self.session,'discover_more') as discover):
+            state=self.agent.message('play funky house',source='voice',message_id='manual-voice',approved=True)
+            self.assertEqual(state['status'],'pending')
+            self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'off')
+            read.assert_not_called()
+            future.set_result(opening())
+            self.agent.tick(force=True)
+            request=self.agent.snapshot()['playbackRequest']
+            self.assertEqual((request['id'],request['source'],request['status']),('manual-voice','voice','choosing'))
+            self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'all')
+            self.assertEqual([call.args[2] for call in read.call_args_list if call.args[1]=='playing'],[1,2,3,4])
+            self.agent.message('play funky house',source='voice',message_id='manual-voice',approved=True)
+            discover.assert_called_once()
+
+    def test_a_native_playing_spare_keeps_manual_ownership_and_reports_the_reason(self):
+        self.session.restore_lead_mode('off')
+        before=self.session.snapshot()
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'connect',return_value=nullcontext(object())),
+              patch.object(self.session,'read',side_effect=lambda _client,field,deck=None:4 if field=='deck_count' else deck==3),
+              patch.object(self.session,'discover_more') as discover):
+            state=self.agent.message('play funky house',source='voice',message_id='occupied-booth',approved=True)
+        request=state['playbackRequest']
+        self.assertEqual((request['id'],request['status']),('occupied-booth','failed'))
+        self.assertIn('playing under manual control',request['message'])
+        after=self.session.snapshot()
+        for key in ('id','order','telemetry','phase','copilot'):
+            self.assertEqual(after[key],before[key])
+        discover.assert_not_called()
+
+    def test_status_and_an_explicit_off_command_do_not_take_over_a_manual_booth(self):
+        self.session.restore_lead_mode('off')
+        self.agent.message('what is playing',source='voice',message_id='status',approved=True)
+        self.agent.message('Copilot off',source='voice',message_id='off',approved=True)
+        self.agent.tick(force=True)
+        state=self.agent.snapshot()
+        self.assertEqual(state['allowance']['remaining'],5)
+        self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'off')
+        self.resolver.assert_not_called()
+        self.planner.assert_not_called()
+
+    def test_a_named_request_cannot_rearm_a_playing_manual_deck(self):
+        self.session.restore_lead_mode('off')
+        self.session.update(telemetry={'decks':[{'deck':1,'playing':True}]})
+        for source,prep in [('voice',False),('typed',True)]:
+            state=self.agent.message('play funky house',source=source,message_id=f'occupied-{source}',
+                                     approved=True,approve_preparation=prep)
+            reply=state['messages'][-1]
+            self.assertEqual(reply['playbackStatus'],'blocked')
+            self.assertIn('playing under manual control',reply['text'])
+            self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'off')
+        self.resolver.assert_not_called()
+
+    def test_optional_paid_session_curation_does_not_enable_manual_booth(self):
+        self.session.restore_lead_mode('off')
+        state=self.agent.message('play a funky house set',source='typed',message_id='paid-manual',
+                                 approved=True,approve_preparation=True,approve_session_curation=True)
+        self.assertEqual(state['playbackRequest']['status'],'failed')
+        self.assertIn('before starting a set with session curation',state['playbackRequest']['message'])
+        self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'off')
+        self.resolver.assert_not_called()
+
+    def test_an_unresolved_play_direction_does_not_enable_manual_booth(self):
+        self.session.restore_lead_mode('off')
+        self.resolver.return_value=curated_opening.OpeningSelection('other',None,())
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'verify_manual_opening') as verify):
+            state=self.agent.message('play chess',source='voice',message_id='non-music',approved=True)
+        self.assertEqual(state['playbackRequest']['status'],'failed')
+        self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'off')
+        verify.assert_not_called()
 
     def test_spoken_set_uses_curated_recordings_and_starts_one_verified_edition(self):
         spoken = 'Could you take me back to a late-90s club floor for a while?'

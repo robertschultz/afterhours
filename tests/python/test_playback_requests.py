@@ -342,7 +342,7 @@ class PlaybackRequestTests(unittest.TestCase):
             clear.assert_not_called()
         request = state['playbackRequest']
         self.assertEqual((request['id'], request['status']), ('fresh-after-takeover','failed'))
-        self.assertEqual(request['message'], 'The booth is in manual mode. Turn on automatic selection and mixing before starting a new set.')
+        self.assertEqual(request['message'], 'A curated opening is unavailable. The booth is still in manual mode.')
         self.assertEqual(duplicates['messages'], state['messages'])
         agent.tick(force=True)
         self.assertEqual(agent.snapshot()['playbackRequest'], request)

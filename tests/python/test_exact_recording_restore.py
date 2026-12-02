@@ -226,6 +226,19 @@ class ExactRestoreTests(unittest.TestCase):
         self.assertEqual(peer.stages,[])
         self.assertEqual(peer.values['deck 2 get_filepath'],'netsearch://bp799')
 
+    def test_failed_occupant_guard_requires_a_canonical_service_locator(self):
+        for original in ('netsearch://BP710','netsearch://va710','/Music/local.mp3'):
+            with self.subTest(original=original):
+                peer = Peer()
+                peer.values.update({'deck 2 loaded':True,'deck 2 get_filepath':original,'deck 2 deck_has_error':True})
+                target = paused_load_target(peer,2)
+                with self.assertRaisesRegex(BridgeError,'No replacement was loaded'):
+                    dispatch_exact_load(peer,2,ExactRecording(identity(LOCATOR),LOCATOR),identity(LOCATOR),
+                        identity('beatport:'),target,expected_occupant=identity(original))
+                self.assertEqual(peer.sent,[])
+                self.assertEqual(peer.values['deck 2 get_filepath'],original)
+                self.assertNotIn('$hyphy_engine_failed_occupant_2',peer.variables)
+
     def test_manual_cancellation_during_lookup_prevents_load(self):
         session = self.session()
         peer = Peer()

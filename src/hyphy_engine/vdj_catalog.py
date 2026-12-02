@@ -293,7 +293,7 @@ def dispatch_empty_spare(client, deck, action, *, dispatch, on_skip=None):
 def _dispatch_failed_occupant(client, deck, action, digest, *, dispatch, on_skip):
     """Permit replacement only while the same conclusively failed row is paused."""
     locator = text_value(client.query(f'deck {deck} get_filepath','text'))
-    if not locator or identity(locator) != digest:
+    if catalog_reference(locator)[0] is None or identity(locator) != digest:
         raise BridgeError('The failed incoming recording changed. No replacement was loaded.')
     slot = f'$hyphy_engine_failed_occupant_{deck}'
     try:

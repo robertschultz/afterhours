@@ -3164,12 +3164,13 @@ class DJAgent:
         curated=request.get('curatedOpening')
         match=self.curated_opening_match if curated else None
         matched=False
-        recovered=catalog.get('openingRecovery')=='native-genre'
+        cached=catalog.get('openingRecovery')=='cached-native-genre'
+        recovered=cached or catalog.get('openingRecovery')=='native-genre'
         if track and match and match[0]==catalog.get('openingNonce'):
             if recovered:
                 recovery=curated_opening.native_genre_recovery(match[2],self.session.catalog.keywords)
                 matched=bool(recovery and (track.get('engine') or {}).get('folder_id')==folder
-                             and recovery.accepts(track))
+                             and recovery.accepts(track,cached=cached))
             else:
                 matched=any(predicate(track) for predicate in match[1])
         elif track and not curated:
@@ -3205,7 +3206,7 @@ class DJAgent:
         self.awaiting_catalog=False
         request.update(status='starting',scope='ongoing',orderIds=[identifier],startupId=startup_id,
                        message='Waiting for VirtualDJ to confirm the opening record.')
-        if recovered:request['openingRecovery']='native-genre'
+        if recovered:request['openingRecovery']=catalog['openingRecovery']
         self.state.update(status='starting',message=request['message'],direction=request['intent'])
         self.save()
         return True

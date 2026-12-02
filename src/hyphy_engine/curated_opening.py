@@ -329,14 +329,16 @@ class NativeGenreRecovery:
     direction: object
     query: str
 
-    def accepts(self, track):
+    def accepts(self, track, *, cached=False):
         from hyphy_curator.opening import opening_genre_matches
 
         duration = track.get('duration')
+        tag = track.get('genre') or ''
+        tags = rolling_native_genre_tags(self.direction.genres, tag) if cached else native_genre_tags(tag)
         return (bool(exact_native_catalog_reference(track.get('id'), track.get('catalog')))
                 and type(duration) in (int, float) and isfinite(duration) and duration >= MIN_DURATION_SECONDS
                 and not short_or_overlong(track)
-                and opening_genre_matches(self.direction.genres, native_genre_tags(track.get('genre') or '')))
+                and opening_genre_matches(self.direction.genres,tags))
 
     def pick(self, tracks):
         from hyphy_curator.opening import recommend_opening
@@ -348,6 +350,18 @@ class NativeGenreRecovery:
                         for record in evidence)
         leads = recommend_opening(self.direction, evidence=records, limit=1, discover=None)
         return by_reference[leads[0].reference]['id'] if leads else None
+
+    def cached_pick(self, crate, folder, provider, availability):
+        genres = self.direction.genres
+        aliases = (NATIVE_DISCO_COMPOSITE,) if genres == ('disco',) else ()
+        rows = crate.opening_style_evidence((*genres, *aliases), limit=8, measured_scope=(folder, provider))
+        eligible = tuple(row for row in rows if row.get('engineChecked') is True
+                         and (row.get('engine') or {}).get('selection_id')==recording_digest(row['id'],namespace='virtualdj')
+                         and not availability.blocked(row['id']) and self.accepts(row,cached=True))
+        if not eligible:
+            return None
+        picked = self.pick(eligible)
+        return next((row for row in eligible if row['id']==picked),None)
 
 
 def native_genre_recovery(selection, keywords):

@@ -2,6 +2,7 @@
 import copy
 from contextlib import nullcontext
 import re
+from sqlite3 import Error as CrateError
 import time
 from hyphy_engine import dj_settings
 from hyphy_engine.audio_analysis import exceeds_scan_duration
@@ -19,6 +20,7 @@ RELATED_PREFETCH_YIELD_SECONDS = 20
 CATALOG_RETRY_DELAYS = (1, 2, 4)
 SERVICE_ROOT_NAVIGATION_SECONDS = .8
 OPENING_GENRE_RECOVERY_ROWS = 8
+CACHED_OPENING_SECONDS = 5
 GENRE_PAGE_EMPTY_RECHECK_SECONDS = .2
 
 
@@ -100,6 +102,7 @@ class CatalogSearch:
         self.opening_pick=opening_pick
         self.opening_picks=opening_picks
         self.opening_recovery=opening_recovery
+        self.cached_opening_deadline=None
         self.recovery_rows=None
         self.first_playable=None
         self.service_opening_found=False
@@ -188,7 +191,8 @@ class CatalogSearch:
             'examined':self.examined,'added':self.added,'matched':self.matched,'latest':self.latest,
             'foundIds':list(self.opening_found) if self.opening_ready else sorted(found)[:32],
             **({'firstPlayableId':self.first_playable} if self.first_playable else {}),
-            **({'openingRecovery':'native-genre'} if self.recovery_rows is not None else {}),
+            **({'openingRecovery':'cached-native-genre'} if self.cached_opening_deadline is not None else
+               {'openingRecovery':'native-genre'} if self.recovery_rows is not None else {}),
             **({'unavailablePagePhase':self.genre_page_unavailable[0]} if self.genre_page_unavailable else {}),
             'message':message,'updated':time.time()})
         if self.external_finish and status in ('complete','error'):
@@ -251,10 +255,14 @@ class CatalogSearch:
 
     def next_ranked_opening_search(self):
         """Try the current lead in each service before moving to a lower rank."""
-        self.service_index += 1
-        if self.service_index == len(self.service_roots):
-            self.service_index = 0
+        if self.cached_opening_deadline is not None:
+            self.cached_opening_deadline = None
             self.term_index += 1
+        else:
+            self.service_index += 1
+            if self.service_index == len(self.service_roots):
+                self.service_index = 0
+                self.term_index += 1
         if self.term_index == len(self.terms):
             if self.opening_recovery is None or self.first_verified_root is None:
                 self.finish('No proposed opening recording was verified in the available VirtualDJ services.')
@@ -268,6 +276,23 @@ class CatalogSearch:
         self.last_id = None
         if self.recovery_rows is not None:
             self.publish('searching','The opening shortlist was unavailable. Checking verified recordings in the requested genre.')
+
+    def prefer_cached_opening(self, root, now):
+        recovery = self.opening_recovery
+        if recovery is None or self.term_index!=0:
+            return False
+        session = self.session
+        try:
+            track = recovery.cached_pick(session.crate,root['id'],root['provider'],session.availability)
+            query = session.catalog.keywords(track['title'],track['artist']) if track else None
+        except (CrateError, OSError, ValueError):
+            return False  # A missing cache must not change normal discovery.
+        if not query or len(query)>160 or ';' in query:
+            return False
+        self.terms = [query,*self.terms]
+        self.opening_picks = (lambda row: row['id']==track['id'] and recovery.accepts(row,cached=True), *self.opening_picks)
+        self.cached_opening_deadline = min(self.deadline,now+CACHED_OPENING_SECONDS)
+        return True
 
     def finish_opening_recovery(self):
         self.first_playable = self.opening_recovery.pick(tuple(self.recovery_rows.values()))
@@ -298,6 +323,8 @@ class CatalogSearch:
             self.service_searched=True
             if self.first_verified_root is None:
                 self.first_verified_root=self.service_index
+                if self.prefer_cached_opening(root,now):
+                    return True  # Recheck the live root after the cache read.
             return False
         if self.service_navigation is None:
             catalog.go_to_root(client,root,send=send)
@@ -356,6 +383,9 @@ class CatalogSearch:
                 if self.recovery_rows is not None:self.finish_opening_recovery()
                 elif self.retry_at is None:self.finish('Search window ended. Keeping the recordings already found.')
                 else:self.catalog_unavailable()
+                return
+            if self.cached_opening_deadline is not None and now>=self.cached_opening_deadline:
+                self.next_ranked_opening_search()
                 return
             if self.retry_at is not None:
                 if now<self.retry_at:return
@@ -458,10 +488,12 @@ class CatalogSearch:
             if matches and self.timed_reserve_scope:
                 matches = (selected['id'] == (track.get('engine') or {}).get('selection_id')
                            and selected.get('detail_read_complete') is not False)
-            if matches and self.recovery_rows is not None:
+            if matches and (self.recovery_rows is not None or self.cached_opening_deadline is not None):
                 engine = track.get('engine') or {}
                 matches = (selected['id']==engine.get('selection_id') and engine.get('folder_id')==self.folder['id']
-                           and selected.get('detail_read_complete') is not False and self.opening_recovery.accepts(track))
+                           and selected.get('detail_read_complete') is not False
+                           and (self.opening_picks[self.term_index](track) if self.cached_opening_deadline is not None
+                                else self.opening_recovery.accepts(track)))
             elif matches and self.opening_picks:
                 matches = (exact_native_catalog_reference(track['id'], track.get('catalog'))
                            and self.opening_picks[self.term_index](track))
@@ -483,6 +515,9 @@ class CatalogSearch:
             if (self.opening_ready or self.opening_picks) and self.clock()>=self.deadline:
                 if self.recovery_rows is not None:self.finish_opening_recovery()
                 else:self.finish('Search window ended. Keeping the recordings already found.')
+                return
+            if self.cached_opening_deadline is not None and self.clock()>=self.cached_opening_deadline:
+                self.next_ranked_opening_search()
                 return
             self.examined+=1
             repeated_page_row = False

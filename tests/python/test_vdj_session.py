@@ -2463,6 +2463,12 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual([row['id'] for row in result['order']], ['0','1'])
                 self.assertIsNone(result['lastQueueApplication'])
                 self.assertEqual(result['queuedUpdate']['status'], 'blocked')
+                diagnostic, = [event['foregroundPreparation'] for event in result['events']
+                               if event.get('stage')=='rolling-foreground-not-adopted']
+                self.assertEqual(diagnostic['queueRevision'],result['queuedUpdate']['id'])
+                self.assertEqual(diagnostic['stagesMs']['incomingSetup'],10_000)
+                self.assertNotIn('queueAdoption',diagnostic['stagesMs'])
+                self.assertGreaterEqual(diagnostic['totalMs'],10_000)
                 self.assertEqual(sync_sources, [(2,1)])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')], ['deck 1 pause'])
                 self.assertTrue(decks[1]['playing'])
@@ -3244,6 +3250,13 @@ class SessionTests(unittest.TestCase):
         self.assertEqual([t['timing']['mixAtBeat'] for t in result['transitions']],windows)
         if late_background:
             self.assertEqual(result['transitions'][1]['timing']['basis'],'measured-continuation-exit')
+        if rolling_rescue=='shifted':
+            diagnostic, = [event['foregroundPreparation'] for event in result['events']
+                           if event.get('stage')=='rolling-exit-selected']
+            self.assertEqual(diagnostic['queueRevision'],result['lastQueueApplication']['queueRevision'])
+            self.assertEqual(diagnostic['stagesMs']['incomingSetup'],5000)
+            self.assertTrue({'retime','deckClockReadback','queueAdoption'}<=diagnostic['stagesMs'].keys())
+            self.assertGreaterEqual(diagnostic['totalMs'],5000)
         self.assertTrue(all(t['completedAt']-t['at']>=t['timing']['fadeBeats']*60/(t.get('tempoPlan',{}).get('toBpm',155))-.1 for t in result['transitions']))
         if control=='skip':
             self.assertEqual([t['id'] for t in result['order']],['0','2','1','3'])
@@ -3313,6 +3326,40 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(sent[-2:],["deck 1 goto +64",'MATCH'])
         self.assertEqual(s.snapshot()['order'][0]['bpm'],163)
         self.assertFalse(any(' play' in c for c in sent))
+
+    def test_foreground_setup_diagnostics_separate_nested_load_from_cue_and_pitch(self):
+        from hyphy_engine.vdj_session import _ForegroundPreparationTiming
+
+        session = DJSession(threading.Lock())
+        source = {'id':'a','title':'Fixture','bpm':120,'camelot':'2A'}
+        clock = [10.]
+
+        def wait(seconds):
+            clock[0] += seconds
+
+        def analyze(*args):
+            with session.first_successor_load_span('exact-load-readback',1):
+                wait(2)
+            with session.first_successor_load_span('extended-load-readback',1):
+                wait(3)
+            wait(.5)  # Native metadata settling outside loader readbacks.
+            return source
+
+        with (patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:clock[0]),
+              patch.object(session,'analyze_deck',side_effect=analyze),
+              patch.object(session,'send') as sent, patch.object(session,'sleep',side_effect=wait),
+              patch.object(session,'match_tempo',side_effect=lambda *args:wait(.85)) as match):
+            timing = _ForegroundPreparationTiming()
+            timing.revision = 'fixture-revision'
+            session._preparation_authority.foreground_timing = timing
+            with timing.span('incomingSetup'):
+                session.prepare_deck(None,source,1,120)
+            match.assert_called_once_with(None,source,1,120)
+            receipt = timing.receipt()
+        self.assertEqual(receipt,{'queueRevision':'fixture-revision','totalMs':6500,
+            'stagesMs':{'incomingAnalysis':5500,'cuePitch':1000,'incomingSetup':6500},
+            'loadSubstagesMs':{'exact-load-readback':2000,'extended-load-readback':3000}})
+        self.assertFalse(any('play' in call.args[1] for call in sent.call_args_list))
 
     def test_large_tempo_or_key_change_still_requires_replanning(self):
         s=DJSession(threading.Lock());source={'id':'a','title':'Fixture','bpm':162.5,'camelot':'2A'}

@@ -123,6 +123,29 @@ class RollingContinuationHeld(BridgeError):
     """The playing record has no verified continuation after a late refill."""
 
 
+class _ForegroundPreparationTiming:
+    def __init__(self):
+        self.started = time.monotonic()
+        self.revision = None
+        self.stages = {}
+        self.load_spans = {}
+
+    @contextmanager
+    def span(self, stage):
+        began = time.monotonic()
+        try:
+            yield
+        finally:
+            elapsed = time.monotonic()-began
+            self.stages[stage] = self.stages.get(stage, 0) + elapsed
+
+    def receipt(self):
+        # Load spans are nested inside incomingAnalysis, which is nested inside incomingSetup.
+        return {'queueRevision':self.revision, 'totalMs':round((time.monotonic()-self.started)*1000, 1),
+                'stagesMs':{key:round(value*1000, 1) for key,value in self.stages.items()},
+                'loadSubstagesMs':{key:round(value*1000, 1) for key,value in self.load_spans.items()}}
+
+
 class TimedHandoffWindowExpired(RollingContinuationHeld):
     """The measured handoff deadline passed before Play was dispatched."""
     def __init__(self, scope, handoff, recipe, tracks, decks):
@@ -1382,15 +1405,22 @@ class DJSession:
 
     @contextmanager
     def first_successor_load_span(self, stage, deck):
-        if not getattr(self._preparation_authority, 'trace_first_successor', False):
+        scope = self._preparation_authority
+        trace = getattr(scope, 'trace_first_successor', False)
+        timing = getattr(scope, 'foreground_timing', None)
+        if not trace and timing is None:
             yield
             return
         began = time.monotonic()
         try:
             yield
         finally:
-            logging.getLogger(__name__).warning('HYPHY_FIRST_SUCCESSOR_REARM %s deck=%d elapsed=%.3f',
-                                               stage, deck, time.monotonic()-began)
+            elapsed = time.monotonic()-began
+            if timing is not None and stage!='paused-cue-preparation':
+                timing.load_spans[stage] = timing.load_spans.get(stage, 0) + elapsed
+            if trace:
+                logging.getLogger(__name__).warning('HYPHY_FIRST_SUCCESSOR_REARM %s deck=%d elapsed=%.3f',
+                                                   stage, deck, elapsed)
 
     @contextmanager
     def observed_tempo_preparation(self, enabled):
@@ -4739,6 +4769,7 @@ class DJSession:
 
     def prepare_deck(self, client, track, deck, target_bpm, cue=None, checked=None, *, measured_rearm=False,
                      guarded_pitch=False, keep_loaded=False):
+        timing = getattr(self._preparation_authority,'foreground_timing',None)
         if guarded_pitch and (self.state.get('resumeBlocked') or getattr(client,'supports_guarded_pitch',False) is not True
                               or as_bool(self.read(client,'linked_pitch'))):
             raise BridgeError('Safe unlinked pitch control is unconfirmed. No transition was sent.')
@@ -4750,7 +4781,11 @@ class DJSession:
         options = {'measured_rearm':True} if measured_rearm else {}
         if keep_loaded:
             options['keep_loaded'] = True
-        actual=checked if checked is not None else self.analyze_deck(client,track,deck,**options)
+        if checked is not None:
+            actual = checked
+        else:
+            with timing.span('incomingAnalysis') if timing is not None else nullcontext():
+                actual = self.analyze_deck(client,track,deck,**options)
         # A variable beat grid can refine the reported tempo as its playhead
         # moves. Small refinements do not invalidate the musical selection;
         # changed key, large revisions and the pitch bound still require a plan.
@@ -4765,36 +4800,37 @@ class DJSession:
         calibrated = cue is not None and cue.get('seekCalibration') is not None
         def guard():self.guard_paused_cue(client,track,deck)
 
-        if calibrated:
-            duration = self.cue_seek_duration(client,track,deck,cue,guard)
-            self.execute(client, Action('key_lock',deck))
-            guard()
-            self.execute(client, Action('seek_fraction_if_paused',deck,(cue['entrySeconds']/duration,)))
-        else:
-            self.execute(client, Action('key_lock',deck), Action('seek_first_beat',deck))
-        if cue and not calibrated:
-            # Replay the measured absolute position, not a relative seek whose
-            # result can depend on the local region of a fluid grid.
-            self.execute(client, Action('seek_fraction', deck, (cue['entrySeconds'] / cue['recordingDuration'],)))
-        elif not cue:
-            with self.lock:
-                offset = self.state['excerptBars'] * 4
-            if offset:self.execute(client, Action('seek_beats', deck, (offset,)))
-        # Set pitch at the excerpt, not at the track's previous playhead: a
-        # variable grid can have a different local BPM after seeking.
-        self.sleep(.15)
-        if cue:
+        with timing.span('cuePitch') if timing is not None else nullcontext():
             if calibrated:
+                duration = self.cue_seek_duration(client,track,deck,cue,guard)
+                self.execute(client, Action('key_lock',deck))
                 guard()
-            beat=number(self.read(client,'beat_position', deck),-10000,100000)
-            position=number(self.read(client,'position_ms', deck),0,1200000)/1000
-            delta = beat - cue['entryBeat']
-            offset = round(delta/4)*4
-            if abs(position-cue['entrySeconds'])<=.2 and offset and abs(delta-offset)<=.2:
-                raise CueGridOriginChanged(actual, offset)
-            if abs(beat-cue['entryBeat'])>.2 or abs(position-cue['entrySeconds'])>.2:
-                raise BridgeError('The selected cue moved after analysis. Prepare and plan again; playback was not started.')
-        self.match_tempo(client,track,deck,target_bpm,**({'guarded_pitch':True} if guarded_pitch else {}))
+                self.execute(client, Action('seek_fraction_if_paused',deck,(cue['entrySeconds']/duration,)))
+            else:
+                self.execute(client, Action('key_lock',deck), Action('seek_first_beat',deck))
+            if cue and not calibrated:
+                # Replay the measured absolute position, not a relative seek whose
+                # result can depend on the local region of a fluid grid.
+                self.execute(client, Action('seek_fraction', deck, (cue['entrySeconds'] / cue['recordingDuration'],)))
+            elif not cue:
+                with self.lock:
+                    offset = self.state['excerptBars'] * 4
+                if offset:self.execute(client, Action('seek_beats', deck, (offset,)))
+            # Set pitch at the excerpt, not at the track's previous playhead: a
+            # variable grid can have a different local BPM after seeking.
+            self.sleep(.15)
+            if cue:
+                if calibrated:
+                    guard()
+                beat=number(self.read(client,'beat_position', deck),-10000,100000)
+                position=number(self.read(client,'position_ms', deck),0,1200000)/1000
+                delta = beat - cue['entryBeat']
+                offset = round(delta/4)*4
+                if abs(position-cue['entrySeconds'])<=.2 and offset and abs(delta-offset)<=.2:
+                    raise CueGridOriginChanged(actual, offset)
+                if abs(beat-cue['entryBeat'])>.2 or abs(position-cue['entrySeconds'])>.2:
+                    raise BridgeError('The selected cue moved after analysis. Prepare and plan again; playback was not started.')
+            self.match_tempo(client,track,deck,target_bpm,**({'guarded_pitch':True} if guarded_pitch else {}))
         self.event(f"Deck {deck_rotation.letter(deck)} ready · {track['title']} at {target_bpm:.1f} BPM", 'loaded')
 
     def match_tempo(self, client, track, deck, target_bpm, *, guarded_pitch=False):
@@ -5744,8 +5780,9 @@ class DJSession:
             rolling_continuation = None
             retimed_play_index = None
             retimed_play_authority = None
+            last_interrupted_foreground_revision = None
 
-            def prepare_rolling_continuation(reading, actual_entry):
+            def prepare_rolling_continuation(reading, actual_entry, timing):
                 with self.lock:
                     pending = self.snapshot()
                     queued = pending.get('queuedUpdate') or {}
@@ -5760,6 +5797,7 @@ class DJSession:
                 if (len(tracks) <= index+1 or not prepared or
                         [row['id'] for row in tracks[:protected]] != [row['id'] for row in order[:protected]]):
                     return None
+                timing.revision = queued['id']
                 candidate_plan = {**prepared['executionPlan'], 'applied': True}
                 candidate = {**pending, 'analysis': prepared['analysis'], 'executionPlan': candidate_plan}
                 rows=candidate_plan.get('tempoSchedule')
@@ -5784,10 +5822,15 @@ class DJSession:
                     if short_exit_target is not None:
                         runway = self.recording_preparation_runway(outgoing['id'],outgoing)
                         latest = outgoing['beatPosition'] + runway*outgoing['bpm']/60 - fade
-                    return copilot_commands.retime(candidate, outgoing, fade,
-                        entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor) if entry_cadence else None,
-                        actual_entry=actual_entry, elapsed_loop_seconds=elapsed_loop_seconds, continuation=True,
-                        minimum_exit_beat=self.tempo_ramp.reserved_exit if self.tempo_ramp else None,latest_beat=latest)
+                    with timing.span('retime'):
+                        return copilot_commands.retime(candidate, outgoing, fade,
+                            entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor) if entry_cadence else None,
+                            actual_entry=actual_entry, elapsed_loop_seconds=elapsed_loop_seconds, continuation=True,
+                            minimum_exit_beat=self.tempo_ramp.reserved_exit if self.tempo_ramp else None,latest_beat=latest)
+
+                def read_deck_clocks():
+                    with timing.span('deckClockReadback'):
+                        return self.telemetry(client, clock_only=True)
 
                 def revision_is_current():
                     self.check()
@@ -5918,21 +5961,23 @@ class DJSession:
                                 or self.loader.automatic_preparation_handle(next_track) is None):
                             raise PausedTargetChanged('The verified first successor lost its exact preparation. No Load was sent.')
                     try:
-                        prepare_current(ready,client,next_track,incoming,target,index+1,override=candidate_plan,
-                                        effective_tempo=current_flat_tempo,first_successor=early_successor,
-                                        measured_rearm=early_successor or short_exit_target is not None,
-                                        keep_loaded=keep_loaded,target_witness=short_exit_target)
+                        with timing.span('incomingSetup'):
+                            prepare_current(ready,client,next_track,incoming,target,index+1,override=candidate_plan,
+                                            effective_tempo=current_flat_tempo,first_successor=early_successor,
+                                            measured_rearm=early_successor or short_exit_target is not None,
+                                            keep_loaded=keep_loaded,target_witness=short_exit_target)
                     except (CueGridOriginChanged, TrackMetadataChanged) as correction:
                         with self.lock:
                             if not revision_is_current():
                                 return None
-                        fresh = self.telemetry(client, clock_only=True)
+                        fresh = read_deck_clocks()
                         outgoing, _ = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
                         choose_exit(outgoing)
                         if isinstance(correction, CueGridOriginChanged):
                             analysis, review = prepared['analysis'], prepared['aiReview']
                             source = analysis['tracks'][index+1]
-                            source['cueCandidates'] = prepare_current(self.recheck_cue_grid,client,incoming,next_track,source,correction.offset)
+                            with timing.span('cueGridRecheck'):
+                                source['cueCandidates'] = prepare_current(self.recheck_cue_grid,client,incoming,next_track,source,correction.offset)
                             if not any(cue['id'] == candidate_plan['selections'][index+1]['id'] for cue in source['cueCandidates']):
                                 raise correction
                             analysis['fingerprint'] = cue_planner.fingerprint(analysis['tracks'])
@@ -5952,10 +5997,11 @@ class DJSession:
                             if not revision_is_current():
                                 return None
                         incoming_target=current_flat_tempo if current_flat_tempo is not None else rows[index+1]['fromBpm'] if rows else target
-                        prepare_current(self.prepare_deck,client,next_track,incoming,incoming_target,
-                                        cue=candidate_plan['selections'][index+1],checked=correction.track,**guarded_pitch)
+                        with timing.span('incomingSetup'):
+                            prepare_current(self.prepare_deck,client,next_track,incoming,incoming_target,
+                                            cue=candidate_plan['selections'][index+1],checked=correction.track,**guarded_pitch)
                         refined = True
-                    fresh = self.telemetry(client, clock_only=True)
+                    fresh = read_deck_clocks()
                     outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
                     if not confirm_tail_body(cued):
                         return None
@@ -5967,10 +6013,12 @@ class DJSession:
                     incoming_target=(current_flat_tempo if current_flat_tempo is not None else
                                      rows[index]['toBpm'] if rows else outgoing['bpm'])
                     if abs(cued['bpm']-incoming_target) > .15:
-                        prepare_current(self.match_tempo,client,next_track,incoming,incoming_target,**guarded_pitch)
+                        with timing.span('tempoRealign'):
+                            prepare_current(self.match_tempo,client,next_track,incoming,incoming_target,**guarded_pitch)
                     if self.mixer:
-                        prepare_current(self.mixer.arm,client,active,incoming,next_recipe)
-                    fresh = self.telemetry(client, clock_only=True)
+                        with timing.span('mixerArm'):
+                            prepare_current(self.mixer.arm,client,active,incoming,next_recipe)
+                    fresh = read_deck_clocks()
                     outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
                     if not confirm_tail_body(cued):
                         return None
@@ -6001,7 +6049,7 @@ class DJSession:
                         if grid_change and not queued.get('timedScope'):
                             self.state['queuedUpdate'].update(status='blocked', error=str(exc))
                             raise RollingContinuationHeld(str(exc)) from exc
-                    observed = self.telemetry(client, clock_only=True)
+                    observed = read_deck_clocks()
                     with self.lock:
                         if not recovery_is_current(grid_change):
                             return None
@@ -6081,23 +6129,25 @@ class DJSession:
                                 tracks=[next_track if row['id']==next_track['id'] else row for row in live['tracks']])
                         else:
                             live.update(tracks=tracks, prepared=prepared)
-                    revised = self.adopt_queue(index, expected_revision=queued['id'])
+                    with timing.span('queueAdoption'):
+                        revised = self.adopt_queue(index, expected_revision=queued['id'])
                 if not revised:
                     return None
                 if self.mixer:
                     self.update(copilotTargets=self.mixer.targets())
                     self.event(f"{next_recipe['label']} prepared · {next_recipe['reason']}", 'technique')
                     self.event(next_recipe['leadControlNote'], 'technique')
+                foreground_timing = timing.receipt()
                 if short_exit_target is not None:
                     self.event('Using a later verified exit with an eight-beat blend.', 'timing',
                                stage='shorter-rolling-handoff',mixAtBeat=next_window['mixAtBeat'],
                                observedBeat=outgoing['beatPosition'],
-                               requestedEntryInterval=next_window.get('requestedEntryInterval'))
+                               requestedEntryInterval=next_window.get('requestedEntryInterval'),foregroundPreparation=foreground_timing)
                 else:
                     self.event('Upcoming tracks are ready. Using the verified exit on the playing recording.', 'timing',
                                stage='rolling-exit-selected',mixAtBeat=next_window['mixAtBeat'],
                                observedBeat=outgoing['beatPosition'],
-                               requestedEntryInterval=next_window.get('requestedEntryInterval'))
+                               requestedEntryInterval=next_window.get('requestedEntryInterval'),foregroundPreparation=foreground_timing)
                 return revised, fresh, next_recipe, next_window
 
             def advance_verified_track(incoming, expected):
@@ -6479,7 +6529,20 @@ class DJSession:
                             waiting_for_rolling_tail = False
                         had_rolling_lease = has_rolling_lease
                         if attempted_revision:
-                            continuation = prepare_rolling_continuation(t, window)
+                            foreground = _ForegroundPreparationTiming()
+                            scope = self._preparation_authority
+                            previous_timing = getattr(scope,'foreground_timing',None)
+                            scope.foreground_timing = foreground
+                            continuation = None
+                            try:
+                                continuation = prepare_rolling_continuation(t, window, foreground)
+                            finally:
+                                scope.foreground_timing = previous_timing
+                                if (continuation is None and foreground.stages
+                                        and foreground.revision!=last_interrupted_foreground_revision):
+                                    last_interrupted_foreground_revision = foreground.revision
+                                    self.event('Foreground preparation did not adopt the upcoming queue revision.', 'timing',
+                                               stage='rolling-foreground-not-adopted',foregroundPreparation=foreground.receipt())
                             if continuation:
                                 (order, planned), t, next_recipe, next_window = continuation
                                 entries[incoming] = round(t['decks'][incoming-1]['beatPosition'])

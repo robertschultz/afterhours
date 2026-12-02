@@ -146,6 +146,7 @@ class StreamFailoverTests(unittest.TestCase):
         session = DJSession(Lock(), playback=peer)
         self.addCleanup(session.crate.close)
         retry = failure in ('replacement already rejected', 'replacement rejected after play')
+        ready_tail = failure == 'ready tail after stream error'
         _, report, response = fixture(count=4 if retry else 3)
         order = report['tracks']
         ids = {track['id']: record_id(index) for index, track in enumerate(order)}
@@ -158,21 +159,32 @@ class StreamFailoverTests(unittest.TestCase):
             item['fromId'], item['toId'] = ids[item['fromId']], ids[item['toId']]
         report['fingerprint'] = cue_planner.fingerprint(order)
         session.update(candidates=order)
-        session.plan([track['id'] for track in order], seconds=30)
+        initial = order[:2] if ready_tail else order
+        session.plan([track['id'] for track in initial], seconds=30)
         if retry:
             session.state['setlist']['sourceById'] = {track['id']: 'planner' for track in order}
         review = ai_mix.validate_plan(response, report, 30)
         plan = cue_planner.compile_plan(review, report, order, 30)
-        session.update(analysis=report, aiReview=review, executionPlan={**plan, 'applied': True})
+        if ready_tail:
+            initial_report = {**report, 'tracks':initial, 'fingerprint':cue_planner.fingerprint(initial)}
+            initial_response = {**response, 'selections':response['selections'][:2],
+                                'transitions':response['transitions'][:1]}
+            initial_review = ai_mix.validate_plan(initial_response, initial_report, 30)
+            initial_plan = cue_planner.compile_plan(initial_review, initial_report, initial, 30)
+        else:
+            initial_report, initial_review, initial_plan = report, review, plan
+        session.update(analysis=initial_report, aiReview=initial_review, executionPlan={**initial_plan, 'applied': True})
 
         def inject_drop():
-            if session.state['phase'] != 'playing' or peer.decks[1]['beat'] < 75:
+            active = 2 if ready_tail else 1
+            if (session.state['phase'] != 'playing' or not peer.decks[active]['playing']
+                    or peer.decks[active]['beat'] < 75):
                 return
             peer.inject_drop = None
             if failure == 'clock read timeout':
                 peer.clock_timeouts = 1
                 return
-            peer.decks[1].update(playing=False, error=failure != 'manual pause')
+            peer.decks[active].update(playing=False, error=failure != 'manual pause')
             if failure == 'stop':
                 session.stop()
             elif failure == 'foreign deck':
@@ -182,6 +194,10 @@ class StreamFailoverTests(unittest.TestCase):
             elif failure == 'background observed stream error':
                 self.assertIsNotNone(session.tempo_ramp.row)
                 session.service_telemetry(peer, refresh=True)
+            elif ready_tail:
+                session.update(queuedUpdate={'id':'measured-tail','status':'ready','tracks':order,
+                               'protectedIds':[track['id'] for track in initial],
+                               'prepared':{'analysis':report,'aiReview':review,'executionPlan':plan}})
 
         if failure:
             peer.inject_drop = inject_drop
@@ -232,6 +248,13 @@ class StreamFailoverTests(unittest.TestCase):
         self.assertEqual([action for action in peer.actions if action.kind.startswith('start')],
                          [Action('start', 1), Action('start', 2), Action('start_synced', 1)])
         self.assertEqual(len([row for row in result['events'] if row['kind'] == 'stream-recovered']), 1)
+
+    def test_stream_drop_at_tail_uses_an_existing_measured_queue_revision(self):
+        result, peer = self.run_set('ready tail after stream error')
+        self.assertEqual(result['phase'], 'completed', result['message'])
+        self.assertEqual([action for action in peer.actions if action.kind.startswith('start')],
+                         [Action('start', 1), Action('start_synced', 2), Action('start', 1)])
+        self.assertEqual([row['trackId'] for row in result['events'] if row['kind'] == 'stream-recovered'], [record_id(2)])
 
     def test_explicit_stop_supersedes_a_failed_stream(self):
         result, peer = self.run_set('stop')

@@ -2974,6 +2974,7 @@ class DJAgent:
             'lead':lead,
             'manualPlaying':manual_playing,
             'manualWitness':manual_witness,
+            'manualOrderIds':tuple(row['id'] for row in snapshot.get('order',())) if manual_playing else (),
             'controlContext':copilot_commands.context(snapshot) if manual else None,
             'id':message_id, 'source':source, 'revision':self.state['revision'], 'generation':self.generation,
             'selectionEpoch':dj_settings.selection_epoch(snapshot), 'sessionId':snapshot['id'],
@@ -3028,6 +3029,8 @@ class DJAgent:
         if manual_playing:
             try:
                 copilot_commands.check_context(snapshot,job['controlContext'])
+                if tuple(row['id'] for row in snapshot.get('order',()))!=job['manualOrderIds']:
+                    raise ValueError('The queue changed while choosing the opener. The manual recording keeps playing.')
             except ValueError as error:
                 self.fail_curated_opening(job['id'],str(error))
                 return True
@@ -3056,6 +3059,7 @@ class DJAgent:
         }
         if manual_playing:
             self.playback_request.update(manualPlaying=manual_playing,manualContext=job['controlContext'],
+                manualOrderIds=job['manualOrderIds'],
                 manualWitness=job['manualWitness'],manualLead=job['lead'],message='Finding the requested set while your track plays.')
         self.curated_opening_match=(nonce,tuple(predicate for _,predicate in searches),opening)
         recovery=curated_opening.native_genre_recovery(opening,self.session.catalog.keywords)
@@ -3236,7 +3240,10 @@ class DJAgent:
         try:
             with self.session.lock:
                 if manual_playing:
-                    copilot_commands.check_context(snapshot,request['manualContext'])
+                    current=self.session.state
+                    copilot_commands.check_context(current,request['manualContext'])
+                    if tuple(row['id'] for row in current.get('order',()))!=request['manualOrderIds']:
+                        raise ValueError('The queue changed before the handoff. The manual recording keeps playing.')
                 self.session.start_rolling_opening(identifier,startup_id=startup_id,
                     expected_session_id=snapshot['id'],expected_folder=folder,
                     **({'first_release':proof} if proof else {}),

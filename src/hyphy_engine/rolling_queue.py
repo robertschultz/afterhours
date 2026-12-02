@@ -147,8 +147,13 @@ def timed_direction_limit(direction, native_rows):
     return TimedDirectionLimit('unresolved', subject)
 
 
-def timed_catalog_recording(track, folder, family, namespace):
+def timed_catalog_recording(track, folder, family, namespace, *, requested=()):
     """Check exact current catalog metadata without claiming playable audio."""
+    if requested:
+        from hyphy_curator.opening import opening_genre_matches
+
+        return (timed_catalog_identity(track,folder,namespace) and not curated_opening.short_or_overlong(track)
+                and opening_genre_matches(requested, (track.get('genre') or '',)))
     genre = timed_genre(track.get('genre'))
     return bool(family and timed_catalog_identity(track,folder,namespace)
                 and (genre == family or family == 'house' and genre in HOUSE_STYLES))
@@ -483,11 +488,12 @@ class RollingQueue:
                     used.update(row['trackId'] for row in state.get('recordingAvailability', []))
                     titles = {song_identity(row)[0] for row in staged} | self.missed_titles
                     staged_work = work_history(staged)
-                    style = timed_style(state, staged[-1],direction_limit)
+                    requested = genre_brief if timed_genres and not direction_limit else ()
+                    style = requested[0] if requested else timed_style(state, staged[-1],direction_limit)
                     available = [row for row in state['candidates'] if row['id'] in live_matches and row['id'] not in used
                                  and song_identity(row)[0] not in titles and not repeats_work(row, staged_work)
-                                 and timed_catalog_recording(row,self.timed_scope[2],style,session.loader.namespace)
-                                 and (not genre_brief or opening_genre_matches(genre_brief, (row.get('genre') or '',)))
+                                 and timed_catalog_recording(row,self.timed_scope[2],style,session.loader.namespace,
+                                                             requested=requested)
                                  and (not direction_limit or direction_limit.matches(row))]
                     previous = credit(staged[-1].get('artist'))
                     target = staged[-1]['bpm']
@@ -582,7 +588,8 @@ class RollingQueue:
 
             candidates = [track for track in state['candidates'] if eligible(track)]
             if timed_set:
-                style = timed_style(state,tail,direction_limit)
+                requested = genre_brief if timed_genres and not direction_limit else ()
+                style = requested[0] if requested else timed_style(state,tail,direction_limit)
             else:
                 requested_style = genre_brief[0] if genre_brief else ordinary_requested_style(state)
                 requested_family = timed_genre(requested_style)
@@ -638,7 +645,7 @@ class RollingQueue:
                 eligible_ids = live_matches | deferred_ids
                 candidates = [track for track in candidates if track['id'] in operator_deferred or (
                     track['id'] in eligible_ids
-                    and timed_catalog_recording(track,folder,style,session.loader.namespace)
+                    and timed_catalog_recording(track,folder,style,session.loader.namespace,requested=requested)
                     and (not direction_limit or direction_limit.matches(track)))]
                 candidates, facts = rank_candidates(candidates, style, order[-5:], order[-5:], lambda track: (
                     0 if track['id'] in live_matches else 1,
@@ -1353,6 +1360,8 @@ class RollingQueue:
             return False
         if genres:
             from hyphy_curator.opening import opening_genre_matches
+            if timed_set and not direction_limit:
+                style = genres[0]
             genre_page_scope = (*playback_feedback_scope(state), dj_settings.selection_epoch(state), genres)
             if self.opening_genre_cursor[0] != genre_page_scope:
                 self.opening_genre_cursor = genre_page_scope, 0
@@ -1576,9 +1585,10 @@ class RollingQueue:
                     if exact_subject:
                         return (timed_catalog_identity(row,scope[2],session.loader.namespace)
                                 and direction_limit.matches(row,discovery=True))
-                    return (timed_catalog_recording(row,scope[2],style,session.loader.namespace)
-                            and (not accepts_genre or accepts_genre(row))
-                            and (not direction_limit or direction_limit.matches(row)))
+                    within_genre = (accepts_genre(row) if accepts_genre and not direction_limit
+                                    else timed_catalog_recording(row,scope[2],style,session.loader.namespace)
+                                         and (not accepts_genre or accepts_genre(row)))
+                    return within_genre and (not direction_limit or direction_limit.matches(row))
 
                 job.rolling_accepts = matches_scope
                 if kind:

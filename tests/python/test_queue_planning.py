@@ -2092,6 +2092,27 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(session.state['index'],0)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_broad_timed_dance_brief_admits_a_compatible_subgenre(self):
+        rows = [{**track(key),'artist':artist,'genre':genre,'duration':300}
+                for key,artist,genre in (('a','Opening Artist','Dance'),('b','Next Artist','Dance'),
+                                         ('c','Eurodance Artist','Eurodance'))]
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        session.update(curatorOpeningGenres=['dance'],entryCadence=[30])
+        curator = Mock(enabled=True)
+        curator.hints.return_value = ()
+        roller = RollingQueue(curator)
+
+        roller.tick(session,35,tail_runway=35)
+        job = session.catalog_job
+        self.assertEqual(job.terms,['dance'])
+        job.phase = 'read'
+        self.read_timed_catalog_rows([native['c']],lookahead_seconds=0)
+        self.assertEqual(job.seen,{native['c']['id']})
+        roller.tick(session,35,tail_runway=35)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['c']['id'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_explicit_timed_genre_pages_native_results_while_public_discovery_is_pending(self):
         rows = [{**track(key),'artist':artist,'genre':genre,'duration':300}
                 for key,artist,genre in (('a','Opener','Funky House'),('b','Tail Artist','Funky House'),

@@ -6735,28 +6735,76 @@ class DJSession:
                         phase = number(self.read(client,'bar_phase',deck),0,1)
                         return (phase*4)%1,(started+time.monotonic())/2
 
-                    def prove_short_signal(previous, location):
-                        def sample(deck, previous):
-                            beat_at = time.monotonic()
-                            beat = number(self.read(client,'beat_position',deck),-10000,100000)
-                            phase,phase_at = read_short_phase(deck)
-                            bpm = number(self.read(client,'bpm',deck),40,300)
-                            advanced = beat-previous['beatPosition']
-                            expected_advance = (beat_at-previous['phaseClock'])*previous['bpm']/60
-                            if (advanced<-.05 or abs(advanced-expected_advance)>.30
-                                    or abs(bpm-previous['bpm'])>.15):
-                                raise MixerControlChanged(f'The playhead or tempo moved {location}.')
-                            return {**previous,'beatPosition':beat,'bpm':bpm,'phase':phase,
-                                    'phaseClock':phase_at}
+                    def sample_short_clock(deck, previous, location):
+                        beat_at = time.monotonic()
+                        beat = number(self.read(client,'beat_position',deck),-10000,100000)
+                        phase,phase_at = read_short_phase(deck)
+                        bpm = number(self.read(client,'bpm',deck),40,300)
+                        advanced = beat-previous['beatPosition']
+                        expected_advance = (beat_at-previous['phaseClock'])*previous['bpm']/60
+                        if (advanced<-.05 or abs(advanced-expected_advance)>.30
+                                or abs(bpm-previous['bpm'])>.15):
+                            raise MixerControlChanged(f'The playhead or tempo moved {location}.')
+                        return {**previous,'beatPosition':beat,'bpm':bpm,'phase':phase,'phaseClock':phase_at}
 
-                        out_now = sample(active,previous[0])
-                        in_now = sample(incoming,previous[1])
+                    def prove_short_signal(previous, location):
+                        out_now = sample_short_clock(active,previous[0],location)
+                        in_now = sample_short_clock(incoming,previous[1],location)
                         level_field = 'source_signal_level' if source_signal else 'signal_level'
                         in_now['level'] = number(self.read(client,level_field,incoming),0,1)
                         proof = self.mixer.signal_proof(in_now,out_now)
                         if proof is None:
                             raise MixerControlChanged(f'Incoming signal or phase changed {location}.')
                         return {**proof,'meter':level_field}, (out_now,in_now)
+
+                    def require_treble_scope():
+                        require_short_mix()
+                        if ((self.timed_play_retry_scope(),self._transport_generation)!=overlap_scope
+                                or self.pair_decks!=(active,incoming) or self.state.get('resumeBlocked')):
+                            raise MixerControlChanged('The routed treble signal recheck lost its playback authority.')
+
+                    def recheck_routed_treble(first, cutoff, last_beat):
+                        # A quiet routed reading can be brief while the incoming
+                        # bands finish their ramps. Never substitute a source meter.
+                        stage = self.handoff.short_fade
+                        delay = min(.12,.25*60/incoming_reading['bpm'])
+                        if (first['status']!='signal-quiet' or not first['level']
+                                or stage['phase']!='overlap' or abs(t['crossfader']-stage['hold'])>.005
+                                or 'outgoingTrebleSignalRetry' in stage or cutoff-time.monotonic()<=delay+.08):
+                            return first
+                        stage['outgoingTrebleSignalRetry'] = retry = {'first':first}
+                        self.sleep(delay)
+                        with self.lock:
+                            require_treble_scope()
+                        # Keep Stop responsive while this read-only evidence is
+                        # gathered. The dispatch below reacquires the state lock
+                        # and rechecks the same lease before the existing ramp.
+                        with short_budget(cutoff):
+                            if time.monotonic()>=cutoff:
+                                raise BridgeError('The short EQ step out_high missed its timing window. No late EQ was sent.')
+                            prove_pair(stage['hold'])
+                            if any(as_bool(self.read(client,'load_error',deck)) for deck in (active,incoming)):
+                                raise MixerControlChanged('A playing deck reported an error during the short EQ recheck.')
+                            if number(self.read(client,'signal_level',active),0,1)<.01:
+                                raise MixerControlChanged('Outgoing signal could not be confirmed during the short EQ recheck.')
+                            level = number(self.read(client,'signal_level',incoming),0,1)
+                            if time.monotonic()>=cutoff:
+                                raise BridgeError('The short EQ step out_high missed its timing window. No late EQ was sent.')
+                            self.mixer.verify_short_fade_controls(client,before_treble=True)
+                            location = 'during the short EQ treble recheck'
+                            out_now = sample_short_clock(active,outgoing_reading,location)
+                            in_now = sample_short_clock(incoming,incoming_reading,location)
+                            # A recovered metered level is useful only if the
+                            # same two decks still own both program roles.
+                            prove_pair(stage['hold'])
+                            beat = in_now['beatPosition']-entries[incoming]
+                            if (beat>=last_beat or out_now['beatPosition']>=goal+last_beat
+                                    or time.monotonic()>=cutoff):
+                                raise BridgeError('The short EQ step out_high missed its timing window. No late EQ was sent.')
+                            proof = self.mixer.signal_observation({**in_now,'level':level},out_now)
+                            retry['retry'] = {**first,**proof,'clockBasis':'native-after-meter',
+                                              'beat':beat,'routedLevel':level}
+                            return retry['retry']
 
                     @contextmanager
                     def short_fade_guard(fader, duration, leg):
@@ -7028,11 +7076,16 @@ class DJSession:
                                 input_proof = self.mixer.signal_observation({**in_clock,'level':level},out_clock)
                                 receipt = {**input_proof,'meter':meter,'clockBasis':clock_basis,'step':name,
                                            'beat':progress,'routedLevel':incoming_reading.get('level')}
+                                if name=='out_high' and receipt['status']=='signal-quiet':
+                                    cutoff = min(cutoff, read_started+(goal+last_beat-outgoing_reading['beatPosition'])*60/outgoing_reading['bpm'])
+                                    receipt = recheck_routed_treble(receipt,cutoff,last_beat)
                                 with self.lock,short_budget(cutoff):
                                     require_short_mix()
+                                    if name=='out_high' and receipt['clockBasis']=='native-after-meter':
+                                        require_treble_scope()
                                     if retrying_bass and name=='in_low':
                                         short_fade['incomingBassRetry']['retry'] = receipt
-                                    if input_proof['status']!='verified':
+                                    if receipt['status']!='verified':
                                         raise ShortEQInputUnverified(receipt)
                                     if retrying_bass and name=='in_low':
                                         if ((self.timed_play_retry_scope(),self._transport_generation)!=overlap_scope

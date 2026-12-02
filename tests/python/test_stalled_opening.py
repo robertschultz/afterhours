@@ -8,11 +8,13 @@ from unittest.mock import Mock, patch
 from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+from hyphy_engine.native_recording import ExactRecording
 from hyphy_engine.opening_playback import start_and_prepare
 from hyphy_engine.playback import PlaybackError
-from hyphy_engine.vdj_catalog import PausedTargetChanged
+from hyphy_engine.vdj_catalog import PausedTargetChanged, load_exact_recording, paused_load_target
 from hyphy_engine.vdj_session import DJSession
 from hyphy_engine.virtualdj_playback import VirtualDJConnection
+from test_exact_recording_restore import Peer as LoadPeer
 
 
 class OpeningPeer:
@@ -24,6 +26,7 @@ class OpeningPeer:
         self.playing = [False]*4
         self.position_ms = -4
         self.beat = -.008
+        self.fader = 0
         self.scratch = {}
         self.starts = 0
         self.pauses = 0
@@ -61,6 +64,9 @@ class OpeningPeer:
     def guarded_stalled_opening_pause(self, **options):
         return self.connection.guarded_stalled_opening_pause(**options)
 
+    def clear_stalled_opening_scratch(self):
+        return self.connection.clear_stalled_opening_scratch()
+
     def query(self, script, _kind=None):
         self.check_budget()
         if script=='get_browsed_folder_path':
@@ -73,8 +79,10 @@ class OpeningPeer:
             _, deck, command = script.split(maxsplit=2)
             return {'get_deck':int(deck), 'play':self.playing[int(deck)-1], 'loaded':deck=='1',
                     'get_filepath':self.locator,'deck_has_error':False,'get_time total absolute':400_000,
+                    'get_time elapsed absolute':self.position_ms,'get_beatpos':self.beat,
+                    "cross_assign 'left'":True,'pfl':False,'pitch':.5,'volume':.7,
                     'eq_low_freq':.5,'eq_mid_freq':.5,'eq_high_freq':.5,'level':.7}.get(command,.5)
-        return {'get_decks':4,'automix':False,'crossfader':0,'mixermode':True,'fake_eq':False,'fake_mixer':False,
+        return {'get_decks':4,'automix':False,'crossfader':self.fader,'mixermode':True,'fake_eq':False,'fake_mixer':False,
                 'get_vu_meter':0,'get_level':.2 if self.starts and self.case=='signal on master' else 0}[script]
 
     def send_text(self, command, value):
@@ -159,12 +167,14 @@ class StalledOpeningTests(unittest.TestCase):
             session._work(lambda client:start_and_prepare(session,client,[track],single=True,startup_id='a'*32))
         self.assertEqual(peer.starts,1)
         session.load.assert_not_called()
+        peer.session = session
         return session.snapshot(),peer,run_rolling
 
     def test_one_native_pause_for_a_quiet_exact_stall_then_publish_receipt(self):
         state,peer,rolling = self.run_opening()
         self.assertEqual(state['phase'],'error')
         self.assertEqual(state['startup']['stalledOpening']['pauseVerified'],True)
+        self.assertEqual(state['startup']['stalledOpening']['pausedCue']['positionMs'],-4)
         self.assertIsNone(state['startedAt'])
         self.assertEqual(peer.pauses,1)
         self.assertFalse(any(peer.playing))
@@ -221,9 +231,15 @@ class StalledOpeningTests(unittest.TestCase):
         state,peer,_ = self.run_opening('unclear guard cleanup')
         self.assertNotIn('stalledOpening',state['startup'])
         self.assertTrue(state['resumeBlocked'])
+        self.assertEqual(state['cleanupPending'],{'ramps':[],'unknown':False,'openingPauseScratch':True})
         self.assertEqual(peer.scratch["'$hor'"],0)
         self.assertTrue(peer.playing[0])
         self.assertEqual(peer.pauses,0)
+        peer.case = 'stalled'
+        peer.playing[0] = False
+        peer.session.retry_paused_cleanup(peer)
+        self.assertFalse(peer.session.snapshot()['resumeBlocked'])
+        self.assertTrue(all(value==0 for value in peer.scratch.values()))
 
     def test_advancing_opening_continues_to_rolling_without_a_recovery_guard(self):
         state,peer,rolling = self.run_opening('open clock advances')
@@ -240,15 +256,17 @@ class StalledOpeningTests(unittest.TestCase):
         new = locator_digest('netsearch://ap2')
         row = {'id':recording_id('virtualdj',new),'engine':{'selection_id':new},
                'catalog':{'provider':'apple-music','track_id':'2'}}
-        target = {'loaded':True,'selectionId':old}
+        target = {'loaded':True,'selectionId':old,'volume':.7,'pitch':.5,'pfl':False}
+        cue = {'beat':-.008,'positionMs':-4.0,'crossfader':0,'deckCount':4,'target':target}
         with (patch.object(session.loader,'paused_target',return_value=target) as observe,
               patch.object(session.loader,'load_restored',return_value={'verified':True}) as load,
               patch.object(session,'locate_for_load') as browser,
               session.preparation_authority(lambda:None)):
-            session.load(client,row,1,stalled_occupant=old)
+            session.load(client,row,1,stalled_occupant=old,stalled_cue=cue)
             observe.assert_called_once_with(client,1)
             self.assertEqual(load.call_args.args[2].value_for(new),'netsearch://ap2')
             self.assertIs(load.call_args.kwargs['atomic_target'],target)
+            self.assertIs(load.call_args.kwargs['stalled_cue'],cue)
             browser.assert_not_called()
 
     def test_replacement_never_uses_browser_load_if_the_stalled_owner_is_gone(self):
@@ -258,14 +276,84 @@ class StalledOpeningTests(unittest.TestCase):
         owner = locator_digest('netsearch://ap1')
         different = locator_digest('netsearch://ap2')
         row = {'id':recording_id('virtualdj',different),'engine':{'selection_id':different}}
+        cue={'beat':-.008,'positionMs':-4.0,'crossfader':0,'deckCount':4,
+             'target':{'loaded':True,'selectionId':owner,'volume':.7,'pitch':.5,'pfl':False}}
         for readback in ({'loaded':False}, {'loaded':True,'selectionId':different}):
             with (patch.object(session.loader,'paused_target',return_value=readback),
                   patch.object(session.loader,'load_restored') as load,patch.object(session,'locate_for_load') as browser,
                   session.preparation_authority(lambda:None)):
                 with self.assertRaises(PausedTargetChanged):
-                    session.load(object(),row,1,stalled_occupant=owner)
+                    session.load(object(),row,1,stalled_occupant=owner,stalled_cue=cue)
                 load.assert_not_called()
                 browser.assert_not_called()
+
+    def test_replacement_worker_refuses_unchanged_recording_with_new_cue_or_route(self):
+        for change in ('seek','crossfader'):
+            with self.subTest(change=change):
+                original,peer,_ = self.run_opening()
+                receipt=original['startup']['stalledOpening']
+                if change=='seek':
+                    peer.position_ms,peer.beat = 30_000,65
+                else:
+                    peer.fader = .66
+                session=peer.session
+                alternate={**original['order'][0],'id':recording_id('virtualdj',locator_digest('netsearch://ap2')),
+                           'engine':{'selection_id':locator_digest('netsearch://ap2')}}
+                session.update(active=True,phase='loading',order=[alternate])
+                with self.assertRaisesRegex(PlaybackError,'cue or mixer changed'):
+                    start_and_prepare(session,peer,[alternate],single=True,startup_id='b'*32,
+                                      replaces_rejected=receipt['selectionId'],replaces_stalled=receipt['pausedCue'])
+                session.load.assert_not_called()
+
+    def test_exact_native_load_fences_the_clock_and_route_after_host_checks(self):
+        for change in (None,'clock','fader'):
+            with self.subTest(change=change):
+                native = StalledLoadPeer(change)
+                folder=locator_digest('beatport:')
+                new=locator_digest('netsearch://bp2')
+                target=paused_load_target(native,1)
+                cue={'beat':-.008,'positionMs':-4.0,'crossfader':0,'deckCount':4,'target':target}
+                options={'atomic_target':target,'stalled_cue':cue}
+                if change:
+                    with self.assertRaises(PausedTargetChanged):
+                        load_exact_recording(native,1,ExactRecording(new,'netsearch://bp2'),new,folder,target,
+                                             wait=lambda _:None,**options)
+                else:
+                    result=load_exact_recording(native,1,ExactRecording(new,'netsearch://bp2'),new,folder,target,
+                                                wait=lambda _:None,**options)
+                    self.assertTrue(result['verified'])
+                self.assertEqual(native.loads,0 if change else 1)
+                self.assertFalse(native.values['deck 1 play'])
+
+
+class StalledLoadPeer(LoadPeer):
+    def __init__(self, change):
+        super().__init__(1)
+        self.values.update({'deck 1 loaded':True,'deck 1 get_filepath':'netsearch://bp1'})
+        self.change=change
+        self.loads=0
+
+    def send_text(self, script, value):
+        if script=="set_var '$hyphy_engine_owner_1'":
+            self.variables['$hyphy_engine_owner_1']=value
+            return '/fixture/stage'
+        return super().send_text(script,value)
+
+    def send(self, script):
+        if not script.startswith('deck 1 play ?'):
+            return super().send(script)
+        assert 'param_equal `deck 1 get_beatpos` -0.008' in script
+        assert 'param_equal `deck 1 get_time elapsed absolute` -4.0' in script
+        assert 'param_equal `crossfader` 0%' in script
+        assert "deck 1 cross_assign 'left'" in script
+        assert " & param_cast 'text' & deck 1 load & set_var " in script
+        assert '(' not in script
+        assert len(script.encode('ascii'))+len('/vdj/') <= NATIVE_SCRIPT_LIMIT
+        if not self.change:
+            self.values['deck 1 get_filepath']=self.variables['$hyphy_engine_restore_1']
+            self.loads+=1
+        self.variables['$hyphy_engine_spare_gate_1'] += 2 if self.change else 1
+        return '/fixture/load'
 
 
 if __name__ == '__main__':

@@ -10,6 +10,7 @@ from hyphy_engine.native_sources import catalog_reference
 from hyphy_engine.playback import Action, PlaybackError
 
 LOOP_BACK_SETTING = "setting 'loopBackMode'"
+STALLED_OPENER_SCRATCH = ('$hop', '$hor')
 
 # Field names are independent of wire commands and return normalized identities.
 READ_FIELDS = {
@@ -426,6 +427,22 @@ class VirtualDJConnection:
                 except (PlaybackError,OSError):
                     raise PlaybackError('The native opening guard cleanup is unconfirmed. No Play was repeated.') from None
 
+    def clear_stalled_opening_scratch(self):
+        """Revoke the private stalled Pause guard without touching a deck."""
+        client = self.client
+        failed = False
+        for scratch in STALLED_OPENER_SCRATCH:
+            try:
+                client.send(f"set_var '{scratch}' 0")
+            except (PlaybackError,OSError):
+                failed = True
+        try:
+            if failed or any(client.query(f"get_var '{scratch}'",'text') not in (0,0.0,'0','0.0')
+                             for scratch in STALLED_OPENER_SCRATCH):
+                raise PlaybackError('The stalled opening guard was not cleared.')
+        except (PlaybackError,OSError) as exc:
+            raise StalledOpeningCleanupUnconfirmed('The stalled opening guard could not be cleared.') from exc
+
     def guarded_stalled_opening_pause(self, *, selection_id, folder_id, deck_count, beat, position_ms,
                                       cutoff, dispatch):
         """Pause addressed Deck A once if its exact admitted source is still frozen and quiet."""
@@ -444,7 +461,7 @@ class VirtualDJConnection:
                 or client.query('get_browsed_folder_path','text')!=root):
             return False
 
-        marker,slot = '$hop','$hor'
+        marker,slot = STALLED_OPENER_SCRATCH
         look = f"get_var '{slot}'"
         ready = 3*(secrets.randbelow(999_999)+1)
         accepted,rejected = ready+1,ready+2
@@ -492,18 +509,7 @@ class VirtualDJConnection:
                 return client.query('deck 1 get_filepath','text')==locator
         finally:
             if staged:
-                failed = False
-                for scratch in (marker,slot):
-                    try:
-                        client.send(f"set_var '{scratch}' 0")
-                    except (PlaybackError,OSError):
-                        failed = True
-                try:
-                    if failed or any(client.query(f"get_var '{scratch}'",'text') not in (0,0.0,'0','0.0')
-                                     for scratch in (marker,slot)):
-                        raise PlaybackError('The stalled opening guard was not cleared.')
-                except (PlaybackError,OSError) as exc:
-                    raise StalledOpeningCleanupUnconfirmed('The stalled opening guard could not be cleared.') from exc
+                self.clear_stalled_opening_scratch()
 
     def console_controls(self, deck, loaded):
         from hyphy_engine.vdj_controls import bounded_controls

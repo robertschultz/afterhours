@@ -269,11 +269,25 @@ def require_paused_target(client, deck, target, *, require_empty=False, atomic=F
         raise error('The target recording or controls changed before exact restoration; no load was sent.')
 
 
+def valid_stalled_opening_cue(cue, digest):
+    if not isinstance(cue,dict) or set(cue)!={'beat','positionMs','crossfader','deckCount','target'}:
+        return False
+    target = cue['target']
+    return (is_digest(digest) and type(cue['deckCount']) is int and cue['deckCount'] in (2,4)
+            and type(cue['crossfader']) in (float,int) and cue['crossfader']==0
+            and type(cue['beat']) in (float,int) and -10_000<=cue['beat']<=100_000
+            and type(cue['positionMs']) in (float,int) and -3_600_000<=cue['positionMs']<=3_600_000
+            and isinstance(target,dict) and set(target)=={'loaded','selectionId','volume','pitch','pfl'}
+            and target['loaded'] is True and target['selectionId']==digest and type(target['pfl']) is bool
+            and all(type(target[name]) in (float,int) and math.isfinite(target[name]) for name in ('volume','pitch')))
+
+
 def _cleared_native_text(value):
     return type(value) in (int, float) and value == 0 or value in ('0', '0.0')
 
 
-def _dispatch_paused_gate(client, deck, action, *, required=(), forbidden=(), dispatch, on_skip=None, flat=False):
+def _dispatch_paused_gate(client, deck, action, *, required=(), forbidden=(), dispatch, on_skip=None, flat=False,
+                         script_limit=None):
     """Guard one automatic mutation and prove which native branch ran."""
     marker = f'$hyphy_engine_spare_gate_{deck}'
     query = f"get_var '{marker}'"
@@ -309,6 +323,8 @@ def _dispatch_paused_gate(client, deck, action, *, required=(), forbidden=(), di
         command = f'{condition} ? {group(command)} : {group(reject)}'
     for condition in reversed((f'deck {deck} play',*forbidden)):
         command = f'{condition} ? {group(reject)} : {command}'
+    if script_limit is not None and len(command.encode('ascii'))+len('/vdj/')>script_limit:
+        raise PausedTargetChanged('The exact stalled opening guard exceeds the native limit. No Load was sent.')
     address = dispatch(command)
     try:
         observed = receipt()
@@ -324,7 +340,7 @@ def dispatch_empty_spare(client, deck, action, *, dispatch, on_skip=None):
                                  dispatch=dispatch,on_skip=on_skip)
 
 
-def _dispatch_unchanged_target(client, deck, action, target, *, dispatch):
+def _dispatch_unchanged_target(client, deck, action, target, *, dispatch, stalled_cue=None):
     """Compare the paused recording within the same native action as Load."""
     if not target['loaded']:
         return _dispatch_paused_gate(client,deck,action,forbidden=(f'deck {deck} loaded',),
@@ -345,7 +361,16 @@ def _dispatch_unchanged_target(client, deck, action, target, *, dispatch):
         except (BridgeError,OSError,ValueError):
             raise PausedTargetChanged('The paused incoming recording could not be fenced. No Load was sent.') from None
         required = (f'deck {deck} loaded', f"param_equal `deck {deck} get_filepath` `{read}`")
-        return _dispatch_paused_gate(client,deck,action,required=required,dispatch=dispatch,flat=True)
+        if stalled_cue is None:
+            return _dispatch_paused_gate(client,deck,action,required=required,dispatch=dispatch,flat=True)
+        from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+
+        required += (f"get_decks {stalled_cue['deckCount']}","deck 1 cross_assign 'left'","param_equal `crossfader` 0%",
+                     f"param_equal `deck 1 get_beatpos` {stalled_cue['beat']!r}",
+                     f"param_equal `deck 1 get_time elapsed absolute` {stalled_cue['positionMs']!r}")
+        return _dispatch_paused_gate(client,deck,action,required=required,
+                                     forbidden=('crossfader_disable','crossfader_hamster'),dispatch=dispatch,flat=True,
+                                     script_limit=NATIVE_SCRIPT_LIMIT)
     finally:
         try:
             client.send(f"set_var '{slot}' 0")
@@ -374,7 +399,7 @@ def _dispatch_failed_occupant(client, deck, action, digest, *, dispatch, on_skip
 
 
 def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, target, before_dispatch=None, *,
-                        dispatch=None, require_empty=False, expected_occupant=None, atomic_target=None):
+                        dispatch=None, require_empty=False, expected_occupant=None, atomic_target=None, stalled_cue=None):
     """One identity-bound load; the caller owns confirmation and deck cleanup."""
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('Choose a native deck from 1 to 4.')
@@ -385,6 +410,10 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
         raise BridgeError('The failed incoming recording changed. No replacement was loaded.')
     if atomic_target is not None and (require_empty or expected_occupant is not None or atomic_target!=target):
         raise PausedTargetChanged('The paused incoming recording changed. No Load was sent.')
+    if stalled_cue is not None and (deck!=1 or not isinstance(atomic_target,dict)
+            or not valid_stalled_opening_cue(stalled_cue,atomic_target.get('selectionId'))
+            or stalled_cue['target']!=atomic_target):
+        raise PausedTargetChanged('The stalled opening mixer or cue could not be fenced. No Load was sent.')
     value = recording.value_for(expected_id)
     # The installed host loses an implicit OSC argument inside a conditional.
     # Stage literal data with set_var instead and pass it through a text cast.
@@ -422,7 +451,7 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
         if atomic_target is not None:
             # Keep the private input available through the branch receipt.
             # The finally block clears it after the branch has run or refused.
-            address, sent = _dispatch_unchanged_target(client,deck,load,atomic_target,dispatch=send)
+            address, sent = _dispatch_unchanged_target(client,deck,load,atomic_target,dispatch=send,stalled_cue=stalled_cue)
             if not sent:
                 raise PausedTargetChanged('The paused incoming recording changed. No Load was sent.')
             return address
@@ -458,14 +487,14 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
 
 def load_exact_recording(client, deck, recording, expected_id, expected_folder, target, wait=None,
                          before_dispatch=None, *, dispatch=None, expected_occupant=None, require_empty=False,
-                         atomic_target=None):
+                         atomic_target=None, stalled_cue=None):
     # Decks 3 and 4 are loaded here only by a four-deck rotation, never while
     # track preparation holds them: the session releases the deck first.
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('The foreground loader owns decks 1 to 4 only.')
     address = dispatch_exact_load(client,deck,recording,expected_id,expected_folder,target,before_dispatch,
                                   dispatch=dispatch,expected_occupant=expected_occupant,require_empty=require_empty,
-                                  atomic_target=atomic_target)
+                                  atomic_target=atomic_target,stalled_cue=stalled_cue)
     return _confirm_loaded(client, deck, expected_id, address,
                            {'id': expected_id, 'folder': {'id': expected_folder}, 'source': 'native-exact-recording'}, wait)
 
@@ -601,10 +630,10 @@ class VirtualDJRecordingLoader:
         return load_selected(connection, deck, digest, scope, True, wait=wait, before_dispatch=before_dispatch, dispatch=dispatch)
 
     def load_restored(self, connection, deck, handle, digest, scope, target, *, wait, before_dispatch, dispatch=None,
-                      expected_occupant=None, require_empty=False, atomic_target=None):
+                      expected_occupant=None, require_empty=False, atomic_target=None, stalled_cue=None):
         return load_exact_recording(connection, deck, handle, digest, scope, target, wait=wait,
                                     before_dispatch=before_dispatch, dispatch=dispatch,expected_occupant=expected_occupant,
-                                    require_empty=require_empty,atomic_target=atomic_target)
+                                    require_empty=require_empty,atomic_target=atomic_target,stalled_cue=stalled_cue)
 
     def dispatch_selected(self, connection, deck, digest, scope, *, before_dispatch, dispatch=None):
         require_selection(connection, digest, scope)

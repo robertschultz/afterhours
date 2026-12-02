@@ -133,6 +133,7 @@ def confirm_started(session, client, deck, track_id, entry_beat, *, stalled_entr
 
 
 def pause_stalled_opening(session, client, track, startup, folder_id, roster, authorize):
+    from hyphy_engine.vdj_catalog import valid_stalled_opening_cue
     from hyphy_engine.vdj_session import number
     from hyphy_engine.virtualdj_playback import StalledOpeningCleanupUnconfirmed
 
@@ -163,15 +164,25 @@ def pause_stalled_opening(session, client, track, startup, folder_id, roster, au
                          dispatch=lambda command:session.send(client,command)):
                 return False
             paused = session.telemetry(client,clock_only=True)
-            if (paused['decks'][0].get('id')!=track['id'] or paused['crossfader']!=0
-                    or any(row.get('playing') is not False for row in paused['decks']) or not exact_route(False)):
+            after = paused['decks'][0]
+            if (after.get('id')!=track['id'] or paused['crossfader']!=0
+                    or any(row.get('playing') is not False for row in paused['decks']) or not exact_route(False)
+                    or not quiet_opening_cue(after,startup['entryBeat'],startup['entrySeconds'])):
+                return False
+            target = session.loader.paused_target(client,1)
+            cue={'beat':number(session.read(client,'beat_position',1),-10_000,100_000),
+                 'positionMs':number(session.read(client,'position_ms',1),-3_600_000,3_600_000),
+                 'crossfader':0,'deckCount':len(roster),'target':target}
+            if (cue['beat']!=after['beatPosition'] or abs(cue['positionMs']-after['position']*1000)>.000001
+                    or not as_bool(session.read(client,'crossfader_side',1,'left')) or not exact_route(False)
+                    or not valid_stalled_opening_cue(cue,track['engine']['selection_id'])):
                 return False
             with session.lock:
                 authorize()
-                return time.monotonic()<cutoff
+                return cue if time.monotonic()<cutoff else False
     except StalledOpeningCleanupUnconfirmed:
         session.remember_cleanup_failure('stalled-opener-guard',None)
-        session.event('The stalled opener guard could not be cleared. Inspect the playback connection before restarting.',
+        session.event('The stalled opener guard could not be cleared. Stop to verify native cleanup before restarting.',
                       'opening',deck=1,status='cleanup-pending')
         return False
     except (BridgeError,OSError,ValueError):
@@ -498,7 +509,8 @@ def start_manual_and_prepare(session, client, order, startup, snapshot, outgoing
 
 
 def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True,single=False,
-                      replaces_rejected=None,replaces_stalled=False,rolling=None,manual_playing=None,authorize_request=None):
+                      replaces_rejected=None,replaces_stalled=None,rolling=None,manual_playing=None,authorize_request=None):
+    from hyphy_engine.vdj_catalog import valid_stalled_opening_cue
     from hyphy_engine.vdj_session import NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged,number,validate_order
     s=session;snapshot=s.snapshot();order=copy.deepcopy(requested);skipped=[]
     transport_generation=s._transport_generation
@@ -571,6 +583,15 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
         loaded = as_bool(s.read(client,'loaded',1))
         if (replaces_stalled and not loaded) or (loaded and s.read(client,'selection_id',1)!=replaces_rejected):
             raise BridgeError('The paused deck changed after the rejected opening. No replacement was loaded.')
+        if replaces_stalled is not None and (
+                not valid_stalled_opening_cue(replaces_stalled,replaces_rejected)
+                or len(single_roster)!=replaces_stalled['deckCount']
+                or number(s.read(client,'crossfader'),0,1)!=replaces_stalled['crossfader']
+                or not as_bool(s.read(client,'crossfader_side',1,'left'))
+                or number(s.read(client,'beat_position',1),-10_000,100_000)!=replaces_stalled['beat']
+                or number(s.read(client,'position_ms',1),-3_600_000,3_600_000)!=replaces_stalled['positionMs']
+                or s.loader.paused_target(client,1)!=replaces_stalled['target']):
+            raise BridgeError('The paused opening cue or mixer changed. No replacement was loaded.')
 
     if single:require_paused_opening('load')
     policy=snapshot.get('setlist') or {}
@@ -600,7 +621,8 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                     authorize_replacement_load()
                 with s.preparation_authority(authorize_replacement_load):
                     s.load(client,first,1,reuse_selected=True,
-                           **({'stalled_occupant':replaces_rejected} if replaces_stalled else {}))
+                           **({'stalled_occupant':replaces_rejected,'stalled_cue':replaces_stalled}
+                              if replaces_stalled is not None else {}))
             elif not same:
                 s.load(client,first,1,reuse_selected=True)
             if as_bool(s.read(client, 'load_error', 1)):raise BridgeError('The opening recording could not be loaded.')
@@ -657,11 +679,12 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                           **({'stalled_entry':startup['entrySeconds']} if single else {}))
     except OpeningClockStalled:
         startup['status']='blocked'
-        if pause_stalled_opening(s,client,first,startup,folder_id,single_roster,authorize_solo_opening):
+        paused_cue = pause_stalled_opening(s,client,first,startup,folder_id,single_roster,authorize_solo_opening)
+        if paused_cue:
             with s.lock:
                 authorize_solo_opening()
                 startup['stalledOpening']={'trackId':first['id'],'selectionId':first['engine']['selection_id'],
-                                          'folderId':folder_id,'pauseVerified':True}
+                                          'folderId':folder_id,'pauseVerified':True,'pausedCue':paused_cue}
                 s.update(startup=copy.deepcopy(startup))
                 s.event('Paused the exact silent opening after its clock failed to advance.',
                         'opening',deck=1,trackId=first['id'],status='paused')

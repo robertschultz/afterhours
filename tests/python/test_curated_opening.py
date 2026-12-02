@@ -897,7 +897,7 @@ class CuratedOpeningTests(unittest.TestCase):
                 self.assertEqual(self.agent.playback_request['status'],'failed')
 
     def test_stalled_curated_replacement_requires_verified_pause_and_same_deck(self):
-        for case in ('voice','typed','unknown pause','foreign paused deck','another deck playing'):
+        for case in ('voice','typed','unknown pause','foreign paused deck','another deck playing','seek','fader'):
             with self.subTest(case=case):
                 failed = self.rejected_curated_session(witnessed=False)
                 request = self.agent.playback_request
@@ -905,10 +905,14 @@ class CuratedOpeningTests(unittest.TestCase):
                     request['source'] = 'typed'
                     self.agent.state['messages'][-1]['source'] = 'typed'
                 receipt = self.session.state['startup']
+                digest=failed['engine']['selection_id']
+                cue={'beat':-.008,'positionMs':-4,'crossfader':0,'deckCount':4,
+                     'target':{'loaded':True,'selectionId':digest,'volume':.7,'pitch':.5,'pfl':False}}
                 receipt['stalledOpening']={'trackId':failed['id'],'selectionId':failed['engine']['selection_id'],
-                    'folderId':self.session.folder['id'],'pauseVerified':case!='unknown pause'}
+                    'folderId':self.session.folder['id'],'pauseVerified':case!='unknown pause','pausedCue':cue}
                 deck_id = 'foreign' if case=='foreign paused deck' else failed['id']
-                self.session.update(telemetry={'crossfader':0,'decks':[{'deck':1,'id':deck_id,'playing':False},
+                deck={'deck':1,'id':deck_id,'playing':False,'position':30 if case=='seek' else -.004,'beatPosition':-.008}
+                self.session.update(telemetry={'crossfader':.66 if case=='fader' else 0,'decks':[deck,
                     {'deck':2,'id':None,'playing':case=='another deck playing'}]})
                 with patch.object(self.session,'discover_more') as discover:
                     self.agent.tick(force=True)
@@ -917,7 +921,7 @@ class CuratedOpeningTests(unittest.TestCase):
                         allowed = discover.call_args.kwargs['opening_shortlist'][0][1]
                         self.assertFalse(allowed(failed))
                         self.assertTrue(allowed(self.native_opening(locator='netsearch://bp12')))
-                        self.assertTrue(request['replacesStalled'])
+                        self.assertEqual(request['replacesStalled'],cue)
                         self.assertEqual(request['replacesRejected'],failed['engine']['selection_id'])
                         self.assertEqual(request['status'],'choosing')
                     else:

@@ -3255,7 +3255,7 @@ class DJAgent:
                     **({'manual_playing':request['manualWitness'],'authorize_request':self.manual_opening_authority(request)}
                        if manual_playing else {}),
                     **({'replaces_rejected':request['replacesRejected']} if request.get('replacesRejected') else {}),
-                    **({'replaces_stalled':True} if request.get('replacesStalled') else {}))
+                    **({'replaces_stalled':request['replacesStalled']} if request.get('replacesStalled') else {}))
                 self.session.update(agentDirection=request['intent'],
                     rollingEra=selector if selector and selector['kind']=='era' else None,
                     curatorOpeningGenres=rolling_genres if not selector else [])
@@ -4162,9 +4162,13 @@ class DJAgent:
 
     def retry_rejected_curated_opening(self, request, startup):
         """Reuse this shortlist after a rejected Load or verified paused stall."""
+        from hyphy_engine.vdj_catalog import valid_stalled_opening_cue
+
         match = self.curated_opening_match
         stall = startup.get('stalledOpening') or {}
-        stalled = stall.get('pauseVerified') is True and not startup.get('rejectedLoad')
+        cue = stall.get('pausedCue')
+        stalled = (stall.get('pauseVerified') is True and not startup.get('rejectedLoad')
+                   and valid_stalled_opening_cue(cue,stall.get('selectionId')))
         rejection = stall if stalled else startup.get('rejectedLoad') or {}
         rejected = tuple(request.get('rejectedOpeners') or ())
         track_id = rejection.get('trackId')
@@ -4192,8 +4196,12 @@ class DJAgent:
             if stalled:
                 telemetry = snapshot.get('telemetry') or {}
                 decks = telemetry.get('decks') or ()
-                if (telemetry.get('crossfader')!=0 or not all(row.get('playing') is False for row in decks)
-                        or not any(row.get('deck')==1 and row.get('id')==track_id for row in decks)):
+                paused = next((row for row in decks if row.get('deck')==1),{})
+                position = paused.get('position')
+                if (telemetry.get('crossfader')!=cue['crossfader'] or not all(row.get('playing') is False for row in decks)
+                        or paused.get('id')!=track_id or paused.get('beatPosition')!=cue['beat']
+                        or type(position) not in (float,int) or not math.isfinite(position)
+                        or abs(position*1000-cue['positionMs'])>.000001):
                     return False
             if (self.playback_request is not request or request['revision']!=self.state['revision']
                     or snapshot['id']!=request['sessionId'] or snapshot.get('startup')!=startup
@@ -4225,7 +4233,7 @@ class DJAgent:
             request.update(sessionId=fresh['id'],status='choosing',orderIds=None,firstRecordSearch=nonce,
                            firstRecordEpoch=dj_settings.selection_epoch(fresh),firstRecordDeadline=cutoff,
                            rejectedOpeners=[*rejected,track_id],replacesRejected=selection,
-                           replacesStalled=stalled,
+                           replacesStalled=copy.deepcopy(cue) if stalled else None,
                            message=('The stalled opening is paused. Checking the next verified option.' if stalled
                                     else 'The opening stream was rejected. Checking the next verified option.'))
             request.pop('startupId',None)

@@ -54,7 +54,8 @@ from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RE
                                         ordinary_tail_catalog_witness, timed_catalog_scope, timed_refill_allowed, timed_reserve_scope, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import (
-    automatic_measured_fit_miss, automatic_scan_miss, ordinary_tail_draft_authorized, ordinary_tail_scope, unprotected_automatic_choice,
+    automatic_measured_fit_miss, automatic_scan_miss, ordinary_metadata_occupancy, ordinary_tail_draft_authorized,
+    ordinary_tail_scope, unprotected_automatic_choice,
     preview_tail, preview_failure,
     QueueEligibilityHeld, require_distinct_artist_additions, skipped_message,
 )
@@ -125,6 +126,10 @@ class TimedHandoffWindowExpired(RollingContinuationHeld):
         self.tracks, self.decks = tracks, decks
         self.mixer_arm = None
         super().__init__('The verified Play window ended. The current track keeps playing.')
+
+
+class PausedMetadataCueChanged(MixerControlChanged):
+    """An operator replaced a confirmed paused cue during isolated remeasurement."""
 
 
 class TrackMetadataChanged(BridgeError):
@@ -2105,7 +2110,7 @@ class DJSession:
                 self.update(phase='error',message=message,lastError=message)
                 self.event(message,'error')
             else:
-                if isinstance(exc,ShortEQInputUnverified):
+                if isinstance(exc,(ShortEQInputUnverified,PausedMetadataCueChanged)):
                     message = str(exc)+' Automatic mixing is paused.'
                 elif str(exc).startswith('Deck tempos moved'):
                     message = 'Deck tempos changed. Automatic mixing is paused; the current track keeps playing.'
@@ -2972,6 +2977,17 @@ class DJSession:
             rolling = self.state.get('rollingQueue')
             if not automatic_queue_revision(pending):
                 return
+            occupancy = None if self.cancel.is_set() else ordinary_metadata_occupancy(pending,self.state,self.folder)
+            if occupancy is not None:
+                if pending.get('metadataOperatorCue'):
+                    return pending['error']
+                if occupancy == 'foreign':
+                    message = 'The paused cue changed during remeasurement. Your recording was kept.'
+                    pending.update(status='blocked',error=message,metadataOperatorCue=True)
+                    self.update(rollingQueue={'status':'held','reason':'paused-cue-changed'})
+                    return message
+                if occupancy == 'unverified':
+                    return  # A missing deck read does not release this draft or admit another Load.
             redirect = pending.get('genreRedirectScope')
             stale_redirect = redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder)
             phase_scope = pending.get('genreTrajectoryScope')
@@ -3168,7 +3184,8 @@ class DJSession:
 
     def service_background(self,client,seconds_available):
         """One bounded analysis slice between clock reads, never during a mix."""
-        self.retire_stale_queue_revision()
+        if message := self.retire_stale_queue_revision():
+            raise PausedMetadataCueChanged(message)
         with self.lock:
             queued = self.state.get('queuedUpdate')
             q = copy.deepcopy({key: value for key, value in queued.items()
@@ -3302,7 +3319,8 @@ class DJSession:
             if automatic_queue_revision(q):self.require_queue_revision(job.revision)
         except TimedRefillRevoked:
             job.timed_scope_revoked=True
-            self.retire_stale_queue_revision()
+            if message := self.retire_stale_queue_revision():
+                raise PausedMetadataCueChanged(message)
             return  # The next slice drains this exact owned spare job before new work.
         except (BridgeError,ValueError,OSError) as exc:job.error=str(exc);job.done=True
         if getattr(job,'timed_scope_revoked',False) is True:return

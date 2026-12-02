@@ -1020,6 +1020,14 @@ class SessionTests(unittest.TestCase):
                 self.doCleanups()
                 self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue=mode)
 
+    def test_ordinary_rolling_preserves_an_operator_cue_loaded_during_remeasurement(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,
+                          rolling_rescue='ordinary-metadata-replacement-during-scan')
+
+    def test_ordinary_rolling_waits_for_a_missing_deck_read_during_remeasurement(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,
+                          rolling_rescue='ordinary-metadata-missing-read')
+
     def test_timed_successor_halftime_and_repeated_drift_do_not_use_stale_cues(self):
         for mode in ('metadata-halftime','metadata-repeat'):
             with self.subTest(mode=mode):
@@ -1270,6 +1278,9 @@ class SessionTests(unittest.TestCase):
         ordinary_metadata = bool(rolling_rescue and rolling_rescue.startswith('ordinary-metadata-'))
         if ordinary_metadata:
             rolling_rescue = rolling_rescue.removeprefix('ordinary-')
+        changed_during_rescan = rolling_rescue == 'metadata-replacement-during-scan'
+        missing_during_rescan = rolling_rescue == 'metadata-missing-read'
+        rescan_interruptions = []
         cue_recheck = bool(rolling_rescue and rolling_rescue.startswith('cue-'))
         metadata_recheck = cue_recheck or bool(rolling_rescue and rolling_rescue.startswith('metadata-'))
         metadata_fallback = rolling_rescue in ('metadata-halftime','metadata-repeat','cue-repeat')
@@ -1845,6 +1856,24 @@ class SessionTests(unittest.TestCase):
             def invalidate_cached_recording(self, track_id):
                 self.cache.pop(track_id,None)
             def step(self,c,slack):
+                current = s.state.get('queuedUpdate') or {}
+                if ((changed_during_rescan or missing_during_rescan) and not rescan_interruptions
+                        and current.get('metadataRecheckId')=='2' and self.revision==current['id']):
+                    self.assert_was_remeasuring = current['status']=='analyzing'
+                    self.commands_at_interruption = len(sent)
+                    rescan_interruptions.append(self.revision)
+                    if changed_during_rescan:
+                        decks[0].update(id='operator-cue',title='Operator cue')
+                        telemetry(c, clock_only=True)
+                        return
+                    saved = s.state['telemetry']
+                    s.update(telemetry={**saved,'sampledAt':saved['sampledAt']-5})
+                    if s.retire_stale_queue_revision() is not None or s.state.get('queuedUpdate') is None:
+                        raise AssertionError('A missing read retired the active remeasurement.')
+                    if s.queue_revision_authorized(current):
+                        raise AssertionError('A missing read authorized remeasurement.')
+                    s.update(telemetry=saved)
+                    return
                 ready_beat = 121 if ready_priority else mix_at+(0 if rolling_rescue else 4)
                 self.done=(s.state['index']==1 and slack>=16
                            and (not late_background or decks[1]['beatPosition']>ready_beat))
@@ -2506,6 +2535,23 @@ class SessionTests(unittest.TestCase):
             elif metadata_recheck:
                 s.start(rolling_queue=True,entry_cadence=None if ordinary_metadata else [30,60])
                 state=s.snapshot()
+                if changed_during_rescan:
+                    self.assertEqual(len(scan_jobs),2,state['message'])
+                    self.assertEqual(rescan_interruptions,[scan_jobs[1].revision])
+                    self.assertTrue(scan_jobs[1].assert_was_remeasuring)
+                    self.assertEqual(state['phase'],'takeover')
+                    self.assertEqual(state['copilot']['mode'],'off')
+                    self.assertEqual([row['id'] for row in state['order']],['0','1'])
+                    after = sent[scan_jobs[1].commands_at_interruption:]
+                    self.assertTrue(all('repeat_stop' in cmd for cmd,_,_ in after), after)
+                    self.assertEqual(decks[0]['id'],'operator-cue')
+                    self.assertTrue(decks[1]['playing'])
+                    self.assertEqual(loads,[('0',1),('1',2),('2',1)])
+                    self.assertTrue(any('Your recording was kept' in event.get('reason','')
+                                        for event in state['events'] if event['kind']=='takeover'))
+                    return
+                if missing_during_rescan:
+                    self.assertEqual(rescan_interruptions,[scan_jobs[1].revision])
                 if metadata_revoked:
                     terminal, = tail_terminal
                     self.assertEqual(len(scan_jobs),1,terminal['message'])

@@ -89,8 +89,7 @@ def _automatic_failure_choice(state, queued, miss, *, keep_siblings):
     return miss if unprotected_automatic_choice(state, queued, miss, keep_siblings=keep_siblings) else None
 
 
-def ordinary_tail_scope(state, folder):
-    """Exact operator, plan and observed deck authority for a final-record retry."""
+def ordinary_tail_owner(state, folder):
     control = state['copilot']
     command = control.get('command') or {}
     plan = state.get('executionPlan') or {}
@@ -105,35 +104,65 @@ def ordinary_tail_scope(state, folder):
             or genre_redirect.active(state) or genre_redirect.crate_only(state)
             or genre_trajectory.refill_target(state)):
         return None
-    try:
-        outgoing, _ = copilot_commands.playing_pair(state)
-    except ValueError:
-        return None
+    track_id = order[index]['id']
     selections = plan.get('selections') or ()
     cue = selections[index] if len(selections)>index else {}
-    if (cue.get('replayVerified') is not True or cue.get('trackId')!=outgoing['id'] or not cue.get('id')
-            or outgoing.get('loaded') is not True or any(row.get('playing') is not False
-                for row in state['telemetry']['decks'] if row['deck']!=outgoing['deck'])):
+    if cue.get('replayVerified') is not True or cue.get('trackId')!=track_id or not cue.get('id'):
         return None
     return (state['id'], state['startedAt'], folder_id, state.get('agentDirection'),
             dj_settings.selection_epoch(state), command.get('id'), command.get('status'), plan.get('id'),
-            index, cue['id'], outgoing['id'], outgoing['deck'])
+            index, cue['id'], track_id)
+
+
+def ordinary_tail_pair(state):
+    try:
+        outgoing, incoming = copilot_commands.playing_pair(state)
+    except ValueError:
+        return None
+    if (outgoing.get('loaded') is not True or any(row.get('playing') is not False
+            for row in state['telemetry']['decks'] if row['deck']!=outgoing['deck'])):
+        return None
+    return outgoing, incoming
+
+
+def ordinary_tail_scope(state, folder):
+    """Exact operator, plan and observed deck authority for a final-record retry."""
+    owner = ordinary_tail_owner(state,folder)
+    pair = ordinary_tail_pair(state) if owner else None
+    return (*owner,pair[0]['deck']) if pair else None
+
+
+def ordinary_metadata_occupancy(draft, state, folder):
+    stamp = draft.get('ordinaryTailScope') or {}
+    recording = draft.get('metadataRecheckId')
+    if not recording or recording != stamp.get('trackId') or stamp.get('recordingChanged'):
+        return None
+    previous = tuple(stamp['scope'])
+    if previous[:-1] != ordinary_tail_owner(state,folder):
+        return None
+    pair = ordinary_tail_pair(state)
+    if not pair:
+        return 'unverified'
+    outgoing, incoming = pair
+    if outgoing['deck'] != previous[-1]:
+        return None
+    if incoming.get('loaded') is not True or not incoming.get('id'):
+        return 'unverified'
+    return 'original' if incoming['id'] == recording else 'foreign'
 
 
 def ordinary_tail_draft_authorized(draft, state, folder):
     stamp = draft.get('ordinaryTailScope')
     if not stamp:
         return True
-    if stamp.get('recordingChanged') or tuple(stamp['scope'])!=ordinary_tail_scope(state,folder):
+    if stamp.get('recordingChanged') or draft.get('metadataOperatorCue'):
         return False
     recording = stamp['trackId']
     if draft.get('metadataRecheckId') == recording:
-        try:
-            _, incoming = copilot_commands.playing_pair(state)
-        except ValueError:
+        if ordinary_metadata_occupancy(draft,state,folder) != 'original':
             return False
-        if incoming.get('loaded') is not True or incoming.get('id') != recording:
-            return False
+    elif tuple(stamp['scope']) != ordinary_tail_scope(state,folder):
+        return False
     body = tuple(stamp.get('body') or ())
     current = next((row for row in state['candidates'] if row['id']==recording),None)
     if current is None or ordinary_tail_catalog_witness(current)!=body:

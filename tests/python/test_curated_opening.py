@@ -145,6 +145,59 @@ class CuratedOpeningTests(unittest.TestCase):
                                      recommender=Mock(side_effect=MusicBrainzDeferred(1,404)))
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_talk_cannot_recover_a_native_opener_after_the_model_drops_an_instruction(self):
+        from hyphy_curator.musicbrainz import MusicBrainzDeferred
+
+        named = 'Start the set with One More Time by Daft Punk.'
+        decision = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                    'start_year':None,'end_year':None,'continuation_genres':None}
+        guarded_text = named+' Then find related tracks.'
+        verified = curated_opening.resolve(guarded_text,(),None,interpreter=Mock(return_value=decision),
+                                           recommender=Mock(return_value=()))
+        self.assertTrue(curated_opening.shortlist(verified,self.session.catalog.keywords,request_text=guarded_text))
+        for index, continuation in enumerate((
+                ' Then scratch that and start with Aerodynamic by Daft Punk.',
+                ' Then find related songs, and wait for my approval before playing anything.',
+                ' Then keep the entire set in disco.')):
+            text = named + continuation
+            for outage in (False,True):
+                with self.subTest(continuation=continuation,outage=outage):
+                    session = DJSession(Lock(),client_factory=Mock(side_effect=AssertionError('No native host')))
+                    self.addCleanup(session.crate.close)
+                    rank = Mock(side_effect=MusicBrainzDeferred(1,503)) if outage else Mock(return_value=())
+
+                    def resolve(command,*_):
+                        return curated_opening.resolve(command,(),None,interpreter=Mock(return_value=decision),
+                                                       recommender=rank)
+
+                    agent = DJAgent(session,clock=lambda:self.now,opening_resolver=resolve,evaluator=self.planner)
+                    agent.enable(True,seconds=60,requests=5,talk=True)
+                    with (patch('hyphy_engine.curated_opening.Thread',
+                                side_effect=lambda *,target,**_:SimpleNamespace(start=target)),
+                          patch.object(session,'discover_more') as discover,
+                          patch.object(session,'start_rolling_opening') as start):
+                        agent.message(text,source='voice',message_id=f'dropped-{index}-{outage}',approved=True)
+                        agent.tick(force=True)
+                    rank.assert_called_once()
+                    discover.assert_not_called()
+                    start.assert_not_called()
+                    self.assertEqual(agent.playback_request['status'],'failed')
+                    self.assertEqual(curated_opening.shortlist(verified,session.catalog.keywords,request_text=text),())
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_native_opener_recovery_accepts_neutral_continuation(self):
+        decision = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                    'start_year':None,'end_year':None}
+        for continuation in ('keep going','continue playing','find related tracks',
+                             'find other artists who work in the same pocket','follow it with similar songs'):
+            with self.subTest(continuation=continuation):
+                text = f'Play One More Time by Daft Punk, then {continuation}.'
+                choice = curated_opening.resolve(text,(),None,interpreter=Mock(return_value=decision),
+                                                  recommender=Mock(return_value=()))
+                (term,_), = curated_opening.shortlist(choice,self.session.catalog.keywords,request_text=text)
+                self.assertEqual(term,'One More Time')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_named_native_outage_requires_exact_edition_style_and_readable_recording(self):
         text = 'Start with “One More Time (Club Mix)” by Daft Punk, then choose related music.'
         decision = {'mode':'open','artist':'Daft Punk','title':'One More Time (Club Mix)','genres':['disco'],

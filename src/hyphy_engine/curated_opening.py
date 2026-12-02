@@ -29,9 +29,13 @@ NATIVE_DISCO_COMPOSITE = 'nu disco disco'
 OPEN_WITH_RECORDING = re.compile(
     r'^(?:open|start|begin|kick off)(?: us (?:out|off)| (?:the )?(?:set|mix))? with (.+)$')
 FOLLOW_OPENING = re.compile(r'(?:[.!?;]\s+|[, ]+)(?:after that|afterwards|(?:and )?then)(?:[, ]+|$)')
-CHANGE_OPENING = re.compile(
-    r"\b(?:actually|instead|rather|except|but not|don't|do not|first|opener|opening|"
-    r"(?:(?:19|20)\d{2}|\d{2})s|(?:19|20)\d{2}|eighties|nineties|noughties)\b")
+SAME_STYLE = r'in the same (?:style|genre|vein|pocket)'
+NATIVE_OPENING_CONTINUATION = re.compile(
+    r'(?:keep (?:going|playing|the music going|it rolling)|continue(?: playing)?|'
+    r'(?:find|choose|pick|play|queue|mix in|follow (?:it|that) with|continue with) '
+    rf'(?:(?:some |more )?(?:related|similar) (?:artists|music|tracks|songs)(?: {SAME_STYLE})?|'
+    rf'(?:other|related|similar) artists (?:who|that) (?:work|play) {SAME_STYLE}|'
+    rf'(?:music|tracks|songs) {SAME_STYLE}))')
 # A transport gate only. These verbs cannot select an artist, genre or query.
 PLAY_DIRECTION = re.compile(
     r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
@@ -264,7 +268,9 @@ def named_native_opening(text, direction):
         return None
     command = playback_requests.normalized_intent(text)
     first, *continuation = FOLLOW_OPENING.split(command,maxsplit=1)
-    if continuation and CHANGE_OPENING.search(continuation[0]):
+    # During a public outage, only a complete instruction to keep the same
+    # direction can extend the verified title. The model may have missed a condition.
+    if continuation and not NATIVE_OPENING_CONTINUATION.fullmatch(continuation[0]):
         return None
     intro = OPEN_WITH_RECORDING.fullmatch(first)
     # A bare request for a single recording cannot authorize a rolling set.

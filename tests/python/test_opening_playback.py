@@ -844,10 +844,18 @@ class OpeningTests(unittest.TestCase):
                 telemetry=session.telemetry
                 native_read=session.read
                 runtime_connect=session.connect
+                clock = 0
+
+                def sleep(seconds):
+                    nonlocal clock
+                    clock += seconds
+
+                session.sleep = sleep
 
                 class Peer:
                     marker=None
                     scratch=None
+                    played_at=None
                     locator=expected_locator
                     folder='applemusic:' if outcome=='changed native folder' else source
 
@@ -891,6 +899,7 @@ class OpeningTests(unittest.TestCase):
                                 raw.send('deck 1 goto_first_beat')
                                 raw.send('crossfader 0%')
                             else:
+                                self.played_at = clock
                                 raw.send('deck 1 play')
 
                 peer=Peer()
@@ -922,6 +931,10 @@ class OpeningTests(unittest.TestCase):
                     value=telemetry(client)
                     value['sampledAt']=time.time()
                     value['decks'][0].update(id='virtualdj:'+identity(peer.locator),loaded=True)
+                    if peer.played_at is not None:
+                        deck = value['decks'][0]
+                        position = clock-peer.played_at
+                        deck.update(position=position,beatPosition=position*deck['bpm']/60)
                     value['decks'][1]['loaded']=bool(value['decks'][1]['id'])
                     session.update(telemetry=value)
                     return value
@@ -969,6 +982,7 @@ class OpeningTests(unittest.TestCase):
 
                 with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analyze),
                       patch('hyphy_engine.opening_playback.TransitionMixer',return_value=Mock(baselines={1:{'level':.7}})),
+                      patch('hyphy_engine.opening_playback.time',Mock(wraps=time,monotonic=lambda:clock)),
                       patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(RollingQueue,'tick',tick),
                       patch.object(RollingQueue,'prefetch_opening_hints',prefetch)):
                     session.start_rolling_opening(first['id'],startup_id='a'*32,

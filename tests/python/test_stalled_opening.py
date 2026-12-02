@@ -37,6 +37,7 @@ class OpeningPeer:
         self.starts = 0
         self.pauses = 0
         self.guards = []
+        self.opening_reads = 0
         self.stage_hook = None
         self.now = 0
         self.deadline = None
@@ -148,19 +149,36 @@ class StalledOpeningTests(unittest.TestCase):
                  'engine':{'selection_id':digest,'folder_id':folder_id}}
         session.folder = {'id':folder_id}
         session.update(order=[track],phase='loading',active=True,startedAt=None)
-        session.sleep = lambda _:None
+        def sleep(seconds):
+            peer.now += seconds
+
+        session.sleep = sleep
 
         def telemetry(_client, *, clock_only=False):
             position_ms = peer.position_ms
             beat = peer.beat
-            if peer.starts and case=='open clock advances':
-                beat += .5
-                position_ms += 250
+            if peer.starts and peer.playing[0] and not clock_only:
+                peer.opening_reads += 1
+                sample = peer.opening_reads
+                if case in ('open clock advances','open clock advances with signal'):
+                    beat += .4*sample
+                    position_ms += 200*sample
+                elif case=='beat jumps before clock advances':
+                    beat += .08 if sample==1 else .4*(sample-1)
+                    position_ms += 200*(sample-1)
+                elif case=='beat jumps without elapsed movement':
+                    beat += .08
+                elif case in ('cue seek after Play','cue seek before first read'):
+                    if sample>=2 or case=='cue seek before first read':
+                        beat += 10+.4*(sample-1)
+                        position_ms += 5000+200*(sample-1)
+                elif case=='recording changes while confirming' and sample==2:
+                    peer.locator = 'netsearch://ap99999'
             if peer.starts and case=='elapsed moves without beat':
                 position_ms += 125
             exact = {'deck':1,'id':recording_id('virtualdj',locator_digest(peer.locator)),
                      'bpm':121,'playing':peer.playing[0],'beatPosition':beat,'position':position_ms/1000,
-                     'level':.2 if peer.starts and case=='signal on deck' else 0}
+                     'level':.2 if peer.starts and case in ('signal on deck','open clock advances with signal') else 0}
             state = {'decks':[exact,{'deck':2,'playing':peer.playing[1]}],'crossfader':0}
             session.update(telemetry=state)
             return state
@@ -171,7 +189,8 @@ class StalledOpeningTests(unittest.TestCase):
         if case=='approval changes during staging':
             peer.stage_hook = lambda:session.state['copilot'].update(selectionEpoch=1)
         run_rolling = Mock()
-        with patch('hyphy_engine.opening_playback.prepare_rolling_opener',run_rolling):
+        with (patch('hyphy_engine.opening_playback.prepare_rolling_opener',run_rolling),
+              patch('hyphy_engine.opening_playback.time.monotonic',side_effect=lambda:peer.now)):
             session.control_lock.acquire()
             session._work(lambda client:start_and_prepare(session,client,[track],single=True,startup_id='a'*32))
         self.assertEqual(peer.starts,1)
@@ -272,10 +291,28 @@ class StalledOpeningTests(unittest.TestCase):
         self.assertTrue(all(value==0 for value in peer.scratch.values()))
 
     def test_advancing_opening_continues_to_rolling_without_a_recovery_guard(self):
-        state,peer,rolling = self.run_opening('open clock advances')
-        self.assertIsNotNone(state['startedAt'])
-        self.assertEqual(peer.pauses,0)
-        rolling.assert_called_once()
+        for case,signal in (('open clock advances',False),('open clock advances with signal',True),
+                            ('beat jumps before clock advances',False)):
+            with self.subTest(case=case):
+                state,peer,rolling = self.run_opening(case)
+                self.assertIsNotNone(state['startedAt'])
+                self.assertEqual(peer.opening_reads,2)
+                self.assertEqual(peer.pauses,0)
+                receipt = next(event for event in state['events'] if event['kind']=='playing')
+                self.assertEqual(receipt['clockBasis'],'native-elapsed-and-beat')
+                self.assertIs(receipt['deckSignalObserved'],signal)
+                rolling.assert_called_once()
+
+    def test_unrelated_clock_or_recording_change_does_not_confirm_or_retry(self):
+        for case in ('beat jumps without elapsed movement','cue seek after Play','cue seek before first read',
+                     'recording changes while confirming'):
+            with self.subTest(case=case):
+                state,peer,rolling = self.run_opening(case)
+                self.assertEqual(state['phase'],'error')
+                self.assertIsNone(state['startedAt'])
+                self.assertNotIn('stalledOpening',state['startup'])
+                self.assertEqual(peer.pauses,0)
+                rolling.assert_not_called()
 
     def test_replacement_load_uses_the_guarded_exact_paused_occupant(self):
         session = DJSession(Lock())

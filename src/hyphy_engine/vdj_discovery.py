@@ -62,6 +62,12 @@ def ordinary_tail_catalog_witness(track):
     return (*related_catalog_witness(track), reference.get('provider'), reference.get('track_id'))
 
 
+def timed_reserve_catalog_witness(track):
+    """Metadata used to rank and prepare a native timed reserve candidate."""
+    return (*ordinary_tail_catalog_witness(track), track.get('bpm'), track.get('duration'),
+            track.get('camelot'), track.get('key'), track.get('year'))
+
+
 class CatalogSearch:
     def __init__(self, session, terms, artist, genre, bpm_min, bpm_max, clock=time.monotonic, recheck_missing=False,
                  external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
@@ -109,6 +115,8 @@ class CatalogSearch:
         self.related_prefetch = None
         self.related_prefetch_running = False
         self.related_witnesses = {}
+        self.timed_reserve_scope = None
+        self.timed_reserve_witnesses = {}
         self.ordinary_tail_witness = None
         self.public_reference = None
         self.resolved_references = {}
@@ -384,6 +392,9 @@ class CatalogSearch:
                 matches=(not exceeds_scan_duration(track)
                          and (track.get('catalog') or {}).get('provider')==root['provider']
                          and (selected.get('folder') or {}).get('id')==root['id'])
+            if matches and self.timed_reserve_scope:
+                matches = (selected['id'] == (track.get('engine') or {}).get('selection_id')
+                           and selected.get('detail_read_complete') is not False)
             if matches and self.opening_picks:
                 matches = (exact_native_catalog_reference(track['id'], track.get('catalog'))
                            and self.opening_picks[self.term_index](track))
@@ -424,7 +435,10 @@ class CatalogSearch:
                     if self.related_prefetch or exact_peer or getattr(self,'genre_redirect',None) or self.genre_page:
                         # The speculative window has no spare budget for
                         # SQLite contention. Normal analysis archives accepted rows.
-                        body = ordinary_tail_catalog_witness if tail_retry else related_catalog_witness
+                        if self.timed_reserve_scope:
+                            body = timed_reserve_catalog_witness
+                        else:
+                            body = ordinary_tail_catalog_witness if tail_retry else related_catalog_witness
                         witness = body(track)
                         current = next((row for row in s.state['candidates'] if row['id']==track['id']),None)
                         usable = current is None or body(current)==witness
@@ -435,6 +449,8 @@ class CatalogSearch:
                                 self.ordinary_tail_witness = track['id'], witness
                             if self.related_prefetch:
                                 self.related_witnesses[track['id']] = witness
+                            if self.timed_reserve_scope:
+                                self.timed_reserve_witnesses[track['id']] = witness
                     else:
                         # Keep the archive record even if the working pool is full.
                         _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)

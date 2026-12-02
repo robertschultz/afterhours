@@ -2160,6 +2160,127 @@ class QueuePlanningTests(unittest.TestCase):
         step.assert_not_called()
         self.assertTrue(job.done)
 
+
+    def generic_timed_reserve(self):
+        from hyphy_engine import ai_mix, cue_planner
+        from test_cue_planner import fixture
+
+        rows = [{**track(key,'2A',155),'artist':artist,'genre':genre,'duration':240,
+                  'catalog':{'provider':'beatport','track_id':str(index+1)}}
+                for index,(key,artist,genre) in enumerate((
+                    ('a','Opening Artist','Tech House'),('b','Cued Artist','Tech House'),
+                    ('c','Other Genre','Gospel'),('d','Reserve Artist One','Tech House'),
+                    ('e','Reserve Artist Two','Tech House')))]
+        native = self.timed_set(['a','b'],rows=rows,seen=[])
+        session = self.session
+        order = session.state['order']
+        _,full,review = fixture(count=len(rows))
+        ids = [native[key]['id'] for key in 'abcde']
+        for evidence,track_id in zip(full['tracks'],ids):
+            evidence['id'] = track_id
+        prefix = {**full,'tracks':full['tracks'][:2]}
+        prefix['fingerprint'] = cue_planner.fingerprint(prefix['tracks'])
+        review['selections'] = [{**selection,'trackId':track_id}
+                                for selection,track_id in zip(review['selections'],ids[:2])]
+        review['transitions'] = [{**transition,'fromId':ids[0],'toId':ids[1],'technique':'short-handoff','blendBeats':8}
+                                 for transition in review['transitions'][:1]]
+        approved = ai_mix.validate_plan(review,prefix,30)
+        plan = cue_planner.compile_plan(approved,prefix,order,30)
+        session.update(analysis=prefix, aiReview=approved, executionPlan={**plan,'applied':True},
+                       entryCadence=[30], secondsPerTrack=30,
+                       telemetry={'sampledAt':time.time(),'crossfader':0,'decks':[
+                           {'deck':1,'id':ids[0],'playing':True}, {'deck':2,'id':ids[1],'playing':False}]})
+        curator = Mock(enabled=True)
+        curator.related_artists.return_value = ()
+        curator.hints.return_value = ({'artist':'Exact Lead Artist','title':'Unavailable Recording'},)
+        return session, native, ids, full, RollingQueue(curator)
+
+    def read_reserve_page(self, session, rows):
+        job = session.catalog_job
+        job.phase = 'read'
+        client = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'selected',side_effect=[
+                  {'id':row['engine']['selection_id'],'artist':row['artist'],'metadata':row} for row in rows]),
+              patch.object(session,'send')):
+            for _ in rows:
+                session.service_catalog(client,23,lookahead_seconds=23)
+        return job
+
+    def test_fixed_timed_reserve_uses_one_page_before_exact_leads_and_prepares_two_candidates(self):
+        session, native, ids, full, roller = self.generic_timed_reserve()
+        roller.tick(session,23,lookahead_seconds=23)
+        job = session.catalog_job
+        self.assertEqual((job.terms,job.target,job.max_rows),(['tech house'],2,8))
+        self.assertIsNotNone(job.early_native_authority)
+        roller.hyphy_curator.hints.assert_not_called()
+        self.assertIsNone(session.state['queuedUpdate'])
+
+        self.read_reserve_page(session,[native['c'],native['d']])
+        self.assertFalse(job.done)
+        roller.tick(session,22,lookahead_seconds=22)
+        self.assertIsNone(session.state['queuedUpdate'])
+        self.read_reserve_page(session,[native['e']])
+        self.assertEqual(job.seen,set(ids[3:]))
+        self.assertTrue(job.done)
+
+        roller.tick(session,22,lookahead_seconds=22)
+        pending = session.state['queuedUpdate']
+        self.assertCountEqual(pending['rollingTrackIds'],ids[3:])
+        self.assertEqual(pending['protectedIds'],ids[:2])
+        self.assertEqual(pending['status'],'needs-analysis')
+
+        complete = Mock(done=True,error=None,revision=pending['id'],cache={},result=full['tracks'][3:])
+        complete.snapshot.return_value = {'message':'Replay-verified fixture'}
+        with (patch('hyphy_engine.vdj_session.BackgroundAnalysis',return_value=complete),
+              patch.object(session,'verify_preparation_quarantine'),
+              patch.object(session,'verify_analysis_receipts')):
+            session.service_background(Mock(),22)
+        pending = session.state['queuedUpdate']
+        self.assertEqual(pending['status'],'ready')
+        self.assertEqual(pending['prepared']['executionPlan']['orderIds'][:2],ids[:2])
+        self.assertCountEqual(pending['prepared']['executionPlan']['orderIds'][2:],ids[3:])
+        self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+
+    def test_fixed_timed_reserve_does_not_reuse_a_stale_fingerprint_or_scope(self):
+        for change in ('bpm','cadence'):
+            with self.subTest(change=change):
+                self.session.crate.close()
+                self.setUp()
+                session, native, ids, _, roller = self.generic_timed_reserve()
+                roller.tick(session,23,lookahead_seconds=23)
+                job = self.read_reserve_page(session,[native['d'],native['e']])
+                self.assertTrue(job.done)
+                if change == 'bpm':
+                    for row in session.state['candidates']:
+                        if row['id']==ids[3]:
+                            row['bpm'] = 152
+                else:
+                    session.update(entryCadenceRevision='different-cadence')
+                roller.tick(session,22,lookahead_seconds=22)
+                if change=='bpm':
+                    self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],ids[4])
+                else:
+                    self.assertIsNone(session.state['queuedUpdate'])
+
+    def test_fixed_timed_reserve_yields_to_changed_cue_or_the_mix_cutoff(self):
+        for fault in ('changed cue','cutoff'):
+            with self.subTest(fault=fault):
+                self.session.crate.close()
+                self.setUp()
+                session, _, ids, _, roller = self.generic_timed_reserve()
+                roller.tick(session,23,lookahead_seconds=23)
+                job = session.catalog_job
+                if fault=='changed cue':
+                    session.state['telemetry']['decks'][1]['id'] = ids[3]
+                client = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
+                with patch.object(job,'step') as step:
+                    session.service_catalog(client,23,lookahead_seconds=19.9 if fault=='cutoff' else 23)
+                step.assert_not_called()
+                self.assertTrue(job.done)
+                self.assertEqual(job.timed_reserve_witnesses,{})
+                self.assertIsNone(session.state['queuedUpdate'])
+
     def test_timed_tail_searches_native_performer_after_two_exact_misses_and_stages_only_exact_credit(self):
         rows = [{**track('a'),'artist':'Opening Artist'}, {**track('b'),'artist':'Tail Artist'},
                 {**track('c'),'artist':'Catalog Artist Tribute'}, {**track('d'),'artist':'Catalog Artist','genre':'Gospel'},

@@ -27,7 +27,6 @@ GENRE_COMPONENT = re.compile(r"[A-Za-z0-9]+(?:[ &'\-]+[A-Za-z0-9]+)*")
 NATIVE_DISCO_COMPOSITE = 'nu disco disco'
 OPEN_WITH_RECORDING = re.compile(
     r'^(?:open|start|begin|kick off)(?: us (?:out|off)| (?:the )?(?:set|mix))? with (.+)$')
-FOLLOWING_CLAUSE = re.compile(r'[.!?;]\s+|,?\s+(?:(?:and )?then|after that)\s+')
 # A transport gate only. These verbs cannot select an artist, genre or query.
 PLAY_DIRECTION = re.compile(
     r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
@@ -58,8 +57,10 @@ Use other for conversation, queue controls, future, conditional, prepare-only, a
 transport, or an explicit single-recording, duration, or track-count limit.
 Resolve conversational language into catalog concepts: an exact named artist or track
 when named, up to four plausible genres for a mood, and explicit release years when
-requested. Put the opening style or a genre for the whole set in genres. Put a
-genre specifically requested after the opener only in continuation_genres. Use
+requested. Honor the latest correction to the opener. Keep the explicit artist and
+title constraints the speaker retains, and leave the title null when the speaker
+leaves that choice to the DJ. Put the opening style or a genre for the whole set
+in genres. Put a genre specifically requested after the opener only in continuation_genres. Use
 null for continuation_genres when there is no separate follow-up style so the
 opening genre can carry through. Use an empty continuation_genres list when the
 speaker limits the genre to the opener or explicitly leaves the later style open.
@@ -242,8 +243,7 @@ class OpeningSelection:
 def resolve(text, candidates, crate, *, interpreter, recommender=None):
     from hyphy_curator.opening import OpeningBrief, recommend_opening
 
-    local = local_direction(text,candidates)
-    decision = local or interpreter(text)
+    decision = local_direction(text,candidates) or interpreter(text)
     mode = decision['mode']
     if mode != 'open':
         return OpeningSelection(mode)
@@ -255,18 +255,6 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
     brief = OpeningBrief(decision['artist'], decision['title'], tuple(decision['genres']),
                          decision['start_year'], decision['end_year'])
     downstream = OpeningBrief(genres=tuple(continuation)).genres if continuation is not None else None
-    if not local and downstream is not None:
-        first, *following = FOLLOWING_CLAUSE.split(playback_requests.normalized_intent(text) or '', maxsplit=1)
-        if following and (seed := local_direction(first,candidates)):
-            # Fill missing fields from a compatible first clause. An explicit
-            # correction in the full request supersedes that earlier clause.
-            known = OpeningBrief(seed['artist'],seed['title'],tuple(seed['genres']),seed['start_year'],seed['end_year'])
-            fields = ('artist','title','genres','start_year','end_year')
-            values = [(field,getattr(brief,field),getattr(known,field)) for field in fields]
-            compatible = all(not current or not fact or (normalized(current)==normalized(fact)
-                             if field in ('artist','title') else current==fact) for field,current,fact in values)
-            if compatible:
-                brief = replace(brief,**{field:fact for field,current,fact in values if fact and not current})
     choose = recommender or recommend_opening
     leads = choose(brief, evidence=catalog_evidence(crate, brief, candidates), limit=3)
     return OpeningSelection(mode, brief, leads, downstream)

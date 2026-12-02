@@ -3416,6 +3416,85 @@ class QueuePlanningTests(unittest.TestCase):
             general_prefetch.assert_not_called()
         self.assertIs(session.state['queuedUpdate'],pending)
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_tail_stocks_next_candidate_while_its_primary_cues_are_measured(self):
+        from hyphy_engine.background_analysis import BackgroundAnalysis
+        from hyphy_engine.preparation_pool import PreparationPool
+
+        session,native,ids,full,roller = self.generic_timed_reserve(explicit=True,genre='Disco')
+        roller.hyphy_curator.hints.return_value = ()
+        playing = {'deck':2,'id':ids[1],'playing':True,'loaded':True}
+        paused = {'deck':1,'id':ids[0],'playing':False,'loaded':True}
+        original_telemetry = {'sampledAt':time.time(),'crossfader':1,'decks':[paused,playing]}
+        session.update(index=1,telemetry=original_telemetry)
+        primary = native['d']['id']
+        secondary = native['e']['id']
+        session.revise_queue([*ids[:2],primary],'Existing automatic choice',source='planner')
+        draft = session.state['queuedUpdate']
+        draft.update(status='analyzing',rollingTrackId=primary,timedScope=timed_catalog_scope(session.state,session.folder))
+        pool = PreparationPool(session,draft['id'],[native['d']])
+        pool.pending.clear()
+        child = BackgroundAnalysis(session,draft['id'],[native['d']],deck=3)
+        pool.jobs = [child]
+        session.background_job = pool
+        original_page = session.catalog_job
+        roller.tick(session,42,lookahead_seconds=34)
+        self.assertIs(session.catalog_job,original_page)
+        child.loaded = native['d']['engine']['selection_id']
+        roller.tick(session,42,lookahead_seconds=34)
+        page = session.catalog_job
+        self.assertIsNotNone(page.timed_reserve_scope)
+        self.assertEqual(page.required_folder,session.folder['id'])
+        self.assertEqual(page.max_rows,8)
+        self.assertIs(session.state['queuedUpdate'],draft)
+        self.assertEqual(len(session.state['order']),2)
+        page.authorize()
+        self.read_reserve_page(session,[native['d'],native['c'],native['e']])
+        self.assertEqual(page.seen,{native['e']['id']})
+        self.assertEqual(page.native_rejections,{'duplicateRecording':1,'genreMismatch':1})
+        self.assertIs(session.state['queuedUpdate'],draft)
+
+        child.loaded = None
+        with self.assertRaisesRegex(BridgeError,'look|catalog|changed'):
+            page.authorize()
+        child.loaded = native['d']['engine']['selection_id']
+        control = session.state['copilot']
+        control['held'] = True
+        with self.assertRaises(BridgeError):
+            page.authorize()
+        control['held'] = False
+        session.update(telemetry={'sampledAt':time.time(),'crossfader':1,
+                                  'decks':[{**paused,'id':native['c']['id']},playing]})
+        with self.assertRaisesRegex(BridgeError,'look|catalog|changed'):
+            page.authorize()
+        session.update(telemetry=original_telemetry)
+        page.finish('Genre page completed.')
+        roller.tick(session,40,lookahead_seconds=32)
+        self.assertEqual(len([e for e in session.state['events'] if e.get('stage')=='native-reserve-during-analysis']),1)
+
+        pool.done = True
+        pool.result = [row for row in full['tracks'] if row['id']==primary]
+        with (patch.object(pool,'step'),patch.object(pool,'close'),patch.object(session,'verify_analysis_receipts')):
+            session.service_background(Mock(),35)
+            applied,_ = session.adopt_queue(1)
+        self.assertEqual([row['id'] for row in applied],[*ids[:2],primary])
+        session.update(telemetry={**original_telemetry,'sampledAt':time.time(),
+                                  'decks':[{**paused,'id':primary},playing]})
+        roller.tick(session,35,lookahead_seconds=25)
+        secondary_draft = session.state['queuedUpdate']
+        self.assertEqual(secondary_draft['rollingTrackId'],secondary)
+        self.assertEqual(secondary_draft['status'],'needs-analysis')
+        self.assertEqual(secondary_draft['protectedIds'],[*ids[:2],primary])
+        self.assertEqual([row['id'] for row in session.state['order']],[*ids[:2],primary])
+        complete = Mock(done=True,error=None,revision=secondary_draft['id'],cache={},
+                        result=[row for row in full['tracks'] if row['id']==secondary])
+        complete.snapshot.return_value = {'message':'Replay-verified second recording.'}
+        with (patch('hyphy_engine.vdj_session.BackgroundAnalysis',return_value=complete),
+              patch.object(session,'verify_preparation_quarantine'),patch.object(session,'verify_analysis_receipts')):
+            session.service_background(Mock(),25)
+            applied,_ = session.adopt_queue(1)
+        self.assertEqual([row['id'] for row in applied],[*ids[:2],primary,secondary])
+
 
     def generic_timed_reserve(self, *, committed_count=2, explicit=False, genre='Tech House'):
         from hyphy_engine import ai_mix, cue_planner

@@ -4,6 +4,7 @@ from unittest.mock import Mock,patch
 from urllib.error import URLError
 from hyphy_engine.live_voice import CLIENT_LEASE_SECONDS, LiveVoice, START_CONTEXT_BYTES, startup_history
 from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.playback_requests import SIMPLE_STYLES
 from test_dj_agent import Session
 
 class Response:
@@ -35,6 +36,8 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(body['session']['model'],'gpt-live-1.1');self.assertEqual(body['session']['delegation'],{'type':'client'})
         self.assertFalse(body['session']['store']);self.assertEqual(body['session']['audio']['output']['voice'],'meridian')
         self.assertNotIn('sk-fixture',json.dumps(result));self.assertNotIn('sk-fixture',json.dumps(self.voice.status()))
+        self.assertEqual(result['musicStyles'],sorted(SIMPLE_STYLES))
+        self.assertNotIn('musicStyles',body['session'])
         self.assertEqual(self.agent.snapshot()['allowance']['remaining'],6);self.assertEqual(self.voice.timer.interval,120)
     def test_explicit_gleam_voice_reaches_the_provider(self):
         self.voice.create('v=0','gleam-request','nova',True,voice='gleam')

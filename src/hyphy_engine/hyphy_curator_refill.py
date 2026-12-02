@@ -492,7 +492,8 @@ class HyphyCuratorRefill:
         self.hints(state, order, style, (), activity=activity, searched=searched, crate=crate)
         return self.future
 
-    def hints(self, state, order, style, neighbors, *, activity=None, searched=(), crate=None, _native_candidates=None):
+    def hints(self, state, order, style, neighbors, *, activity=None, searched=(), crate=None, _native_candidates=None,
+              observe_opener=False):
         era = requested_era(state)
         genres = requested_opening_genres(state)
         if not self.enabled or not order or (not style and not era):
@@ -596,6 +597,14 @@ class HyphyCuratorRefill:
             except Exception as exc:
                 LOG.debug('Hyphy Curator lookup unavailable: %s', type(exc).__name__)
                 future.set_exception(exc)
+            if observe_opener:
+                # Publish the successor result first. Opening context cannot hold the next cue.
+                try:
+                    from hyphy_engine.curated_opening import observe_native_opener
+
+                    observe_native_opener(snapshot[0])
+                except Exception as exc:
+                    LOG.debug('Hyphy Curator opener context unavailable: %s', type(exc).__name__)
 
         Thread(target=work, name='hyphy-engine-hyphy-curator-refill', daemon=True).start()
         if activity:

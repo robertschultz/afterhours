@@ -343,7 +343,7 @@ class RollingQueue:
         return ('first-successor',scope,session._transport_generation,startup['id'],order[0]['id'],tempo,
                 state.get('maxTempoShift',8),(playing['deck'],paused['deck'],paused.get('id'),paused.get('loaded')))
 
-    def prefetch_opening_hints(self, session):
+    def prefetch_opening_hints(self, session, *, verified_opener=False):
         """Start read-only discovery while the isolated opener scan is running."""
         if not self.hyphy_curator.enabled:
             return
@@ -359,6 +359,9 @@ class RollingQueue:
         else:
             style = ordinary_style(state, order, genres[0] if genres else ordinary_requested_style(state))
         options = {'crate':session.crate} if era or genres else {}
+        if (verified_opener and state.get('active') is True and state.get('phase')=='playing'
+                and len(genres)==1 and not era):
+            options['observe_opener'] = True
         try:
             ready = getattr(self.hyphy_curator,'ready_archive_native_hints',None)
             scope = self.opening_archive_scope(session)

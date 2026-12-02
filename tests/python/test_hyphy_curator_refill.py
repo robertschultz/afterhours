@@ -2,7 +2,7 @@
 
 from datetime import date, datetime, timedelta, timezone
 from importlib.util import find_spec
-from threading import Event
+from threading import Event, current_thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -292,6 +292,59 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         self.assertEqual(curator.requested_plan,'measured')
         lookup.assert_called_once()
         self.assertEqual(lookup.call_args.kwargs['phase_genres'],('funky house',))
+        session.discover_more.assert_not_called()
+        session.start.assert_not_called()
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_verified_opener_context_runs_after_successor_result_in_discovery_worker(self):
+        from hyphy_curator import opening
+        from hyphy_engine.curated_opening import catalog_evidence, observe_native_opener
+
+        digest = locator_digest('netsearch://ap123')
+        opener = {**exact_track('a','Exact Artist','apple-music','123'), 'id':'virtualdj:'+digest,
+                  'title':'Confirmed Opener','genre':'Disco','duration':243.4,'remix':'Original Mix',
+                  'engine':{'selection_id':digest,'folder_id':'active'}}
+        expected, = catalog_evidence(None,opening.OpeningBrief(genres=('Disco',)),(opener,))
+        lead = {'artist':'Different Artist','title':'Next Record'}
+        curator = HyphyCuratorRefill(Mock(return_value=(lead,)),enabled=True,artist_relations=Mock())
+        roller = RollingQueue(curator)
+        session = Mock()
+        session.rolling_queue_snapshot.return_value = {
+            'id':'set','startedAt':1,'index':0,'entryCadence':[30,60],
+            'order':[opener],'active':True,'phase':'playing',
+            'catalogFolder':{'id':'active'},'setlist':{'allowReorder':True},
+            'curatorOpeningGenres':['disco'],
+        }
+        caller = current_thread()
+        entered, release, exited = Event(), Event(), Event()
+        observations = []
+
+        def observe(recording):
+            observations.append((recording,current_thread()))
+            entered.set()
+            release.wait(3)
+            exited.set()
+
+        with (patch.object(opening,'observe_opening_context',side_effect=observe,create=True) as observer,
+              patch('hyphy_engine.hyphy_curator_refill.propose_native_genre',return_value=())):
+            try:
+                roller.prefetch_opening_hints(session,verified_opener=True)
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(curator.future.result(timeout=1),(lead,))
+                self.assertFalse(exited.is_set())
+                observed, thread = observations[0]
+                self.assertEqual(observed,expected)
+                self.assertIsNot(thread,caller)
+                self.assertEqual(observed.source_url,'')
+            finally:
+                release.set()
+            self.assertTrue(exited.wait(2))
+            observe_native_opener({**opener,'catalog':{'provider':'beatport','track_id':'123'}})
+            observe_native_opener({**opener,'catalog':None})
+            observe_native_opener({**opener,'duration':None})
+            observer.assert_called_once_with(expected)
+        with patch.object(opening,'observe_opening_context',None,create=True):
+            observe_native_opener(opener)
         session.discover_more.assert_not_called()
         session.start.assert_not_called()
 

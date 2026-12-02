@@ -33,6 +33,8 @@ NATIVE_GENRE_PAGE_COOLDOWN = 8
 EXPLICIT_RESERVE_WITNESS_SECONDS = 120
 ORDINARY_RELATED_SEARCH_SECONDS = 4
 ORDINARY_RELATED_MAX_ROWS = 4
+RECENT_ARTIST_TRACKS = 4
+TIMED_ARTIST_SEARCH_SECONDS = 4
 ORDINARY_TAIL_CATALOG_SECONDS = 8
 EXPLICIT_TAIL_RETRY_BUDGET = TIMED_CATALOG_RESERVE_SECONDS + ORDINARY_TAIL_CATALOG_SECONDS
 EXPLICIT_TAIL_RETRY_PAGES = 4
@@ -272,6 +274,26 @@ class OrdinaryTailRetry:
     closed: bool = False
 
 
+@dataclass
+class ArtistRotationProbe:
+    scope: tuple
+    deadline: float
+    job: object = None
+    owns_job: bool = False
+
+
+def recent_credits(order):
+    return set().union(*(credit(row.get('artist')) for row in order[-RECENT_ARTIST_TRACKS:]))
+
+
+def alternates_recent_artists(order, incoming):
+    if len(order)<3:
+        return False
+    first, other, last = [credit(row.get('artist')) for row in order[-3:]]
+    return bool(first & last and first.isdisjoint(other) and last.isdisjoint(other)
+                and incoming & other and incoming.isdisjoint(last))
+
+
 class RollingQueue:
     def __init__(self, discovery: DiscoveryHints | None = None):
         self.hyphy_curator = discovery if discovery is not None else NoDiscovery()
@@ -315,6 +337,7 @@ class RollingQueue:
         self.ordinary_peer_window = None
         self.ordinary_tail_retry = None
         self.timed_genre_tail_retry = None
+        self.artist_rotation_probe = None
 
     def remember_manual_program(self, track):
         """Keep the recording already heard before taking over out of automatic picks."""
@@ -852,6 +875,7 @@ class RollingQueue:
                 landing_families = destination or ordinary_families(style)
             redirect = genre_redirect.active(state)
             crate_only_redirect = genre_redirect.crate_only(state)
+            rotate_artists = timed_set and not (direction_limit or era or trajectory or redirect or crate_only_redirect)
             tail_retry = self.ordinary_tail_retry
             if (tail_retry and tail_retry.index == state['index']
                     and (not tail_retry.closed or ordinary_tail_scope(session.state,session.folder)==tail_retry.scope)):
@@ -963,15 +987,23 @@ class RollingQueue:
             batch = 2 if timed_set and upcoming > 0 and slack >= batch_slack else 1
             for _ in range(batch):
                 ranked = candidates
+                prefix = [*order[-RECENT_ARTIST_TRACKS:],*picked]
+                recent = recent_credits(prefix) if rotate_artists else set()
                 if timed_set:
                     previous = credit((picked[-1] if picked else tail).get('artist'))
 
                     def adjacency(row):
                         if row['id'] in operator_deferred or not previous:
-                            return 0
+                            return (0,0)
                         names = credit(row.get('artist'))
                         # Rank distinct credits ahead of an allowed repeat.
-                        return 1 if names and not names & previous else 2
+                        priority = 1 if names and previous.isdisjoint(names) else 2
+                        if not rotate_artists or row['id'] in pins:
+                            return priority,0
+                        rotation = 0 if names and names.isdisjoint(recent) else 1
+                        if alternates_recent_artists(prefix,names):
+                            rotation = 2
+                        return priority,rotation
 
                     ranked = sorted(candidates, key=adjacency)
                 for track in ranked:
@@ -997,6 +1029,13 @@ class RollingQueue:
                             break
                         if not operator and repeats_work(track, work_history(picked)):
                             continue
+                    automatic_rotation = rotate_artists and not operator and track['id'] not in pins
+                    if automatic_rotation and alternates_recent_artists(prefix,credit(track.get('artist'))):
+                        if picked:
+                            break  # Stage the independent prefix before seeking another artist.
+                        runway = min(slack,lookahead_seconds if upcoming else tail_runway or slack)
+                        if self.defer_timed_artist_cycle(session,state,order,style,related_artists,runway):
+                            return
                     if redirect and not operator_deferred and track['id'] not in exact_ids:
                         # Try frozen-route validation for every exact crate match
                         # before deciding whether the destination needs a search.
@@ -1069,9 +1108,16 @@ class RollingQueue:
                     session.update(timedContinuation=[t for t in deferred if t['id'] not in selected])
                 if timed_set:
                     predecessor = tail
+                    credit_history = list(order[-RECENT_ARTIST_TRACKS:])
                     for track in picked:
+                        artist = credit(track.get('artist'))
                         evidence = {**facts[track['id']], 'adjacentCreditOverlap': sorted(
-                            credit(predecessor.get('artist')) & credit(track.get('artist')))}
+                            credit(predecessor.get('artist')) & artist)}
+                        if rotate_artists and track['id'] not in operator_deferred and track['id'] not in pins:
+                            overlap = artist & recent_credits(credit_history)
+                            evidence['recentCreditOverlap'] = sorted(overlap)
+                            evidence['artistRotation'] = ('continuity-fallback' if alternates_recent_artists(credit_history,artist)
+                                                          else 'recent-artist' if overlap or not artist else 'fresh-artist')
                         if relation := related_matches.get(track['id']):
                             evidence['relatedArtistSupply'] = {'artist':relation.name,'artistId':relation.artist_id,
                                                                'sourceUrl':relation.source_url}
@@ -1081,6 +1127,7 @@ class RollingQueue:
                                       trackId=track['id'], currentCatalogMatch=track['id'] in live_matches,
                                       musicEvidence=evidence)
                         predecessor = track
+                        credit_history.append(track)
                 session.update(rollingQueue={'status': 'preparing', 'next': picked[0]['title']})
                 if redirect and selected[0] not in operator_deferred:
                     if self.matches_redirect(picked[0], redirect, session.loader.namespace):
@@ -1161,6 +1208,88 @@ class RollingQueue:
             if not searching and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
+
+    @staticmethod
+    def timed_artist_scope(session):
+        state = session.state
+        return (timed_reserve_scope(state,session.folder),session._transport_generation,state['index'],
+                (state.get('executionPlan') or {}).get('id'),tuple(row['id'] for row in state['order']),
+                tempo_planner.protected_handoff_tempo(state))
+
+    def defer_timed_artist_cycle(self, session, state, order, style, relations, runway):
+        """Give independently credited exact leads one slot before a two-artist cycle."""
+        folder = (session.folder or {}).get('id')
+        if not self.hyphy_curator.enabled or not style or not folder or not ordinary_curator_allowed(session.state):
+            return False
+        scope = self.timed_artist_scope(session)
+        now = monotonic()
+        slack = runway-RELATED_PREFETCH_YIELD_SECONDS
+        probe = self.artist_rotation_probe
+        current = session.catalog_job
+        recent = recent_credits(order)
+        if probe and probe.scope==scope:
+            if now>=probe.deadline or slack<=0:
+                if probe.owns_job and probe.job is current and not current.done:
+                    current.finish('The artist search yielded to the next measured handoff.')
+                return False
+            if probe.job is not None:
+                return current is probe.job and not current.done
+        else:
+            if not finite(slack) or slack<=0:
+                return False
+            probe = ArtistRotationProbe(scope,now+min(TIMED_ARTIST_SEARCH_SECONDS,slack))
+            if current and not current.done:
+                identity = current.rolling_identity
+                related = current.related_prefetch
+                requested = identity[0] if identity else credit(related.name) if isinstance(related,RelatedArtist) else set()
+                if (not current.rolling or current.timed_scope!=self.timed_scope or current.external_request_id
+                        or not requested or not requested.isdisjoint(recent)):
+                    return False
+                # Give an existing exact search a short chance. Its original
+                # owner still controls the job, even if this wait expires.
+                probe.job = current
+            self.artist_rotation_probe = probe
+            if probe.job is not None:
+                return True
+
+        def independent(name):
+            names = credit(name)
+            return bool(names and names.isdisjoint(recent))
+
+        related = tuple(row for row in relations if isinstance(row,RelatedArtist) and row.public_seed_id()
+                        and independent(row.name) and any(artist_matches(anchor,row.anchor) for anchor in (order[0],order[-1])))
+        genres = requested_opening_genres(state)
+        leads = self.hyphy_curator.hints(state,order,style,related,activity=session.event,searched=self.searched,
+                                        **({'crate':session.crate} if genres else {}))
+        exact = tuple(lead for lead in leads if independent(lead['artist']) and not self.repeats_manual_program(lead))
+        if not (exact and self.search(session,state,order,style,True,only_leads=exact)
+                or related and self.search_related(session,state,order,style,related,None)):
+            if not self.pending_curator(state,order,style,True,len(order)-state['index']<=2):
+                probe.deadline = now
+                return False
+            return monotonic()<probe.deadline
+
+        job = probe.job = session.catalog_job
+        probe.owns_job = True
+        job.timed_artist_rotation = True
+        job.required_folder = folder
+        job.target = job.quota = 1
+        job.max_rows = min(job.max_rows,8)
+        job.deadline = job.clock() + max(0,probe.deadline-monotonic())
+        prior_authorize, prior_accepts = job.authorize, job.rolling_accepts
+
+        def authorize():
+            prior_authorize()
+            if (session.cancel.is_set() or session.catalog_job is not job or self.artist_rotation_probe is not probe
+                    or self.timed_artist_scope(session)!=scope or session.state.get('queuedUpdate')
+                    or monotonic()>=probe.deadline):
+                raise RollingCatalogRevoked()
+
+        job.authorize = authorize
+        job.rolling_accepts = lambda row: independent(row.get('artist')) and prior_accepts(row)
+        session.event('Checking for a different artist before the next mix.', 'hyphy-curator-discovery',
+                      stage='artist-rotation-search')
+        return True
 
     @staticmethod
     def explicit_genre_tail_scope(session):

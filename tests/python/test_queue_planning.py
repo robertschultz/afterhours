@@ -5124,6 +5124,116 @@ class QueuePlanningTests(unittest.TestCase):
                 facts = next(event['musicEvidence'] for event in reversed(session.state['events']) if 'musicEvidence' in event)
                 self.assertEqual(facts['adjacentCreditOverlap'],[] if outcome=='related match' else ['forrest frank'])
 
+    def artist_rotation_fixture(self, order, seen):
+        artists = {'a':'Go Freek, Dom Dolla','b':'Graymaxx','c':'Go Freek, Dom Dolla',
+                   'd':'Graymaxx','e':'Independent Artist','x':'Graymaxx, New Collaborator'}
+        native = self.timed_set(order,rows=[{**track(key),'artist':name} for key,name in artists.items()],
+                                seen=seen,index=len(order)-1)
+        self.session.update(agentDirection='Put on something by Dom Dolla and mix in some related tracks',
+                            startup={'requestedIds':[native['a']['id']],'playingAt':1})
+        self.session.catalog_job.timed_scope = timed_catalog_scope(self.session.state,self.session.folder)
+        return native
+
+    def test_timed_artist_rotation_prefers_a_fresh_credit_over_a_higher_ranked_return(self):
+        native = self.artist_rotation_fixture(['a','b'],['c','e'])
+        repeat, fresh = native['c'], native['e']
+        # Popularity, label and catalogue relevance can favor a collaborator.
+        # The final admission still needs to prefer a compatible fresh credit.
+        with patch('hyphy_engine.rolling_queue.rank_candidates',
+                   return_value=([repeat,fresh],{repeat['id']:{},fresh['id']:{}})):
+            RollingQueue().tick(self.session,20)
+        draft=self.session.state['queuedUpdate']
+        self.assertEqual(draft['rollingTrackId'],fresh['id'])
+        self.assertEqual(draft['protectedIds'],[native[key]['id'] for key in ('a','b')])
+        proof=next(event['musicEvidence'] for event in self.session.state['events'] if 'musicEvidence' in event)
+        self.assertEqual(proof['recentCreditOverlap'],[])
+
+    def test_timed_alternating_artists_give_exact_related_supply_one_bounded_opportunity(self):
+        for outcome in ('exact','related','expired','existing-exact','no-runway','incompatible-fresh','operator','artist-only',
+                        'stop','new-cadence','new-root'):
+            with self.subTest(outcome=outcome):
+                if outcome!='exact':
+                    self.session.crate.close()
+                    self.setUp()
+                native = self.artist_rotation_fixture(['a','b','c'],['d'])
+                session = self.session
+                first_job = session.catalog_job
+                curator = Mock(enabled=True)
+                curator.pending_hints.return_value = False
+                curator.hints.return_value = ({'artist':'Independent Artist','title':native['e']['title']},) if outcome=='exact' else ()
+                relation = RelatedArtist('Independent Artist','00000000-0000-0000-0000-000000000002',
+                    'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
+                    'Dom Dolla',datetime.now(timezone.utc))
+                curator.related_artists.return_value = (relation,) if outcome!='exact' else ()
+                if outcome=='operator':
+                    session.update(timedContinuation=[{**native['d'],'queueSource':'operator'}])
+                    first_job.seen.add(native['e']['id'])
+                if outcome=='incompatible-fresh':
+                    native['e']['bpm'] = 165
+                    first_job.seen.add(native['e']['id'])
+                if outcome=='artist-only':
+                    session.update(agentDirection='Graymaxx only')
+                    first_job.timed_scope = timed_catalog_scope(session.state,session.folder)
+                if outcome=='existing-exact':
+                    first_job.rolling = True
+                    first_job.done = False
+                    first_job.set_rolling_seed('Independent Artist',native['e']['title'],exact_credits=True)
+                roller = RollingQueue(curator)
+                clock = [100.]
+                seconds = 20 if outcome in ('no-runway','incompatible-fresh') else 27
+                with patch('hyphy_engine.rolling_queue.monotonic',side_effect=lambda:clock[0]):
+                    roller.tick(session,seconds,tail_runway=seconds)
+                    if outcome in ('exact','related','expired','stop','new-cadence','new-root'):
+                        self.assertIsNone(session.state['queuedUpdate'])
+                        job = session.catalog_job
+                        self.assertIsNot(job,first_job)
+                        self.assertLessEqual(job.deadline-job.clock(),4)
+                        if outcome=='expired':
+                            clock[0] += 4.01
+                            roller.tick(session,seconds,tail_runway=seconds)
+                            self.assertTrue(job.done)
+                        elif outcome in ('stop','new-cadence','new-root'):
+                            if outcome=='stop':
+                                session.cancel.set()
+                            elif outcome=='new-root':
+                                session.folder = {'id':locator_digest('new source root')}
+                            else:
+                                session.update(entryCadenceRevision='updated')
+                            with patch.object(job,'step') as native_step:
+                                session.service_catalog(Mock(),seconds)
+                            native_step.assert_not_called()
+                            self.assertTrue(job.done)
+                            self.assertIsNone(session.state['queuedUpdate'])
+                            continue
+                        else:
+                            row = native['e']
+                            self.assertTrue(job.rolling_accepts(row))
+                            self.assertFalse(job.rolling_accepts(native['x']))
+                            job.phase='read'
+                            client=Mock(catalog_step_budget=lambda _:nullcontext())
+                            with (patch.object(session.catalog,'folder',return_value=session.folder),
+                                  patch.object(session.catalog,'selected',return_value={
+                                      'id':row['engine']['selection_id'],'artist':row['artist'],'metadata':row}),
+                                  patch.object(session,'send')):
+                                session.service_catalog(client,seconds)
+                            job.finish()
+                            roller.tick(session,seconds,tail_runway=seconds)
+                        self.assertIs(session.catalog_job,job)
+                    else:
+                        self.assertIs(session.catalog_job,first_job)
+                        if outcome=='existing-exact':
+                            self.assertIsNone(session.state['queuedUpdate'])
+                            clock[0] += 4.01
+                            roller.tick(session,seconds,tail_runway=seconds)
+                            self.assertFalse(first_job.done)
+                    draft = session.state['queuedUpdate']
+                    selected = native['e' if outcome in ('exact','related') else 'd']['id']
+                    self.assertEqual(draft['tracks'][-1]['id'],selected)
+                    if outcome in ('expired','existing-exact','no-runway','incompatible-fresh'):
+                        proof=next(event['musicEvidence'] for event in reversed(session.state['events']) if 'musicEvidence' in event)
+                        self.assertEqual(proof['artistRotation'],'continuity-fallback')
+                        self.assertEqual(proof['recentCreditOverlap'],['graymaxx'])
+
     def test_artist_only_subject_preserves_open_and_genre_only_directions(self):
         from hyphy_engine.rolling_queue import timed_direction_limit, TimedDirectionLimit
 

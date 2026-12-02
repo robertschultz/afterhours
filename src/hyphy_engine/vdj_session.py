@@ -2682,7 +2682,8 @@ class DJSession:
                                  or isinstance(getattr(job,'genre_page',None),tuple))
         tail_retry = getattr(job,'ordinary_tail_retry',False) is True
         exact_peer = getattr(job,'ordinary_curator_peer',False) is True
-        if (early_native or tail_retry or genre_search or trajectory_search or exact_peer
+        artist_rotation = getattr(job,'timed_artist_rotation',False) is True
+        if (early_native or tail_retry or genre_search or trajectory_search or exact_peer or artist_rotation
                 or isinstance(getattr(job,'related_prefetch',None),RelatedArtist)):
             if ((early_native or opening_genre_page and isinstance(getattr(job,'timed_scope',None),tuple))
                     and (self.state.get('queuedUpdate') or {}).get('status') == 'needs-analysis'):
@@ -2690,6 +2691,9 @@ class DJSession:
                 return
             if tail_retry or (opening_genre_page and not early_native and self.background_job is None):
                 lookahead_seconds = seconds_available
+            if artist_rotation:
+                tail = self.state['index'] == len(self.state['order'])-1
+                lookahead_seconds = seconds_available if tail else min(seconds_available,lookahead_seconds)
             self.service_related_artist(client,job,lookahead_seconds)
             return
         if isinstance(getattr(job,'timed_scope',None),tuple):
@@ -2733,9 +2737,12 @@ class DJSession:
             early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
             trajectory_search = (not early_native and (getattr(job,'trajectory_probe',False) is True
                                  or isinstance(getattr(job,'genre_page',None),tuple)))
+            artist_rotation = getattr(job,'timed_artist_rotation',False) is True
             exact_peer = (getattr(job,'ordinary_curator_peer',False) is True
-                          or getattr(job,'ordinary_tail_retry',False) is True)
-            reserve = (TIMED_CATALOG_RESERVE_SECONDS if trajectory_search or exact_peer else
+                          or getattr(job,'ordinary_tail_retry',False) is True
+                          or artist_rotation)
+            reserve = (RELATED_PREFETCH_YIELD_SECONDS if artist_rotation else
+                       TIMED_CATALOG_RESERVE_SECONDS if trajectory_search or exact_peer else
                        genre_redirect.CATALOG_RESERVE_SECONDS if genre_search else RELATED_PREFETCH_YIELD_SECONDS)
             margin = seconds_available - reserve
             remaining = job.deadline - job.clock()

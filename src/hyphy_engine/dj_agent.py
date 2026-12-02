@@ -2378,9 +2378,10 @@ class DJAgent:
             recheck=(s.get('active') and s.get('phase')=='playing' and upcoming>=3 and
                      not s.get('queuedUpdate') and self.seen_context is not None and key!=self.seen_context)
             if not pending and not catalog_ready and (self.playback_request or {}).get('scope')=='finite':return
-            strict_era = (s.get('active') and s.get('rollingQueue') and s.get('rollingEra')
-                          and getattr(getattr(self.session, 'discovery', None), 'enabled', False) is True)
-            if not pending and not catalog_ready and (strict_era or genre_trajectory.refill_target(s)):return
+            curator_direction = (s.get('active') and s.get('rollingQueue')
+                                 and (s.get('rollingEra') or s.get('curatorOpeningGenres'))
+                                 and getattr(getattr(self.session, 'discovery', None), 'enabled', False) is True)
+            if not pending and not catalog_ready and (curator_direction or genre_trajectory.refill_target(s)):return
             if not pending and not catalog_ready and not refill and not recheck and not guest_work:return
             if not pending and not catalog_ready and not self.state['direction']:return
             if use_curation and (s.get('copilot') or {}).get('held'):return
@@ -3405,12 +3406,14 @@ class DJAgent:
                         if chosen!=verified:
                             raise ValueError('VirtualDJ has not verified the requested release decade for the proposed tracks.')
                 era=s.get('rollingEra')
-                if not paused and era and not p.get('freshActiveSet') and not self.evaluation_from_turn:
+                scoped_genres=s.get('curatorOpeningGenres')
+                if not paused and (era or scoped_genres) and not p.get('freshActiveSet') and not self.evaluation_from_turn:
                     new_ids=set(p['trackIds'])-{track['id'] for track in current}
                     if new_ids and getattr(getattr(self.session, 'discovery', None), 'enabled', False) is True:
-                        raise ValueError('Curator is selecting successors with verified first-release dates for this set.')
-                    if any(row['id'] in new_ids and not playback_requests.matches_opening_selector(row,era)
-                           for row in s['candidates']):
+                        constraint = 'verified first-release dates' if era else 'the requested genres'
+                        raise ValueError(f'Curator is selecting successors that match {constraint} for this set.')
+                    if era and any(row['id'] in new_ids and not playback_requests.matches_opening_selector(row,era)
+                                   for row in s['candidates']):
                         raise ValueError('The automatic continuation needs tracks verified for this set’s release decade.')
                 same=p['trackIds']==[t['id'] for t in current]
                 if p.get('freshActiveSet') and (paused or same):

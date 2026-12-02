@@ -406,7 +406,7 @@ def normalized_intent(text):
     if not isinstance(text, str):return None
     value=' '.join(text.casefold().replace('’',"'").split()).strip(' .!?')
     value=re.sub(r'^(?:hey[, ]+)?dot[, ]+', '', value)
-    value=re.sub(r'^(?:hey|actually|alright),\s*', '', value)
+    value=re.sub(r'^(?:hey|actually|alright)(?:,\s*|\s+(?=can |could |would |will |please |play |start |put |begin ))', '', value)
     value=re.sub(r'^(?:ok(?:ay)?[, ]+|yes[, ]+)', '', value)
     value=re.sub(r'^(?:can|could|would|will) (?:you|we) (?:please )?', '', value)
     value=re.sub(r'^please |[, ]+please$', '', value).strip()

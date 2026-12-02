@@ -226,10 +226,13 @@ class CuratedOpeningTests(unittest.TestCase):
         self.agent.evaluation_from_turn=False
         self.agent.state['proposal']={'revision':revision,'contextKey':context_key(self.session.snapshot()),
             'status':'ready','search':None,'trackIds':['playing','tag-only'],'reason':'Catalog tag'}
-        with (patch('hyphy_engine.dj_agent.validate_decision'),
-              patch.object(self.session,'revise_queue') as revise,
-              self.assertRaisesRegex(ValueError,'verified first-release dates')):
-            self.agent.apply(revision)
+        with patch('hyphy_engine.dj_agent.validate_decision'), patch.object(self.session,'revise_queue') as revise:
+            with self.assertRaisesRegex(ValueError,'verified first-release dates'):
+                self.agent.apply(revision)
+            self.session.update(rollingEra=None,curatorOpeningGenres=['funky house'])
+            self.agent.state['proposal']['contextKey']=context_key(self.session.snapshot())
+            with self.assertRaisesRegex(ValueError,'requested genres'):
+                self.agent.apply(revision)
         revise.assert_not_called()
 
     def test_named_opener_from_speech_preserves_title_and_requested_credit(self):

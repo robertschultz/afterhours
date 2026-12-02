@@ -4839,25 +4839,24 @@ class DJSession:
             prefer_exact = (rolling is not None and bool(planned and planned.get('applied'))
                             and recording_digest(order[index]['id'],namespace=self.loader.namespace) is not None)
             with self.observed_tempo_preparation(effective_tempo is not None):
-                for attempt in range(3):
+                metadata_recovered = False
+                while index < len(order):
+                    self.check()
                     try:
                         ready(client,order[index],deck,target,index,measured_rearm=prefer_exact,
                               effective_tempo=effective_tempo)
                     except NativeStreamRejected:
-                        if attempt == 2:
-                            raise
                         if not entry_cadence:
                             self.telemetry(client,clock_only=True)
                         order,planned = self.substitute_rejected_preload(index)
                     except TrackMetadataChanged as exc:
-                        if attempt or not rolling or not entry_cadence:
+                        if metadata_recovered or not rolling or not entry_cadence:
                             raise
                         self.telemetry(client,clock_only=True)
                         order,planned = self.substitute_rejected_preload(index,metadata_change=exc)
                         rolling.missed.add(exc.track['id'])
+                        metadata_recovered = True
                     else:
-                        return
-                    if index >= len(order):
                         return
         def work(client):
             nonlocal order,planned,entry_cadence,cadence_anchor

@@ -74,6 +74,7 @@ class PlaybackRequestTests(unittest.TestCase):
         request = 'Hey, can you play a funky house set for me'
         self.assertEqual(intent(request),'select-and-start')
         self.assertTrue(fresh_voice_request(request,paused))
+        self.assertTrue(fresh_voice_request(request.replace(',',''),paused))
         self.assertEqual(opening_selector(request),{'kind':'genre','value':'funky house'})
         self.assertFalse(fresh_voice_request(request,{'active':True,'phase':'playing'}))
         self.assertEqual(intent('Actually, can you start another set?'),'fresh-start')

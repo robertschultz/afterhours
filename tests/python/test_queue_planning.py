@@ -2489,6 +2489,122 @@ class QueuePlanningTests(unittest.TestCase):
             send.assert_not_called()
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_tail_resumes_a_read_timeout_after_nominal_discovery_runway_is_lost(self):
+        from hyphy_engine.copilot_commands import continuation_runway
+        from hyphy_engine.vdj_discovery import timed_reserve_catalog_witness
+
+        for outcome in ('match','held','stale-pair','unknown-cursor','expired','repeated-timeout'):
+            with self.subTest(outcome=outcome):
+                if outcome!='match':
+                    self.setUp()
+                rows = []
+                for number,(key,genre,bpm,provider,prefix) in enumerate((
+                    ('a','Disco',112.414,'apple-music','ap'),('b','Disco',120,'apple-music','ap'),
+                    ('c','Disco',117,'apple-music','ap'),('d','Disco',120,'beatport','bp'),
+                    ('e','Disco',125,'apple-music','ap')),1):
+                    rows.append({**track(key,'2A',bpm),'artist':f'Artist {key}','genre':genre,'duration':210,
+                                 'catalog':{'provider':provider,'track_id':str(number)},
+                                 'engine':{'selection_id':locator_digest(f'netsearch://{prefix}{number}')}})
+                rows[1]['label'] = 'Same Service Label'
+                native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+                s = self.session
+                # The first transition has already protected both tempo rows.
+                tempo = 112.414
+                order = s.state['order']
+                ids = [row['id'] for row in order]
+                plan = {'id':'opened','applied':True,'targetBpm':tempo,'orderIds':ids,
+                        'tempoSchedule':[{'trackId':row['id'],'fromBpm':tempo,'toBpm':tempo,
+                                          'startOffsetBeats':4,'durationBeats':0,'settleBeats':8,
+                                          'maxPitchPercent':8} for row in order]}
+                s.update(curatorOpeningGenres=['disco'],entryCadence=[30,60],executionPlan=plan,
+                         analysis={'tracks':[{'id':ids[1],'duration':210,'cueCandidates':[
+                            {'exitBeat':320,'endBeat':352,'maxBlendBeats':32,'replayVerified':True}]}]})
+                current = {'deck':2,'id':ids[1],'position':32,'beatPosition':60,'bpm':tempo,
+                           'playing':True,'loaded':True}
+
+                def refresh_pair(age=0):
+                    s.update(telemetry={'sampledAt':time.time()-age,'crossfader':1,'decks':[
+                        {'deck':1,'id':ids[0],'playing':False,'loaded':True},current]})
+
+                refresh_pair()
+                curator = Mock(enabled=True,hints=Mock(return_value=()),ready_native_hints=Mock(return_value=()),
+                               ready_archive_native_hints=Mock(return_value=()))
+                roller = RollingQueue(curator)
+                roller.tick(s,45,tail_runway=110)
+                failed = s.catalog_job
+                self.assertEqual(failed.terms,['disco'])
+                clock = [10.]
+                failed.clock = lambda:clock[0]
+                failed.deadline = 15
+                failed.phase = 'read'
+                failed.genre_page_start = 6
+                failed.genre_page_next = failed.position = 10
+                failed.genre_page_visible_rows = 25 if outcome!='unknown-cursor' else None
+                failed.genre_page_skipped_row = True
+                failed.examined = 4
+                peer = Mock(catalog_step_budget=lambda _:nullcontext())
+                with (patch.object(s.catalog,'folder',return_value=s.folder),
+                      patch.object(s.catalog,'selected',side_effect=PlaybackReadTimeout('Synthetic read outage'))):
+                    s.service_catalog(peer,45)
+                self.assertTrue(failed.done)
+                self.assertFalse(failed.genre_page_exhausted)
+                self.assertEqual(failed.genre_page_unavailable,('read',10.))
+                roller.archive_preflight_scope = roller.archive_preparation_scope(s)
+                roller.archive_preflight_misses[native['e']['id']] = timed_reserve_catalog_witness(native['e'])
+                verified = continuation_runway(s.state['analysis'],current)
+                with patch('hyphy_engine.rolling_queue.monotonic',side_effect=lambda:clock[0]):
+                    if outcome=='match':
+                        roller.tick(s,45,tail_runway=verified)
+                    else:
+                        s.update(rollingQueue={'status':'held'})
+                        if outcome=='expired':
+                            current['controls']={'durationMs':45_000}
+                        refresh_pair(age=4 if outcome=='stale-pair' else 0)
+                        roller.tick_explicit_genre_tail(s,current,11.2,lookahead_seconds=0,tail_runway=verified)
+                    blocked = outcome in ('stale-pair','unknown-cursor','expired')
+                    if blocked:
+                        self.assertEqual(s.state['rollingQueue'],{'status':'held'})
+                        self.assertIsNone(roller.timed_genre_tail_retry)
+                        self.assertIs(s.catalog_job,failed)
+                        continue
+                    self.assertEqual(s.state['rollingQueue'],{'status':'searching','reason':'native-genre-tail-retry'})
+                    clock[0] = 17.9
+                    roller.tick(s,110,tail_runway=verified)
+                    self.assertIs(s.catalog_job,failed)
+                    clock[0] = 18.1
+                    refresh_pair()
+                    roller.tick(s,110,tail_runway=verified)
+                    retried = s.catalog_job
+                    self.assertIsNot(retried,failed)
+                    self.assertEqual((retried.terms,retried.genre_page_start),(['disco'],10))
+                    self.assertEqual(retried.required_folder,s.folder['id'])
+                    self.assertFalse(retried.rolling_accepts(native['d']))
+                    self.assertFalse(retried.rolling_accepts(native['e']))
+                    retried.phase = 'seek'
+                    with (patch.object(s.catalog,'folder',return_value=s.folder),
+                          patch.object(s.catalog,'advance') as advance):
+                        s.service_catalog(peer,45,explicit_retry_deadline=time.monotonic()+30)
+                    advance.assert_called_once()
+                    self.assertEqual(advance.call_args.args[:2],(peer,10))
+                    self.assertEqual(retried.phase,'read')
+                    if outcome=='repeated-timeout':
+                        retried.finish_unavailable_genre_page(timed_out=True)
+                        roller.tick(s,110,tail_runway=verified)
+                        self.assertIsNot(s.catalog_job,retried)
+                        self.assertEqual(s.catalog_job.terms,['Same Service Label'])
+                        self.assertEqual(roller.timed_genre_tail_retry.terms,{'disco','same service label'})
+                        continue
+                    self.read_timed_catalog_rows([native['d'],native['e'],native['c']],exact=True)
+                    roller.tick(s,110,tail_runway=verified)
+                draft = s.state['queuedUpdate']
+                self.assertEqual(draft['rollingTrackId'],native['c']['id'])
+                self.assertEqual(draft['protectedIds'],ids)
+                self.assertEqual([row['id'] for row in s.state['order']],ids)
+                self.assertTrue(s.queue_revision_authorized(draft))
+                s.update(entryCadenceRevision=2)
+                self.assertFalse(s.queue_revision_authorized(draft))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_audio_worker_rearm_does_not_spend_stale_nominal_budget_in_the_same_slice(self):
         session = self.session
         roller,native,page = self.exhausted_explicit_genre_tail(penultimate=True)

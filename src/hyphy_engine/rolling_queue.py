@@ -602,6 +602,7 @@ class RollingQueue:
             pending = state.get('queuedUpdate') or {}
             order = state['order']
             timed_set = bool(state.get('entryCadence'))
+            short_protected_gap = slack < TIMED_CATALOG_RESERVE_SECONDS and len(order)-state['index']==2
             direction_limit = None
             trajectory = genre_trajectory.refill_target(state)
             trajectory_scope = genre_trajectory.refill_scope(trajectory)
@@ -771,7 +772,7 @@ class RollingQueue:
                         and getattr(catalog,'rolling',False) and getattr(catalog,'direction_limit',None) != direction_limit):
                     catalog.finish('Discovery now follows the exclusive request. The playing queue was kept.')
                 related = getattr(self.hyphy_curator,'related_artists',None)
-                if (timed_genres and len(genre_brief)==1 and not (direction_limit or trajectory
+                if (timed_genres and not short_protected_gap and len(genre_brief)==1 and not (direction_limit or trajectory
                         or requested_era(state) or genre_redirect.active(state) or state.get('resumeBlocked'))
                         and callable(related) and order and scope[2]):
                     provider = timed_reserve_provider(order,scope[2])
@@ -1004,6 +1005,20 @@ class RollingQueue:
                     and (not direction_limit or direction_limit.matches(track)))]
                 if distinct_rotation and not any(accepts_adjacent_artist(row,tail_credit) for row in live_candidates):
                     live_candidates = []
+                if (distinct_rotation and discovery_allowed and short_protected_gap and lease
+                        and finite(lookahead_seconds) and lookahead_seconds >= 4
+                        and live_candidates and not operator_deferred
+                        and not any(row['id'] in pins for row in live_candidates)
+                        and (not catalog or catalog.done)):
+                    recent = recent_credits(order)
+                    if recent and all(credit(row.get('artist')) & recent for row in live_candidates):
+                        # The applied pair remains committed. Only an existing
+                        # exact lead can compete for the subsequent draft.
+                        diverse, _ = self.exact_genre_preparation_leads(
+                            session,state,order,style,requested,candidates,archive_runway=0,
+                            eligible=eligible,lease=lease,ready_only=True)
+                        live_candidates.extend(diverse)
+                        native_curator_ids.update(track['id'] for track in diverse)
                 if (not live_candidates and scoped_genre_refill
                         and discovery_allowed and near_tail
                         and slack >= TIMED_CATALOG_RESERVE_SECONDS):
@@ -1678,7 +1693,7 @@ class RollingQueue:
             return True
 
     def exact_genre_preparation_leads(self, session, state, order, style, genres, candidates, *,
-                                      archive_runway, eligible, lease):
+                                      archive_runway, eligible, lease, ready_only=False):
         """Corroborate ranked native IDs for muted preparation only."""
         ready = getattr(self.hyphy_curator,'ready_native_hints',None)
         loader = session.loader
@@ -1701,21 +1716,36 @@ class RollingQueue:
         previous = credit(order[-1].get('artist'))
         handoff = tempo_planner.protected_handoff_tempo(state,order)
         window = tempo_planner.native_recording_tempo_window(*handoff) if handoff else None
+        recent = recent_credits(order) if ready_only else set()
+        if ready_only and (not window or not recent or playing.get('id')==order[-1]['id']):
+            return [], set()
 
         def matches_preparation(track, reference):
             names = credit(track.get('artist'))
             return (reference and reference[0] == provider and names and previous.isdisjoint(names)
+                    and names.isdisjoint(recent)
                     and timed_catalog_recording(track,folder,style,loader.namespace,requested=genres)
                     and loader.automatic_preparation_handle(track) is not None)
 
         by_reference = {}
+        operator_sources = state['setlist'].get('sourceById',{})
+        pins = set(state.get('setPins',()))
         for track in candidates:
+            if ready_only and (track['id'] in pins or operator_sources.get(track['id'])=='operator'):
+                continue
             reference = exact_native_catalog_reference(track['id'],track.get('catalog'))
             if ((window is None or window[0] <= track['bpm'] <= window[1])
                     and matches_preparation(track,reference)):
                 by_reference[reference] = track
-        leads = (ready(state,order,style,refresh_candidates=tuple(by_reference.values()),activity=session.event,
-                       report_pending=True) if by_reference else ())
+        leads = ()
+        if by_reference:
+            if ready_only:
+                leads = ready(state,order,style)
+                if lease!=self.archive_preparation_scope(session):
+                    return [], set()
+            else:
+                leads = ready(state,order,style,refresh_candidates=tuple(by_reference.values()),activity=session.event,
+                              report_pending=True)
         found = {}
         for lead in leads[:3] if isinstance(leads,(tuple,list)) else ():
             reference = lead.get('native_reference') if isinstance(lead,dict) else None
@@ -1724,7 +1754,7 @@ class RollingQueue:
             track = by_reference.get(reference)
             if track is not None and self.matches_native_lead(lead,track):
                 found.setdefault(track['id'],track)
-        if found or not lease or not callable(eligible):
+        if ready_only or found or not lease or not callable(eligible):
             return list(found.values()), set()
         opening_scope = self.opening_archive_scope(session)
         completed = getattr(self.hyphy_curator,'completed_archive_native_hints',None)

@@ -1,6 +1,7 @@
 """Fresh starts, insertion and planning deadlines against disposable sessions."""
 
 from contextlib import contextmanager, nullcontext
+from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from importlib.util import find_spec
 import threading
@@ -12,7 +13,7 @@ from hyphy_engine import dj_agent, dj_discovery, queue_planning, tempo_planner
 from hyphy_engine.agent_loop import Lookups
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
-from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, RelatedArtist
+from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, RelatedArtist, hint_key
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.vdj_discovery import CatalogSearch, RollingCatalogRevoked
@@ -3861,7 +3862,7 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in applied],[*ids[:2],primary,secondary])
 
 
-    def generic_timed_reserve(self, *, committed_count=2, explicit=False, genre='Tech House'):
+    def generic_timed_reserve(self, *, committed_count=2, explicit=False, genre='Tech House', provider='beatport'):
         from hyphy_engine import ai_mix, cue_planner
         from test_cue_planner import fixture
 
@@ -3870,11 +3871,12 @@ class QueuePlanningTests(unittest.TestCase):
         stock.extend((('c','Other Genre','Gospel'), ('d','Reserve Artist One',genre),
                       ('e','Reserve Artist Two',genre)))
         rows = [{**track(key,'2A',155),'artist':artist,'genre':genre,'duration':240,
-                  'catalog':{'provider':'beatport','track_id':str(index+1)}}
+                  'catalog':{'provider':provider,'track_id':str(index+1)}}
                 for index,(key,artist,genre) in enumerate(stock)]
         if explicit:
+            provider_prefix = 'ap' if provider=='apple-music' else 'bp'
             for index,row in enumerate(rows,1):
-                row['engine'] = {'selection_id':locator_digest(f'netsearch://bp{index}')}
+                row['engine'] = {'selection_id':locator_digest(f'netsearch://{provider_prefix}{index}')}
         native = self.timed_set(list(committed),rows=rows,seen=[])
         session = self.session
         order = session.state['order']
@@ -6022,6 +6024,91 @@ class QueuePlanningTests(unittest.TestCase):
                 if mode=='prepared-next':
                     self.assertEqual(draft['protectedIds'],[native[key]['id'] for key in labels])
                     self.assertEqual(session.state['index'],index)
+
+    def test_short_protected_gap_uses_only_ready_diverse_curator_recordings(self):
+        cases = ('ready','preparation-miss','pending','expired','wrong-provider','wrong-folder','wrong-edition',
+                 'changed-request','changed-command','changed-cue','wrong-tempo','preflight-miss',
+                 'no-lookahead','operator','stopped')
+        for case in cases:
+            with self.subTest(case=case):
+                self.session.crate.close()
+                self.setUp()
+                session,native,_,_,roller = self.generic_timed_reserve(explicit=True,genre='Disco',provider='apple-music')
+                first,tail = native['a'],native['b']
+                repeat = {**native['d'],'artist':first['artist']}
+                diverse = {**native['e'],'bpm':180} if case=='wrong-tempo' else native['e']
+                if case=='wrong-folder':
+                    diverse = {**diverse,'engine':{**diverse['engine'],'folder_id':locator_digest('different provider view')}}
+                session.update(candidates=[first,tail,repeat,diverse],agentDirection='Play a disco set.',
+                               startup={'requestedIds':[first['id']],'playingAt':session.state['startedAt']})
+                previous = session.catalog_job
+                previous.seen={repeat['id']}
+                previous.timed_scope=timed_catalog_scope(session.state,session.folder)
+                if case=='operator':
+                    session.update(timedContinuation=[{**repeat,'queueSource':'operator'}])
+
+                curator = HyphyCuratorRefill(enabled=True,clock=lambda:100,lookup=Mock(),artist_relations=Mock())
+                roller.hyphy_curator = curator
+                curator.future = Future()
+                curator.requested_at = 100-(PENDING_LOOKUP_SECONDS if case=='expired' else 1)
+                state = session.rolling_queue_snapshot()
+                curator.key = (hint_key(state,state['order'],'disco'),())
+                curator.requested_command = None
+                if case!='pending':
+                    source = 'beatport' if case=='wrong-provider' else 'apple-music'
+                    curator.future.set_result(({'native_reference':(source,diverse['catalog']['track_id']),
+                        'title':diverse['title'],'artist':diverse['artist'],
+                        'version':'Different mix' if case=='wrong-edition' else None},))
+                if case=='changed-request':
+                    session.update(agentDirection='Keep the set in disco.')
+                    previous.timed_scope=timed_catalog_scope(session.state,session.folder)
+                if case=='changed-command':
+                    session.state['copilot']['command'] = {'id':'newer-command','status':'confirmed'}
+                if case=='changed-cue':
+                    session.state['telemetry']['decks'][1]['id'] = diverse['id']
+                if case=='stopped':session.cancel.set()
+                before_order = session.snapshot()['order']
+                before_plan = session.snapshot()['executionPlan']
+                revise_queue = session.revise_queue
+
+                def revise(ids,*args,**kwargs):
+                    if case=='preflight-miss' and ids[-1]==diverse['id']:
+                        raise ValueError('No feasible measured route for this candidate.')
+                    return revise_queue(ids,*args,**kwargs)
+
+                with (patch.object(curator,'ready_native_hints',wraps=curator.ready_native_hints) as ready,
+                      patch.object(curator,'hints',side_effect=AssertionError('Do not start or refresh a worker')),
+                      patch.object(curator,'related_artists',side_effect=AssertionError('Do not start a related lookup')),
+                      patch.object(curator,'ready_archive_native_hints',side_effect=AssertionError('Do not read archive')),
+                      patch.object(session,'discover_more',side_effect=AssertionError('Do not search the browser')),
+                      patch.object(session,'revise_queue',side_effect=revise),
+                      patch.object(session,'send',side_effect=AssertionError('Do not send native commands'))):
+                    roller.tick(session,4.926,lookahead_seconds=0 if case=='no-lookahead' else 4.926)
+                    if case=='preparation-miss':
+                        draft = session.state['queuedUpdate']
+                        self.assertEqual(draft['rollingTrackId'],diverse['id'])
+                        draft.update(status='blocked',analysisMissId=diverse['id'])
+                        roller.tick(session,4.8,lookahead_seconds=4.8)
+
+                draft = session.state['queuedUpdate']
+                self.assertEqual(session.state['order'],before_order)
+                self.assertEqual(session.state['executionPlan'],before_plan)
+                self.assertIs(session.catalog_job,previous)
+                if case=='stopped':
+                    ready.assert_not_called()
+                    self.assertIsNone(draft)
+                    continue
+                self.assertEqual(draft['protectedIds'],[first['id'],tail['id']])
+                self.assertEqual(draft['tracks'][-1]['id'],diverse['id'] if case=='ready' else repeat['id'])
+                if case=='ready':
+                    self.assertEqual(draft['status'],'needs-analysis')
+                    self.assertEqual(draft['timedReserveScope']['source'],'curator-reference')
+                    self.assertEqual(ready.call_args.kwargs,{})
+                    proof = next(event['musicEvidence'] for event in reversed(session.state['events'])
+                                 if event.get('trackId')==diverse['id'] and 'musicEvidence' in event)
+                    self.assertEqual(proof['artistRotation'],'fresh-artist')
+                else:
+                    self.assertIsNone(draft.get('timedReserveScope'))
 
     def test_owned_artist_lookup_publishes_only_inside_its_lease_with_current_metadata(self):
         for mode in ('expired-read','expired-admission','conflicting-metadata','conflicting-selection','unread-details'):

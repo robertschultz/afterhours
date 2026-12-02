@@ -278,7 +278,7 @@ class RollingQueue:
         self.trajectory_pages = {}
         self.opening_genre_scope = None
         self.opening_genre_pages = {}
-        self.opening_genre_page_retry = None
+        self.opening_genre_exact_turn = False
         self.timed_reserve_scope = None
         self.timed_reserve_matches = {}
         self.ordinary_peer_attempt = None
@@ -341,7 +341,8 @@ class RollingQueue:
                 or getattr(catalog,'rolling_identity',None) is None):
             return
         self.last_exact_search = catalog
-        if not catalog.examined or (state.get('catalogSearch') or {}).get('status') != 'complete':
+        if (not (catalog.examined or catalog.exact_empty_results is True)
+                or (state.get('catalogSearch') or {}).get('status') != 'complete'):
             return
         self.unresolved_exact_results = min(NATIVE_MISSES_BEFORE_FALLBACK, self.unresolved_exact_results+1)
 
@@ -1407,20 +1408,22 @@ class RollingQueue:
         if scope != self.opening_genre_scope:
             self.opening_genre_scope = scope
             self.opening_genre_pages.clear()
-            self.opening_genre_page_retry = None
+            self.opening_genre_exact_turn = False
         if not (job and job.done and job.genre_page and job.genre_page[:-1] == scope):
             return
         offset = job.genre_page_next
         backoff = None
-        if isinstance(job.genre_page_unavailable,tuple):
-            _, observed_at = job.genre_page_unavailable
-            self.opening_genre_page_retry = observed_at + NATIVE_GENRE_PAGE_COOLDOWN, job.clock
         if job.genre_page_exhausted:
             offset = None
         elif offset <= job.genre_page_start:
             # Keep no-progress backoff even if an exact lookup replaces this job.
             offset = job.genre_page_start
             backoff = job.genre_page_index, job.deadline + job.seconds, job.clock
+        if isinstance(job.genre_page_unavailable,tuple):
+            _, observed_at = job.genre_page_unavailable
+            self.opening_genre_exact_turn = True
+            retry_at = max(observed_at + NATIVE_GENRE_PAGE_COOLDOWN, backoff[1] if backoff else 0)
+            backoff = job.genre_page_index, retry_at, job.clock
         self.opening_genre_pages[job.genre_page] = offset, backoff
 
     def start_timed_reserve_page(self, session, state, order, style):
@@ -1581,17 +1584,14 @@ class RollingQueue:
         native_terms = terms if only_leads is None else ()
         # Exact suggestions can keep refreshing faster than the native queue
         # can verify them. Give a bounded same-style page the next tail window.
-        probes = (*native_terms, *identified) if recover_genre else (*identified, *native_terms)
+        native_first = recover_genre and not self.opening_genre_exact_turn
+        probes = (*native_terms, *identified) if native_first else (*identified, *native_terms)
         standard = [(term, None) for term in probes]
         searched = genre_window['searched'] if genre_request else self.searched
         for term, kind in (*fallback,*standard):
             key = normalized(term)
             genre_page = bool(genres and term not in identified)
             if genre_page:
-                if self.opening_genre_page_retry:
-                    retry_at, clock = self.opening_genre_page_retry
-                    if clock() < retry_at:
-                        continue
                 page = (*genre_page_scope, key)
                 offset, backoff = self.opening_genre_pages.get(page, (0, None))
                 if backoff:
@@ -1625,6 +1625,8 @@ class RollingQueue:
                 continue
             job = session.catalog_job
             job.rolling = True
+            if genres and timed_set:
+                self.opening_genre_exact_turn = False
             if not kind and (lead := identified.get(term)):
                 if dated_curator:
                     job.era_scope = (state['id'], state.get('startedAt'), requested_era(state))

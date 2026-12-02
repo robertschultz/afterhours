@@ -130,6 +130,9 @@ class CatalogSearch:
         self.genre_page_exhausted = False
         self.genre_page_unavailable = None
         self.genre_page_credits = set()
+        self.genre_page_visible_rows = None
+        self.genre_page_skipped_row = False
+        self.exact_empty_results = False
         self.related_prefetch = None
         self.related_prefetch_running = False
         self.related_witnesses = {}
@@ -172,15 +175,18 @@ class CatalogSearch:
         return (artist_matches and normalized(track.get('title')) == title
                 and (not version or normalized(track.get('remix')) == version))
 
+    def timed_opening_genre_probe(self):
+        return self.timed_scope is not None and getattr(self, 'opening_genre_catalog', False) is True
+
     def timed_opening_genre_page(self):
-        return (self.timed_scope is not None and self.genre_page is not None
-                and getattr(self, 'opening_genre_catalog', False) is True)
+        return self.genre_page is not None and self.timed_opening_genre_probe()
 
     def finish_unavailable_genre_page(self, *, timed_out):
         self.genre_page_unavailable = self.phase, self.clock()
         message = ('The native catalog page timed out. Checking other scoped leads.' if timed_out else
                    'The native catalog page is temporarily unavailable. Checking other scoped leads.')
-        self.finish(message)
+        self.finish(message, nativePage={'query':self.terms[self.term_index], 'phase':self.phase,
+                                         'offset':self.position, 'visibleRows':self.genre_page_visible_rows})
 
     def publish(self,status,message):
         found = self.related_witnesses if self.related_prefetch else self.seen
@@ -201,12 +207,13 @@ class CatalogSearch:
                 'The engine recorded the catalog search outcome.',
                 'engine-confirmed' if status=='complete' else 'discovery-failed')
 
-    def finish(self,message=None):
+    def finish(self,message=None,**evidence):
         self.done=True
         if self.related_prefetch and message is None:
             message = f'Related-artist search verified {self.matched} exact catalog matches.'
         self.publish('complete',message or f'{self.added} new recordings added to the crate.')
-        self.session.event(message or f'Crate search finished: {self.added} new recordings. Existing queue kept.','catalog')
+        self.session.event(message or f'Crate search finished: {self.added} new recordings. Existing queue kept.',
+                           'catalog',**evidence)
 
     def resume_search(self):
         # Preloading may use a different browser search on the same engine.
@@ -214,6 +221,7 @@ class CatalogSearch:
         if not self.done:
             self.phase='begin';self.position=self.genre_page_next if self.genre_page else 0
             self.last_id=None;self.repeated=0
+            self.genre_page_visible_rows=None
 
     def retry_catalog(self):
         """Back off only for an adapter-confirmed metadata outage."""
@@ -449,13 +457,14 @@ class CatalogSearch:
                 self.publish('searching',f'Looking for {term}{source}. Keeping the current queue.')
             return
         if self.phase in ('settle', 'confirm-page-size'):
-            if self.timed_opening_genre_page():
+            if self.timed_opening_genre_probe():
                 try:
                     visible = s.catalog.count(client,query=s.q)
                 except (BridgeDeadlineReached, CatalogTemporarilyUnavailable):
                     raise
                 except BridgeError:
                     visible = None
+                self.genre_page_visible_rows = visible if type(visible) is int else None
                 if type(visible) is int and visible <= self.position:
                     # A provider can briefly report zero before search results
                     # appear. Confirm the result window before declaring it empty.
@@ -465,14 +474,24 @@ class CatalogSearch:
                         return
                     with guard:
                         authorize()
-                        self.genre_page_exhausted = True
-                        self.finish('The current catalog search has no further rows.')
+                        if self.genre_page:
+                            self.genre_page_exhausted = True
+                            self.finish('The current catalog search has no further rows.')
+                        else:
+                            self.exact_empty_results = True
+                            self.finish('The native catalog returned no rows for this exact lookup.')
                     return
             if browser_step(s.catalog.reset):
                 self.phase='seek' if self.genre_page and self.position else 'read'
             return
         if self.phase=='seek':
             if browser_step(s.catalog.advance,self.position):self.phase='read'
+            return
+        if self.phase=='skip-unreadable-row':
+            s.catalog.advance(client,1,send=browser_send)
+            self.position+=1
+            self.genre_page_next=self.position
+            self.phase='read'
             return
         with guard:
             if scoped:authorize()
@@ -485,7 +504,16 @@ class CatalogSearch:
             raise
         except (BridgeDeadlineReached, PlaybackReadTimeout) as error:
             if abandon_cached_probe():return
-            if self.genre_page or exact_peer or (self.related_prefetch and isinstance(error,BridgeDeadlineReached)):
+            visible = self.genre_page_visible_rows
+            if (isinstance(error,PlaybackReadTimeout) and self.timed_opening_genre_page() and not self.genre_page_skipped_row
+                    and visible is not None and self.position + 1 < visible):
+                # No track identity was verified. Spend one bounded slice on
+                # the next row only when this exact query proved one exists.
+                self.genre_page_skipped_row=True
+                self.examined+=1
+                self.phase='skip-unreadable-row'
+                return
+            if self.related_prefetch or self.genre_page or exact_peer:
                 raise
             selected=None
         except BridgeError:

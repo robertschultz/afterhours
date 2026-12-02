@@ -2452,6 +2452,87 @@ class QueuePlanningTests(unittest.TestCase):
                      'beatport',('funky house',)),['', '', 'DJ Dan', 'WhiteNoize', 'Opener'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_genre_page_can_pass_one_unreadable_row_and_admit_next_native_recording(self):
+        rows = [{**track(key),'artist':f'Artist {key}','genre':'Funky House','duration':300,
+                 'catalog':{'provider':'beatport','track_id':str(number)},
+                 'engine':{'selection_id':locator_digest(f'netsearch://bp{number}')}}
+                for number,key in enumerate('abc',1)]
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        session.update(curatorOpeningGenres=['funky house'])
+        roller = RollingQueue(Mock(enabled=True,hints=Mock(return_value=())))
+        roller.tick(session,35)
+        page = session.catalog_job
+        page.phase = 'settle'
+        client = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
+        selected = {'id':native['c']['engine']['selection_id'], 'artist':native['c']['artist'],
+                    'folder':session.folder, 'metadata':native['c']}
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'count',return_value=3),
+              patch.object(session.catalog,'selected',side_effect=[PlaybackReadTimeout('No OSC response'), selected]),
+              patch.object(session,'send') as send):
+            for _ in range(4):
+                session.service_catalog(client,35)
+            self.assertEqual([call.args[1] for call in send.call_args_list],
+                             ["browser_window 'songs' & browser_scroll 'top'", 'browser_scroll +1'])
+        self.assertEqual(page.seen,{native['c']['id']})
+        self.assertEqual(page.examined,2)
+        self.assertTrue(page.done)
+        self.assertIsNone(page.genre_page_unavailable)
+        roller.tick(session,35)
+        draft = session.state['queuedUpdate']
+        self.assertEqual(draft['rollingTrackId'],native['c']['id'])
+        self.assertEqual(draft['protectedIds'],[native[key]['id'] for key in 'ab'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_empty_exact_lookups_release_next_page_without_global_cooldown(self):
+        rows = [{**track(key),'artist':f'Artist {key}','genre':'Funky House','duration':300,
+                 'catalog':{'provider':'beatport','track_id':str(number)},
+                 'engine':{'selection_id':locator_digest(f'netsearch://bp{number}')}}
+                for number,key in enumerate('ab',1)]
+        rows[1]['label'] = 'Verified Label'
+        self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        session.update(curatorOpeningGenres=['funky house'])
+        lead = {'artist':'Public Artist','title':'Empty Title','genres':['Funky House']}
+        curator = Mock(enabled=True,hints=Mock(return_value=(lead,)))
+        roller = RollingQueue(curator)
+        roller.timed_scope = timed_catalog_scope(session.snapshot(),session.folder)
+        roller.exact_native_misses = 2
+        roller.tick(session,35)
+        page = session.catalog_job
+        self.assertEqual(page.terms,['funky house'])
+        page.phase = 'read'
+        client = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'selected',side_effect=PlaybackReadTimeout('No OSC response'))):
+            session.service_catalog(client,35)
+        self.assertTrue(page.done)
+        self.assertEqual(session.state['events'][-1]['nativePage']['phase'],'read')
+        self.assertEqual(session.state['events'][-1]['nativePage']['offset'],0)
+        roller.tick(session,35)
+        exact = session.catalog_job
+        self.assertEqual(exact.terms,['Public Artist Empty Title'])
+        clock = [4.]
+        exact.clock = lambda:clock[0]
+        exact.deadline = 12.
+        exact.phase = 'settle'
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'count',return_value=0) as count,
+              patch.object(session.catalog,'selected') as selected,
+              patch.object(session.catalog,'reset') as reset):
+            session.service_catalog(client,35)
+            clock[0] += .25
+            session.service_catalog(client,35)
+            self.assertEqual(count.call_count,2)
+            selected.assert_not_called()
+            reset.assert_not_called()
+        self.assertTrue(exact.exact_empty_results)
+        self.assertTrue(exact.done)
+        roller.tick(session,35)
+        self.assertEqual(session.catalog_job.terms,['Verified Label'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_artist_tail_pages_verified_style_when_exact_leads_run_out(self):
         rows = [{**track(key), 'artist':artist, 'genre':genre, 'duration':300}
                 for key, artist, genre in (('a','Opener','House'), ('b','Tail Artist','House'),

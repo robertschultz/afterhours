@@ -179,6 +179,9 @@ class StreamFailoverTests(unittest.TestCase):
                 peer.decks[3].update(id='foreign', playing=True)
             elif failure == 'replacement already rejected':
                 peer.decks[2]['error'] = True
+            elif failure == 'background observed stream error':
+                self.assertIsNotNone(session.tempo_ramp.row)
+                session.service_telemetry(peer, refresh=True)
 
         if failure:
             peer.inject_drop = inject_drop
@@ -222,6 +225,13 @@ class StreamFailoverTests(unittest.TestCase):
         self.assertEqual(peer.switches, [])
         self.assertEqual(len([row for row in result['transitions'] if row['verified']]), 2)
         self.assertEqual(len([action for action in peer.actions if action.kind.startswith('start')]), 3)
+
+    def test_background_tempo_read_yields_to_the_stream_recovery_worker(self):
+        result, peer = self.run_set('background observed stream error')
+        self.assertEqual(result['phase'], 'completed', result['message'])
+        self.assertEqual([action for action in peer.actions if action.kind.startswith('start')],
+                         [Action('start', 1), Action('start', 2), Action('start_synced', 1)])
+        self.assertEqual(len([row for row in result['events'] if row['kind'] == 'stream-recovered']), 1)
 
     def test_explicit_stop_supersedes_a_failed_stream(self):
         result, peer = self.run_set('stop')

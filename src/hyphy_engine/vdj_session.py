@@ -1271,6 +1271,12 @@ class DJSession:
             active=ramp.deck
             current=reading['decks'][active-1]
             incoming=reading['decks'][deck_rotation.following(active,self.decks)-1]
+            if (current.get('playing') is False and current.get('id') == ramp.track['id']
+                    and callable(getattr(client,'guarded_stream_switch',None))
+                    and as_bool(self.read(client,'load_error',active))):
+                # The playback worker owns the queue and the switch. Let it
+                # handle a confirmed stream failure before evaluating tempo.
+                return reading
             if scope is not None:
                 self.start_timed_ramp(client,scope,reading,ramp,current,incoming,loop_seconds)
             else:

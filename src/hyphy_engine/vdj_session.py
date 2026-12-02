@@ -6720,8 +6720,8 @@ class DJSession:
                     def short_budget(cutoff):
                         return native_budget(cutoff) if callable(native_budget) else nullcontext()
 
-                    def prove_pair(fader, *, require_master=True):
-                        if ((self.native_analysis and self.read(client,'deck_count') != len(physical_decks))
+                    def prove_pair(fader, *, require_master=True, endpoint_retry=False):
+                        if (((self.native_analysis or endpoint_retry) and self.read(client,'deck_count') != len(physical_decks))
                                 or not self.matches_recording(client,track,active)
                                 or not self.matches_recording(client,expected,incoming)
                                 or (require_master and not as_bool(self.read(client,'master_deck',active)))
@@ -6730,7 +6730,7 @@ class DJSession:
                                        for deck in physical_decks if deck not in (active,incoming))
                                 or not all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck)))
                                            for deck in (active,incoming))
-                                or abs(number(self.read(client,'crossfader'),0,1)-fader)>.005):
+                                or abs(number(self.read(client,'crossfader'),0,1)-fader)>(.001 if endpoint_retry else .005)):
                             raise MixerControlChanged('The playing pair or crossfader changed during the short EQ handoff.')
 
                     def read_short_phase(deck):
@@ -6778,6 +6778,22 @@ class DJSession:
                         if ((self.timed_play_retry_scope(),self._transport_generation)!=overlap_scope
                                 or self.pair_decks!=(active,incoming) or self.state.get('resumeBlocked')):
                             raise MixerControlChanged('The routed treble signal recheck lost its playback authority.')
+
+                    def require_endpoint_retry_scope():
+                        require_short_mix()
+                        control = self.state['copilot']
+                        if ((self.timed_play_retry_scope(),self._transport_generation)!=overlap_scope
+                                or self.pair_decks!=(active,incoming) or self.state.get('resumeBlocked')
+                                or control['held'] or control['mode']=='off'
+                                or (control.get('command') or {}).get('status')=='pending'):
+                            raise MixerControlChanged('The short crossfade endpoint recheck lost its playback authority.')
+
+                    def endpoint_master():
+                        masters = [deck for deck in (active,incoming)
+                                   if as_bool(self.read(client,'master_deck',deck))]
+                        if len(masters)!=1:
+                            raise MixerControlChanged('The master deck could not be confirmed at the short crossfade endpoint.')
+                        return masters[0]
 
                     def recheck_routed_treble(first, cutoff, last_beat):
                         # A quiet routed reading can be brief while the incoming
@@ -6872,6 +6888,7 @@ class DJSession:
                         stage['endpointReadRetries'] = 0
                         stage['outgoingTreble'] = {'status':'unverified'}
                         treble_attempted = False
+                        retry_master = None
                         while time.monotonic()<finish_by:
                             with self.lock:
                                 require_short_mix()
@@ -6880,6 +6897,8 @@ class DJSession:
                                 with short_budget(cutoff):
                                     fader = number(self.read(client,'crossfader'),0,1)
                                     at_endpoint = abs(fader-endpoint)<=.001
+                                    if retry_master is not None and not at_endpoint:
+                                        raise MixerControlChanged('The crossfader moved during the short crossfade endpoint recheck.')
                                     if at_endpoint:
                                         beat = number(self.read(client,'beat_position',active),-10000,100000)
                                         if beat<stage['finalStartBeat']+SHORT_EQ_FINAL_BEATS-.25:
@@ -6898,14 +6917,34 @@ class DJSession:
                                     raise ShortEQEndpointUnverified({
                                         'status':'timing-unverified','lateObservation':exc.proof,
                                     }) from exc
-                                raise
+                                diagnostic = exc.proof
+                                delay = min(.08,.25*60/final_clocks[1]['bpm'])
+                                if (stage['endpointReadRetries'] or diagnostic['status']!='signal-quiet'
+                                        or diagnostic['meter']!='signal_level' or diagnostic['level']<=0
+                                        or finish_by-time.monotonic()<=delay+.08):
+                                    raise
+                                try:
+                                    with short_budget(cutoff):
+                                        prove_pair(endpoint,require_master=False,endpoint_retry=True)
+                                        retry_master = endpoint_master()
+                                except (PlaybackReadTimeout,BridgeDeadlineReached):
+                                    raise exc from None
+                                if time.monotonic()>=cutoff or finish_by-time.monotonic()<=delay+.08:
+                                    raise
+                                with self.lock:
+                                    require_endpoint_retry_scope()
+                                stage['endpointReadRetries'] = 1
+                                stage['endpointSignalRetry'] = {'first':diagnostic}
+                                self.sleep(delay)
+                                self.check()
+                                continue
                             except (PlaybackReadTimeout,BridgeDeadlineReached):
                                 if stage['endpointReadRetries'] or time.monotonic()>=finish_by:
                                     break
                                 stage['endpointReadRetries'] = 1
                                 continue  # Restart the complete read-only proof on fresh clocks.
                             if at_endpoint:
-                                return proof, cutoff
+                                return proof, cutoff, retry_master
                             # One read within the still-audible fade, bracketed by
                             # actual fader readback in the intended direction.
                             travel = (fader-stage['hold'])/(endpoint-stage['hold'])
@@ -7254,14 +7293,27 @@ class DJSession:
                     continue
                 try:
                     if staged_eq:
-                        signal_proof, cutoff = await_short_endpoint()
+                        signal_proof, cutoff, retry_master = await_short_endpoint()
                         evidence['completedAt'] = time.time()
+                        if retry_master is not None:
+                            # Recheck both program roles after the new meter. Keep
+                            # the native reads outside the lock so Stop can cancel.
+                            try:
+                                with short_budget(cutoff):
+                                    self.mixer.verify_handoff(client)
+                                    prove_pair(self.handoff.short_fade['end'],require_master=False,endpoint_retry=True)
+                                    if endpoint_master()!=retry_master:
+                                        raise MixerControlChanged('The master deck changed during the short crossfade endpoint recheck.')
+                            except (PlaybackReadTimeout,BridgeDeadlineReached,OSError) as exc:
+                                raise BridgeError('The short crossfade endpoint recheck expired. No outgoing Pause was sent.') from exc
                         # Pause is outside the read-only retry. Uncertain sends are never replayed.
                         try:
                             with self.lock,short_budget(cutoff):
                                 require_short_mix()
                                 if not self.matches_recording(client,track,active):
                                     raise MixerControlChanged('The outgoing recording changed. No Pause was sent.')
+                                if retry_master is not None:
+                                    require_endpoint_retry_scope()
                                 if time.monotonic()>=cutoff:
                                     raise BridgeError('The short crossfade endpoint proof expired. No outgoing Pause was sent.')
                                 self.execute(client, Action('pause', active))

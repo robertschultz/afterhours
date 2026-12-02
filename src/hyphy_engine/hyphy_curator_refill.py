@@ -11,13 +11,15 @@ from hyphy_engine.paths import setting
 from threading import Thread
 from time import monotonic
 
-from hyphy_engine import dj_settings
+from hyphy_engine import dj_settings, genre_redirect
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
+from hyphy_engine.native_sources import exact_native_catalog_reference
 from hyphy_engine.native_sources import linked_apple_recording as linked_apple_recording
 from hyphy_engine.dj_discovery import credit, credited_names, normalized
 from hyphy_engine.recording_availability import LIFETIMES, PREVIEW_ONLY
 from hyphy_engine.track_metadata import repeats_work, work_history
+from hyphy_engine.vdj_mixing import camelot_compatible
 
 LOG = logging.getLogger(__name__)
 RETRY_INTERVAL = 20
@@ -88,9 +90,18 @@ def requested_era(state):
     return start, end, tuple(genre for genre in genres if isinstance(genre, str) and genre.strip())
 
 
+def requested_opening_genres(state):
+    genres = state.get('curatorOpeningGenres')
+    if (state.get('curatorGenrePhase') or genre_redirect.active(state)
+            or not isinstance(genres, (list, tuple))):
+        return ()
+    return tuple(genre for genre in genres if isinstance(genre, str) and genre.strip())
+
+
 def hint_scope(state, style):
     phase = state.get('curatorGenrePhase') or {}
     return (*playback_feedback_scope(state), dj_settings.selection_epoch(state), style, requested_era(state),
+            requested_opening_genres(state),
             phase.get('requestId'), phase.get('phaseIndex'), phase.get('genres'))
 
 
@@ -204,8 +215,44 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
         raise RuntimeError('Catalog provider unavailable')
     return tuple({'artist':', '.join(row.recording.artists), 'title':row.recording.title,
                   'version':row.recording.version, 'public_reference':row.recording.ref,
-                  'source_url':row.recording.source_url}
+                  'source_url':row.recording.source_url, 'genres':row.recording.genres}
                  for row in plan.selections[len(order):])
+
+
+def propose_native_genre(order, genres, *, folder, tempo, max_shift, candidates=(), crate=None,
+                         excluded=(), unavailable_ids=(), constraints=PlaybackConstraints()):
+    """Offer same-genre native observations as bounded search leads."""
+    from hyphy_curator.curation import valid_bpm
+    from hyphy_curator.opening import OpeningBrief, opening_genre_matches
+    from hyphy_engine.curated_opening import catalog_evidence
+
+    sources = [exact_native_catalog_reference(row['id'], row.get('catalog')) for row in reversed(order)
+               if (row.get('engine') or {}).get('folder_id') == folder]
+    source = next((reference[0] for reference in sources if reference), None)
+    if not (folder and source):
+        return ()
+    brief = OpeningBrief(genres=genres)
+    previous = credit(order[-1].get('artist'))
+    history = work_history(order)
+    used = {recording_ref(row) for row in order} | constraints.unavailable_recordings
+    shift = max_shift / 100 if type(max_shift) in (int, float) and 0 <= max_shift <= 8 else .08
+
+    def eligible(track):
+        artist = ', '.join(track.artists)
+        return (track.ref[0] == source and track.ref not in used
+                and opening_genre_matches(genres, track.genres) and not (previous & credit(artist))
+                and normalized(f'{artist} {track.title}') not in excluded
+                and not repeats_work({'title':track.title, 'artist':artist, 'remix':track.version}, history)
+                and valid_bpm(track.bpm) and (not valid_bpm(tempo)
+                                             or tempo / (1 + shift) <= track.bpm <= tempo / (1 - shift)))
+
+    records = catalog_evidence(crate, brief, candidates, excluded_ids=unavailable_ids)
+    ranked = sorted((track for track in records if eligible(track)), key=lambda track: (
+        not camelot_compatible(order[-1].get('camelot'), track.camelot),
+        abs(track.bpm - tempo) if valid_bpm(tempo) else 0,
+    ))
+    return tuple({'artist':', '.join(track.artists), 'title':track.title, 'version':track.version,
+                  'native_reference':track.ref, 'genres':track.genres} for track in ranked[:3])
 
 
 def propose_era(order, era, *, tempo, max_shift, candidates=(), crate=None, excluded=(),
@@ -356,6 +403,7 @@ class HyphyCuratorRefill:
 
     def hints(self, state, order, style, neighbors, *, activity=None, searched=(), crate=None):
         era = requested_era(state)
+        genres = requested_opening_genres(state)
         if not self.enabled or not order or (not style and not era):
             return ()
         key = hint_key(state, order, style)
@@ -398,7 +446,7 @@ class HyphyCuratorRefill:
                         self.reported = True
                     searched_more = self.memory.position() != self.search_position
                     hold = (not rows and not searched_more and not lookup_due) or now - self.requested_at < RETRY_INTERVAL
-                    if fresh or (hold and not (era and excluded != self.requested_exclusions)):
+                    if fresh or (hold and not ((era or genres) and excluded != self.requested_exclusions)):
                         return fresh
         if self.scope != scope:
             self.scope, self.memory = scope, SearchMemory()
@@ -415,13 +463,16 @@ class HyphyCuratorRefill:
         neighbor_snapshot = tuple(neighbors)
         memory = self.memory
         phase_genres = (state.get('curatorGenrePhase') or {}).get('genres')
-        phase_options = {'phase_genres':phase_genres} if phase_genres else {}
-        if era:
+        phase_options = {'phase_genres':phase_genres or genres} if phase_genres or genres else {}
+        if era or genres:
             candidates = tuple(state.get('candidates', ()))
             unavailable = frozenset(row['trackId'] for row in state.get('recordingAvailability', ())
                                     if row.get('code') in KNOWN_UNAVAILABLE_CODES)
+            if genres and not era:
+                unavailable |= frozenset(state.get('draftPreparationMissIds', ()))
             tempo = state.get('quickTargetBpm') or snapshot[-1].get('bpm')
             max_shift = state.get('maxTempoShift', 8)
+            folder = (state.get('catalogFolder') or {}).get('id')
 
         def work():
             try:
@@ -430,8 +481,12 @@ class HyphyCuratorRefill:
                                        crate=crate, excluded=excluded, unavailable_ids=unavailable,
                                        constraints=constraints)
                 else:
-                    rows = self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded,
-                                       constraints=constraints, **phase_options)
+                    rows = propose_native_genre(snapshot, genres, folder=folder, tempo=tempo, max_shift=max_shift,
+                        candidates=candidates, crate=crate, excluded=excluded, unavailable_ids=unavailable,
+                        constraints=constraints) if genres else ()
+                    if not rows:
+                        rows = self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded,
+                                           constraints=constraints, **phase_options)
                 future.set_result(rows)
             except Exception as exc:
                 LOG.debug('Hyphy Curator lookup unavailable: %s', type(exc).__name__)

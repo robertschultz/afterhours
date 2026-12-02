@@ -64,6 +64,35 @@ class CuratorOpeningCorpusTests(unittest.TestCase):
         return DatedRecording(*ref,title,(artist,),url,(genre,),122,released_on=day,
                               duration_seconds=duration,release_evidence=ReleaseEvidence(ref,day,url,'year'))
 
+    def test_genre_refill_probes_exact_native_title_and_requires_fresh_identity(self):
+        session = DJSession(Lock(),client_factory=Mock(side_effect=AssertionError('No native host')))
+        self.addCleanup(session.crate.close)
+        opener = {'id':'opener','title':'Opener','artist':'First Artist','bpm':124}
+        session.folder = {'id':'active'}
+        session.update(order=[opener],active=True,phase='playing',
+                       curatorOpeningGenres=['funky house'])
+        curator = Mock(enabled=True)
+        curator.hints.return_value = (
+            {'artist':'Wrong Artist','title':'Wrong Genre','genres':('Techno',)},
+            {'artist':'Another Artist','title':'Next Record','version':'Original Mix',
+             'genres':('Funky House',),'native_reference':('beatport','77')},
+        )
+        queue = RollingQueue(curator)
+        self.assertTrue(queue.search(session,session.snapshot(),[opener],'funky house',False,low_reserve=True))
+        job = session.catalog_job
+        self.assertEqual(job.terms,['Next Record'])
+        self.assertEqual((job.target,job.max_rows,job.seconds),(1,8,8))
+        self.assertIs(curator.hints.call_args.kwargs['crate'],session.crate)
+        digest = identity('netsearch://bp77')
+        row = {'id':f'virtualdj:{digest}','title':'Next Record','artist':'Another Artist','remix':'Original Mix',
+               'genre':'Funky House','catalog':{'provider':'beatport','track_id':'77'},
+               'engine':{'selection_id':digest,'folder_id':'active'}}
+        self.assertTrue(job.matches_rolling_seed(row) and job.rolling_accepts(row))
+        self.assertFalse(job.matches_rolling_seed({**row,'artist':'Different Artist'}))
+        self.assertFalse(job.rolling_accepts({**row,'genre':'Techno'}))
+        self.assertFalse(job.rolling_accepts({**row,'engine':{**row['engine'],'folder_id':'other'}}))
+        self.assertFalse(job.rolling_accepts({**row,'catalog':{'provider':'beatport','track_id':'78'}}))
+
     def test_dated_refill_search_binds_first_release_to_the_exact_edition(self):
         from hyphy_curator.opening import OpeningBrief, recommend_opening
 

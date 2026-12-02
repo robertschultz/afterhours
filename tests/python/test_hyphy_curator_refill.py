@@ -23,6 +23,42 @@ def exact_track(key, artist, provider, provider_id, folder='active'):
 
 
 class HyphyCuratorRefillTests(unittest.TestCase):
+    @unittest.skipUnless(find_spec("hyphy_curator"), "optional Hyphy Curator is not installed")
+    def test_explicit_genre_refill_uses_fit_ranked_native_evidence_before_public_lookup(self):
+        def recording(number, artist, title, *, genre='Funky House', bpm=124, provider='beatport'):
+            prefix = 'bp' if provider == 'beatport' else 'ap'
+            digest = locator_digest(f'netsearch://{prefix}{number}')
+            return {'id':f'virtualdj:{digest}', 'artist':artist, 'title':title,
+                    'genre':genre, 'bpm':bpm, 'camelot':'8A', 'duration':310,
+                    'catalog':{'provider':provider,'track_id':str(number)},
+                    'engine':{'name':'virtualdj','folder_id':'active','selection_id':digest}}
+
+        opener = recording(10,'Opening Artist','Opener')
+        best = recording(11,'Closer Artist','Closest groove')
+        next_best = recording(12,'Other Artist','Another groove',bpm=126)
+        preview = {**recording(18,'Preview Artist','Preview'),'duration':29}
+        blocked = recording(19,'Rejected Artist','Previously rejected')
+        wrong_identity = recording(17,'Outside Work','Wrong identity')
+        wrong_identity['catalog']['track_id'] = '20'
+        observations = [next_best, recording(13,'Opening Artist','Repeated artist'),
+                        recording(14,'Outside Genre','Wrong style',genre='Techno'),
+                        recording(15,'Apple Artist','Other provider',provider='apple-music'),
+                        recording(16,'Fast Artist','Unusable tempo',bpm=153),
+                        wrong_identity, preview, blocked, best]
+        crate = Mock(opening_style_evidence=Mock(return_value=observations),planner_facts=Mock(return_value=()))
+        public = Mock(return_value=())
+        refill = HyphyCuratorRefill(lookup=public,enabled=True)
+        state = {'curatorOpeningGenres':['funky house'], 'catalogFolder':{'id':'active'},
+                 'recordingAvailability':[{'trackId':blocked['id'],'code':'native-stream-rejected'}]}
+        self.assertEqual(refill.hints(state,[opener],'funky house',(),crate=crate),())
+        self.assertEqual([lead['native_reference'] for lead in refill.future.result(timeout=2)],
+                         [('beatport','11'),('beatport','12')])
+        public.assert_not_called()
+        refill.hints(state,[opener],'funky house',(),crate=crate,
+                     searched={'closer artist closest groove','other artist another groove'})
+        self.assertEqual(refill.future.result(timeout=2),())
+        self.assertEqual(public.call_args.kwargs['phase_genres'],('funky house',))
+
     def test_related_artist_cache_refresh_never_blocks_playback_and_retains_provenance(self):
         entered, allow_finish = Event(), Event()
         cache = Mock()

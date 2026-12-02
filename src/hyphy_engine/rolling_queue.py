@@ -1799,6 +1799,7 @@ class RollingQueue:
                 job.seconds = ORDINARY_TAIL_CATALOG_SECONDS
                 job.deadline = job.clock() + job.seconds
                 job.opening_genre_catalog = True
+                job.explicit_timed_genre_diagnostics = bool(timed_set and opening_genres and not inferred_genre_page)
                 if genre_page:
                     job.genre_page = page
                     job.genre_page_index = state['index']
@@ -1837,7 +1838,7 @@ class RollingQueue:
 
                 def accepts_native_genre(row):
                     rejection = native_genre_rejection(row)
-                    if tail_retry:
+                    if job.explicit_timed_genre_diagnostics:
                         job.last_rolling_rejection = rejection
                     return rejection is None
 
@@ -1983,7 +1984,7 @@ class RollingQueue:
 
                 def accepts_after_manual_program(row):
                     if self.repeats_manual_program(row):
-                        if tail_retry:
+                        if job.explicit_timed_genre_diagnostics:
                             job.last_rolling_rejection = 'duplicateManualProgram'
                         return False
                     return accepts is None or accepts(row)

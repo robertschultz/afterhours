@@ -40,6 +40,7 @@ TIMED_ARTIST_SEARCH_SECONDS = 4
 ORDINARY_TAIL_CATALOG_SECONDS = 8
 EXPLICIT_TAIL_RETRY_BUDGET = TIMED_CATALOG_RESERVE_SECONDS + ORDINARY_TAIL_CATALOG_SECONDS
 EXPLICIT_TAIL_RETRY_PAGES = 4
+EXHAUSTED_GENRE_ARCHIVE_SECONDS = 4
 EXPLICIT_RESERVE_BOOTSTRAP_SECONDS = RELATED_PREFETCH_YIELD_SECONDS + ORDINARY_TAIL_CATALOG_SECONDS
 ORDINARY_TAIL_CATALOG_ROWS = 12
 GENRE_REDIRECT_SECONDS = 5
@@ -265,6 +266,13 @@ TRAJECTORY_CATALOG_MAX_OFFSET = 2048
 
 
 @dataclass
+class ExhaustedGenreArchive:
+    scope: tuple
+    deadline: float
+    finished: bool = False
+
+
+@dataclass
 class ExplicitGenreTailRetry:
     scope: tuple
     ready_at: float
@@ -273,6 +281,7 @@ class ExplicitGenreTailRetry:
     attempts: set[tuple[str,int]] = field(default_factory=set)
     completed_page_resumed: bool = False
     closed: bool = False
+    archive: ExhaustedGenreArchive | None = None
 
 
 @dataclass
@@ -535,12 +544,12 @@ class RollingQueue:
             while len(self.verified_references) > MAX_VERIFIED_REFERENCES:
                 self.verified_references.pop(next(iter(self.verified_references)))
 
-    def fresh_native_supply(self, state, order, style, folder, namespace):
+    def fresh_native_supply(self, state, order, style, folder, namespace, *, requested=None):
         used = {row['id'] for row in order} | self.missed | self.measured_fit_misses
         used.update(row['trackId'] for row in state.get('recordingAvailability', []))
         titles = {song_identity(row)[0] for row in order} | self.missed_titles
         history = work_history(order)
-        genres = self.artist_genres(state)
+        genres = self.artist_genres(state) if requested is None else requested
 
         def accepts(row):
             return (row['id'] not in used and song_identity(row)[0] not in titles
@@ -1508,7 +1517,151 @@ class RollingQueue:
     def tick_explicit_genre_tail(self, session, current, slack, *, lookahead_seconds, tail_runway):
         if self.rearm_held_explicit_genre_tail(session,current,tail_runway):
             return  # The next deck sample budgets discovery with the new searching state.
+        if self.recover_exhausted_genre_from_archive(session,current,tail_runway):
+            return
         self.tick(session,slack,lookahead_seconds=lookahead_seconds,tail_runway=tail_runway)
+
+    def exhausted_genre_archive_authority(self, session, current, verified_runway, retry):
+        state = session.state
+        if (state.get('rollingQueue') != {'status':'held'} or not session.native_analysis
+                or not self.hyphy_curator.enabled or not finite(verified_runway)
+                or not retry or not retry.closed or retry.job is not session.catalog_job):
+            return None
+        job = retry.job
+        direction = state.get('agentDirection')
+        startup = state.get('startup') or {}
+        scope = self.explicit_genre_tail_scope(session)
+        if (not scope or retry.scope!=scope or not isinstance(direction,str) or not direction.strip()
+                or EXPLICIT_ROTATION_LIMIT.search(normalized(direction))
+                or state.get('timedContinuation') or state.get('mixStyle')!='phrase'
+                or not startup.get('id') or startup.get('status')!='ready'
+                or startup.get('playingAt')!=state.get('startedAt')
+                or startup.get('openingId')!=state['order'][0]['id']
+                or not job.done or not job.rolling or job.timed_tail_retry_scope!=scope
+                or job.external_request_id is not None or job.timed_tail_retry_revoked or job.matched
+                or job.genre_page_unavailable is not None
+                or not (job.genre_page_exhausted or job.examined>job.native_rejections.get('unreadRow',0))
+                or (state.get('catalogSearch') or {}).get('status')!='complete'):
+            return None
+        folder = scope[0][0][2]
+        if job.required_folder!=folder or (job.folder or {}).get('id')!=folder:
+            return None
+        lease = self.archive_preparation_scope(session)
+        if (not lease or not lease[3] or lease[-1] is None
+                or getattr(session.loader,'supports_exact_automatic_preparation',False) is not True
+                or getattr(session.loader,'supports_scoped_load',False) is not True):
+            return None
+        try:
+            playing, paused = copilot_commands.playing_pair(state)
+        except ValueError:
+            return None
+        previous = state['transitions'][-1] if state['transitions'] else {}
+        owned_paused = (paused.get('loaded') is False and not paused.get('id')
+                        or state['index']>0 and paused.get('loaded') is True and previous.get('verified') is True
+                        and paused.get('id')==state['order'][state['index']-1]['id']==previous.get('from')
+                        and playing['id']==previous.get('to'))
+        if (playing['id']!=scope[-1] or playing.get('loaded') is not True
+                or current.get('id')!=playing['id'] or current.get('playing') is not True or not owned_paused):
+            return None
+        runway = min(verified_runway,copilot_commands.continuation_runway(state.get('analysis'),playing),
+                     session.recording_preparation_runway(playing['id'],playing))
+        return ('held-genre-archive',scope,startup['id'],lease),lease,runway
+
+    def recover_exhausted_genre_from_archive(self, session, current, verified_runway):
+        """Give an exhausted native retry one independent, metadata-only archive check."""
+        observed_at = monotonic()
+        with session.lock:
+            retry = self.timed_genre_tail_retry
+            probe = retry.archive if retry else None
+            if probe is not None and (probe.finished or observed_at>=probe.deadline):
+                probe.finished = True
+                return False
+            authority = self.exhausted_genre_archive_authority(session,current,verified_runway,retry)
+            if not authority:
+                if probe is not None:
+                    probe.finished = True
+                return False
+            scope, lease, runway = authority
+            ready = getattr(self.hyphy_curator,'ready_archive_native_hints',None)
+            completed = getattr(self.hyphy_curator,'completed_archive_native_hints',None)
+            if not callable(ready) or not callable(completed):
+                return False
+            reserve = retry.scope[0]
+            catalog_scope = reserve[0]
+            folder, provider = catalog_scope[2], reserve[-1]
+            if probe is None:
+                available = runway-EXPLICIT_TAIL_RETRY_BUDGET
+                if available<=0:
+                    return False
+                cutoff = observed_at+min(EXHAUSTED_GENRE_ARCHIVE_SECONDS,available)
+                retry.archive = probe = ExhaustedGenreArchive(scope,cutoff)
+                state = session.rolling_queue_snapshot()
+                order = state['order']
+                excluded = ({row['id'] for row in (*state['candidates'],*order)}
+                            | self.missed | self.measured_fit_misses | set(self.archive_preflight_misses)
+                            | set(state.get('draftPreparationMissIds', ()))
+                            | {row['trackId'] for row in state.get('recordingAvailability', ())})
+                if monotonic()>=probe.deadline:
+                    probe.finished = True
+                    return False
+                rows = ready(state,order,scope=scope,provider=provider,crate=session.crate,
+                             max_shift=state.get('maxTempoShift',8),excluded_ids=excluded)
+                session.event('Checking verified archive recordings while the current track plays.', 'queue',
+                              stage='held-genre-archive-search')
+            elif (probe.scope!=scope or monotonic()>=probe.deadline
+                    or runway<EXPLICIT_TAIL_RETRY_BUDGET):
+                probe.finished = True
+                return False
+            else:
+                rows = completed(scope)
+            if not rows:
+                return False
+            probe.finished = True
+            state = session.rolling_queue_snapshot()
+            order = state['order']
+
+            def authorized():
+                actual = self.exhausted_genre_archive_authority(session,current,verified_runway,retry)
+                return bool(monotonic()<probe.deadline and actual and actual[:2]==(scope,lease)
+                            and actual[2]>=EXPLICIT_TAIL_RETRY_BUDGET)
+
+            genres = requested_opening_genres(state)
+            style, = genres
+            base_eligible = self.fresh_native_supply(state,order,style,folder,session.loader.namespace,requested=genres)
+            failed = set(self.archive_preflight_misses) | set(state.get('draftPreparationMissIds', ()))
+            previous = credit(order[-1].get('artist'))
+            window = tempo_planner.native_recording_tempo_window(*lease[-1])
+            if window is None:
+                return False
+
+            def matches_preparation(track, reference):
+                names, bpm = credit(track.get('artist')),track.get('bpm')
+                return (track['id'] not in failed and reference[0]==provider
+                        and previous and names and previous.isdisjoint(names)
+                        and finite(bpm) and window[0]<=bpm<=window[1]
+                        and session.loader.automatic_preparation_handle(track) is not None)
+
+            prior_candidates = session.state['candidates']
+            try:
+                tracks = self.admit_archived_preparation_leads(session,rows,provider,base_eligible,
+                    matches_preparation,lease,limit=1,authorized=authorized)
+                if not tracks:
+                    return False
+                track, = tracks
+                track_id = track['id']
+                session.revise_queue([*(row['id'] for row in order),track_id],source='planner',
+                    reason=f"Continuing the set with {track['title']}.",announce=False,authorize_stage=authorized)
+            except (BridgeError,ValueError,OSError):
+                session.state['candidates'] = prior_candidates
+                return False
+            draft = session.state['queuedUpdate']
+            draft.update(rollingTrackId=track_id,timedScope=catalog_scope,
+                         timedReserveScope={'scope':reserve,'trackIds':[track_id],'source':'curator-reference'})
+            self.staged_native_supply = {track_id}
+            session.update(rollingQueue={'status':'preparing','next':track['title']})
+            session.event('An exact archived recording is ready for normal mix preparation.', 'queue',
+                          trackId=track_id,stage='held-genre-archive-preparing')
+            return True
 
     def exact_genre_preparation_leads(self, session, state, order, style, genres, candidates, *,
                                       archive_runway, eligible, lease):
@@ -1618,7 +1771,7 @@ class RollingQueue:
         return self.admit_archived_preparation_leads(session,rows,provider,eligible,matches_preparation,lease)
 
     def admit_archived_preparation_leads(self, session, rows, provider, eligible, matches_preparation, lease, *,
-                                         opening_scope=None):
+                                         opening_scope=None, limit=None, authorized=None):
         if not isinstance(rows,tuple):
             return []
         accepted = []
@@ -1627,11 +1780,13 @@ class RollingQueue:
             if (ref is not None and ref==lead.get('native_reference') and eligible(track)
                     and self.matches_native_lead(lead,track) and matches_preparation(track,ref)):
                 accepted.append(track)
+                if limit is not None and len(accepted)==limit:
+                    break
         if not accepted:
             return []
         preserve = (*self.live_matches,*self.verified_references,*self.timed_reserve_matches,*self.related_matches)
         admitted = session.admit_recalled_metadata(accepted,provider=provider,preserve=preserve,
-            authorize=lambda: self.archive_preparation_scope(session)==lease and (
+            authorize=lambda: (authorized is None or authorized()) and self.archive_preparation_scope(session)==lease and (
                 opening_scope is None or (self.opening_archive_scope(session)==opening_scope
                     and session.state['startup']['status']=='ready')))
         by_id = {row['id']:row for row in session.state['candidates']}

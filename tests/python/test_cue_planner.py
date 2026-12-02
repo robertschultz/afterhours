@@ -239,8 +239,10 @@ class CueTests(unittest.TestCase):
                 self.assertEqual(revised,cp.compile_plan(review,report,order,30))
                 self.assertGreater(baseline['tempoSchedule'][2]['durationBeats'],0)
                 if policy=='automatic':
-                    self.assertEqual(route[2]['toBpm'],94)
-                    self.assertEqual(route[2]['durationBeats'],0)
+                    self.assertEqual(route[2]['toBpm'],94.5)
+                    self.assertEqual(route[2]['durationBeats'],16)
+                    self.assertLessEqual(cp._verified_cadence_error(revised,2,track['cueCandidates'],30,
+                                                                  ramp_margin=2,wall_clock=True),2)
                     self.assertEqual(route[3]['fromBpm'],route[2]['toBpm'])
                     snapshot = {'analysis':report,'aiReview':review,'executionPlan':{**revised,'applied':True},
                                 'entryCadence':[30,60],'secondsPerTrack':30,'mixStyle':'phrase',
@@ -277,6 +279,37 @@ class CueTests(unittest.TestCase):
         self.assertEqual(prefix[:3],original['tempoSchedule'][:3])
         self.assertEqual(prefix[3]['durationBeats'],92)
         self.assertEqual(prefix[3]['toBpm'],123.875)
+        report['frozenTempo'] = prefix
+        changed = cp.compile_plan(review,report,order,60)
+        self.assertEqual(changed['selections'],original['selections'])
+        self.assertEqual(changed['transitions'],original['transitions'])
+        self.assertLess(cp._verified_cadence_error(changed,3,source['cueCandidates'],60,ramp_margin=2,wall_clock=True),2)
+
+    def test_shorter_ramp_recovers_the_nearest_exit_lost_to_settlement(self):
+        _, report, review = fixture(5, seconds=60)
+        order = report['tracks']
+        for track, rate in zip(order,(90,90,90,90,92)):
+            track['bpm'] = rate
+        for transition in review['transitions']:
+            transition['blendBeats'] = 16
+        source = order[3]
+        entrance = source['cueCandidates'][0]
+        for length in (88, 92, 96):
+            exit_beat = entrance['entryBeat'] + length
+            source['cueCandidates'].append({
+                **entrance,'id':f'closer-exit-{length}','exitBeat':exit_beat,'endBeat':exit_beat+16,
+                'exitSeconds':exit_beat*60/90,'endSeconds':(exit_beat+16)*60/90,'maxBlendBeats':16,
+            })
+        report.update(targetBpm=90,entryCadence=[30,60],fingerprint=cp.fingerprint(order))
+        review = ai_mix.validate_plan(review,report,60)
+        original = cp.compile_plan(review,report,order,60)
+        report['frozenTempo'] = original['tempoSchedule'][:3]
+        self.assertEqual(original['tempoSchedule'][3]['durationBeats'],64)
+        self.assertGreater(cp._verified_cadence_error(original,3,source['cueCandidates'],60,ramp_margin=2),2)
+        prefix = cp._cadence_tempo_prefix(original,report,order,eligible={source['id']},retained=set(),anchor=0)
+        self.assertEqual(prefix[:3],original['tempoSchedule'][:3])
+        self.assertEqual(prefix[3]['durationBeats'],60)
+        self.assertEqual(prefix[3]['toBpm'],91.875)
         report['frozenTempo'] = prefix
         changed = cp.compile_plan(review,report,order,60)
         self.assertEqual(changed['selections'],original['selections'])

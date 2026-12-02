@@ -444,7 +444,7 @@ def _cadence_tempo_prefix(plan, report, order, *, eligible, retained, anchor):
         flat = {**row,'toBpm':row['fromBpm'],'startOffsetBeats':0,'durationBeats':0,
                 'reason':'Hold the entry tempo for an on-time verified handoff.'}
         options = []
-        if nominal <= TIMED_CUE_FIT_SECONDS and clock_late:
+        if clock_late:
             direction = math.copysign(1,row['toBpm']-row['fromBpm'])
             for duration in (row['durationBeats']-4,row['durationBeats']-8):
                 if duration >= 4:

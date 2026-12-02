@@ -407,7 +407,7 @@ class DJSession:
                   'agentDirection', 'genreRedirect', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
                   'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'maxTempoShift',
                   'genreTrajectory', 'genreTrajectoryDiscover',
-                  'rollingEra', 'curatorOpeningGenres')
+                  'rollingEra', 'curatorOpeningGenres', 'curatorOpeningArtist')
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
             selected['catalogFolder'] = self.folder
@@ -5154,11 +5154,16 @@ class DJSession:
             raise
 
     def start_rolling_opening(self, recording_id, *, startup_id, expected_session_id, expected_folder,
-                              first_release=None, replaces_rejected=None, manual_playing=None, authorize_request=None):
+                              first_release=None, replaces_rejected=None, manual_playing=None, authorize_request=None,
+                              curator_artist=None):
         """Admit one exact recording for a fresh already-authorized rolling start."""
+        from hyphy_engine.hyphy_curator_refill import curated_artist_name
         from hyphy_engine.native_sources import exact_native_catalog_reference
         from hyphy_engine.vdj_catalog import VirtualDJCatalog
 
+        anchor = curated_artist_name(curator_artist)
+        if curator_artist is not None and anchor is None:
+            raise ValueError('The requested artist needs a bounded catalog name.')
         cadence_setting = setting('ROLLING_ENTRY_CADENCE', '').strip()
         try:
             entry_cadence = validate_entry_cadence([int(item) for item in cadence_setting.split(',')]) if cadence_setting else None
@@ -5196,6 +5201,7 @@ class DJSession:
                           _single_rolling_opener=True,_archive_boundary=False)
                 if first_release:
                     state['order'][0]['firstRelease'] = copy.deepcopy(first_release)
+                state['curatorOpeningArtist'] = anchor
                 return self.start(immediate=True,initialize_mixer=True,rolling_queue=True,startup_id=startup_id,
                                   _single_rolling_opener=True,
                                   **({'entry_cadence':entry_cadence} if entry_cadence else {}),
@@ -7033,6 +7039,8 @@ class DJSession:
                         or [row['id'] for row in order] != context['trackIds']):
                     raise ValueError('The prepared set changed before Start. No control was sent.')
             self._launch(work, 'loading')
+            if not resume and not _single_rolling_opener:
+                self.state.pop('curatorOpeningArtist',None)
             self.state.pop('scopedStop',None)
             self.state.pop('scopedStartCleanup',None)
             # The worker cannot update or execute while admission owns this lock.

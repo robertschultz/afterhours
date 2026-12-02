@@ -1125,7 +1125,8 @@ class OpeningTests(unittest.TestCase):
                       patch.object(session, 'start') as start):
                     def admit():
                         return session.start_rolling_opening(first['id'], startup_id='a'*32,
-                            expected_session_id=session.state['id'], expected_folder=session.folder['id'])
+                            expected_session_id=session.state['id'], expected_folder=session.folder['id'],
+                            curator_artist='Dom Dolla')
 
                     if value and expected is None:
                         with self.assertRaisesRegex(ValueError, 'one to eight comma-separated intervals'):
@@ -1135,10 +1136,19 @@ class OpeningTests(unittest.TestCase):
                     else:
                         admit()
                         self.assertEqual([track['id'] for track in session.snapshot()['order']], [first['id']])
+                        self.assertEqual(session.rolling_queue_snapshot()['curatorOpeningArtist'],'Dom Dolla')
                         start.assert_called_once_with(immediate=True, initialize_mixer=True, rolling_queue=True,
                             startup_id='a'*32, _single_rolling_opener=True,
                             **({'entry_cadence':expected} if expected else {}))
                     self.assertFalse(trace)
+
+    def test_a_new_unscoped_set_drops_the_previous_curated_artist(self):
+        session, _, _, _, _ = self.setup_session()
+        session.update(curatorOpeningArtist='Dom Dolla')
+        with patch.object(session,'_launch') as launch:
+            session.start(immediate=True,rolling_queue=True)
+        launch.assert_called_once()
+        self.assertIsNone(session.rolling_queue_snapshot().get('curatorOpeningArtist'))
 
     def test_play_precedes_analysis_and_only_opening_pair_blocks_first_handoff(self):
         self.check_opening('leading')

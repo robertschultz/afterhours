@@ -59,6 +59,33 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertIs(VirtualDJConnection(peer).read(Reading('automix')),False)
         peer.query.assert_called_once_with('automix','bool')
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_structured_requested_artist_reaches_the_exact_co_credited_native_start(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        text = 'Put on something by Dom Dolla and mix in some related tracks.'
+        release = opening().leads[0]
+        lead = SimpleNamespace(**{**vars(release),'artists':('Go Freek','Dom Dolla')})
+        brief = OpeningBrief(artist='Dom Dolla',genres=('tech house',))
+        self.resolver.return_value = curated_opening.OpeningSelection('open',brief,(lead,))
+        witness = {**self.native_opening(),'artist':'Go Freek, Dom Dolla','genre':'Tech House'}
+        folder = witness['engine']['folder_id']
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more'),patch.object(self.session,'start') as start):
+            self.agent.message(text,source='voice',message_id='curated-artist',approved=True)
+            request = self.agent.playback_request
+            self.session.folder={'id':folder,'name':'Beatport'}
+            self.session.update(phase='catalog-ready',candidates=[witness],catalogSearch={
+                'status':'complete','folder':folder,'openingNonce':request['firstRecordSearch'],
+                'firstPlayableId':witness['id'],'foundIds':[witness['id']],
+            })
+            self.agent.tick(force=True)
+            start.assert_called_once()
+        state = self.session.rolling_queue_snapshot()
+        self.assertEqual(state['curatorOpeningArtist'],'Dom Dolla')
+        self.assertEqual(state['curatorOpeningGenres'],['tech house'])
+        self.assertEqual([row['artist'] for row in state['order']],['Go Freek, Dom Dolla'])
+
     def test_typed_funky_house_uses_the_curated_opening_from_an_idle_manual_booth(self):
         text='play a funky house set'
         self.agent.disable()

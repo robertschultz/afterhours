@@ -5411,16 +5411,19 @@ class QueuePlanningTests(unittest.TestCase):
                 self.assertEqual('relatedArtistSupply' in evidence,not reject_new_route)
 
     def test_related_prefetch_reserves_the_measured_window_and_releases_on_lost_ownership(self):
-        for scenario in ('reserve','command','redirect','folder','decoder','ready','expired','operator-search','late-read'):
+        for scenario in ('reserve','command','redirect','artist-owner','folder','decoder','ready','expired',
+                         'operator-search','late-read'):
             with self.subTest(scenario=scenario):
                 roller,_,pending = self.related_fixture()
                 session = self.session
+                if scenario=='artist-owner':session.update(curatorOpeningArtist='Forrest Frank')
                 roller.tick(session,30,lookahead_seconds=25)
                 job = session.catalog_job
                 self.assertTrue(job.related_prefetch)
                 remaining = 20 if scenario=='reserve' else 30
                 if scenario=='command':session.state['copilot']['command']={'status':'pending'}
                 if scenario=='redirect':session.update(agentDirection='switch to House')
+                if scenario=='artist-owner':session.update(curatorOpeningArtist=None)
                 if scenario=='folder':session.folder={'id':locator_digest('other folder')}
                 if scenario=='decoder':session.background_job.navigation_idle.return_value=False
                 if scenario=='ready':pending['status']='ready'

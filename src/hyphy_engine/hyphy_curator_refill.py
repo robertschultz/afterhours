@@ -117,10 +117,17 @@ def requested_opening_genres(state):
     return tuple(genre for genre in genres if isinstance(genre, str) and genre.strip())
 
 
+def curated_artist_name(value):
+    if (isinstance(value,str) and 0<len(value.strip())<=120 and ';' not in value
+            and all(character.isprintable() for character in value) and normalized(value)):
+        return value.strip()
+    return None
+
+
 def hint_scope(state, style):
     phase = state.get('curatorGenrePhase') or {}
     return (*playback_feedback_scope(state), dj_settings.selection_epoch(state), style, requested_era(state),
-            requested_opening_genres(state),
+            requested_opening_genres(state), normalized(curated_artist_name(state.get('curatorOpeningArtist'))),
             phase.get('requestId'), phase.get('phaseIndex'), phase.get('genres'))
 
 
@@ -255,7 +262,7 @@ def lookup_activity_facts(receipt, proposed=0, fresh=0):
 
 
 def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints(), phase_genres=(),
-            receipt=None):
+            receipt=None, requested_artist=None):
     """Translate the full existing queue into a Hyphy Curator continuation brief."""
     from hyphy_curator.catalog import ArtistRadio, Recording
     from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
@@ -265,12 +272,13 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
 
     now = datetime.now(timezone.utc)
     seed_names = credited_names(order[0].get('artist'))
-    if not seed_names or not style:
+    requested_artist = curated_artist_name(requested_artist)
+    if not (requested_artist or seed_names) or not style:
         return ()
     verified = [row for row in neighbors if isinstance(row,RelatedArtist) and row.public_seed_id()]
-    full_credit = order[0]['artist'].strip()
-    seed = (full_credit if any(normalized(row.anchor) == normalized(full_credit) for row in verified)
-            else next(iter(seed_names.values())))
+    full_credit = str(order[0].get('artist') or '').strip()
+    seed = requested_artist or (full_credit if any(normalized(row.anchor) == normalized(full_credit) for row in verified)
+                               else next(iter(seed_names.values())))
     family = 'christian' if style in GENRE_FAMILIES['christian'] else style
     genres = phase_genres or GENRE_FAMILIES.get(family, (style,))
     handoff = constraints.handoff_tempo[0] if constraints.handoff_tempo else None
@@ -675,6 +683,8 @@ class HyphyCuratorRefill:
         phase_options = {'phase_genres':phase_genres or genres} if phase_genres or genres else {}
         if self.lookup is propose:
             phase_options['receipt'] = receipt
+        if requested_artist := curated_artist_name(state.get('curatorOpeningArtist')):
+            phase_options['requested_artist'] = requested_artist
         if era or genres:
             candidates = tuple(state.get('candidates', ()) if not renewing_native else _native_candidates)
             unavailable = frozenset(row['trackId'] for row in state.get('recordingAvailability', ())

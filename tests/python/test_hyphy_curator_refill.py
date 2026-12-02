@@ -264,6 +264,54 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         self.assertEqual((radio.artist_id,radio.artist,radio.source_url,radio.observed_at),(seed_id,'Seed',source,now))
         self.assertEqual(radio.related_artists,((peer.artist_id,'Neighbor'),))
 
+    @unittest.skipUnless(find_spec("hyphy_curator"), "optional Hyphy Curator is not installed")
+    def test_requested_artist_owns_refill_radio_ahead_of_the_first_display_credit(self):
+        from hyphy_curator.rolling import RollingCurator
+
+        now = datetime.now(timezone.utc)
+        dom_id = '11111111-1111-1111-1111-111111111111'
+        other_id = '22222222-2222-2222-2222-222222222222'
+        source = 'https://api.listenbrainz.org/1/lb-radio/artist/'
+        dom = RelatedArtist('Requested neighbor','33333333-3333-3333-3333-333333333333',source+dom_id,'Dom Dolla',now)
+        other = RelatedArtist('Co-credit neighbor','44444444-4444-4444-4444-444444444444',source+other_id,'Go Freek',now)
+        order = [{'id':'first','artist':'Go Freek, Dom Dolla','title':'Define','bpm':122,'genre':'Mainstage'}]
+        catalog = Mock(search_artist=Mock(return_value=()),search_genre=None)
+        with patch('hyphy_curator.rolling.RollingCurator', wraps=RollingCurator) as curator:
+            propose(order,'mainstage',(dom,other),memory=SearchMemory(search=catalog),excluded=(),
+                    requested_artist='Dom Dolla',phase_genres=('tech house',))
+        brief, radio = curator.call_args.args[:2]
+        self.assertEqual((brief.artist,brief.genres),('Dom Dolla',('tech house',)))
+        self.assertEqual((radio.artist_id,radio.artist,radio.source_url),(dom_id,'Dom Dolla',source+dom_id))
+        self.assertEqual(radio.related_artists,((dom.artist_id,dom.name),))
+        self.assertEqual(catalog.search_artist.call_args_list[0].args,(dom.name,))
+        self.assertEqual(order[0]['artist'],'Go Freek, Dom Dolla')
+
+    def test_a_changed_requested_artist_cannot_reuse_an_existing_curator_result(self):
+        public = Mock(return_value=())
+        refill = HyphyCuratorRefill(lookup=public,enabled=True,artist_relations=Mock())
+        order = [{'id':'same-row','artist':'Go Freek, Dom Dolla','title':'Define','bpm':122,'genre':'Mainstage'}]
+        original = {'curatorOpeningArtist':'Dom Dolla'}
+        refill.hints(original,order,'mainstage',())
+        old = refill.future
+        old.result(timeout=2)
+        refill.hints({'curatorOpeningArtist':'Go Freek'},order,'mainstage',())
+        self.assertIsNot(refill.future,old)
+        refill.future.result(timeout=2)
+        self.assertEqual([call.kwargs['requested_artist'] for call in public.call_args_list],['Dom Dolla','Go Freek'])
+
+    def test_opening_prefetch_prioritizes_the_requested_artist_in_relation_lookup(self):
+        curator = Mock(enabled=True)
+        curator.related_artists.return_value = ()
+        roller = RollingQueue(curator)
+        state = {'order':[{'artist':'Go Freek, Dom Dolla','genre':'Mainstage'}],
+                 'setlist':{'allowReorder':True},'entryCadence':[30,60],'curatorOpeningArtist':'Dom Dolla'}
+        session = Mock(native_analysis=False)
+        session.rolling_queue_snapshot.return_value = state
+        roller.prefetch_opening_hints(session)
+        curator.related_artists.assert_called_once_with(({'artist':'Dom Dolla'},state['order'][0]))
+        curator.hints.assert_called_once()
+        self.assertEqual(curator.hints.call_args.args[2],'mainstage')
+
     def test_exact_feedback_uses_only_known_active_catalog_and_verified_aliases(self):
         opener = exact_track('a', 'Opener', 'apple-music', '100')
         blocked = exact_track('b', 'Blocked', 'apple-music', '101')

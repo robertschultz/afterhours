@@ -8,7 +8,7 @@ import re
 from hyphy_engine import copilot_commands, curated_opening, dj_settings, genre_redirect, genre_trajectory, tempo_planner
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, locator_digest, recording_id
 from hyphy_engine.curation_feedback import playback_feedback_scope
-from hyphy_engine.hyphy_curator_refill import RelatedArtist, hint_key, requested_era, requested_opening_genres
+from hyphy_engine.hyphy_curator_refill import RelatedArtist, curated_artist_name, hint_key, requested_era, requested_opening_genres
 from hyphy_engine.native_sources import SOURCES, catalog_reference, exact_native_catalog_reference
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, credited_names, normalized, rank_candidates, set_slot, style_for
@@ -181,6 +181,11 @@ def artist_matches(track, name):
     expected = normalized(name)
     actual = track.get('artist')
     return bool(expected and (expected==normalized(actual) or expected in credit(actual)))
+
+
+def relation_anchors(state, tracks):
+    artist = curated_artist_name(state.get('curatorOpeningArtist'))
+    return ({'artist':artist},*tracks) if artist else tuple(tracks)
 
 
 NATIVE_FALLBACK_GENRES = frozenset(map(timed_genre, DIRECTED_GENRES))
@@ -389,8 +394,10 @@ class RollingQueue:
             neighbors = ()
             related = getattr(self.hyphy_curator, 'related_artists', None)
             if not (genres or era) and callable(related):
-                neighbors = tuple(edge for edge in related(tuple(order))
-                    if isinstance(edge, RelatedArtist) and edge.public_seed_id() and artist_matches(order[0], edge.anchor))
+                anchors = relation_anchors(state,order)
+                neighbors = tuple(edge for edge in related(anchors)
+                    if isinstance(edge, RelatedArtist) and edge.public_seed_id()
+                    and any(artist_matches(anchor,edge.anchor) for anchor in anchors))
             self.hyphy_curator.hints(state, order, style, neighbors, activity=session.event,
                                     searched=self.searched, **options)
         except (BridgeError, OSError, RuntimeError, ValueError) as error:
@@ -703,7 +710,7 @@ class RollingQueue:
                     family = timed_style(state,order[-1],direction_limit)
                     anchors = (row for row in (order[0],order[-1])
                                if timed_catalog_recording(row,scope[2],family,session.loader.namespace))
-                    related_artists = related(tuple(anchors))
+                    related_artists = related(relation_anchors(state,anchors))
             same_scope = not timed_set or getattr(catalog,'timed_scope',None) == scope
             self.refresh_verified_references(state, catalog if same_scope else None)
             state = {**state, 'curatorRecordingLinks': tuple(self.verified_references.items())}
@@ -738,9 +745,10 @@ class RollingQueue:
                             # Co-credited matches are one supply path here.
                             # Only the owned analyzing draft can look further.
                             enough_variety = any(a.isdisjoint(b) for a,b in combinations(distinct.values(),2))
+                            anchors = relation_anchors(state,(order[0],order[-1]))
                             related = () if not timed_tail_relation_allowed(state,pending,scope) else tuple(
                                 edge for edge in related if isinstance(edge,RelatedArtist) and edge.public_seed_id()
-                                and any(artist_matches(row,edge.anchor) for row in (order[0],order[-1])))
+                                and any(artist_matches(row,edge.anchor) for row in anchors))
                         if related and not enough_variety and self.search_related(
                                 session,state,staged,style,related,pending['id']):
                             return
@@ -877,7 +885,7 @@ class RollingQueue:
             if (not tail_retry and discovery_allowed and not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
                     and len(order) - state['index'] - 1 <= 2):
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
-                anchors = (order[0], tail)
+                anchors = relation_anchors(state,(order[0],tail))
                 if callable(lookup) and not (era or genre_brief):
                     related_artists = tuple(edge for edge in lookup(anchors)
                         if isinstance(edge, RelatedArtist) and edge.public_seed_id()
@@ -1816,6 +1824,7 @@ class RollingQueue:
         staged_ids = set(expected_order)
         plan_id = (state.get('executionPlan') or {}).get('id')
         handoff = tempo_planner.protected_handoff_tempo(state,staged)
+        requested_artist = curated_artist_name(state.get('curatorOpeningArtist'))
 
         def authorize():
             current = session.state
@@ -1832,6 +1841,7 @@ class RollingQueue:
             else:
                 allowed = timed_refill_allowed(current)
             if (not allowed or current['phase']!='playing' or current.get('resumeBlocked')
+                    or curated_artist_name(current.get('curatorOpeningArtist')) != requested_artist
                     or (*timed_catalog_scope(current,session.folder),current['index']) != attempt
                     or (revision is not None and (pending.get('id')!=revision or pending.get('status')!='analyzing'))
                     or (final_tail and (not timed_tail_relation_allowed(current,pending,scope)
@@ -2036,9 +2046,10 @@ class RollingQueue:
                 terms.append(subject.removesuffix(' music'))
         else:
             terms = [str(track.get('artist') or '').strip() for track in reversed(order[-3:])]
+        anchors = relation_anchors(state,(order[0],order[-1]))
         sourced = tuple(row for row in relations if not (exact_subject or dated_curator or genres)
                         and isinstance(row, RelatedArtist) and row.public_seed_id()
-                        and any(artist_matches(anchor,row.anchor) for anchor in (order[0],order[-1])))
+                        and any(artist_matches(anchor,row.anchor) for anchor in anchors))
         excluded = self.searched | genre_window['searched'] if genre_request else self.searched
         leads = () if trajectory_member is not None or reserve_supply or inferred_genre_page or tail_retry_scope else only_leads
         if leads is None:

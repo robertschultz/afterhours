@@ -50,7 +50,7 @@ from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.dj_discovery import normalized
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
-                                        timed_catalog_scope, timed_refill_allowed, timed_scope_matches)
+                                        timed_catalog_scope, timed_refill_allowed, timed_reserve_scope, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import (
     automatic_scan_miss, ordinary_tail_draft_authorized, unprotected_automatic_choice, preview_tail, preview_failure,
@@ -66,7 +66,18 @@ CUE_DURATION_MATCH_SECONDS = .05
 MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
 
 
-SCOPED_DRAFT_CHOICES = ('genreRedirectScope','genreTrajectoryScope','ordinaryTailScope')
+SCOPED_DRAFT_CHOICES = ('genreRedirectScope','genreTrajectoryScope','ordinaryTailScope','timedReserveScope')
+
+
+def scoped_draft_ids(stamp):
+    return stamp['trackIds'] if 'trackIds' in stamp else (stamp['trackId'],)
+
+
+def retain_scoped_draft(stamp, retained):
+    ids = [track_id for track_id in scoped_draft_ids(stamp) if track_id in retained]
+    if ids:
+        return {**stamp,'trackIds':ids} if 'trackIds' in stamp else stamp
+    return None
 
 
 def automatic_queue_revision(pending):
@@ -2581,8 +2592,9 @@ class DJSession:
                         raise ValueError(f"{row['title']} is another version of a work already in the queue.")
                     remember_work(history, row)
             previous_draft = s.get('queuedUpdate') or {}
-            scoped_choices = {field:scope for field in SCOPED_DRAFT_CHOICES if (scope:=previous_draft.get(field))
-                            and scope['trackId'] in ids and scope['trackId'] not in committed_ids}
+            uncommitted = set(ids) - committed_ids
+            scoped_choices = {field:retained for field in SCOPED_DRAFT_CHOICES if (scope:=previous_draft.get(field))
+                              and (retained:=retain_scoped_draft(scope,uncommitted))}
             provenance = {}
             if source:
                 inherited = {}
@@ -2592,7 +2604,8 @@ class DJSession:
                     previous_tail = previous_draft.get('tracks', ())[len(previous_draft.get('protectedIds', ())):]
                     inherited = {row['id']: previous_sources.get(row['id'], 'planner')
                                  for row in previous_tail}
-                inherited.update({scope['trackId']:'planner' for scope in scoped_choices.values()})
+                inherited.update({track_id:'planner' for scope in scoped_choices.values()
+                                  for track_id in scoped_draft_ids(scope)})
                 provenance = {'source': source,
                               'sourceById': {tid: inherited.get(tid, source) for tid in ids if tid not in committed_ids}}
             if source == 'planner':
@@ -2689,6 +2702,10 @@ class DJSession:
             return False
         if not ordinary_tail_draft_authorized(pending,self.state,self.folder):
             return False
+        reserve = pending.get('timedReserveScope')
+        if reserve and (reserve['scope'] != timed_reserve_scope(self.state,self.folder)
+                        or not timed_refill_allowed(self.state)):
+            return False
         stamp = pending.get('timedScope')
         return stamp is None or (timed_scope_matches(stamp,self.state,self.folder) and timed_refill_allowed(self.state))
 
@@ -2710,7 +2727,9 @@ class DJSession:
             phase_scope = pending.get('genreTrajectoryScope')
             phase_current = not phase_scope or genre_trajectory.draft_authorized(phase_scope,self.state,self.folder)
             tail_current = ordinary_tail_draft_authorized(pending,self.state,self.folder)
-            if (rolling and phase_current and tail_current and not stale_redirect
+            reserve = pending.get('timedReserveScope')
+            reserve_current = not reserve or reserve['scope'] == timed_reserve_scope(self.state,self.folder)
+            if (rolling and phase_current and tail_current and reserve_current and not stale_redirect
                     and timed_scope_matches(pending.get('timedScope'),self.state,self.folder)):
                 recheck = pending.get('metadataRecheckId')
                 if recheck and not unprotected_automatic_choice(self.state, pending, recheck, keep_siblings=True):
@@ -2741,6 +2760,9 @@ class DJSession:
             elif not tail_current:
                 message = 'The final-record lookup lost playback authority. The playing queue was kept.'
                 replacement = self.remove_stale_scoped_choice(pending,'ordinaryTailScope',message)
+            elif not reserve_current:
+                message = 'The timed reserve request changed before verification. The playing queue was kept.'
+                replacement = self.remove_stale_scoped_choice(pending,'timedReserveScope',message)
             elif not rolling:
                 message = 'Automatic queueing ended. The playing queue was kept.'
             else:
@@ -2751,25 +2773,24 @@ class DJSession:
 
     def remove_stale_scoped_choice(self, pending, field, message):
         # An operator can edit a queue that already contains a planner draft.
-        # Refit the surviving picks from the committed route without that row.
+        # Refit the surviving picks from the committed route without the revoked picks.
         state = self.state
-        target = pending[field]['trackId']
+        targets = set(scoped_draft_ids(pending[field]))
         committed = [row['id'] for row in state['order']]
-        pinned = target in state.get('setPins', ()) or target in state['setlist'].get('lockedIds', ())
+        pinned = targets & (set(state.get('setPins', ())) | set(state['setlist'].get('lockedIds', ())))
         if pending.get('source') != 'operator' and not pinned:
             return None
         prefix_count = max(len(pending['protectedIds']),state['index']+2)
         prefix = state['order'][:prefix_count]
         protected = [row['id'] for row in prefix]
         fixed_ids = set(protected) | set(pending['protectedIds'])
-        tracks = [*prefix, *(row for row in pending['tracks'] if row['id'] not in fixed_ids
-                  and (row['id'] != target or target in committed or pinned))]
+        removed = fixed_ids | (targets - set(committed) - pinned)
+        tracks = [*prefix, *(row for row in pending['tracks'] if row['id'] not in removed)]
         ids = [row['id'] for row in tracks]
         tail_ids = set(ids[len(prefix):])
         sources = {tid: source for tid, source in pending.get('sourceById', {}).items()
-                   if tid in tail_ids and tid != target}
-        if pinned and target in tail_ids and target not in committed:
-            sources[target] = 'operator'
+                   if tid in tail_ids and tid not in targets}
+        sources.update({track_id:'operator' for track_id in pinned & tail_ids if track_id not in committed})
         tempo_targets = [row for row in pending.get('tempoTargets') or () if row['trackId'] in ids] or None
         cue_choices = [row for row in pending.get('cueChoices') or () if row['trackId'] in ids] or None
         if ids == committed:
@@ -3185,10 +3206,15 @@ class DJSession:
                     remaining['rollingTrackId'] = outstanding[0]
                     if len(outstanding) > 1:
                         remaining['rollingTrackIds'] = outstanding
+                outstanding_ids = {row['id'] for row in q['tracks']} - set(committed_ids)
                 for field in SCOPED_DRAFT_CHOICES:
                     scope = remaining.get(field)
-                    if scope and scope['trackId'] in committed_ids:
-                        remaining.pop(field,None)
+                    if scope:
+                        kept_scope = retain_scoped_draft(scope,outstanding_ids)
+                        if kept_scope:
+                            remaining[field] = kept_scope
+                        else:
+                            remaining.pop(field,None)
                 if remaining.get('metadataRecheckId') not in outstanding:
                     remaining.pop('metadataRecheckId',None)
             # Which of the planner's window choices were used is a receipt, not set state.

@@ -2263,6 +2263,75 @@ class QueuePlanningTests(unittest.TestCase):
                 else:
                     self.assertIsNone(session.state['queuedUpdate'])
 
+    def stage_generic_timed_reserve(self):
+        session, native, ids, full, roller = self.generic_timed_reserve()
+        roller.tick(session,23,lookahead_seconds=23)
+        self.read_reserve_page(session,[native['d'],native['e']])
+        roller.tick(session,22,lookahead_seconds=22)
+        pending = session.state['queuedUpdate']
+        self.assertCountEqual(pending['timedReserveScope']['trackIds'],ids[3:])
+        return session, ids, full, pending
+
+    def test_fixed_timed_reserve_retires_before_starting_spare_preparation_on_new_cadence(self):
+        session, ids, _, pending = self.stage_generic_timed_reserve()
+        self.assertTrue(session.queue_revision_authorized(pending))
+        session.update(entryCadenceRevision='new-cadence')
+        self.assertFalse(session.queue_revision_authorized(pending))
+        with patch('hyphy_engine.vdj_session.BackgroundAnalysis') as spare:
+            session.service_background(Mock(),22)
+        spare.assert_not_called()
+        self.assertIsNone(session.state['queuedUpdate'])
+        self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+        self.assertEqual(session.state['backgroundAnalysis']['status'],'cancelled')
+
+    def test_fixed_timed_reserve_cadence_change_blocks_ready_adoption(self):
+        session, ids, full, pending = self.stage_generic_timed_reserve()
+        complete = Mock(done=True,error=None,revision=pending['id'],cache={},result=full['tracks'][3:])
+        complete.snapshot.return_value = {'message':'Replay-verified fixture'}
+        with (patch('hyphy_engine.vdj_session.BackgroundAnalysis',return_value=complete),
+              patch.object(session,'verify_preparation_quarantine'),
+              patch.object(session,'verify_analysis_receipts')):
+            session.service_background(Mock(),22)
+        pending = session.state['queuedUpdate']
+        self.assertEqual(pending['status'],'ready')
+        session.update(entryCadence=[60],entryCadenceRevision='slow-cadence')
+        with patch.object(session,'verify_analysis_receipts') as check:
+            self.assertIsNone(session.adopt_queue(0))
+        check.assert_not_called()
+        session.retire_stale_queue_revision()
+        self.assertIsNone(session.state['queuedUpdate'])
+        self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+
+    def test_fixed_timed_reserve_keeps_an_adopted_prefix_when_its_tail_loses_authority(self):
+        session, ids, full, pending = self.stage_generic_timed_reserve()
+        first, second = pending['rollingTrackIds']
+        measured = next(row for row in full['tracks'] if row['id']==first)
+        pending['status'] = 'analyzing'
+        job = Mock(revision=pending['id'],result=[measured],cache={})
+        session.background_job = job
+        with patch.object(session,'verify_analysis_receipts'):
+            session.publish_prepared_prefix(job)
+            committed = session.adopt_queue(0)
+        self.assertIsNotNone(committed)
+        self.assertEqual(session.state['queuedUpdate']['timedReserveScope']['trackIds'],[second])
+        session.update(entryCadenceRevision='new-cadence')
+        session.service_background(Mock(),22)
+        job.step.assert_not_called()
+        job.close.assert_called_once()
+        self.assertIsNone(session.state['queuedUpdate'])
+        self.assertEqual([row['id'] for row in session.state['order']],[*ids[:2],first])
+
+    def test_fixed_timed_reserve_revocation_preserves_independent_operator_addition(self):
+        session, ids, _, pending = self.stage_generic_timed_reserve()
+        session.revise_queue([row['id'] for row in pending['tracks']]+[ids[2]],source='operator')
+        self.assertCountEqual(session.state['queuedUpdate']['timedReserveScope']['trackIds'],ids[3:])
+        session.update(entryCadenceRevision='new-cadence')
+        session.retire_stale_queue_revision()
+        pending = session.state['queuedUpdate']
+        self.assertEqual([row['id'] for row in pending['tracks']],ids[:3])
+        self.assertEqual(pending['sourceById'],{ids[2]:'operator'})
+        self.assertNotIn('timedReserveScope',pending)
+
     def test_fixed_timed_reserve_yields_to_changed_cue_or_the_mix_cutoff(self):
         for fault in ('changed cue','cutoff'):
             with self.subTest(fault=fault):

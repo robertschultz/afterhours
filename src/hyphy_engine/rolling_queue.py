@@ -17,7 +17,7 @@ from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         RollingCatalogRevoked, ordinary_tail_catalog_witness, related_catalog_witness,
                                         timed_catalog_identity, timed_catalog_scope, timed_refill_allowed,
-                                        timed_reserve_catalog_witness)
+                                        timed_reserve_catalog_witness, timed_reserve_scope)
 from hyphy_engine.vdj_mixing import camelot_compatible
 from hyphy_engine.vdj_session import song_identity
 from hyphy_engine.track_metadata import repeats_work, work_history
@@ -91,14 +91,6 @@ def ordinary_style(state, order, requested_style):
     if state['setlist'].get('sourceById', {}).get(tail['id']) == 'operator':
         return timed_genre(tail.get('genre')) or discovery_style(state,order)
     return discovery_style(state,order)
-
-
-def generic_timed_reserve_scope(state, folder):
-    """Metadata from an authorized catalog page belongs to this running set."""
-    command = state['copilot'].get('command') or {}
-    return (timed_catalog_scope(state, folder), tuple(state.get('entryCadence') or ()),
-            state.get('entryCadenceRevision'), command.get('id'), command.get('status'))
-
 
 
 def ordinary_curator_allowed(state):
@@ -453,7 +445,7 @@ class RollingQueue:
                     self.staged_native_supply.clear()
                 if catalog and getattr(catalog,'timed_scope',None) not in (scope,None) and not catalog.done:
                     catalog.finish('The timed catalog request changed. The playing queue was kept.')
-                reserve_scope = generic_timed_reserve_scope(session.state,session.folder)
+                reserve_scope = timed_reserve_scope(session.state,session.folder)
                 if reserve_scope != self.timed_reserve_scope:
                     self.timed_reserve_scope = reserve_scope
                     self.timed_reserve_matches.clear()
@@ -783,6 +775,9 @@ class RollingQueue:
                         queued['rollingTrackIds'] = selected
                     if timed_set:
                         queued['timedScope'] = self.timed_scope
+                        reserve_ids = [track_id for track_id in selected if track_id in reserve_matches]
+                        if reserve_ids:
+                            queued['timedReserveScope'] = {'scope':self.timed_reserve_scope,'trackIds':reserve_ids}
                     if tail_retry:
                         queued['ordinaryTailScope'] = {'scope':tail_retry.scope,'trackId':selected[0],
                                                        'body':tail_retry.job.ordinary_tail_witness[1]}
@@ -1413,7 +1408,7 @@ class RollingQueue:
                 style = genres[0]
             genre_page_scope = (*playback_feedback_scope(state), dj_settings.selection_epoch(state), genres)
             if reserve_supply:
-                genre_page_scope = (*genre_page_scope, generic_timed_reserve_scope(session.state,session.folder))
+                genre_page_scope = (*genre_page_scope, timed_reserve_scope(session.state,session.folder))
             if self.opening_genre_cursor[0] != genre_page_scope:
                 self.opening_genre_cursor = genre_page_scope, 0
             previous_job = session.catalog_job
@@ -1552,7 +1547,7 @@ class RollingQueue:
                     job.genre_page_index = state['index']
                     job.genre_page_start = job.genre_page_next = job.position = offset
                 if reserve_supply:
-                    job.timed_reserve_scope = generic_timed_reserve_scope(session.state,session.folder)
+                    job.timed_reserve_scope = timed_reserve_scope(session.state,session.folder)
                     job.target = job.quota = 2
                 job.rolling_accepts = lambda row: (
                     row['id'] not in used and not previous & credit(row.get('artist'))
@@ -1607,7 +1602,7 @@ class RollingQueue:
                             or requested_opening_genres(current) != opening_genres
                             or (reserve_supply and (not current['order'] or requested_era(current)
                                 or genre_redirect.active(current)
-                                or generic_timed_reserve_scope(current,session.folder) != job.timed_reserve_scope
+                                or timed_reserve_scope(current,session.folder) != job.timed_reserve_scope
                                 or timed_style(current,current['order'][-1]) != style))
                             or dj_settings.selection_epoch(current) != selection_epoch
                             or (current['copilot'].get('command') or {}).get('id') != command_id

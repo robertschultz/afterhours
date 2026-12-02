@@ -31,6 +31,14 @@ def timed_catalog_scope(state, folder):
     return (state['id'], state.get('startedAt'), (folder or {}).get('id'),
             state.get('agentDirection'), dj_settings.selection_epoch(state))
 
+def timed_reserve_scope(state, folder):
+    """Metadata from an authorized reserve page belongs to this running set."""
+    command = state['copilot'].get('command') or {}
+    return (timed_catalog_scope(state, folder), tuple(state.get('entryCadence') or ()),
+            state.get('entryCadenceAnchor'), state.get('entryCadenceRevision'),
+            command.get('id'), command.get('status'))
+
+
 
 def timed_scope_matches(stamp, state, folder):
     return stamp is None or tuple(stamp) == timed_catalog_scope(state, folder)

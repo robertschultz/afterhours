@@ -287,7 +287,7 @@ def propose_era(order, era, *, tempo, max_shift, candidates=(), crate=None, excl
 
     native = catalog_evidence(crate, brief, candidates, excluded_ids=unavailable_ids)
     leads = recommend_opening(brief, evidence=tuple(track for track in native if eligible(track)),
-                             limit=3, eligible=eligible)
+                             limit=3, eligible=eligible, historical_pages=4)
     return tuple({'artist':', '.join(lead.artists), 'title':lead.title, 'version':lead.version,
                   'public_reference':lead.reference, 'source_url':lead.source_url, 'recording_lead':lead}
                  for lead in leads)

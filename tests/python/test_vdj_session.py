@@ -1201,7 +1201,8 @@ class SessionTests(unittest.TestCase):
         for control in ('short-eq-controls','short-eq-side','short-eq-stop','short-eq-silent','short-eq-dependency-gap',
                         'short-eq-early-end','short-eq-seek','short-eq-tempo','short-eq-phase','short-eq-signal-loss',
                         'short-eq-source-loss','short-eq-endpoint-seek','short-eq-endpoint-silent',
-                        'short-eq-endpoint-delayed'):
+                        'short-eq-endpoint-quiet','short-eq-endpoint-phase','short-eq-endpoint-tempo',
+                        'short-eq-endpoint-pair-tempo','short-eq-endpoint-late-quiet','short-eq-endpoint-delayed'):
             with self.subTest(control=control):
                 self.simulate_run(30,8,128,bpms=[120]*4,control=control)
 
@@ -1259,6 +1260,21 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session.state['phase'],'takeover')
         self.assertIn('signal was below the verification floor',session.state['message'])
         self.assertIn('Automatic mixing is paused',session.state['message'])
+
+    def test_short_eq_takeover_reports_endpoint_evidence_without_claiming_on_air_audio(self):
+        from hyphy_engine.vdj_mixing import ShortEQEndpointUnverified
+
+        session = DJSession(threading.Lock())
+        session.update(active=True,phase='mixing')
+        session.control_lock.acquire()
+        failure = ShortEQEndpointUnverified({'status':'signal-quiet','level':.008})
+        with patch.object(session,'connect',return_value=nullcontext(Mock())):
+            session._work(Mock(side_effect=failure))
+        self.assertEqual(session.state['phase'],'takeover')
+        self.assertEqual(session.state['message'],
+                         'The incoming deck signal was below the verification floor at the short crossfade endpoint. '
+                         'Automatic mixing is paused.')
+        self.assertEqual(session.state['events'][-1]['text'],session.state['message'])
 
     def test_bounded_flat_tempo_recovery_needs_a_fresh_exact_matched_pair_and_exit(self):
         for evidence in ('matched','matched-background','unmatched','changed-deck','changed-fader',
@@ -1880,6 +1896,9 @@ class SessionTests(unittest.TestCase):
                     return (position%1)/4
                 return decks[deck-1]['phase']/4
             if key=='get_vu_meter':
+                if control=='short-eq-endpoint-late-quiet' and deck==2 and endpoint_attempts:
+                    sleep(.3)
+                    return .008
                 if (deck==2 and treble_retry_waits and not treble_probes and 'out_high' not in s.mixer.done):
                     treble_probes.append(now[0])
                     if treble_retry=='late':
@@ -1945,8 +1964,14 @@ class SessionTests(unittest.TestCase):
                     sleep(.3)
                 elif control in ('short-eq-endpoint-seek','short-eq-endpoint-changed-after-retry'):
                     decks[1]['beatPosition']+=1
-                elif control=='short-eq-endpoint-silent':
-                    decks[1]['level']=0
+                elif control in ('short-eq-endpoint-silent','short-eq-endpoint-quiet'):
+                    decks[1]['level']=0 if control.endswith('silent') else .008
+                elif control=='short-eq-endpoint-phase':
+                    decks[1]['phase']=.4
+                elif control=='short-eq-endpoint-tempo':
+                    decks[1]['bpm']=120.5
+                elif control=='short-eq-endpoint-pair-tempo':
+                    decks[0]['bpm'],decks[1]['bpm']=119.9,120.1
                 elif control=='short-eq-endpoint-outgoing-changed' and len(endpoint_attempts)==2:
                     decks[0]['id']='3'
                 elif control=='short-eq-endpoint-identity-expired' and len(endpoint_attempts)==2:
@@ -2585,11 +2610,16 @@ class SessionTests(unittest.TestCase):
                           'short-eq-seek':'playhead or tempo moved','short-eq-tempo':'playhead or tempo moved',
                           'short-eq-phase':'Incoming signal or phase changed','short-eq-signal-loss':'Incoming signal or phase changed',
                           'short-eq-source-loss':'Incoming signal or phase changed',
-                          'short-eq-endpoint-seek':'playhead or tempo moved at the short crossfade endpoint',
-                          'short-eq-endpoint-silent':'Incoming signal or phase changed at the short crossfade endpoint',
+                          'short-eq-endpoint-seek':'playhead moved outside the verified range at the short crossfade endpoint',
+                          'short-eq-endpoint-silent':'signal was below the verification floor at the short crossfade endpoint',
+                          'short-eq-endpoint-quiet':'signal was below the verification floor at the short crossfade endpoint',
+                          'short-eq-endpoint-phase':'synchronized phase could not be confirmed at the short crossfade endpoint',
+                          'short-eq-endpoint-tempo':'tempo did not match the verified blend at the short crossfade endpoint',
+                          'short-eq-endpoint-pair-tempo':'tempo did not match the verified blend at the short crossfade endpoint',
+                          'short-eq-endpoint-late-quiet':'Verification did not finish in time at the short crossfade endpoint',
                           'short-eq-endpoint-delayed':'endpoint readback timed out during playback',
                           'short-eq-endpoint-timeout-persistent':'endpoint readback timed out during playback',
-                          'short-eq-endpoint-changed-after-retry':'playhead or tempo moved at the short crossfade endpoint',
+                          'short-eq-endpoint-changed-after-retry':'playhead moved outside the verified range at the short crossfade endpoint',
                           'short-eq-endpoint-pause-unconfirmed':'No repeat Pause was sent',
                           'short-eq-endpoint-pause-ignored':'Outgoing deck did not pause',
                           'short-eq-endpoint-outgoing-changed':'The outgoing recording changed',
@@ -2705,9 +2735,37 @@ class SessionTests(unittest.TestCase):
                                'short-eq-endpoint-changed-after-retry'):
                     self.assertEqual(len(endpoint_attempts),2)
                     self.assertEqual(s.state['activeHandoff']['shortFade']['endpointReadRetries'],1)
-                elif control in ('short-eq-endpoint-seek','short-eq-endpoint-silent'):
+                elif control in ('short-eq-endpoint-seek','short-eq-endpoint-silent','short-eq-endpoint-quiet',
+                                 'short-eq-endpoint-phase','short-eq-endpoint-tempo','short-eq-endpoint-pair-tempo',
+                                 'short-eq-endpoint-late-quiet'):
                     self.assertEqual(len(endpoint_attempts),1)
-                    self.assertEqual(s.state['activeHandoff']['shortFade']['endpointReadRetries'],0)
+                    stage = s.state['activeHandoff']['shortFade']
+                    self.assertEqual(stage['endpointReadRetries'],0)
+                    self.assertNotIn('endpointSignalProof',stage)
+                    self.assertGreaterEqual(stage['incomingSignalProof']['level'],.01)
+                    proof = stage['endpointFailureProof']
+                    if control.endswith('late-quiet'):
+                        self.assertEqual(proof['status'],'timing-unverified')
+                        self.assertEqual(proof['lateObservation']['meter'],'signal_level')
+                        self.assertEqual(proof['lateObservation']['level'],.008)
+                    elif control.endswith(('silent','quiet','phase','pair-tempo')):
+                        self.assertEqual(proof['meter'],'signal_level')
+                        self.assertEqual(proof['level'],
+                                         0 if control.endswith('silent') else .008 if control.endswith('quiet') else .2)
+                        self.assertTrue(proof['playingPair'])
+                        self.assertEqual(proof['status'],
+                                         'phase-unverified' if control.endswith('phase') else
+                                         'tempo-unverified' if control.endswith('pair-tempo') else 'signal-quiet')
+                    else:
+                        self.assertEqual(proof['status'],
+                                         'tempo-unverified' if control.endswith('tempo') else 'playhead-unverified')
+                        self.assertNotIn('level',proof)
+                        self.assertEqual(proof['clock']['deck'],2)
+                        self.assertEqual(proof['clock']['previousBpm'],120)
+                        self.assertGreater(abs(proof['clock']['observedBpm']-120)
+                                           if control.endswith('tempo') else
+                                           abs(proof['clock']['observedAdvanceBeats']-proof['clock']['expectedAdvanceBeats']),
+                                           .15 if control.endswith('tempo') else .30)
                 elif control in ('short-eq-endpoint-pause-unconfirmed','short-eq-endpoint-outgoing-changed',
                                  'short-eq-endpoint-identity-expired'):
                     self.assertEqual(len(endpoint_attempts),2)  # Endpoint proof plus pre-Pause identity.

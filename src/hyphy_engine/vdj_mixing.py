@@ -28,6 +28,7 @@ SHORT_EQ_FADE_BEATS = 8
 SHORT_EQ_FIRST_BEATS = 3
 SHORT_EQ_FINAL_BEATS = 2
 SHORT_EQ_TREBLE_MAX = .30
+SHORT_EQ_TEMPO_TOLERANCE_BPM = .15
 
 
 class MixerControlChanged(BridgeError):
@@ -42,6 +43,21 @@ class ShortEQInputUnverified(MixerControlChanged):
                   'signal-quiet':'The incoming deck signal was below the verification floor',
                   'phase-unverified':'The decks’ synchronized phase could not be confirmed'}[proof['status']]
         super().__init__(reason+' during the short EQ handoff.')
+
+
+class ShortEQEndpointUnverified(MixerControlChanged):
+    """Existing endpoint gates refused release of the outgoing deck."""
+    def __init__(self, proof):
+        self.proof = proof
+        reason = {
+            'meter-unavailable': 'The incoming deck signal reading was unavailable',
+            'signal-quiet': 'The incoming deck signal was below the verification floor',
+            'phase-unverified': 'The decks’ synchronized phase could not be confirmed',
+            'tempo-unverified': 'The deck tempo did not match the verified blend',
+            'playhead-unverified': 'A playhead moved outside the verified range',
+            'timing-unverified': 'Verification did not finish in time',
+        }[proof['status']]
+        super().__init__(reason+' at the short crossfade endpoint.')
 
 
 def camelot_compatible(outgoing_key, incoming_key):
@@ -829,7 +845,7 @@ class TransitionMixer(PlaybackAutomation):
             delta = ((ophase + offset * obpm / 60) - iphase) % 1
             error = min(delta,1-delta)
         paired = (incoming or {}).get('playing') is True and (outgoing or {}).get('playing') is True
-        phase_ok = paired and error is not None and error<=.15 and abs(ibpm-obpm)<=.15
+        phase_ok = paired and error is not None and error<=.15 and abs(ibpm-obpm)<=SHORT_EQ_TEMPO_TOLERANCE_BPM
         status = ('meter-unavailable' if level is None else 'phase-unverified' if not phase_ok
                   else 'signal-quiet' if level<.01 else 'verified')
         return {'level':level,'incomingBpm':ibpm,'outgoingBpm':obpm,'playingPair':paired,

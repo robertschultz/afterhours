@@ -26,8 +26,9 @@ from hyphy_engine.track_metadata import musical_key, remember_work, repeats_work
 from hyphy_engine.catalog import (CatalogTemporarilyUnavailable, is_digest, locator_digest as identity,
                                   recording_digest, search_terms as split_search_terms)
 from hyphy_engine.vdj_mixing import (
-    NativeHandoff, TransitionMixer, MixerControlChanged, ShortEQInputUnverified,
-    SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, SHORT_EQ_TREBLE_MAX, mixer_control_readback, transition_recipe,
+    NativeHandoff, TransitionMixer, MixerControlChanged, ShortEQEndpointUnverified, ShortEQInputUnverified,
+    SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, SHORT_EQ_TEMPO_TOLERANCE_BPM, SHORT_EQ_TREBLE_MAX,
+    mixer_control_readback, transition_recipe,
 )
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.audio_analysis import MAX_SCAN_SECONDS, exceeds_scan_duration, scan_track, verified_energy
@@ -2122,11 +2123,13 @@ class DJSession:
             self.event('Operator stopped the set.' if self.stop_audio else 'Operator took control.', 'takeover')
         except MixerControlChanged as exc:
             if cleanup_failed:
-                message='Mixer controls changed and automation cancellation is unconfirmed. Inspect the mixer before resuming.'
+                message=(str(exc)+' Automation cancellation is unconfirmed. Inspect the mixer before resuming.'
+                         if isinstance(exc,ShortEQEndpointUnverified) else
+                         'Mixer controls changed and automation cancellation is unconfirmed. Inspect the mixer before resuming.')
                 self.update(phase='error',message=message,lastError=message)
                 self.event(message,'error')
             else:
-                if isinstance(exc,(ShortEQInputUnverified,PausedMetadataCueChanged)):
+                if isinstance(exc,(ShortEQInputUnverified,ShortEQEndpointUnverified,PausedMetadataCueChanged)):
                     message = str(exc)+' Automatic mixing is paused.'
                 elif str(exc).startswith('Deck tempos moved'):
                     message = 'Deck tempos changed. Automatic mixing is paused; the current track keeps playing.'
@@ -6735,27 +6738,40 @@ class DJSession:
                         phase = number(self.read(client,'bar_phase',deck),0,1)
                         return (phase*4)%1,(started+time.monotonic())/2
 
-                    def sample_short_clock(deck, previous, location):
+                    def sample_short_clock(deck, previous, location, *, endpoint=False):
                         beat_at = time.monotonic()
                         beat = number(self.read(client,'beat_position',deck),-10000,100000)
                         phase,phase_at = read_short_phase(deck)
                         bpm = number(self.read(client,'bpm',deck),40,300)
                         advanced = beat-previous['beatPosition']
                         expected_advance = (beat_at-previous['phaseClock'])*previous['bpm']/60
-                        if (advanced<-.05 or abs(advanced-expected_advance)>.30
-                                or abs(bpm-previous['bpm'])>.15):
+                        tempo_changed = abs(bpm-previous['bpm'])>SHORT_EQ_TEMPO_TOLERANCE_BPM
+                        if (advanced<-.05 or abs(advanced-expected_advance)>.30 or tempo_changed):
+                            if endpoint:
+                                raise ShortEQEndpointUnverified({
+                                    'status': 'tempo-unverified' if tempo_changed else 'playhead-unverified',
+                                    'clock': {'deck':deck,'previousBpm':previous['bpm'],'observedBpm':bpm,
+                                              'expectedAdvanceBeats':expected_advance,'observedAdvanceBeats':advanced},
+                                })
                             raise MixerControlChanged(f'The playhead or tempo moved {location}.')
                         return {**previous,'beatPosition':beat,'bpm':bpm,'phase':phase,'phaseClock':phase_at}
 
-                    def prove_short_signal(previous, location):
-                        out_now = sample_short_clock(active,previous[0],location)
-                        in_now = sample_short_clock(incoming,previous[1],location)
+                    def prove_short_signal(previous, location, *, endpoint=False):
+                        out_now = sample_short_clock(active,previous[0],location,endpoint=endpoint)
+                        in_now = sample_short_clock(incoming,previous[1],location,endpoint=endpoint)
                         level_field = 'source_signal_level' if source_signal else 'signal_level'
                         in_now['level'] = number(self.read(client,level_field,incoming),0,1)
-                        proof = self.mixer.signal_proof(in_now,out_now)
-                        if proof is None:
+                        observed = self.mixer.signal_observation(in_now,out_now)
+                        if observed['status']!='verified':
+                            if endpoint:
+                                status = observed['status']
+                                if (status=='phase-unverified'
+                                        and abs(in_now['bpm']-out_now['bpm'])>SHORT_EQ_TEMPO_TOLERANCE_BPM):
+                                    status = 'tempo-unverified'
+                                raise ShortEQEndpointUnverified({**observed,'status':status,'meter':level_field})
                             raise MixerControlChanged(f'Incoming signal or phase changed {location}.')
-                        return {**proof,'meter':level_field}, (out_now,in_now)
+                        return {'level':observed['level'],'phaseErrorBeats':observed['phaseErrorBeats'],
+                                'meter':level_field}, (out_now,in_now)
 
                     def require_treble_scope():
                         require_short_mix()
@@ -6870,13 +6886,19 @@ class DJSession:
                                             raise MixerControlChanged('Crossfader reached the endpoint before the verified short fade finished.')
                                         self.mixer.verify_handoff(client)
                                         prove_pair(endpoint,require_master=False)
-                                        proof, _ = prove_short_signal(final_clocks,'at the short crossfade endpoint')
+                                        proof, _ = prove_short_signal(final_clocks,'at the short crossfade endpoint',endpoint=True)
                                         if (not self.matches_recording(client,expected,incoming)
                                                 or not as_bool(self.read(client,'playing',incoming))
                                                 or abs(number(self.read(client,'crossfader'),0,1)-endpoint)>.001):
                                             raise MixerControlChanged('The incoming recording or crossfader moved at the short crossfade endpoint.')
                                 if time.monotonic()>=cutoff:
                                     raise BridgeDeadlineReached('Short crossfade endpoint read deadline reached.')
+                            except ShortEQEndpointUnverified as exc:
+                                if time.monotonic()>=cutoff:
+                                    raise ShortEQEndpointUnverified({
+                                        'status':'timing-unverified','lateObservation':exc.proof,
+                                    }) from exc
+                                raise
                             except (PlaybackReadTimeout,BridgeDeadlineReached):
                                 if stage['endpointReadRetries'] or time.monotonic()>=finish_by:
                                     break
@@ -6921,6 +6943,8 @@ class DJSession:
                                   'steps':sorted(self.mixer.done)}
                         if isinstance(exc,ShortEQInputUnverified):
                             latest['shortFade']['inputProof'] = dict(exc.proof)
+                        elif isinstance(exc,ShortEQEndpointUnverified):
+                            latest['shortFade']['endpointFailureProof'] = dict(exc.proof)
                         self.update(activeHandoff=latest)
 
                     handoff_options['short_fade_guard'] = short_fade_guard

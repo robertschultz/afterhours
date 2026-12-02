@@ -1006,7 +1006,7 @@ class OpeningTests(unittest.TestCase):
     def test_single_opening_accepts_only_a_small_measured_native_tempo_settlement(self):
         initial_bpm = 112.63887786865234
         settled_bpm = 112.41397094726562
-        for outcome in ('settlement','operator pitch','late pitch','mismatched spare','changed recording',
+        for outcome in ('settlement','right deck settlement','operator pitch','late pitch','mismatched spare','changed recording',
                         'operator loop','stalled playhead','large change','early forward seek',
                         'late forward seek','late backward seek'):
             with self.subTest(outcome=outcome):
@@ -1025,6 +1025,9 @@ class OpeningTests(unittest.TestCase):
                 self.addCleanup(session.crate.close)
                 startup = {'id':'opening','status':'analyzing','playingAt':1.,'entryBeat':0.,
                            'entrySeconds':0.,'targetBpm':initial_bpm}
+                opening_deck=2 if outcome=='right deck settlement' else 1
+                if opening_deck==2:
+                    startup['deck']=opening_deck
                 session.state['copilot'].update(mode='leading',held=False)
                 session.update(order=order,active=True,phase='playing',startedAt=1.,startup=startup.copy(),
                                rollingQueue={'status':'ready'},entryCadence=[60,30],secondsPerTrack=30)
@@ -1041,14 +1044,14 @@ class OpeningTests(unittest.TestCase):
                         beat_step, position_step = 16, 16 * 60 / live_bpm
                     if outcome=='late backward seek' and sample==2:
                         beat_step, position_step = -9.25, -4.75
-                    reading = {'deck':1,'id':measured['id'],'playing':True,'bpm':live_bpm,
+                    reading = {'deck':opening_deck,'id':measured['id'],'playing':True,'bpm':live_bpm,
                                'beatPosition':60.5+beat_step,'position':52.6+position_step}
                     observations.append(reading)
-                    session.update(telemetry={'decks':[reading],'crossfader':0.})
+                    session.update(telemetry={'decks':[reading],'crossfader':float(opening_deck-1)})
                     return reading, 190.
 
                 def read(_client,field,deck):
-                    self.assertEqual(deck,1)
+                    self.assertEqual(deck,opening_deck)
                     values = {'original_bpm':live_bpm,'playing':True,'loop_active':outcome=='operator loop',
                               'selection_id':identity('different track') if outcome=='changed recording' else exact,
                               'pitch_slider':.503 if (outcome=='operator pitch'
@@ -1063,7 +1066,7 @@ class OpeningTests(unittest.TestCase):
                       patch.object(session,'read',side_effect=read),
                       patch.object(session,'send') as send,
                       patch.object(session,'sleep')):
-                    if outcome=='settlement':
+                    if outcome in ('settlement','right deck settlement'):
                         _, plan, _, window = prepare_rolling_opener(
                             session,client,session.snapshot(),startup,order,observe,None)
                         self.assertEqual(plan['targetBpm'],settled_bpm)

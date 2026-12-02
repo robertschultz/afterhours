@@ -210,6 +210,7 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
 
     s=session
     first=order[0]
+    opening_deck=startup.get('deck',1)
     owner=(snapshot['id'],startup['id'],startup['playingAt'])
     def authorize():
         s.check()
@@ -225,18 +226,18 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
 
     def settled_native_bpm():
         authorize()
-        native = number(s.read(client,'original_bpm',1),40,300)
-        pitch = number(s.read(client,'pitch_slider',1),0,1)
+        native = number(s.read(client,'original_bpm',opening_deck),40,300)
+        pitch = number(s.read(client,'pitch_slider',opening_deck),0,1)
         if (abs(native - measured['bpm']) > OPENING_SETTLEMENT_AGREEMENT_BPM
                 or abs(pitch - .5) > .0001
-                or as_bool(s.read(client,'loop_active',1))
-                or s.read(client,'selection_id',1) != first['engine']['selection_id']
-                or not as_bool(s.read(client,'playing',1))):
+                or as_bool(s.read(client,'loop_active',opening_deck))
+                or s.read(client,'selection_id',opening_deck) != first['engine']['selection_id']
+                or not as_bool(s.read(client,'playing',opening_deck))):
             raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
         return native
 
     def verify_settled_tempo(reading, native):
-        if (abs(reading['bpm'] - native) > OPENING_SETTLEMENT_AGREEMENT_BPM
+        if (reading['deck'] != opening_deck or abs(reading['bpm'] - native) > OPENING_SETTLEMENT_AGREEMENT_BPM
                 or abs(reading['bpm'] - started_bpm) > settlement_limit):
             raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
 

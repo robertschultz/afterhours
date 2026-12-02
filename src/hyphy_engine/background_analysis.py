@@ -4,7 +4,7 @@ The analysis thread has NO socket. Each of its bounded calls goes through a
 mailbox serviced only with time to spare before a handoff. Provider requests
 and audio capture are absent. Cancellation releases blocked calls promptly.
 """
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 import copy
 import math
@@ -13,7 +13,7 @@ import re
 import threading
 import time
 import uuid
-from hyphy_engine.dj_bridge import BridgeError, as_bool
+from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.catalog import locator_digest as identity
 from hyphy_engine.catalog import LoadCleanupUnconfirmed
 from hyphy_engine.audio_analysis import AudioAnalysisTimeout, AudioEndMarkerMissing, DecodedDurationMismatch, scan_track, restore_effect, PLUGIN, PLUGIN_BUNDLE
@@ -26,6 +26,14 @@ from hyphy_engine.vdj_mixing import loop_cleanup_descriptor
 class AnalysisCancelled(Exception):pass
 class CatalogInterrupted(BridgeError):pass
 class SpareStreamRejected(BridgeError):pass
+
+
+class OptionalCueBudgetReached(Exception):
+    """Extra cue work expired while the ordinary verified cues stayed usable."""
+
+
+class OptionalCueReadUnavailable(Exception):
+    """A read-only check for an extra cue did not reply."""
 
 
 class SpareLoadIdentityChanged(BridgeError):
@@ -292,12 +300,29 @@ def allowed(script, mutation, deck=3):
     return script.startswith(('search "','browser_scroll ')) or script=="browser_window 'songs' & browser_scroll 'top'"
 
 class MailboxClient:
-    def __init__(self,job):self.job=job
+    def __init__(self,job):
+        self.job = job
+        self.cue_budget = None
+
     @property
     def supports_local_first_beat(self):
         return self.job.supports_local_first_beat
-    def query(self,script,kind=None):return self.job.request('query',script,kind)
-    def send(self,script):return self.job.request('send',script,None)
+
+    @contextmanager
+    def optional_midtrack_cues(self):
+        self.cue_budget = self.job.begin_midtrack_cues()
+        try:
+            yield self.cue_budget is not None
+        finally:
+            if self.cue_budget is not None:
+                self.job.end_midtrack_cues(self.cue_budget)
+            self.cue_budget = None
+
+    def query(self,script,kind=None):
+        return self.job.request('query',script,kind,cue_budget=self.cue_budget)
+
+    def send(self,script):
+        return self.job.request('send',script,None,cue_budget=self.cue_budget)
 
 class BackgroundAnalysis:
     def __init__(self,session,revision,tracks,cache=None,deck=3):
@@ -316,6 +341,7 @@ class BackgroundAnalysis:
         self.fresh_decode_receipt=None
         self.first_successor_cadence=None
         self.solo_opening_cadence=None
+        self.reserve_midtrack_outros=False
         self.status='queued';self.message='Upcoming recordings waiting for background analysis.'
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
         self.owner_id=uuid.uuid4().hex;self.requested_load=None;self.cleanup_state={}
@@ -325,19 +351,50 @@ class BackgroundAnalysis:
         self.load_dispatches=0
         self.started=time.monotonic();self.serviced=0;self.suspended=True;self.last_clock=time.monotonic();self.active_time=0
         self.clock_lock=threading.Lock()
+        self.cue_runway_until = 0
+        self.optional_cue_window = None
         self.browser_epoch=0
     def invalidate_catalog(self):
         # Foreground deck preparation owns catalog navigation during a handoff.
         # Re-select afterwards; never load whichever row it left selected.
         self.browser_epoch+=1
-    def clock(self, *, suspended=None):
+    def clock(self, *, suspended=None, seconds_available=None):
         with self.clock_lock:
             now=time.monotonic()
             if not self.suspended:self.active_time+=now-self.last_clock
             self.last_clock=now
             if suspended is not None:
                 self.suspended=suspended
+            if self.suspended:
+                self.cue_runway_until = 0
+            elif seconds_available is not None:
+                self.cue_runway_until = now + seconds_available
+            if self.optional_cue_window:
+                budget, cutoff = self.optional_cue_window
+                self.optional_cue_window = (budget, min(cutoff, self.cue_runway_until - 16))
             return self.active_time
+
+    def begin_midtrack_cues(self):
+        now = time.monotonic()
+        with self.clock_lock:
+            if self.cue_runway_until - now < 20:
+                return None
+            budget = object()
+            self.optional_cue_window = (budget, now + 4)
+            return budget
+
+    def end_midtrack_cues(self, budget):
+        with self.clock_lock:
+            if self.optional_cue_window and self.optional_cue_window[0] is budget:
+                self.optional_cue_window = None
+
+    def guard_optional_cue(self, budget):
+        with self.clock_lock:
+            current, cutoff = self.optional_cue_window or (None, 0)
+            if budget is not current or time.monotonic() >= cutoff:
+                raise OptionalCueBudgetReached()
+            return cutoff
+
     def check(self):
         if self.cancelled.is_set():raise AnalysisCancelled()
         if time.monotonic()-self.started>900:raise BridgeError('Background preparation exceeded its time limit; the active set was kept.')
@@ -356,13 +413,22 @@ class BackgroundAnalysis:
     def wait(self,seconds):
         self.check()
         if self.cancelled.wait(seconds):raise AnalysisCancelled()
-    def request(self,kind,script,argument):
+    def request(self,kind,script,argument,*,cue_budget=None):
         self.check()
+        if cue_budget is not None and kind not in ('send','query'):
+            raise BridgeError('Optional cue work may only read or seek its spare deck.')
         if kind not in ('load','isolate-loaded') and not allowed(script,kind=='send',self.deck):
             raise BridgeError('Analysis attempted an unsupported engine operation.')
-        response=queue.Queue(maxsize=1);self.pending.put((kind,script,argument,response))
+        response=queue.Queue(maxsize=1)
+        if cue_budget is None:
+            self.pending.put((kind,script,argument,response))
+        else:
+            self.guard_optional_cue(cue_budget)
+            self.pending.put_nowait((kind,script,argument,response,cue_budget))
         while True:
             self.check()
+            if cue_budget is not None:
+                self.guard_optional_cue(cue_budget)
             try:value=response.get(timeout=.1)
             except queue.Empty:continue
             if isinstance(value,Exception):raise value
@@ -418,8 +484,30 @@ class BackgroundAnalysis:
             self.error=str(exc);self.done=True;return
         self.supports_local_first_beat = getattr(client,'supports_local_first_beat',False) is True
         self.thread=threading.Thread(target=self.run,daemon=True);self.thread.start()
+    def guard_mutation(self, client):
+        guard_isolation(client,self.deck)
+        if self.loaded and identity(str(client.query(f'deck {self.deck} get_filepath','text')))!=self.loaded:
+            raise BridgeError('Analysis recording changed outside the background worker.')
+
+    def service_optional_cue(self, client, kind, script, arg, cue_budget):
+        cutoff = self.guard_optional_cue(cue_budget)
+        native_deadline = getattr(client, 'native_deadline', None)
+        if not callable(native_deadline):
+            raise OptionalCueBudgetReached()
+        try:
+            with native_deadline(cutoff):
+                if kind == 'query':
+                    return client.query(script,arg)
+                try:
+                    self.guard_mutation(client)
+                except PlaybackReadTimeout as exc:
+                    raise OptionalCueReadUnavailable() from exc
+                return self.send(client,script)
+        except BridgeDeadlineReached:
+            raise OptionalCueBudgetReached() from None
+
     def step(self,client,seconds_available):
-        self.clock(suspended=seconds_available<12)
+        self.clock(suspended=seconds_available<12,seconds_available=seconds_available)
         if self.suspended or self.done:return
         if not self.tracks:
             self.done=True;self.status='complete';self.message='Reusing already verified recordings.';return
@@ -430,15 +518,15 @@ class BackgroundAnalysis:
         until=time.monotonic()+.06
         for _ in range(6):
             if time.monotonic()>until:break
-            try:kind,script,arg,response=self.pending.get(timeout=.001)
+            try:kind,script,arg,response,*cue_budget=self.pending.get(timeout=.001)
             except queue.Empty:break
             try:
                 self.check()
-                if kind in ('send','load'):
-                    guard_isolation(client,self.deck)
-                    if self.loaded and identity(str(client.query(f'deck {self.deck} get_filepath','text')))!=self.loaded:
-                        raise BridgeError('Analysis recording changed outside the background worker.')
-                if kind=='isolate-loaded':
+                if kind in ('send','load') and not cue_budget:
+                    self.guard_mutation(client)
+                if cue_budget:
+                    value = self.service_optional_cue(client,kind,script,arg,cue_budget[0])
+                elif kind=='isolate-loaded':
                     # VirtualDJ's automatic headphone cue can enable PFL when
                     # our streamed Load finishes. Clear it only at this exact
                     # owned-load boundary, never after later operator changes.
@@ -630,6 +718,10 @@ class BackgroundAnalysis:
                     timed_option['first_successor_cadence'] = self.first_successor_cadence
                 if self.solo_opening_cadence is not None:
                     timed_option['solo_opening_cadence'] = self.solo_opening_cadence
+                midtrack = (self.reserve_midtrack_outros and timed and evidence.get('variableTempo') is True
+                            and self.first_successor_cadence is None and self.solo_opening_cadence is None)
+                if midtrack:
+                    timed_option['reserve_midtrack_outros'] = True
                 evidence['cueCandidates']=helper.measure_cues(client,checked,evidence,checked['bpm'],s['secondsPerTrack'],
                                                               deck=self.deck,isolated=True,**timed_option)
                 evidence['preparationSeconds']=s['secondsPerTrack']

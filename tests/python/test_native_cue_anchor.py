@@ -1,4 +1,5 @@
 """Native grid-anchor regression; simulated readbacks, real measured cue policy."""
+from contextlib import contextmanager
 import threading
 import unittest
 from unittest.mock import patch
@@ -68,18 +69,107 @@ class PausedGridPeer:
 
 
 class NativeCueAnchorTests(unittest.TestCase):
-    def measure(self, peer, seconds=30, *, silent_range=None, **options):
+    def measure(self, peer, seconds=30, *, silent_range=None, variable_tempo=False, **options):
         rows, report, _ = fixture(count=1)
         if silent_range is not None:
             lo, hi = silent_range
             for row in rows:
                 if lo<=row['seconds']<hi:
                     row.update(rmsDb=-70,lowDb=-75,highDb=-80)
-        report['tracks'][0].update(duration=peer.duration,bpm=peer.bpm,variableTempo=False)
+        report['tracks'][0].update(duration=peer.duration,bpm=peer.bpm,variableTempo=variable_tempo)
         track = {**report['tracks'][0], 'engine': {'selection_id': identity(peer.locator)}}
         session = DJSession(threading.Lock())
         with patch('hyphy_engine.cue_planner.measured_rows', return_value=rows), patch.object(session, 'sleep'):
             return session.measure_cues(peer, track, report['tracks'][0], peer.bpm, seconds, deck=3, **options)
+
+    def test_timed_variable_outros_add_nearer_exit_without_losing_original_windows(self):
+        class VariableGridPeer(PausedGridPeer):
+            def __init__(self, *, lost_reply=False, foreign=False, runway=True, guard_read=None, guard_timeouts=1):
+                super().__init__(anchor=.38, bpm=126.45527648925781)
+                self.lost_reply = lost_reply
+                self.foreign = foreign
+                self.runway = runway
+                self.guard_read = guard_read
+                self.guard_timeouts = guard_timeouts
+                self.in_optional_probe = False
+                self.guard_replies_lost = 0
+
+            @contextmanager
+            def optional_midtrack_cues(self):
+                self.in_optional_probe = self.runway
+                try:
+                    yield self.runway
+                finally:
+                    self.in_optional_probe = False
+
+            def query(self, script, kind=None):
+                if self.in_optional_probe and script == self.guard_read and self.guard_replies_lost < self.guard_timeouts:
+                    self.guard_replies_lost += 1
+                    self.wrong_recording = self.foreign
+                    raise PlaybackReadTimeout('Optional ownership reply missing.')
+                reading = super().query(script,kind)
+                # The native coordinate differs beyond the grid region boundary.
+                # Replay derives it from absolute time, independently of relative seeks.
+                if script == 'deck 3 get_beatpos':
+                    if self.lost_reply and self.stage == 'replay' and abs(self.beat - 112) < .03:
+                        self.wrong_recording = self.foreign
+                        raise PlaybackReadTimeout('Optional candidate reply missing.')
+                    if self.beat > 320:
+                        return reading + 4
+                return reading
+
+        def offsets(cues):
+            return [cue['offsetBeats'] for cue in cues]
+
+        # Production used a 32-beat fade window and ten attempts. The earliest
+        # normally measured exits were exhausted by the time the draft arrived.
+        ordinary = VariableGridPeer()
+        baseline = self.measure(ordinary,timed=True,isolated=True,variable_tempo=True)
+        peer = VariableGridPeer()
+        result = self.measure(peer,timed=True,isolated=True,variable_tempo=True,reserve_midtrack_outros=True)
+        self.assertEqual(result[:len(baseline)],baseline)
+        self.assertEqual(peer.commands[:len(ordinary.commands)],ordinary.commands)
+        self.assertEqual(offsets(result[len(baseline):]), [112,128])
+        self.assertLessEqual(len(peer.commands)-len(ordinary.commands),18)
+        # A short deadline can require a distant measured window displaced in
+        # the original implementation, despite its lower ranking score.
+        kept = baseline[-3]['exitBeat']
+        for cues in (baseline,result):
+            exit_cue = copilot_commands.verified_outro(
+                cues,kept-4,kept,16,allow_bar_shift=True,latest_beat=kept+16)
+            self.assertEqual(exit_cue['exitBeat'],kept)
+        self.assertTrue(all(cue['replayVerified'] for cue in result))
+        self.assertTrue(all(command.startswith('deck 3 goto') for command in peer.commands))
+        target = 143.999969
+        needed = 203.8 + copilot_commands.HANDOFF_LEAD_BEATS
+        nearer = copilot_commands.verified_outro(result,needed,target,8,allow_bar_shift=True)
+        distant = copilot_commands.verified_outro(baseline,needed,target,8,allow_bar_shift=True)
+        self.assertGreaterEqual(nearer['exitBeat'],needed)
+        self.assertLess(nearer['exitBeat'],230)
+        self.assertGreater(distant['exitBeat'] - nearer['exitBeat'],100)
+        fixed = self.measure(VariableGridPeer(),timed=True,isolated=True)
+        self.assertEqual(self.measure(VariableGridPeer(),timed=True,isolated=True,
+                                     reserve_midtrack_outros=True),fixed)
+        missed = self.measure(VariableGridPeer(lost_reply=True),timed=True,isolated=True,
+                              variable_tempo=True,reserve_midtrack_outros=True)
+        self.assertEqual(missed,baseline)
+        no_time = self.measure(VariableGridPeer(runway=False),timed=True,isolated=True,
+                                variable_tempo=True,reserve_midtrack_outros=True)
+        self.assertEqual(no_time,baseline)
+        with self.assertRaisesRegex(BridgeError,'recording changed'):
+            self.measure(VariableGridPeer(lost_reply=True,foreign=True),timed=True,isolated=True,
+                         variable_tempo=True,reserve_midtrack_outros=True)
+        for getter in ('deck 3 play','deck 3 get_filepath'):
+            for count in (1,2):
+                with self.subTest(getter=getter,count=count):
+                    peer = VariableGridPeer(guard_read=getter,guard_timeouts=count)
+                    kept = self.measure(peer,timed=True,isolated=True,variable_tempo=True,reserve_midtrack_outros=True)
+                    self.assertEqual(peer.guard_replies_lost,count)
+                    self.assertEqual(kept,baseline)
+                    self.assertEqual(peer.commands,ordinary.commands)
+            with self.assertRaisesRegex(BridgeError,'recording changed'):
+                self.measure(VariableGridPeer(guard_read=getter,foreign=True),timed=True,isolated=True,
+                             variable_tempo=True,reserve_midtrack_outros=True)
 
     def test_signed_opening_finds_earlier_verified_exit_and_preserves_later_cues(self):
         original = self.measure(PausedGridPeer(anchor=-.004,bpm=120),timed=True)

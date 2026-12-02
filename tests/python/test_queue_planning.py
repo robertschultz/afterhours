@@ -2989,6 +2989,99 @@ class QueuePlanningTests(unittest.TestCase):
                 session.service_catalog(client,23,lookahead_seconds=23)
         return job
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_exact_curator_hint_uses_muted_preparation_without_reopening_catalog(self):
+        from concurrent.futures import Future
+
+        from hyphy_engine.hyphy_curator_refill import hint_key, propose_native_genre
+
+        session, native, ids, _, roller = self.generic_timed_reserve(explicit=True,genre='Funky House')
+        state = session.rolling_queue_snapshot()
+        order = state['order']
+        hints = propose_native_genre(order,('funky house',),folder=session.folder['id'],
+                                    tempo=155,max_shift=8,candidates=[native['d']])
+        self.assertEqual(hints[0]['native_reference'],('beatport',native['d']['catalog']['track_id']))
+        now = [15]
+        curator = HyphyCuratorRefill(enabled=True,clock=lambda:now[0],artist_relations=Mock())
+        curator.key = (hint_key(state,order,'funky house'),())
+        curator.requested_at = 10
+        curator.requested_plan = 'plan-before-adoption'
+        curator.future = Future()
+        curator.future.set_result(hints)
+        self.assertEqual(curator.ready_native_hints(state,order,'funky house'),hints)
+        now[0] = 40
+        self.assertEqual(curator.ready_native_hints(state,order,'funky house'),())
+        now[0] = 15
+        roller.hyphy_curator = curator
+        # A browser label collision does not revoke an exact scoped reference.
+        roller.timed_scope = timed_catalog_scope(state,session.folder)
+        roller.searched.add(dj_discovery.normalized(f"{native['d']['artist']} {native['d']['title']}"))
+        committed_plan = session.state['executionPlan']
+        playing = session.state['telemetry']
+        with (patch.object(session,'discover_more') as browse, patch.object(session,'send') as send):
+            roller.tick(session,30)
+            browse.assert_not_called()
+            send.assert_not_called()
+        draft = session.state['queuedUpdate']
+        selected = native['d']['id']
+        self.assertEqual(draft['status'],'needs-analysis')
+        self.assertEqual(draft['protectedIds'],ids[:2])
+        self.assertEqual(draft['rollingTrackId'],selected)
+        self.assertEqual(draft['timedReserveScope']['source'],'curator-reference')
+        self.assertIs(session.state['executionPlan'],committed_plan)
+        self.assertIs(session.state['telemetry'],playing)
+        event = next(row for row in reversed(session.state['events']) if row.get('trackId')==selected)
+        self.assertEqual(event['musicEvidence']['nativePreparationSource'],'curator-reference')
+        self.assertFalse(event['currentCatalogMatch'])
+
+        # Exact locator support withdrawn before the actual spare load.
+        # Prior analysis cannot authorize adoption of this draft.
+        session.analysis_cache[selected] = {'id':selected}
+        client = Mock()
+        with patch.object(session.loader,'automatic_preparation_handle',return_value=None) as handle:
+            session.service_background(client,30)
+            handle.assert_called_once()
+        self.assertEqual(client.mock_calls,[])
+        self.assertEqual(session.state['queuedUpdate']['exactLoadMissId'],selected)
+        self.assertEqual(session.state['queuedUpdate']['status'],'blocked')
+        self.assertIs(session.state['executionPlan'],committed_plan)
+        self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_exact_curator_preserves_handback_and_work_exclusions(self):
+        for case in ('co-credit','manual repeat','missing handle','public reference','genre changed','quick draft',
+                     'cue moved','catalog title changed'):
+            with self.subTest(case=case):
+                self.session.crate.close()
+                self.setUp()
+                session, native, ids, _, roller = self.generic_timed_reserve(explicit=True,genre='Funky House')
+                selected = native['d']
+                if case=='co-credit':
+                    selected['artist'] += f", {native['b']['artist']}"
+                    session.update(candidates=[row if row['id']!=selected['id'] else selected
+                                               for row in session.state['candidates']])
+                elif case=='manual repeat':
+                    roller.remember_manual_program(selected)
+                elif case=='genre changed':
+                    session.update(curatorOpeningGenres=['tech house'])
+                elif case=='cue moved':
+                    session.state['telemetry']['decks'][1]['id']=native['e']['id']
+                elif case=='quick draft':
+                    session.update(mixStyle='quick')
+                reference = ('beatport',selected['catalog']['track_id'])
+                lead = {'public_reference' if case=='public reference' else 'native_reference':reference,
+                        'artist':selected['artist'],
+                        'title':'Former title' if case=='catalog title changed' else selected['title']}
+                roller.hyphy_curator.ready_native_hints.return_value = (lead,)
+                protect = (patch.object(session.loader,'automatic_preparation_handle',return_value=None)
+                           if case=='missing handle' else nullcontext())
+                with (protect, patch.object(session,'discover_more', side_effect=BridgeError('Fixture only')),
+                      patch.object(session,'send') as send):
+                    roller.tick(session,30)
+                    send.assert_not_called()
+                self.assertIsNone(session.state['queuedUpdate'])
+                self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+
     def test_fixed_timed_reserve_uses_one_page_before_exact_leads_and_prepares_two_candidates(self):
         session, native, ids, full, roller = self.generic_timed_reserve()
         roller.tick(session,23,lookahead_seconds=23)
@@ -3261,6 +3354,33 @@ class QueuePlanningTests(unittest.TestCase):
         session.retire_stale_queue_revision()
         self.assertIsNone(session.state['queuedUpdate'])
         self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+
+    def test_ready_timed_reserve_cannot_commit_when_stop_is_pending(self):
+        for during_receipt in (False,True):
+            with self.subTest(during_receipt=during_receipt):
+                self.session.crate.close()
+                self.setUp()
+                session, ids, full, pending = self.stage_generic_timed_reserve()
+                pending['timedReserveScope']['source'] = 'curator-reference'
+                complete = Mock(done=True,error=None,revision=pending['id'],cache={},result=full['tracks'][3:])
+                complete.snapshot.return_value = {'message':'Replay-verified fixture'}
+                with (patch('hyphy_engine.vdj_session.BackgroundAnalysis',return_value=complete),
+                      patch.object(session,'verify_preparation_quarantine'),
+                      patch.object(session,'verify_analysis_receipts')):
+                    session.service_background(Mock(),22)
+                ready = session.state['queuedUpdate']
+                plan = session.state['executionPlan']
+                self.assertEqual(ready['status'],'ready')
+                if not during_receipt:
+                    session.cancel.set()
+                with patch.object(session,'verify_analysis_receipts',side_effect=lambda _:session.cancel.set()) as check:
+                    self.assertIsNone(session.adopt_queue(0))
+                    self.assertEqual(check.call_count,int(during_receipt))
+                self.assertEqual(session.state['phase'],'playing')
+                self.assertIs(session.state['queuedUpdate'],ready)
+                self.assertIs(session.state['executionPlan'],plan)
+                self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+                self.assertIsNone(session.state.get('lastQueueApplication'))
 
     def test_fixed_timed_reserve_keeps_an_adopted_prefix_when_its_tail_loses_authority(self):
         session, ids, full, pending = self.stage_generic_timed_reserve()

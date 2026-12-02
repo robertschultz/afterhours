@@ -81,6 +81,56 @@ class PoolTests(unittest.TestCase):
         self.assertIsNone(pool.exact_load_miss)
         self.assertIsNone(pool.jobs[0].exact_preparation)
 
+    def test_curator_reserve_requires_fresh_decoder_scan_even_with_verified_archived_features(self):
+        for case in ('curator-reference','changed-scan-receipt','ordinary'):
+            with self.subTest(case=case):
+                session=DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                peer=PoolPeer()
+                selected={**self.track('netsearch://bp101','Scoped opener','beatport','101'),'bpm':125}
+                identity=selected['id']
+                session.update(active=True,phase='playing',entryCadence=[60,30],rollingQueue={'status':'preparing'},
+                    queuedUpdate={'id':'exact-draft','status':'analyzing','tracks':[selected],'protectedIds':[],
+                                  'sourceById':{identity:'planner'},'rollingTrackIds':[identity],
+                                  'timedReserveScope':({'source':'curator-reference','trackIds':[identity]}
+                                                       if case!='ordinary' else None)})
+                pool=PreparationPool(session,'exact-draft',[selected])
+                with patch.object(BackgroundAnalysis,'step',autospec=True):
+                    pool.step(peer,35)
+                child=pool.jobs[0]
+                self.assertEqual(child.require_fresh_decode,case!='ordinary')
+                archived={'id':identity,'duration':240,'points':[{'label':'realEnd','seconds':239}],
+                          'energyMap':{'reportDigest':'verified-archive'}}
+                fresh={**archived,'energyMap':{'reportDigest':'fresh-decoder'}}
+                reports=([{'tracks':[archived]}] if case=='ordinary'
+                         else [{'tracks':[archived]},{'tracks':[fresh]}])
+                with (patch.object(DJSession,'analyze_deck',return_value=selected),
+                      patch.object(DJSession,'measure_cues',return_value=[{'replayVerified':True}]) as cues,
+                      patch('hyphy_engine.background_analysis.track_analysis',side_effect=reports) as analysis,
+                      patch('hyphy_engine.background_analysis.scan_track',return_value={
+                          'reportDigest':'different-report' if case=='changed-scan-receipt' else 'fresh-decoder'}) as scan,
+                      patch('hyphy_engine.background_analysis.scan_waveform') as waveform):
+                    child.run()
+                    waveform.assert_not_called()
+                    if case=='ordinary':
+                        scan.assert_not_called()
+                        self.assertEqual(cues.call_args.args[2]['energyMap']['reportDigest'],'verified-archive')
+                    else:
+                        scan.assert_called_once()
+                        self.assertEqual(scan.call_args.args[2],239)
+                        self.assertEqual(scan.call_args.kwargs['deck'],3)
+                        self.assertTrue(scan.call_args.kwargs['isolated'])
+                        self.assertTrue(analysis.call_args.kwargs['require_duration_match'])
+                        if case=='changed-scan-receipt':
+                            cues.assert_not_called()
+                            self.assertIn('fresh decoder scan',child.error)
+                            self.assertFalse(child.result)
+                        else:
+                            self.assertEqual(cues.call_args.args[2]['energyMap']['reportDigest'],'fresh-decoder')
+                if case!='changed-scan-receipt':
+                    self.assertTrue(child.result[0]['cueCandidates'][0]['replayVerified'])
+                self.assertEqual(peer.commands,[])
+
     def test_confirmed_single_opener_uses_its_exact_muted_spare_handle(self):
         for provider, locator in (('beatport','netsearch://bp101'), ('apple-music','netsearch://ap101')):
             with self.subTest(provider=provider):

@@ -43,7 +43,7 @@ from hyphy_engine import playback_requests
 from hyphy_engine import genre_redirect, genre_trajectory
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
-from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
+from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis, fresh_curator_recording_ids
 from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
 from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
@@ -2863,7 +2863,8 @@ class DJSession:
         if not ordinary_tail_draft_authorized(pending,self.state,self.folder):
             return False
         reserve = pending.get('timedReserveScope')
-        if reserve and (reserve['scope'] != timed_reserve_scope(self.state,self.folder)
+        if reserve and (self.cancel.is_set()
+                        or reserve['scope'] != timed_reserve_scope(self.state,self.folder)
                         or not timed_refill_allowed(self.state)):
             return False
         stamp = pending.get('timedScope')
@@ -3185,7 +3186,8 @@ class DJSession:
             with self.lock:
                 if (self.state.get('queuedUpdate') or {}).get('id') != q['id'] or not self.queue_revision_authorized(q):return
                 existing = {track['id'] for track in (self.state.get('analysis') or {}).get('tracks', [])}
-                todo = [track for track in q['tracks'] if track['id'] not in existing]
+                fresh_ids = fresh_curator_recording_ids(q)
+                todo = [track for track in q['tracks'] if track['id'] not in existing or track['id'] in fresh_ids]
                 self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
                 job.draft_failure_scope=self.draft_failure_scope()
                 if automatic_queue_revision(q):
@@ -3364,6 +3366,8 @@ class DJSession:
             if q.get('quick'):
                 if self.state['mixStyle']!='quick':
                     q['status']='needs-review';return None
+                if q.get('timedReserveScope') and not self.queue_revision_authorized(q):
+                    return None
                 sources={**self.state['setlist'].get('sourceById',{}),**q.get('sourceById',{})}
                 self.state['setlist']['sourceById']={tid:sources.get(tid,'operator') for tid in track_ids}
                 self.update(order=copy.deepcopy(order),queuedUpdate=None,
@@ -3372,6 +3376,8 @@ class DJSession:
                 self.event('Quick queue revision adopted. Playing cue preserved.','queue-applied')
                 return copy.deepcopy(order),None
             prepared=copy.deepcopy(q.get('partialPrepared') or q['prepared']);self.verify_analysis_receipts(prepared['analysis'])
+            if q.get('timedReserveScope') and not self.queue_revision_authorized(q):
+                return None
             remaining = None
             if q.get('partialTracks'):
                 committed_ids = [t['id'] for t in order]

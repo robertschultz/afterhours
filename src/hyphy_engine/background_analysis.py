@@ -304,6 +304,7 @@ class BackgroundAnalysis:
         self.duration_miss=None
         self.exact_track_failure=None
         self.exact_preparation=None
+        self.require_fresh_decode=False
         self.status='queued';self.message='Upcoming recordings waiting for background analysis.'
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
         self.owner_id=uuid.uuid4().hex;self.requested_load=None;self.cleanup_state={}
@@ -561,7 +562,7 @@ class BackgroundAnalysis:
                 cached=self.cache.get(track['id'])
                 timed = bool(s.get('entryCadence'))
                 from hyphy_engine import cue_planner
-                if cue_planner.cached_cue_preparation(cached,s['secondsPerTrack'],timed):
+                if not self.require_fresh_decode and cue_planner.cached_cue_preparation(cached,s['secondsPerTrack'],timed):
                     try:
                         cue_planner.measured_rows(cached);self.result.append(cached);continue
                     except (ValueError,OSError):pass
@@ -569,12 +570,16 @@ class BackgroundAnalysis:
                 evidence=track_analysis([checked])['tracks'][0]
                 waveform_ready = timed or bool(evidence.get('energyMap')) and verified_waveform(
                     track['engine']['selection_id'],evidence['duration'],evidence['energyMap']['reportDigest'])
-                if not evidence.get('energyMap') or not waveform_ready:
+                if self.require_fresh_decode or not evidence.get('energyMap') or not waveform_ready:
                     # Timed sets need verified audio features and replayed
                     # cues, but can skip the separate display waveform pass.
                     end=next((p['seconds'] for p in evidence['points'] if p['label']=='realEnd'),None)
-                    scan_track(client,checked,end,check=self.check,wait=self.wait,clock=self.clock,timeout=120,deck=self.deck,isolated=True)
+                    receipt=scan_track(client,checked,end,check=self.check,wait=self.wait,clock=self.clock,
+                                       timeout=120,deck=self.deck,isolated=True)
                     evidence=track_analysis([checked],require_duration_match=True)['tracks'][0]
+                    if (self.require_fresh_decode
+                            and (evidence.get('energyMap') or {}).get('reportDigest') != receipt['reportDigest']):
+                        raise AudioAnalysisTimeout('The fresh decoder scan could not be verified for this recording.')
                     if not timed:
                         self.message='Preparing waveform · '+track['title']
                         scan_waveform(client,checked,evidence,check=self.check,wait=self.wait,clock=self.clock,timeout=120,deck=self.deck,isolated=True)

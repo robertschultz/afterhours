@@ -10,6 +10,11 @@ from hyphy_engine.dj_bridge import BridgeError,as_bool
 from hyphy_engine import cue_planner
 
 
+def fresh_curator_recording_ids(draft):
+    reserve = draft.get('timedReserveScope') or {}
+    return frozenset(reserve.get('trackIds',())) if reserve.get('source')=='curator-reference' else frozenset()
+
+
 class PreparationPool:
     def __init__(self,session,revision,tracks,cache=None):
         self.session=session;self.revision=revision;self.tracks=copy.deepcopy(tracks)
@@ -27,6 +32,9 @@ class PreparationPool:
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
         draft = state.get('queuedUpdate') or {}
+        self.fresh_decode_ids = fresh_curator_recording_ids(draft) if draft.get('id')==revision else frozenset()
+        for track_id in self.fresh_decode_ids:
+            self.cache.pop(track_id,None)
         self.automatic_ids = frozenset()
         self.exact_handles = None
         loader = getattr(session,'loader',None)
@@ -166,6 +174,7 @@ class PreparationPool:
                 job=BackgroundAnalysis(self.session,self.revision,[track],self.cache,deck=deck)
                 job.authorize=self.authorize
                 job.exact_preparation=self.exact_handles.get(track['id'])
+                job.require_fresh_decode=track['id'] in self.fresh_decode_ids
                 self.jobs.append(job);active.append(job);loading=job;break
             if not active:
                 self.error='Both preparation decks are in use. Current playback keeps priority.';self.done=True;return

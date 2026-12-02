@@ -383,6 +383,21 @@ class HyphyCuratorRefill:
         fresh = tuple(row for row in rows if normalized(f"{row['artist']} {row['title']}") not in excluded)
         return fresh, self.requested_at+PENDING_LOOKUP_SECONDS
 
+    def ready_native_hints(self, state, order, style):
+        """Read this set's exact native leads without scheduling new discovery."""
+        command = ((state.get('copilot') or {}).get('command') or {}).get('id')
+        if (not self.enabled or not self.key or self.key[0] != hint_key(state,order,style)
+                or self.requested_command != command
+                or not 0 <= self.clock()-self.requested_at < PENDING_LOOKUP_SECONDS
+                or self.future is None or not self.future.done()):
+            return ()
+        try:
+            rows = self.future.result()
+        except Exception:
+            return ()
+        # A failed browser query does not invalidate a corroborated native ID.
+        return tuple(row for row in rows if isinstance(row,dict) and row.get('native_reference'))[:3]
+
     def retire_pending_hints(self):
         """Discard this result without overlapping workers that share search memory."""
         if self.pending_key is not None:

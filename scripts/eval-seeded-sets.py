@@ -1,0 +1,441 @@
+#!/usr/bin/env python3
+"""Replay spoken requests through Curator and Engine against a semantic booth."""
+from contextlib import ExitStack
+from datetime import date, datetime, timezone
+from functools import partial
+import argparse
+import json
+import os
+from pathlib import Path
+from random import Random
+from statistics import median
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import traceback
+from threading import Lock
+from time import perf_counter, sleep
+from unittest.mock import patch
+from uuid import NAMESPACE_OID, uuid5
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'tests/eval')]
+
+from test_isolation import test_environment
+
+PROMPTS = ROOT / 'tests/fixtures/curator-opening-prompts.json'
+DEFAULT_CASES = ('artist-daft-punk', 'artist-forrest-frank', 'title-one-more-time',
+                 'genre-disco', 'mood-late-vinyl', 'era-eighties-house')
+MOODS = {'mood-warmup':'House', 'mood-late-vinyl':'Deep House', 'mood-feel-good':'Disco',
+         'mood-slow-morning':'Jazz', 'mood-surprise':'House'}
+ARTIST_GENRES = {'Forrest Frank':'Contemporary Christian', 'Daft Punk':'French House',
+                 'Dom Dolla':'Tech House', 'Nina Simone':'Jazz', 'The Orb':'Ambient House',
+                 'Avicii':'Progressive House', 'Stardust':'French House'}
+
+
+def sources(case):
+    from seeded_decks import fixture_recording
+
+    opener = case['opener']
+    artist = opener.get('artist') or 'Fixture opener artist'
+    genre = (opener.get('genres') or [MOODS.get(case['id'], ARTIST_GENRES.get(artist, 'House'))])[0]
+    artist_pool = tuple(f'Fixture related artist {i}' for i in range(5))
+    title = opener.get('title') or 'Fixture opening track'
+    year = opener.get('startYear')
+    tail_providers = ('beatport', 'apple-music') if artist == 'Forrest Frank' else ('beatport',)
+    rows = [fixture_recording(0, title, artist, genre, 124, 'beatport', year + 5 if year else None)]
+    rows.extend(fixture_recording(index, f'Fixture cut {index:02d}',
+                                  artist_pool[(index-1) % len(artist_pool)], genre, 124,
+                                  tail_providers[index % len(tail_providers)], year + 5 if year else None)
+                for index in range(1, 67))
+    if case['category'] in ('genre', 'mood', 'era'):
+        wrong_genre = fixture_recording(70, f'{genre} guest cut', artist_pool[1], 'Gospel',
+                                        124, 'beatport', year+5 if year else None)
+        rows.insert(1, {**wrong_genre, 'fixtureDecoy':'genre'})
+    if year:
+        wrong_era = fixture_recording(71, f'{genre} anniversary single', artist_pool[2],
+                                      genre, 124, 'beatport', year+5)
+        rows.insert(2, {**wrong_era, 'fixtureDecoy':'era', 'fixtureReleaseYear':year+15})
+    base = rows[0]
+    alternate = fixture_recording(72, base['title']+' (Extended Mix)', base['artist'],
+                                  genre, 124, 'beatport', year+5 if year else None)
+    return [*rows, {**alternate, 'remix':'Extended Mix', 'fixtureDecoy':'edition'}], artist_pool
+
+
+class Catalog:
+    """Authored public results with exact relative popularity and release provenance."""
+
+    observed_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.recordings = tuple(self.recording(row) for row in rows)
+        self.dated_by_catalog = {row['catalog']['track_id']:self.dated_recording(row)
+                                 for row in rows if 'year' in row}
+        self.dated = tuple(self.dated_by_catalog.values())
+        self.page_offsets = []
+
+    def recording(self, row):
+        from hyphy_curator.catalog import Recording
+
+        provider = row['catalog']
+        return Recording(provider['provider'], provider['track_id'], row['title'], (row['artist'],),
+                         '', (row['genre'],), row['bpm'], camelot=row['camelot'], duration_seconds=row['duration'],
+                         version=row.get('remix'),
+                         popularity_percentile=99 if row is self.rows[0] or row.get('fixtureDecoy') in ('era','genre') else 60,
+                         popularity_observed_at=self.observed_at.isoformat())
+
+    @staticmethod
+    def dated_recording(row):
+        from hyphy_curator.opening import DatedRecording, ReleaseEvidence
+
+        provider = row['catalog']
+        identifier = '10000000-0000-0000-0000-' + provider['track_id'].zfill(12)
+        reference = ('musicbrainz', identifier)
+        url = 'https://musicbrainz.org/recording/' + identifier
+        release = date(row.get('fixtureReleaseYear', row['year']), 1, 1)
+        return DatedRecording(*reference, row['title'], (row['artist'],), url, (row['genre'],), row['bpm'],
+                              released_on=release, duration_seconds=row['duration'], camelot=row['camelot'],
+                              version=row.get('remix'),
+                              release_evidence=ReleaseEvidence(reference, release, url, 'year', row.get('remix')))
+
+    def historical_page(self, brief, *, hints=(), offset=0):
+        from hyphy_curator.opening import MAX_CATALOG_RESULTS
+
+        self.page_offsets.append(offset)
+        return self.dated[offset:offset+MAX_CATALOG_RESULTS]
+
+    def search_artist(self, name, *, limit):
+        from hyphy_engine.dj_discovery import normalized
+
+        return [row for row in self.recordings if normalized(row.artists[0]) == normalized(name)][:limit]
+
+    def search_genre(self, genre, *, limit, page):
+        from hyphy_engine.dj_discovery import normalized
+
+        matches = [row for row in self.recordings if normalized(row.genres[0]) == normalized(genre)]
+        return matches[page*limit:(page+1)*limit]
+
+
+class SeededSet:
+    def __init__(self, case, handoffs, drop_after):
+        from hyphy_curator.artist_relations import ArtistRelationCache
+        from hyphy_engine.dj_agent import DJAgent
+        from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill
+        from hyphy_engine.vdj_session import DJSession
+        from seeded_analysis import DecodedEvidence
+        from seeded_decks import FixtureTransport
+
+        self.case, self.handoffs, self.drop_after = case, handoffs, drop_after
+        self.rows, self.related = sources(case)
+        self.catalog = Catalog(self.rows)
+        self.decks = FixtureTransport(self.rows)
+        self.decoded = DecodedEvidence(self.rows)
+        self.curator = HyphyCuratorRefill(enabled=True, clock=self.decks.monotonic,
+                                         artist_relations=ArtistRelationCache(lookup=self.artist_radio))
+        self.session = DJSession(Lock(), playback=self.decks, catalog=self.decks, loader=self.decks,
+                                 discovery=self.curator)
+        self.session.native_analysis = True
+        self.session.sleep = self.advance
+        self.opening_decisions = 0
+        self.agent = DJAgent(self.session, evaluator=self.empty_planner,
+                             clock=self.decks.time, opening_resolver=self.opening)
+        self.failure_at = None
+        self.stop_reason = None
+        self.reserve_at_entries = {}
+        self.offered_decoys = set()
+        self.covered_at = None
+
+    def opening(self, text, candidates, crate):
+        from hyphy_curator.opening import recommend_opening
+        from hyphy_engine import curated_opening
+
+        opener = self.case['opener']
+        year = opener.get('startYear')
+        genre = self.rows[0]['genre']
+        decision = {'mode':'open', 'artist':opener.get('artist'), 'title':opener.get('title'),
+                    'genres':[genre] if self.case['category'] in ('mood', 'genre', 'era') else [],
+                    'start_year':year, 'end_year':year+9 if year else None}
+
+        def rank(brief, **options):
+            self.opening_decisions += 1
+            if self.catalog.dated:
+                return recommend_opening(brief, as_of=self.catalog.observed_at, **options)
+            return recommend_opening(brief, discover=lambda _, **__: self.catalog.recordings,
+                                     as_of=self.catalog.observed_at, **options)
+
+        return curated_opening.resolve(text, candidates, crate, interpreter=lambda _: decision, recommender=rank)
+
+    def artist_radio(self, artist, artist_id, observed_at):
+        from hyphy_curator.catalog import ArtistRadio
+        from hyphy_engine.dj_discovery import normalized
+
+        def public_id(name):
+            return str(uuid5(NAMESPACE_OID, normalized(name)))
+
+        identity = public_id(artist)
+        if artist_id and artist_id != identity:
+            raise ValueError('Fixture artist binding changed.')
+        names = tuple((public_id(name), name) for name in self.related if normalized(name) != normalized(artist))
+        return ArtistRadio(identity, artist, observed_at,
+                           'https://api.listenbrainz.org/1/lb-radio/artist/' + identity, (), names)
+
+    @staticmethod
+    def empty_planner(packet):
+        # Only the real Curator can propose music in this run.
+        return {'reply':'', 'direction':'', 'reason':'No fixture planner changes.',
+                'trackIds':[], 'search':None, 'mixTransitions':None}, {'responseId':'seeded-fixture'}
+
+    def advance(self, seconds):
+        self.session.check()
+        self.decks.sleep(seconds)
+        # A scoped lookup can read SQLite on a separate worker. Give the
+        # worker CPU time before advancing a synthetic deadline.
+        if (self.catalog.dated or self.session.state.get('curatorOpeningGenres')) and (
+                self.curator.future and not self.curator.future.done()):
+            sleep(.002)
+        with self.session.lock:
+            state = self.session.state
+            if state['phase']=='playing' and state['index']>=0:
+                self.reserve_at_entries.setdefault(state['index'], len(state['order'])-state['index']-1)
+                if not self.offered_decoys:
+                    # Include tempting native cache candidates in addition to
+                    # the authored public catalog pages and exact lookups.
+                    for row in self.rows:
+                        if row.get('fixtureDecoy'):
+                            self.session.remember_record(row, source='seeded evaluation catalog', query=row['title'])
+                            self.offered_decoys.add(row['id'])
+            advanced = {row['recordingId'] for row in self.decks.advancing_starts}
+            confirmed = sum(link.get('verified') is True and link['from'] in advanced and link['to'] in advanced
+                            for link in state['transitions'])
+            if confirmed >= self.handoffs:
+                self.covered_at = self.decks.seconds
+                self.stop_reason = 'coverage reached'
+                self.session.stop()
+            elif self.decks.seconds >= self.handoffs*30+300:
+                self.stop_reason = 'simulated time limit'
+                self.session.stop()
+            elif self.drop_after and self.failure_at is None and state['phase'] == 'playing':
+                self.drop_stream(state)
+
+    def drop_stream(self, state):
+        index = self.drop_after
+        if state['index'] != index or not self.session.pair_decks or len(state['order']) <= index+1:
+            return
+        outgoing, incoming = self.session.pair_decks
+        with self.decks.lock:
+            current, successor = (self.decks.decks[number] for number in (outgoing, incoming))
+            if (not current.playing or current.clock < 20 or not successor.track or successor.playing
+                    or current.track['id'] != state['order'][index]['id']
+                    or successor.track['id'] != state['order'][index+1]['id']):
+                return
+            current.playing = False
+            self.failure_at = self.decks.seconds
+            self.decks.dropped_recording = current.track['id']
+
+    def run(self, timeout):
+        from hyphy_curator import opening, sources as public_sources
+        from hyphy_engine import copilot_commands, cue_planner, opening_playback, vdj_discovery, vdj_session
+
+        with ExitStack() as stack:
+            for module in (vdj_session, opening_playback, vdj_discovery, copilot_commands):
+                stack.enter_context(patch.object(module, 'time', self.decks))
+            stack.enter_context(patch.object(vdj_session, 'CatalogSearch',
+                partial(vdj_discovery.CatalogSearch, clock=self.decks.monotonic)))
+            for module in (vdj_session, opening_playback):
+                stack.enter_context(patch.object(module, 'BackgroundAnalysis', self.decoded.pool))
+            stack.enter_context(patch.object(cue_planner, 'read_scan', self.decoded.read_scan))
+            stack.enter_context(patch.object(public_sources, 'public_catalog_search', lambda: self.catalog))
+            stack.enter_context(patch.object(opening, '_musicbrainz_recordings', self.catalog.historical_page))
+            stack.enter_context(patch.object(opening, '_HISTORICAL_CATALOG', opening._HistoricalCatalog()))
+            return self.drive(timeout)
+
+    def drive(self, timeout):
+        self.agent.enable(True, seconds=240, requests=6)
+        self.agent.message(self.case['prompt'], source='voice', message_id=self.case['id'],
+                           approved=True, approve_preparation=True)
+        deadline = perf_counter()+timeout
+        while perf_counter() < deadline:
+            self.agent.tick()
+            workers = (self.session.worker, self.agent.worker)
+            if not any(worker and worker.is_alive() for worker in workers):
+                if not (self.agent.curated_job or self.agent.awaiting_catalog or self.agent.playback_pending()):
+                    break
+            sleep(.002)
+        else:
+            self.stop_reason = 'worker deadline exceeded'
+            self.session.stop()
+        if self.session.worker:
+            self.session.worker.join(timeout=1)
+        return self.result()
+
+    def result(self):
+        from hyphy_engine.dj_discovery import credit, normalized
+        from hyphy_engine.track_metadata import remember_work, repeats_work
+
+        state = self.session.snapshot()
+        commands = [entry for entry in self.decks.audit if entry['kind'] in ('start', 'start_synced')]
+        started = self.decks.advancing_starts
+        recovering = [entry for entry in self.decks.audit if entry['kind']=='fixture-stream-promoted']
+        landed = [(a['recordingId'], b['recordingId']) for a,b in zip(started, started[1:])]
+        confirmed = [(link['from'],link['to']) for link in state['transitions'] if link.get('verified') is True]
+        emergency = (self.decks.dropped_recording, recovering[0]['recordingId']) if len(recovering)==1 else None
+        expected = [pair for pair in landed if pair != emergency]
+        def intervals(timestamp):
+            return [round(b[timestamp]-a[timestamp],4) for a,b in zip(started,started[1:])
+                    if (a['recordingId'],b['recordingId'])!=emergency]
+
+        observed_intervals = intervals('firstAdvancingReadAt')
+        command_intervals = intervals('commandAt')
+        errors = [abs(value-30) for value in observed_intervals]
+        ids = [entry['recordingId'] for entry in started]
+        rows = {row['id']: row for row in self.rows}
+        played = [rows[recording] for recording in ids]
+        adjacent = sum(bool(credit(a['artist']) & credit(b['artist'])) for a,b in zip(played, played[1:]))
+        played_works = (set(), set())
+        duplicate_works = 0
+        for row in played:
+            duplicate_works += repeats_work(row, played_works)
+            remember_work(played_works, row)
+        coverage_end = round(self.covered_at if self.covered_at is not None else self.decks.seconds, 3)
+        gaps = [at for at,audible in self.decks.timeline[self.decks.first_on_air_sample:]
+                if not audible and started and at <= coverage_end]
+        outside_gap = gaps
+        recovery_seconds = None
+        if emergency and self.failure_at is not None:
+            endpoint = recovering[0]['at']
+            outside_gap = [at for at in gaps if not round(self.failure_at,3) < at <= round(endpoint,3)]
+            recovery_seconds = round(endpoint-self.failure_at,4)
+        paused = not any(deck.playing for deck in self.decks.decks.values())
+        opener = self.case['opener']
+        first = played[0] if played else {}
+        opened = (self.opening_decisions==1 and bool(started) and
+                  (not opener.get('artist') or normalized(opener['artist']) in credit(first.get('artist'))) and
+                  (not opener.get('title') or normalized(first.get('title'))==normalized(opener['title'])) and
+                  any(event['kind']=='curated-opening' and event['recordingId']==ids[0]
+                      for event in self.decks.audit))
+        stayed_in_genre = bool(played) and all(row['genre']==played[0]['genre'] for row in played)
+        command_order = [(row['deck'],row['recordingId'],row['at']) for row in commands]
+        advances = [(row['deck'],row['recordingId'],row['commandAt']) for row in started]
+        decoys = {row['id']:row['fixtureDecoy'] for row in self.rows if 'fixtureDecoy' in row}
+        invalid_decoys = [decoys[record] for record in ids if decoys.get(record) in ('genre','era')]
+        scope_checks = {'guardedOpener':opened, 'linkedOccurrences':confirmed==expected,
+                        'commandsHaveAdvancingReadback':command_order==advances,
+                        'decoysWereOffered':self.offered_decoys==decoys.keys(),
+                        'genreAndEraDecoysRejected':not invalid_decoys,
+                        'openerEditionNotReplayed':not any(decoys.get(record)=='edition' for record in ids),
+                        'uniqueWorks':duplicate_works==0,
+                        'handoffHorizon':len(confirmed)>=self.handoffs, 'adjacentArtistRotation':adjacent==0,
+                        'uniqueRecordings':len(set(ids))==len(ids), 'genreContinued':stayed_in_genre,
+                        'pausedAtStop':paused and state['phase']=='stopped' and self.stop_reason=='coverage reached',
+                        'cadenceWithinTwoSeconds':bool(errors and max(errors)<=2)}
+        era_identities = {}
+        if year := opener.get('startYear'):
+            def expected_release(row):
+                recording = self.catalog.dated_by_catalog.get(row['catalog']['track_id'])
+                if not recording or not recording.release_evidence:
+                    return None
+                proof = recording.release_evidence
+                return {'year':proof.first_released_on.year, 'sourceUrl':proof.source_url,
+                        'recordingReference':list(proof.recording_reference), 'precision':proof.precision}
+
+            committed = {row['id']:row.get('firstRelease') for row in state['order']}
+            era_identities = {row['id']:committed.get(row['id']) for row in played}
+            scope_checks['eraContinued'] = bool(played) and all(
+                (proof := expected_release(row)) and year <= proof['year'] < year+10
+                and proof==era_identities[row['id']] for row in played)
+        scope_checks['semanticMixerSignalOutsideFault']=not outside_gap
+        if self.drop_after is not None:
+            scope_checks['recoveredExactSuccessor']=bool(emergency and emergency in landed and
+                                                        recovery_seconds is not None and 0 < recovery_seconds <= 2)
+        reserve = list(self.reserve_at_entries.values())
+        rolling_reserve = [remaining for position, remaining in self.reserve_at_entries.items() if position>0]
+        active_since_readback = (self.decks.playback_seconds - started[0]['activePlaybackAt']) if started else 0
+        return {
+            'case':self.case['id'], 'request':self.case['prompt'], 'status':'pass' if all(scope_checks.values()) else 'fail',
+            'targetHandoffs':self.handoffs, 'verifiedHandoffs':len(confirmed), 'fixtureStarts':len(started),
+            'fixtureStartCommands':len(commands),
+            'fixtureActiveSecondsAfterAdvancingRead':round(active_since_readback,4),
+            'medianTimingErrorSeconds':round(median(errors),4) if errors else None,
+            'worstTimingErrorSeconds':round(max(errors),4) if errors else None,
+            'advancingDeckIntervalsSeconds':observed_intervals, 'commandIntervalsSeconds':command_intervals,
+            'advancingDeckReceipts':started,
+            'fixtureProviders':sorted({row['catalog']['provider'] for row in played}),
+            'historicalPageOffsets':sorted(set(self.catalog.page_offsets)), 'adjacentSharedArtistCount':adjacent,
+            'fixtureGapSamples':gaps, 'fixtureGapSamplesOutsideFault':outside_gap,
+            'fixtureEmergencyCut':emergency, 'fixtureRecoverySeconds':recovery_seconds,
+            'releaseReceipts':era_identities,
+            'offeredDecoys':sorted(decoys[record] for record in self.offered_decoys),
+            'rejectedGenreAndEraDecoys':sorted(set(decoys.values())-{'edition'}-set(invalid_decoys)),
+            'duplicateWorkCount':duplicate_works,
+            'queueReserveAtEntries':{'observations':len(reserve), 'minimum':min(reserve,default=None),
+                                     'median':median(reserve) if reserve else None,
+                                     'minimumAfterOpener':min(rolling_reserve,default=None)},
+            'statusMessage':state['message'], 'finishReason':self.stop_reason or 'engine settled',
+            'checks':scope_checks,
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--case',action='append',help='Select a spoken prompt ID. Repeat to run several.')
+    parser.add_argument('--seed',type=int,help='Draw one prompt per artist, title, genre, era, and mood category.')
+    parser.add_argument('--handoffs',type=int,choices=(30,40),default=40)
+    parser.add_argument('--drop-after',type=int,help='Drop the active stream once after this many handoffs.')
+    parser.add_argument('--timeout',type=float,default=90)
+    parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
+    options = parser.parse_args()
+    if options.case and options.seed is not None:
+        parser.error('Choose explicit cases or a random seed.')
+    if options.drop_after is not None and not 0 < options.drop_after < options.handoffs:
+        parser.error('Choose a stream drop after one handoff and before the final handoff.')
+    if not 0 < options.timeout < float('inf'):
+        parser.error('Use a positive, finite worker timeout.')
+    corpus = {row['id']:row for row in json.loads(PROMPTS.read_text())}
+    selection = options.case or DEFAULT_CASES
+    if options.seed is not None:
+        rng = Random(options.seed)
+        selection = [rng.choice([key for key in corpus if key.startswith(prefix + '-')])
+                     for prefix in ('artist','title','genre','era','mood')]
+    if missing := set(selection) - corpus.keys():
+        parser.error('Unknown prompt IDs: ' + ', '.join(sorted(missing)))
+    if options.worker:
+        if len(selection)!=1:
+            parser.error('A worker runs exactly one case.')
+        with test_environment():
+            try:
+                run = SeededSet(corpus[selection[0]], options.handoffs, options.drop_after)
+                score = run.run(options.timeout)
+                print(json.dumps(score, allow_nan=False), flush=True)
+            except BaseException:
+                traceback.print_exc()
+                sys.stderr.flush()
+                os._exit(2)
+            # The parent owns cleanup. Exit without restoring sockets while a
+            # fixture worker might still be finishing a queued operation.
+            os._exit(0)
+
+    rows = []
+    for key in selection:
+        command = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', '--case', key,
+                   '--handoffs', str(options.handoffs), '--timeout', str(options.timeout)]
+        if options.drop_after is not None:
+            command += ['--drop-after', str(options.drop_after)]
+        try:
+            with TemporaryDirectory(prefix='hyphy-seeded-set-') as directory:
+                completed = subprocess.run(command, capture_output=True, text=True, timeout=options.timeout+5,
+                                           env={**os.environ,'TMPDIR':directory})
+            if completed.returncode:
+                rows.append({'case':key, 'status':'runner-error', 'message':completed.stderr.strip()})
+            else:
+                rows.append(json.loads(completed.stdout))
+        except subprocess.TimeoutExpired:
+            rows.append({'case':key, 'status':'runner-error', 'message':'Fixture subprocess exceeded its deadline.'})
+    print(json.dumps({'scope':'semantic deck, decoded features, and catalog fixtures',
+                      'unverified':['live speech', 'real providers', 'native audio', 'mix sound quality'],
+                      'cases':rows}, indent=2, allow_nan=False))
+    return int(not all(row['status']=='pass' for row in rows))
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

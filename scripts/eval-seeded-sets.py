@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from datetime import date, datetime, timezone
 from functools import partial
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,8 @@ sys.path[:0] = [str(ROOT / 'src'), str(ROOT / 'tests/eval')]
 from test_isolation import test_environment
 
 PROMPTS = ROOT / 'tests/fixtures/curator-opening-prompts.json'
+EVIDENCE_SCOPE = 'Curator and Engine with authored interpretations, catalog, decoded features, and semantic decks'
+UNVERIFIED = ['language model interpretation', 'live speech', 'real providers', 'native audio', 'mix sound quality']
 DEFAULT_CASES = ('artist-daft-punk', 'artist-forrest-frank', 'title-one-more-time',
                  'genre-disco', 'mood-late-vinyl', 'era-eighties-house')
 MOODS = {'mood-warmup':'House', 'mood-late-vinyl':'Deep House', 'mood-feel-good':'Disco',
@@ -38,7 +41,8 @@ def sources(case):
 
     opener = case['opener']
     artist = opener.get('artist') or 'Fixture opener artist'
-    genre = (opener.get('genres') or [MOODS.get(case['id'], ARTIST_GENRES.get(artist, 'House'))])[0]
+    genre = (opener.get('genres') or [opener.get('fixtureGenre') or
+                                     MOODS.get(case['id'], ARTIST_GENRES.get(artist, 'House'))])[0]
     artist_pool = tuple(f'Fixture related artist {i}' for i in range(5))
     title = opener.get('title') or 'Fixture opening track'
     year = opener.get('startYear')
@@ -127,6 +131,8 @@ class SeededSet:
         from seeded_decks import FixtureTransport
 
         self.case, self.handoffs, self.drop_after = case, handoffs, drop_after
+        self.entry_seconds = case.get('entrySeconds', 30)
+        self.request_source = case.get('source', 'voice')
         self.rows, self.related = sources(case)
         self.catalog = Catalog(self.rows)
         self.decks = FixtureTransport(self.rows)
@@ -145,6 +151,7 @@ class SeededSet:
         self.reserve_at_entries = {}
         self.offered_decoys = set()
         self.covered_at = None
+        self.timed_policy_samples = set()
 
     def opening(self, text, candidates, crate):
         from hyphy_curator.opening import recommend_opening
@@ -196,6 +203,10 @@ class SeededSet:
             sleep(.002)
         with self.session.lock:
             state = self.session.state
+            if (self.case.get('timedOpening') and state['phase'] in ('playing','mixing')
+                    and (state.get('startup') or {}).get('id') and state.get('startedAt')):
+                self.timed_policy_samples.add((tuple(state.get('entryCadence') or ()),
+                                               state.get('entryCadenceAnchor')))
             if state['phase']=='playing' and state['index']>=0:
                 self.reserve_at_entries.setdefault(state['index'], len(state['order'])-state['index']-1)
                 if not self.offered_decoys:
@@ -212,7 +223,7 @@ class SeededSet:
                 self.covered_at = self.decks.seconds
                 self.stop_reason = 'coverage reached'
                 self.session.stop()
-            elif self.decks.seconds >= self.handoffs*30+300:
+            elif self.decks.seconds >= self.handoffs*self.entry_seconds+300:
                 self.stop_reason = 'simulated time limit'
                 self.session.stop()
             elif self.drop_after and self.failure_at is None and state['phase'] == 'playing':
@@ -248,19 +259,31 @@ class SeededSet:
             stack.enter_context(patch.object(public_sources, 'public_catalog_search', lambda: self.catalog))
             stack.enter_context(patch.object(opening, '_musicbrainz_recordings', self.catalog.historical_page))
             stack.enter_context(patch.object(opening, '_HISTORICAL_CATALOG', opening._HistoricalCatalog()))
+            stack.enter_context(patch.object(vdj_session, 'track_seconds', lambda: self.entry_seconds))
+            if self.case.get('timedOpening'):
+                stack.enter_context(patch.dict(os.environ,
+                    {'HYPHY_ENGINE_ROLLING_ENTRY_CADENCE':str(self.entry_seconds)}))
+            self.session.state['secondsPerTrack'] = self.entry_seconds
             return self.drive(timeout)
 
     def drive(self, timeout):
-        self.agent.enable(True, seconds=240, requests=6)
-        self.agent.message(self.case['prompt'], source='voice', message_id=self.case['id'],
+        if self.request_source == 'voice':
+            self.agent.enable(True, seconds=240, requests=6)
+        self.agent.message(self.case['prompt'], source=self.request_source, message_id=self.case['id'],
                            approved=True, approve_preparation=True)
         deadline = perf_counter()+timeout
+        quiet_since = None
         while perf_counter() < deadline:
             self.agent.tick()
             workers = (self.session.worker, self.agent.worker)
-            if not any(worker and worker.is_alive() for worker in workers):
-                if not (self.agent.curated_job or self.agent.awaiting_catalog or self.agent.playback_pending()):
-                    break
+            work_in_progress = any(worker and worker.is_alive() for worker in workers)
+            work_in_progress |= bool(self.agent.curated_job or self.agent.awaiting_catalog or self.agent.playback_pending())
+            if work_in_progress:
+                quiet_since = None
+            elif quiet_since is None:
+                quiet_since = perf_counter()
+            elif perf_counter() - quiet_since >= .08:
+                break
             sleep(.002)
         else:
             self.stop_reason = 'worker deadline exceeded'
@@ -287,7 +310,7 @@ class SeededSet:
 
         observed_intervals = intervals('firstAdvancingReadAt')
         command_intervals = intervals('commandAt')
-        errors = [abs(value-30) for value in observed_intervals]
+        errors = [abs(value-self.entry_seconds) for value in observed_intervals]
         ids = [entry['recordingId'] for entry in started]
         rows = {row['id']: row for row in self.rows}
         played = [rows[recording] for recording in ids]
@@ -329,6 +352,8 @@ class SeededSet:
                         'uniqueRecordings':len(set(ids))==len(ids), 'genreContinued':stayed_in_genre,
                         'pausedAtStop':paused and state['phase']=='stopped' and self.stop_reason=='coverage reached',
                         'cadenceWithinTwoSeconds':bool(errors and max(errors)<=2)}
+        if self.case.get('timedOpening'):
+            scope_checks['declaredTimingPolicy'] = self.timed_policy_samples == {((self.entry_seconds,),0)}
         era_identities = {}
         if year := opener.get('startYear'):
             def expected_release(row):
@@ -351,8 +376,25 @@ class SeededSet:
         reserve = list(self.reserve_at_entries.values())
         rolling_reserve = [remaining for position, remaining in self.reserve_at_entries.items() if position>0]
         active_since_readback = (self.decks.playback_seconds - started[0]['activePlaybackAt']) if started else 0
+        score_groups = {
+            'openingFit': ('guardedOpener', 'genreContinued', 'eraContinued'),
+            'queueContinuity': ('handoffHorizon', 'uniqueWorks', 'uniqueRecordings', 'adjacentArtistRotation'),
+            'mixTiming': ('cadenceWithinTwoSeconds', 'commandsHaveAdvancingReadback', 'linkedOccurrences', 'declaredTimingPolicy'),
+            'mixerContinuity': ('semanticMixerSignalOutsideFault', 'recoveredExactSuccessor', 'pausedAtStop'),
+        }
+        scores = {}
+        for group, names in score_groups.items():
+            observed_checks = [scope_checks[name] for name in names if name in scope_checks]
+            scores[group] = round(10 * sum(bool(check) for check in observed_checks) / len(observed_checks), 2)
+        score = round(sum(scores.values()) / len(scores), 2)
         return {
             'case':self.case['id'], 'request':self.case['prompt'], 'status':'pass' if all(scope_checks.values()) else 'fail',
+            'source': self.request_source, 'entrySeconds': self.entry_seconds,
+            'timedOpening': self.case.get('timedOpening', False),
+            'observedTimedPolicies': sorted(self.timed_policy_samples),
+            'receiptStatus': (self.agent.playback_request or {}).get('status'),
+            'receiptDetail': (self.agent.playback_request or {}).get('message'),
+            'score': score, 'scoreBreakdown': scores, 'scoreScope': EVIDENCE_SCOPE,
             'targetHandoffs':self.handoffs, 'verifiedHandoffs':len(confirmed), 'fixtureStarts':len(started),
             'fixtureStartCommands':len(commands),
             'fixtureActiveSecondsAfterAdvancingRead':round(active_since_readback,4),
@@ -380,19 +422,40 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--case',action='append',help='Select a spoken prompt ID. Repeat to run several.')
     parser.add_argument('--seed',type=int,help='Draw one prompt per artist, title, genre, era, and mood category.')
-    parser.add_argument('--handoffs',type=int,choices=(30,40),default=40)
+    parser.add_argument('--handoffs',type=int,choices=(15,30,40),default=40)
+    parser.add_argument('--fixtures', type=Path, default=PROMPTS, help='A generated or authored prompt corpus.')
+    parser.add_argument('--all', action='store_true', help='Run every prompt in the selected corpus.')
+    parser.add_argument('--timed-opening', action='store_true', help='Exercise supported timed rolling openers.')
+    parser.add_argument('--entry-seconds', type=int, choices=(30,60),
+                        help='Use the same entry interval for every selected fixture.')
+    parser.add_argument('--workers', type=int, default=1, help='Process fixtures independently in parallel, up to eight.')
+    parser.add_argument('--jsonl', type=Path, help='Save each completed result to a new local JSONL file.')
     parser.add_argument('--drop-after',type=int,help='Drop the active stream once after this many handoffs.')
     parser.add_argument('--timeout',type=float,default=90)
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     options = parser.parse_args()
-    if options.case and options.seed is not None:
-        parser.error('Choose explicit cases or a random seed.')
+    if sum((bool(options.case), options.seed is not None, options.all)) > 1:
+        parser.error('Choose explicit cases, all cases or a random sample.')
+    if not 1 <= options.workers <= 8:
+        parser.error('Choose one to eight workers.')
     if options.drop_after is not None and not 0 < options.drop_after < options.handoffs:
         parser.error('Choose a stream drop after one handoff and before the final handoff.')
     if not 0 < options.timeout < float('inf'):
         parser.error('Use a positive, finite worker timeout.')
-    corpus = {row['id']:row for row in json.loads(PROMPTS.read_text())}
-    selection = options.case or DEFAULT_CASES
+    fixtures = options.fixtures.resolve()
+    records = json.loads(fixtures.read_text())
+    corpus = {row['id']:row for row in records}
+    if len(corpus) != len(records) or any(
+        row.get('source', 'voice') not in ('voice', 'typed') or row.get('entrySeconds', 30) not in (30, 60)
+        for row in records
+    ):
+        parser.error('Prompt IDs must be distinct and playback settings valid.')
+    for row in records:
+        if options.entry_seconds is not None:
+            row['entrySeconds'] = options.entry_seconds
+        if options.timed_opening:
+            row['timedOpening'] = True
+    selection = options.case or (list(corpus) if options.all else DEFAULT_CASES)
     if options.seed is not None:
         rng = Random(options.seed)
         selection = [rng.choice([key for key in corpus if key.startswith(prefix + '-')])
@@ -415,10 +478,14 @@ def main():
             # fixture worker might still be finishing a queued operation.
             os._exit(0)
 
-    rows = []
-    for key in selection:
+    def exercise(key):
         command = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', '--case', key,
-                   '--handoffs', str(options.handoffs), '--timeout', str(options.timeout)]
+                   '--handoffs', str(options.handoffs), '--timeout', str(options.timeout),
+                   '--fixtures', str(fixtures)]
+        if options.entry_seconds is not None:
+            command += ['--entry-seconds', str(options.entry_seconds)]
+        if options.timed_opening:
+            command += ['--timed-opening']
         if options.drop_after is not None:
             command += ['--drop-after', str(options.drop_after)]
         try:
@@ -426,14 +493,21 @@ def main():
                 completed = subprocess.run(command, capture_output=True, text=True, timeout=options.timeout+5,
                                            env={**os.environ,'TMPDIR':directory})
             if completed.returncode:
-                rows.append({'case':key, 'status':'runner-error', 'message':completed.stderr.strip()})
-            else:
-                rows.append(json.loads(completed.stdout))
+                return {'case':key, 'status':'runner-error', 'message':completed.stderr.strip()}
+            return json.loads(completed.stdout)
         except subprocess.TimeoutExpired:
-            rows.append({'case':key, 'status':'runner-error', 'message':'Fixture subprocess exceeded its deadline.'})
-    print(json.dumps({'scope':'semantic deck, decoded features, and catalog fixtures',
-                      'unverified':['live speech', 'real providers', 'native audio', 'mix sound quality'],
-                      'cases':rows}, indent=2, allow_nan=False))
+            return {'case':key, 'status':'runner-error', 'message':'Fixture subprocess exceeded its deadline.'}
+
+    rows = []
+    with ExitStack() as stack:
+        journal = stack.enter_context(options.jsonl.open('x')) if options.jsonl else None
+        workers = stack.enter_context(ThreadPoolExecutor(max_workers=options.workers))
+        for result in workers.map(exercise, selection):
+            rows.append(result)
+            if journal:
+                journal.write(json.dumps(result, allow_nan=False) + '\n')
+                journal.flush()
+    print(json.dumps({'scope':EVIDENCE_SCOPE, 'unverified':UNVERIFIED, 'cases':rows}, indent=2, allow_nan=False))
     return int(not all(row['status']=='pass' for row in rows))
 
 

@@ -508,7 +508,10 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
     sources = {**committed_sources, **staged_sources}
     cadence = snapshot.get('entryCadence')
     cadence_anchor = snapshot.get('entryCadenceAnchor', 0)
-    protected_cues = max(protected, snapshot.get('index',-1)+2) if snapshot.get('active') else protected
+    # Protect a cued successor only when it exists in the current plan. A solo
+    # opener has no incoming cue to freeze in the first staged revision.
+    protected_cues = (max(protected,min(len(old['orderIds']),snapshot.get('index',-1)+2))
+                      if snapshot.get('active') else protected)
     committed_cues = {row['trackId']:row['id'] for row in old.get('selections',())} if fit_provisional_tail else {}
     last_index = len(order)-1
     alternatives = {}

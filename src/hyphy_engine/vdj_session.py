@@ -2492,7 +2492,7 @@ class DJSession:
     def discover_more(self, query, artist='', genre='', bpm_min=40, bpm_max=300, recheck_missing=False,
                       external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
                       opening_ready=None, search_services=False, opening_match=False, opening_pick=None,
-                      opening_shortlist=(), opening_recovery=None, manual_playing=None):
+                      opening_shortlist=(), opening_recovery=None, manual_playing=None, *, _replace_catalog=None):
         # Curator may suggest exact search leads but never supplies a recording
         # handle. Keep these ordered separately from ordinary catalog requests.
         if opening_recovery is not None and (not opening_shortlist
@@ -2523,10 +2523,18 @@ class DJSession:
             if opening_shortlist and (self.state['active'] or (self.state['order'] and not manual_playing)):
                 raise ValueError('An opening shortlist needs an idle booth with no selected queue.')
             job = self.catalog_job
-            if (isinstance(getattr(job,'related_prefetch',None),RelatedArtist) and not job.done
-                    and not job.related_prefetch_running):
-                job.finish('Related-artist search yielded the catalog.')
-            if self.catalog_job and not self.catalog_job.done:raise ValueError('A crate search is already in progress.')
+            if _replace_catalog is not None:
+                previous, message = _replace_catalog
+                if (job is None or job is not previous or previous.done or not previous.rolling
+                        or previous.external_request_id is not None or previous.related_prefetch_running
+                        or self.cancel.is_set() or not self.state['active'] or self.state['phase'] != 'playing'):
+                    raise ValueError('The automatic catalog search changed before replacement.')
+            else:
+                if (isinstance(getattr(job,'related_prefetch',None),RelatedArtist) and not job.done
+                        and not job.related_prefetch_running):
+                    job.finish('Related-artist search yielded the catalog.')
+                if job and not job.done:
+                    raise ValueError('A crate search is already in progress.')
             job=CatalogSearch(self,terms,artist,genre,bpm_min,bpm_max,recheck_missing=recheck_missing,
                               external_request_id=external_request_id,authorize=authorize,finish=finish,
                               opening_nonce=opening_nonce,required_folder=required_folder,opening_ready=opening_ready,
@@ -2541,6 +2549,8 @@ class DJSession:
             if self.state['active']:
                 if self.state['phase'] not in ('playing','mixing','loading'):
                     raise ValueError('Wait for current preparation to finish.')
+                if _replace_catalog is not None:
+                    previous.finish(message)
                 self.catalog_job=job;job.publish('queued','Crate search queued for a safe gap between transitions.')
                 return self.snapshot()
             previous_phase=self.state['phase']
@@ -2682,7 +2692,8 @@ class DJSession:
                                  or isinstance(getattr(job,'genre_page',None),tuple))
         tail_retry = getattr(job,'ordinary_tail_retry',False) is True
         exact_peer = getattr(job,'ordinary_curator_peer',False) is True
-        if (early_native or tail_retry or genre_search or trajectory_search or exact_peer
+        artist_rotation = getattr(job,'timed_artist_rotation',False) is True
+        if (early_native or tail_retry or genre_search or trajectory_search or exact_peer or artist_rotation
                 or isinstance(getattr(job,'related_prefetch',None),RelatedArtist)):
             if ((early_native or opening_genre_page and isinstance(getattr(job,'timed_scope',None),tuple))
                     and (self.state.get('queuedUpdate') or {}).get('status') == 'needs-analysis'):
@@ -2690,6 +2701,9 @@ class DJSession:
                 return
             if tail_retry or (opening_genre_page and not early_native and self.background_job is None):
                 lookahead_seconds = seconds_available
+            if artist_rotation:
+                tail = self.state['index'] == len(self.state['order'])-1
+                lookahead_seconds = seconds_available if tail else min(seconds_available,lookahead_seconds)
             self.service_related_artist(client,job,lookahead_seconds)
             return
         if isinstance(getattr(job,'timed_scope',None),tuple):
@@ -2733,9 +2747,12 @@ class DJSession:
             early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
             trajectory_search = (not early_native and (getattr(job,'trajectory_probe',False) is True
                                  or isinstance(getattr(job,'genre_page',None),tuple)))
+            artist_rotation = getattr(job,'timed_artist_rotation',False) is True
             exact_peer = (getattr(job,'ordinary_curator_peer',False) is True
-                          or getattr(job,'ordinary_tail_retry',False) is True)
-            reserve = (TIMED_CATALOG_RESERVE_SECONDS if trajectory_search or exact_peer else
+                          or getattr(job,'ordinary_tail_retry',False) is True
+                          or artist_rotation)
+            reserve = (RELATED_PREFETCH_YIELD_SECONDS if artist_rotation else
+                       TIMED_CATALOG_RESERVE_SECONDS if trajectory_search or exact_peer else
                        genre_redirect.CATALOG_RESERVE_SECONDS if genre_search else RELATED_PREFETCH_YIELD_SECONDS)
             margin = seconds_available - reserve
             remaining = job.deadline - job.clock()

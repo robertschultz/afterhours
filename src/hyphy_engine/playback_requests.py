@@ -2,6 +2,7 @@
 import re
 from difflib import SequenceMatcher
 
+from hyphy_engine.catalog import recording_digest
 from hyphy_engine.dj_discovery import HOUSE_STYLES, credit, normalized
 from hyphy_engine.genre_trajectory import MAX_ENTRIES, genre_label
 
@@ -186,6 +187,24 @@ def unspecified_music_query(text):
 def idle_decks(snapshot):
     return (not snapshot.get('active')
             and not any(deck.get('playing') for deck in (snapshot.get('telemetry') or {}).get('decks', [])))
+
+
+def manual_playing_scope(snapshot):
+    """Capture a single manual program deck for a request-scoped replacement."""
+    telemetry = snapshot.get('telemetry') or {}
+    decks = telemetry.get('decks') or ()
+    if any(deck.get('playing') not in (True, False) for deck in decks):
+        return None
+    playing = [deck for deck in decks if deck.get('playing') is True]
+    if len(playing) != 1:
+        return None
+    current = playing[0]
+    deck, identifier = current.get('deck'), current.get('id')
+    fader = telemetry.get('crossfader')
+    if (deck not in (1, 2) or not recording_digest(identifier)
+            or type(fader) not in (int, float) or not 0 <= fader <= 1):
+        return None
+    return {'deck': deck, 'id': identifier, 'crossfader': fader}
 
 
 def native_start_block(snapshot):

@@ -19,7 +19,7 @@ from hyphy_engine.audio_analysis import AudioAnalysisTimeout, AudioEndMarkerMiss
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.playback import PlaybackReadTimeout
-from hyphy_engine.vdj_catalog import AutomaticSpareOccupied, dispatch_empty_spare
+from hyphy_engine.vdj_catalog import AutomaticSpareOccupied, ExactRestoreFolderChanged, dispatch_empty_spare
 from hyphy_engine.vdj_mixing import loop_cleanup_descriptor
 
 class AnalysisCancelled(Exception):pass
@@ -477,6 +477,9 @@ class BackgroundAnalysis:
                             self.owned=False
                             self.requested_load=None
                             raise
+                        except ExactRestoreFolderChanged as error:
+                            self.record_restore_scope(arg, error)
+                            raise
                     else:
                         if target is not None and loader.paused_target(client,self.deck)!=target:
                             raise BridgeError('The target recording or controls changed before browser load; no load was sent.')
@@ -486,6 +489,27 @@ class BackgroundAnalysis:
                 self.serviced+=1
             except Exception as exc:value=exc
             response.put(value)
+    def record_restore_scope(self, request, error):
+        """Record only the relationships between folder witnesses."""
+        def matches(first, second):
+            return first == second if first and second else None
+
+        requested = request['folderId']
+        recording = (request['track'].get('engine') or {}).get('folder_id')
+        with self.session.lock:
+            committed = (self.session.folder or {}).get('id')
+            catalog = self.session.catalog_job
+            navigating = bool(catalog and not catalog.done
+                              and isinstance(getattr(catalog, 'service_navigation', None), tuple))
+            self.session.event(str(error), 'analysis', deck=self.deck, restoreScope={
+                'checkpoint': error.checkpoint,
+                'requestedFolderMatchesSession': matches(requested, committed),
+                'observedFolderMatchesSession': matches(error.observed_folder, committed),
+                'recordingFolderMatchesRequest': matches(recording, requested),
+                'knownRootNavigationPending': navigating,
+                'emptyTargetRequired': self.exact_preparation is not None,
+            })
+
     def load(self,helper,client,track,deck):
         self.session.availability.require_track(track)
         for attempt in range(1 if self.exact_preparation else 3):

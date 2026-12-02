@@ -216,6 +216,15 @@ class PausedTargetChanged(BridgeError):
     """A guarded first-successor Load declined an ownership change."""
 
 
+class ExactRestoreFolderChanged(BridgeError):
+    """The saved browser scope did not match a pre-Load native read."""
+
+    def __init__(self, checkpoint, observed_folder):
+        super().__init__('The catalog folder changed before exact restoration; no load was sent.')
+        self.checkpoint = checkpoint
+        self.observed_folder = observed_folder
+
+
 def paused_load_target(client, deck, *, require_empty=False):
     """Bind an exact restoration to the unchanged, paused target deck."""
     if type(deck) is not int or deck not in (1, 2, 3, 4):
@@ -382,13 +391,17 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
         client.send_text(f"set_var '{name}'", value)
         if client.query(read, 'text') != value:
             raise BridgeError('Exact restoration data was not verified; no load was sent.')
-        if not expected_folder or folder_state(client)['id'] != expected_folder:
-            raise BridgeError('The catalog folder changed before exact restoration; no load was sent.')
+        if not expected_folder:
+            raise ExactRestoreFolderChanged('missing-scope', None)
+        folder = folder_state(client)['id']
+        if folder != expected_folder:
+            raise ExactRestoreFolderChanged('before-target', folder)
         if as_bool(client.query('automix', 'bool')):
             raise BridgeError('Disable Automix before loading a deck manually')
         require_paused_target(client,deck,target,require_empty=require_empty,atomic=atomic_target is not None)
-        if folder_state(client)['id'] != expected_folder:
-            raise BridgeError('The catalog folder changed before exact restoration; no load was sent.')
+        folder = folder_state(client)['id']
+        if folder != expected_folder:
+            raise ExactRestoreFolderChanged('before-dispatch', folder)
         # Ownership is latched only after staging and all host checks. The
         # native Play guard remains atomic with Load. Cast the staged text
         # explicitly because Load treats a backtick expression as a filename.

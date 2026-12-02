@@ -497,6 +497,49 @@ class ExactRestoreTests(unittest.TestCase):
         job.request = request
         return peer, job, helper
 
+    def test_spare_exact_restore_reports_each_folder_check_without_loading(self):
+        for checkpoint in ('before-target', 'before-dispatch'):
+            with self.subTest(checkpoint=checkpoint):
+                session = self.session()
+                peer, job, helper = self.background(session=session)
+                job.exact_preparation = ExactRecording(identity(LOCATOR), LOCATOR)
+                helper.loader = session.loader
+                changed = 'synthetic:/private-operator-folder'
+
+                def move_browser():
+                    peer.values['get_browsed_folder_path'] = changed
+                    if checkpoint == 'before-dispatch':
+                        session.folder = {'id': identity(changed)}
+                        session.catalog_job = SimpleNamespace(done=False,service_navigation=('prior-root',10))
+
+                read = peer.query
+
+                def query(script, kind=None):
+                    if script == 'automix' and checkpoint == 'before-dispatch':
+                        move_browser()
+                    return read(script, kind)
+
+                if checkpoint == 'before-target':
+                    peer.after_stage = move_browser
+                peer.query = query
+                with self.assertRaisesRegex(BridgeError, 'catalog folder changed'):
+                    job.load(helper, peer, TRACK, 3)
+                self.assertFalse(peer.sent)
+                self.assertEqual(len(peer.stages), 1)
+                self.assertEqual(peer.variables['$hyphy_engine_restore_3'], '0.0')
+                self.assertEqual(job.load_dispatches, 0)
+                self.assertIsNone(job.requested_load)
+                details = session.state['events'][-1]['restoreScope']
+                self.assertEqual(details['checkpoint'], checkpoint)
+                pending = checkpoint == 'before-dispatch'
+                self.assertEqual(details['requestedFolderMatchesSession'], not pending)
+                self.assertEqual(details['observedFolderMatchesSession'], pending)
+                self.assertEqual(details['knownRootNavigationPending'], pending)
+                self.assertTrue(details['emptyTargetRequired'])
+                self.assertFalse(details['recordingFolderMatchesRequest'])
+                self.assertNotIn(changed, str(details))
+                self.assertNotIn(LOCATOR, str(details))
+
     def test_spare_same_folder_prefers_exact_provider_locator_over_browser_selection(self):
         beatport, apple_music = 'netsearch://bp317', 'netsearch://ap9317'
         session = self.session(beatport)

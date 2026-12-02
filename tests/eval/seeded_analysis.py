@@ -1,4 +1,6 @@
 """Fixed decoder feature windows for the semantic playback fixture."""
+from math import floor
+
 from hyphy_engine import cue_planner
 from seeded_decks import digest
 
@@ -6,8 +8,9 @@ from seeded_decks import digest
 class DecodedEvidence:
     """Deterministic decoded-feature fixtures. No file or plugin is read."""
 
-    def __init__(self, rows):
+    def __init__(self, rows, *, cadence=()):
         self.rows = {t['engine']['selection_id']: t for t in rows}
+        self.cadence = cadence
         self.scans = {}
         self.reports = {}
         self.generated = 0
@@ -35,9 +38,20 @@ class DecodedEvidence:
                       'duration': duration, 'variableTempo': False, 'energyMap': {
                           'reportDigest': report_digest, 'coverage': 1},
                       'points': [{'label': 'realEnd', 'seconds': duration}]}
+            blend = 16
+            exits = {64, 96, 128, 160, 192, 224, 256}
+            if self.cadence:
+                # A continuous synthetic recording has steady measured signal
+                # around the demand interval and a usable tail. Keep the sparse
+                # windows in default fixtures to exercise a genuine cue miss.
+                last_exit = 4 * floor(((duration - .5) / beat - blend) / 4)
+                exits.add(last_exit)
+                for interval in set(self.cadence):
+                    desired_bar = 4 * round(interval / beat / 4)
+                    exits.update(range(desired_bar - 8, desired_bar + 17, 4))
+                exits = {exit_beat for exit_beat in exits if 32 <= exit_beat <= last_exit}
             candidates = []
-            for exit_beat in (64, 96, 128, 160, 192, 224, 256):
-                blend = 16
+            for exit_beat in sorted(exits):
                 native = {'anchorBeat': 0, 'offsetBeats': 0, 'entryBeat': 0, 'entrySeconds': 0,
                           'introEndSeconds': blend * beat, 'exitBeat': exit_beat,
                           'exitSeconds': exit_beat * beat, 'endBeat': exit_beat + blend,

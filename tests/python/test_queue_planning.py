@@ -2983,7 +2983,7 @@ class QueuePlanningTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_exact_curator_preserves_handback_and_work_exclusions(self):
-        for case in ('co-credit','manual repeat','missing handle','public reference','genre changed',
+        for case in ('co-credit','manual repeat','missing handle','public reference','genre changed','quick draft',
                      'cue moved','catalog title changed'):
             with self.subTest(case=case):
                 self.session.crate.close()
@@ -3000,6 +3000,8 @@ class QueuePlanningTests(unittest.TestCase):
                     session.update(curatorOpeningGenres=['tech house'])
                 elif case=='cue moved':
                     session.state['telemetry']['decks'][1]['id']=native['e']['id']
+                elif case=='quick draft':
+                    session.update(mixStyle='quick')
                 reference = ('beatport',selected['catalog']['track_id'])
                 lead = {'public_reference' if case=='public reference' else 'native_reference':reference,
                         'artist':selected['artist'],
@@ -3286,6 +3288,33 @@ class QueuePlanningTests(unittest.TestCase):
         session.retire_stale_queue_revision()
         self.assertIsNone(session.state['queuedUpdate'])
         self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+
+    def test_ready_timed_reserve_cannot_commit_when_stop_is_pending(self):
+        for during_receipt in (False,True):
+            with self.subTest(during_receipt=during_receipt):
+                self.session.crate.close()
+                self.setUp()
+                session, ids, full, pending = self.stage_generic_timed_reserve()
+                pending['timedReserveScope']['source'] = 'curator-reference'
+                complete = Mock(done=True,error=None,revision=pending['id'],cache={},result=full['tracks'][3:])
+                complete.snapshot.return_value = {'message':'Replay-verified fixture'}
+                with (patch('hyphy_engine.vdj_session.BackgroundAnalysis',return_value=complete),
+                      patch.object(session,'verify_preparation_quarantine'),
+                      patch.object(session,'verify_analysis_receipts')):
+                    session.service_background(Mock(),22)
+                ready = session.state['queuedUpdate']
+                plan = session.state['executionPlan']
+                self.assertEqual(ready['status'],'ready')
+                if not during_receipt:
+                    session.cancel.set()
+                with patch.object(session,'verify_analysis_receipts',side_effect=lambda _:session.cancel.set()) as check:
+                    self.assertIsNone(session.adopt_queue(0))
+                    self.assertEqual(check.call_count,int(during_receipt))
+                self.assertEqual(session.state['phase'],'playing')
+                self.assertIs(session.state['queuedUpdate'],ready)
+                self.assertIs(session.state['executionPlan'],plan)
+                self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+                self.assertIsNone(session.state.get('lastQueueApplication'))
 
     def test_fixed_timed_reserve_keeps_an_adopted_prefix_when_its_tail_loses_authority(self):
         session, ids, full, pending = self.stage_generic_timed_reserve()

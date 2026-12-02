@@ -1061,7 +1061,8 @@ class RollingQueue:
         folder = (session.folder or {}).get('id')
         provider = timed_reserve_provider(order,folder)
         plan = session.state.get('executionPlan') or {}
-        if (not callable(ready) or not provider or not session.native_analysis or state.get('resumeBlocked')
+        if (not callable(ready) or not provider or not session.native_analysis or state.get('mixStyle')!='phrase'
+                or state.get('resumeBlocked')
                 or not ordinary_curator_allowed(state) or plan.get('orderIds') != [row['id'] for row in order]
                 or getattr(loader,'supports_exact_automatic_preparation',False) is not True
                 or getattr(loader,'supports_scoped_load',False) is not True):

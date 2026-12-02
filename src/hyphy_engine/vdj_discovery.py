@@ -154,6 +154,7 @@ class CatalogSearch:
         self.related_witnesses = {}
         self.timed_reserve_scope = None
         self.timed_tail_retry_scope = None
+        self.timed_tail_retry_revoked = False
         self.timed_reserve_witnesses = {}
         self.timed_reserve_expires = None
         self.ordinary_tail_witness = None
@@ -425,6 +426,8 @@ class CatalogSearch:
         current_folder=s.catalog.folder(client)
         if self.required_folder is not None and current_folder['id']!=self.required_folder:
             if self.rolling:
+                if self.timed_tail_retry_scope is not None:
+                    self.timed_tail_retry_revoked = True
                 raise RollingCatalogRevoked()
             raise BridgeError('The opening catalog source changed before the artist correction could be verified.')
         def send(client, script):

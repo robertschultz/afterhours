@@ -5595,6 +5595,198 @@ class QueuePlanningTests(unittest.TestCase):
                         self.assertEqual(proof['artistRotation'],'continuity-fallback')
                         self.assertEqual(proof['recentCreditOverlap'],['graymaxx'])
 
+    def test_scoped_genre_rotation_searches_before_a_short_gap_artist_return(self):
+        cases = ('distance-two', 'distance-three', 'two-artist-cycle', 'no-runway', 'unmeasured-runway',
+                 'ready-fresh', 'existing-exact', 'artist-only', 'operator', 'no-provider', 'invalid-runway',
+                 'prepared-next', 'existing-unlinked', 'existing-foreign', 'existing-unbound-root')
+        for mode in cases:
+            with self.subTest(mode=mode):
+                self.session.crate.close()
+                self.setUp()
+                session = self.session
+                labels = ['a','b','c'] if mode in ('distance-three','two-artist-cycle') else ['a','b']
+                artists = {'a':'Ottawan', 'b':'Cerrone', 'c':'Donna Summer', 'r':'Ottawan', 'x':'Carol Douglas'}
+                if mode=='two-artist-cycle':
+                    artists.update(c='Ottawan',r='Cerrone')
+                if mode=='distance-three':
+                    artists['a'] = 'Ottawan, Collaborator'
+                rows = [{**track(key), 'artist':artist, 'genre':'Disco',
+                         'catalog':{'provider':'apple-music','track_id':str(index)},
+                         'engine':{'selection_id':locator_digest(f'netsearch://ap{index}')}}
+                        for index,(key,artist) in enumerate(artists.items(),11)]
+                if mode=='no-provider':
+                    for row in rows:
+                        row.pop('catalog')
+                index = 0 if mode=='prepared-next' else len(labels)-1
+                native = self.timed_set(labels,rows=rows,index=index,
+                                        seen=['r','x'] if mode=='ready-fresh' else ['r'])
+                direction = 'Ottawan only' if mode=='artist-only' else "Put on some disco. I'd like extended grooves."
+                session.update(agentDirection=direction,curatorOpeningGenres=['disco'],
+                               startup={'requestedIds':[native['a']['id']],'playingAt':1})
+                if mode=='distance-two':
+                    session.update(candidates=[row for row in session.state['candidates'] if row['id']!=native['x']['id']])
+                original = session.catalog_job
+                original.timed_scope = timed_catalog_scope(session.state,session.folder)
+                if mode=='artist-only':
+                    session.update(index=0,order=[native['a']])
+                if mode=='operator':
+                    session.update(timedContinuation=[{**native['r'],'queueSource':'operator'}])
+                if mode.startswith('existing-'):
+                    linked = None if mode=='existing-unlinked' else (
+                        'beatport' if mode=='existing-foreign' else 'apple-music','15')
+                    original_folder = original.required_folder = (
+                        None if mode=='existing-unbound-root' else session.folder['id'])
+                    original.rolling = True
+                    original.done = False
+                    original.rolling_owner = session.state['id'],session.state['startedAt']
+                    original_authorize = original.authorize = lambda: None
+                    original.set_rolling_seed(native['x']['artist'],native['x']['title'],exact_credits=True,
+                                              linked_provider_reference=linked)
+                    original_identity = original.rolling_identity
+                digest = locator_digest('netsearch://bp15')
+                foreign = {**native['x'],'id':'virtualdj:'+digest,
+                           'engine':{**native['x']['engine'],'selection_id':digest},
+                           'catalog':{'provider':'beatport','track_id':'15'}}
+                curator = Mock(enabled=True)
+                curator.hints.return_value = ({'artist':native['x']['artist'],'title':native['x']['title'],
+                                               'genres':('disco',)},)
+                curator.pending_hints.return_value = False
+                curator.related_artists.return_value = ()
+                roller = RollingQueue(curator)
+                clock = [100.]
+                runway = {'no-runway':0,'unmeasured-runway':None,'invalid-runway':float('nan')}.get(mode,28)
+                with patch('hyphy_engine.rolling_queue.monotonic',side_effect=lambda:clock[0]):
+                    roller.tick(session,28,lookahead_seconds=28,tail_runway=runway)
+                    if mode in ('distance-two','distance-three','two-artist-cycle','prepared-next'):
+                        job = session.catalog_job
+                        self.assertIsNot(job,original)
+                        self.assertIsNone(session.state['queuedUpdate'])
+                        self.assertEqual([row['id'] for row in session.state['order']],
+                                         [native[key]['id'] for key in labels])
+                        self.assertLessEqual(job.deadline-job.clock(),4)
+                        self.assertTrue(job.rolling_accepts(native['x']))
+                        self.assertFalse(job.rolling_accepts(native['r']))
+                        if mode!='two-artist-cycle':
+                            self.assertFalse(job.rolling_accepts(foreign))
+                        if mode=='distance-two':
+                            found = native['x']
+                            job.phase = 'read'
+                            client = Mock(catalog_step_budget=lambda _:nullcontext())
+                            clock[0] = 103.95
+                            def slow_archive(row, **options):
+                                clock[0] = 104.15
+                                return row, True
+
+                            with (patch.object(session.catalog,'folder',return_value=session.folder),
+                                  patch.object(session.catalog,'selected',return_value={
+                                      'id':found['engine']['selection_id'],'artist':found['artist'],'metadata':found}),
+                                  patch.object(session,'send'),
+                                  patch.object(session,'remember_record',side_effect=slow_archive) as archive):
+                                session.service_catalog(client,28)
+                            archive.assert_not_called()
+                            self.assertIn(found['id'],job.seen)
+                            self.assertIn(found['id'],[row['id'] for row in session.state['candidates']])
+                            self.assertEqual(session.positions[found['id']],{'position':0,'query':job.terms[0]})
+                            self.assertEqual((job.matched,job.added),(1,1))
+                        else:
+                            clock[0] += 4.01
+                        roller.tick(session,28,lookahead_seconds=28,tail_runway=28)
+                        self.assertTrue(job.done)
+                    elif mode=='existing-exact':
+                        self.assertIs(session.catalog_job,original)
+                        self.assertFalse(original.done)
+                        self.assertIsNone(session.state['queuedUpdate'])
+                        original.phase = 'read'
+                        with (patch.object(session.catalog,'folder',return_value=session.folder),
+                              patch.object(session.catalog,'selected',return_value={
+                                  'id':digest,'artist':foreign['artist'],'metadata':foreign}),
+                              patch.object(session,'send')):
+                            session.service_catalog(Mock(),28)
+                        self.assertEqual(original.examined,1)
+                        self.assertNotIn(foreign['id'],original.seen)
+                        clock[0] += 4.01
+                        roller.tick(session,28,tail_runway=28)
+                    else:
+                        self.assertIs(session.catalog_job,original)
+                        curator.hints.assert_not_called()
+                    if mode.startswith('existing-'):
+                        self.assertFalse(original.done)
+                        self.assertIs(original.rolling_identity,original_identity)
+                        self.assertIs(original.authorize,original_authorize)
+                        self.assertEqual(original.required_folder,original_folder)
+                        self.assertFalse(getattr(original,'timed_artist_rotation',False))
+                draft = session.state['queuedUpdate']
+                expected = native['x' if mode in ('distance-two','ready-fresh') else 'r']['id']
+                self.assertEqual(draft['tracks'][-1]['id'],expected)
+                if mode=='operator':
+                    self.assertEqual(draft['source'],'operator')
+                if mode=='prepared-next':
+                    self.assertEqual(draft['protectedIds'],[native[key]['id'] for key in labels])
+                    self.assertEqual(session.state['index'],index)
+
+    def test_owned_artist_lookup_publishes_only_inside_its_lease_with_current_metadata(self):
+        for mode in ('expired-read','expired-admission','conflicting-metadata','conflicting-selection','unread-details'):
+            with self.subTest(mode=mode):
+                self.session.crate.close()
+                self.setUp()
+                session = self.session
+                native = self.artist_rotation_fixture(['a','b','c'],['d'])
+                curator = Mock(enabled=True)
+                curator.hints.return_value = ({'artist':native['e']['artist'],'title':native['e']['title']},)
+                curator.pending_hints.return_value = False
+                curator.related_artists.return_value = ()
+                roller = RollingQueue(curator)
+                clock = [100.]
+                original_bound = session._bounded_candidates
+                row = native['e']
+                if mode=='expired-admission':
+                    session.update(candidates=[track for track in session.state['candidates'] if track['id']!=row['id']])
+                    session.positions[native['a']['id']] = {'position':2,'query':'Existing record'}
+                candidates_before = tuple(track['id'] for track in session.state['candidates'])
+                positions_before = dict(session.positions)
+
+                def selected(*args, **kwargs):
+                    if mode=='expired-read':
+                        clock[0] = 104.15
+                    metadata = {**row,'bpm':row['bpm']+1} if mode=='conflicting-metadata' else row
+                    identifier = 'changed' if mode=='conflicting-selection' else row['engine']['selection_id']
+                    return {'id':identifier,'artist':row['artist'],'metadata':metadata,
+                            'detail_read_complete':mode!='unread-details'}
+
+                def bound(records, **options):
+                    result = original_bound(records,**options)
+                    if mode=='expired-admission':
+                        self.assertIn(row['id'],[track['id'] for track in result])
+                        clock[0] = 104.15
+                    return result
+
+                with patch('hyphy_engine.rolling_queue.monotonic',side_effect=lambda:clock[0]):
+                    roller.tick(session,28,tail_runway=28)
+                    job = session.catalog_job
+                    self.assertTrue(job.timed_artist_rotation)
+                    self.assertIsNone(session.state['queuedUpdate'])
+                    job.phase = 'read'
+                    clock[0] = 103.95
+                    client = Mock(catalog_step_budget=lambda _:nullcontext())
+                    with (patch.object(session.catalog,'folder',return_value=session.folder),
+                          patch.object(session.catalog,'selected',side_effect=selected),
+                          patch.object(session,'send'),
+                          patch.object(session,'remember_record') as archive,
+                          patch.object(session,'_bounded_candidates',side_effect=bound) as trim):
+                        session.service_catalog(client,28)
+                    archive.assert_not_called()
+                    self.assertEqual(trim.call_count,int(mode=='expired-admission'))
+                    self.assertEqual(tuple(track['id'] for track in session.state['candidates']),candidates_before)
+                    self.assertEqual(session.positions,positions_before)
+                    self.assertNotIn(row['id'],job.seen)
+                    self.assertEqual((job.matched,job.added,job.per_term),(0,0,0))
+                    clock[0] = 104.15
+                    roller.tick(session,28,tail_runway=28)
+                    self.assertTrue(job.done)
+                    receipt = session.state['catalogSearch']
+                    self.assertEqual((receipt['matched'],receipt['added']),(0,0))
+                    self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['d']['id'])
+
     def test_timed_genre_artist_search_does_not_inherit_ordinary_only_authority(self):
         native = self.artist_rotation_fixture(['a','b','c'],['d'])
         session = self.session

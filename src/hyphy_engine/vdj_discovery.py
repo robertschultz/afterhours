@@ -541,7 +541,8 @@ class CatalogSearch:
         s=self.session;now=self.clock();s.check()
         if self.done:return
         tail_retry = getattr(self,'ordinary_tail_retry',False) is True
-        exact_peer = getattr(self,'ordinary_curator_peer',False) is True or tail_retry
+        artist_rotation = getattr(self,'timed_artist_rotation',False) is True and not self.related_prefetch
+        exact_peer = getattr(self,'ordinary_curator_peer',False) is True or tail_retry or artist_rotation
         scoped = self.rolling or self.timed_scope is not None or self.provisional_opening or (self.search_services and self.authorize is not None)
         guard = s.lock if scoped else nullcontext()
 
@@ -742,7 +743,7 @@ class CatalogSearch:
                       or (selected.get('folder') or {}).get('id')!=root['id']):
                     rejection = 'providerScope'
                 matches = rejection is None
-            if matches and (self.timed_reserve_scope or self.timed_tail_retry_scope):
+            if matches and (self.timed_reserve_scope or self.timed_tail_retry_scope or artist_rotation):
                 if selected['id'] != (track.get('engine') or {}).get('selection_id'):
                     rejection = 'recordingIdentity'
                 elif selected.get('detail_read_complete') is False:
@@ -837,7 +838,7 @@ class CatalogSearch:
                         # The speculative window has no spare budget for
                         # SQLite contention. Normal analysis archives accepted rows.
                         timed_witness = self.timed_reserve_scope or self.timed_tail_retry_scope
-                        if timed_witness:
+                        if timed_witness or artist_rotation:
                             body = timed_reserve_catalog_witness
                         else:
                             body = ordinary_tail_catalog_witness if tail_retry else related_catalog_witness
@@ -848,17 +849,27 @@ class CatalogSearch:
                             self.native_rejections['metadataConflict'] += 1
                         inserted = False
                         if usable:
-                            inserted=s.keep_catalog_candidate(track,term,self.position)
-                            if tail_retry:
-                                self.ordinary_tail_witness = track['id'], witness
-                            if self.related_prefetch:
-                                self.related_witnesses[track['id']] = witness
-                            if timed_witness:
-                                self.timed_reserve_witnesses[track['id']] = witness
+                            if artist_rotation:
+                                def authorize_artist_admission():
+                                    client.check_budget()
+                                    authorize()
+
+                                usable, inserted = s.keep_scoped_catalog_candidate(
+                                    track,term,self.position,authorize=authorize_artist_admission)
+                            else:
+                                inserted = s.keep_catalog_candidate(track,term,self.position)
+                            if usable:
+                                if tail_retry:
+                                    self.ordinary_tail_witness = track['id'], witness
+                                if self.related_prefetch:
+                                    self.related_witnesses[track['id']] = witness
+                                if timed_witness:
+                                    self.timed_reserve_witnesses[track['id']] = witness
                     else:
                         # Keep the archive record even if the working pool is full.
                         _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)
-                    self.seen.add(track['id'])
+                    if usable or not artist_rotation:
+                        self.seen.add(track['id'])
                     if usable:
                         if self.recovery_rows is not None:self.recovery_rows[track['id']]=track
                         if self.genre_page:self.genre_page_credits.update(names)
@@ -866,7 +877,8 @@ class CatalogSearch:
                         if self.opening_ready:self.opening_found.append(track['id'])
                         self.per_term+=int(inserted or self.reuse_matches)
                         self.added+=int(inserted)
-                if (matches and self.public_reference and (not tail_retry or (self.ordinary_tail_witness or (None,))[0]==track['id'])):
+                if (matches and self.public_reference and (not artist_rotation or track['id'] in self.seen)
+                        and (not tail_retry or (self.ordinary_tail_witness or (None,))[0]==track['id'])):
                     native = track.get('catalog') or {}
                     if (native.get('provider'), native.get('track_id')) == self.rolling_identity[-1]:
                         self.resolved_references[track['id']] = self.public_reference

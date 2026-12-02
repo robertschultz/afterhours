@@ -1,4 +1,5 @@
 """Cooperative metadata-only crate discovery. Never loads, seeks or plays audio."""
+from collections import Counter
 import copy
 from contextlib import nullcontext
 import re
@@ -141,6 +142,7 @@ class CatalogSearch:
         self.rolling_identity = None
         self.timed_scope = None
         self.rolling_accepts = None
+        self.last_rolling_rejection = None
         self.genre_page = None
         self.genre_page_next = 0
         self.genre_page_exhausted = False
@@ -155,6 +157,7 @@ class CatalogSearch:
         self.timed_reserve_scope = None
         self.timed_tail_retry_scope = None
         self.timed_tail_retry_revoked = False
+        self.timed_tail_rejections = Counter()
         self.timed_reserve_witnesses = {}
         self.timed_reserve_expires = None
         self.ordinary_tail_witness = None
@@ -228,6 +231,9 @@ class CatalogSearch:
 
     def finish(self,message=None,**evidence):
         self.done=True
+        if self.timed_tail_retry_scope is not None:
+            evidence.update(rowsExamined=self.examined, eligibleRows=self.matched,
+                            nativeRejections=dict(sorted(self.timed_tail_rejections.items())))
         if self.related_prefetch and message is None:
             message = f'Related-artist search verified {self.matched} exact catalog matches.'
         self.publish('complete',message or f'{self.added} new recordings added to the crate.')
@@ -534,6 +540,8 @@ class CatalogSearch:
                 # the next row only when this exact query proved one exists.
                 self.genre_page_skipped_row=True
                 self.examined+=1
+                if self.timed_tail_retry_scope is not None:
+                    self.timed_tail_rejections['unreadRow'] += 1
                 self.phase='skip-unreadable-row'
                 return
             if self.genre_page or exact_peer or (self.related_prefetch and isinstance(error,BridgeDeadlineReached)):
@@ -544,8 +552,10 @@ class CatalogSearch:
                 raise
             selected=None
         matches=False
+        rejection = None
         if selected:
             track=selected['metadata'];bpm=track.get('bpm')
+            self.last_rolling_rejection = None
             if self.recheck_missing:
                 with guard:
                     if scoped:authorize()
@@ -553,17 +563,26 @@ class CatalogSearch:
             matches=(not self.artist or any(a in selected['artist'].casefold() for a in self.artist))
             matches = matches and self.matches_rolling_seed(track)
             matches=matches and (not self.genre or self.genre in re.sub(r'[^a-z0-9]','',str(track.get('genre') or '').casefold()))
-            matches=matches and type(bpm) in (int,float) and self.bpm_min<=bpm<=self.bpm_max
-            matches=matches and (self.rolling_accepts is None or self.rolling_accepts(track))
-            matches=matches and not s.availability.blocked(track['id'])
+            if not matches:
+                rejection = 'searchFilter'
+            elif type(bpm) not in (int,float) or not self.bpm_min<=bpm<=self.bpm_max:
+                rejection = 'tempo'
+            elif self.rolling_accepts is not None and not self.rolling_accepts(track):
+                rejection = self.last_rolling_rejection or 'selectionPolicy'
+            if rejection is None and s.availability.blocked(track['id']):
+                rejection = 'unavailable'
+            matches = rejection is None
             if self.service_roots and matches:
                 root=self.service_roots[self.service_index]
                 matches=(not exceeds_scan_duration(track)
                          and (track.get('catalog') or {}).get('provider')==root['provider']
                          and (selected.get('folder') or {}).get('id')==root['id'])
             if matches and (self.timed_reserve_scope or self.timed_tail_retry_scope):
-                matches = (selected['id'] == (track.get('engine') or {}).get('selection_id')
-                           and selected.get('detail_read_complete') is not False)
+                if selected['id'] != (track.get('engine') or {}).get('selection_id'):
+                    rejection = 'recordingIdentity'
+                elif selected.get('detail_read_complete') is False:
+                    rejection = 'unreadDetails'
+                matches = rejection is None
             if self.opening_exclude_id and track.get('id')==self.opening_exclude_id:
                 matches=False
             if matches and (self.recovery_rows is not None or self.cached_opening_deadline is not None):
@@ -582,7 +601,9 @@ class CatalogSearch:
                            and (folder is None or folder.get('id')==self.required_folder))
             if self.genre_page:
                 names=credit(track.get('artist'))
-                matches=matches and bool(names) and self.genre_page_credits.isdisjoint(names)
+                if matches and (not names or not self.genre_page_credits.isdisjoint(names)):
+                    matches = False
+                    rejection = 'artistCredit'
         with guard:
             if scoped:authorize()
             if self.related_prefetch or exact_peer:
@@ -608,6 +629,13 @@ class CatalogSearch:
                 if not repeated_page_row:self.genre_page_next=self.position+1
             if selected:
                 self.repeated=self.repeated+1 if selected['id']==self.last_id else 0;self.last_id=selected['id']
+                if self.timed_tail_retry_scope is not None and not repeated_page_row:
+                    if not matches:
+                        if rejection == 'genreMissing' and 'genre' in (selected.get('unread_fields') or ()):
+                            rejection = 'unreadGenre'
+                        self.timed_tail_rejections[rejection or 'selectionPolicy'] += 1
+                    elif track['id'] in self.seen:
+                        self.timed_tail_rejections['duplicateObservation'] += 1
                 self.latest={key:str(track.get(key) or '')[:120] for key in ('title','artist')}
                 if matches and self.opening_match and self.matches_opening_literal(track):
                     self.service_opening_found=True
@@ -624,6 +652,8 @@ class CatalogSearch:
                         witness = body(track)
                         current = next((row for row in s.state['candidates'] if row['id']==track['id']),None)
                         usable = current is None or body(current)==witness
+                        if self.timed_tail_retry_scope is not None and not usable:
+                            self.timed_tail_rejections['metadataConflict'] += 1
                         inserted = False
                         if usable:
                             inserted=s.keep_catalog_candidate(track,term,self.position)

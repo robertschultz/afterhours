@@ -1808,19 +1808,40 @@ class RollingQueue:
                     job.target = job.quota = 2
                     if strict_reserve:
                         job.timed_reserve_expires = job.clock() + EXPLICIT_RESERVE_WITNESS_SECONDS
-                job.rolling_accepts = lambda row: (
-                    row['id'] not in used and not previous & credit(row.get('artist'))
-                    and not repeats_work(row,used_works)
-                    and timed_catalog_identity(row,folder,session.loader.namespace)
-                    and (not ((strict_reserve or recover_genre) and genre_page and genre_source)
-                         or (witness := exact_native_catalog_reference(row['id'], row.get('catalog')))
-                         and witness[0] == genre_source)
-                    and not curated_opening.short_or_overlong(row)
-                    and (timed_catalog_recording(row,folder,style,session.loader.namespace)
-                         if (reserve_supply and not strict_reserve) or inferred_genre_page
-                         else curated_opening.rolling_native_genre_matches(genres,row))
-                    and (not native_reference
-                         or exact_native_catalog_reference(row['id'],row.get('catalog')) == native_reference))
+                def native_genre_rejection(row):
+                    if row['id'] in used:
+                        return 'duplicateRecording'
+                    if previous & credit(row.get('artist')):
+                        return 'adjacentArtist'
+                    if repeats_work(row,used_works):
+                        return 'duplicateWork'
+                    if not timed_catalog_identity(row,folder,session.loader.namespace):
+                        return 'recordingIdentity'
+                    if (strict_reserve or recover_genre) and genre_page and genre_source:
+                        witness = exact_native_catalog_reference(row['id'],row.get('catalog'))
+                        if not witness:
+                            return 'recordingIdentity'
+                        if witness[0] != genre_source:
+                            return 'provider'
+                    if curated_opening.short_or_overlong(row):
+                        return 'duration'
+                    genre_ok = (timed_catalog_recording(row,folder,style,session.loader.namespace)
+                                if (reserve_supply and not strict_reserve) or inferred_genre_page
+                                else curated_opening.rolling_native_genre_matches(genres,row))
+                    if not genre_ok:
+                        return 'genreMismatch' if row.get('genre') else 'genreMissing'
+                    if (native_reference and
+                            exact_native_catalog_reference(row['id'],row.get('catalog')) != native_reference):
+                        return 'recordingIdentity'
+                    return None
+
+                def accepts_native_genre(row):
+                    rejection = native_genre_rejection(row)
+                    if tail_retry:
+                        job.last_rolling_rejection = rejection
+                    return rejection is None
+
+                job.rolling_accepts = accepts_native_genre
             if genre_request:
                 genre_window['attempts'] += 1
                 self.authorize_genre_catalog(session,job,genre_request,state,genre_window)
@@ -1959,8 +1980,15 @@ class RollingQueue:
                 job.max_rows = 12
             if self.manual_program_id is not None:
                 accepts = job.rolling_accepts
-                job.rolling_accepts = lambda row: (not self.repeats_manual_program(row)
-                                                    and (accepts is None or accepts(row)))
+
+                def accepts_after_manual_program(row):
+                    if self.repeats_manual_program(row):
+                        if tail_retry:
+                            job.last_rolling_rejection = 'duplicateManualProgram'
+                        return False
+                    return accepts is None or accepts(row)
+
+                job.rolling_accepts = accepts_after_manual_program
             if not lookahead:
                 session.update(rollingQueue={'status': 'searching', 'term': term, **reason})
             return True

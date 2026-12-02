@@ -11,7 +11,7 @@ from hyphy_engine.paths import setting
 from threading import Thread
 from time import monotonic
 
-from hyphy_engine import dj_settings, genre_redirect
+from hyphy_engine import dj_settings, genre_redirect, tempo_planner
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.native_sources import exact_native_catalog_reference, native_recording_id
@@ -65,6 +65,7 @@ def artist_relation_cache():
 class PlaybackConstraints:
     unavailable_recordings: frozenset[CatalogRef] = frozenset()
     public_references: tuple[tuple[str, CatalogRef], ...] = ()
+    handoff_tempo: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -131,7 +132,8 @@ def exact_playback_constraints(state, order):
     unavailable = frozenset(ref for item in state.get('recordingAvailability', ())
                             if item.get('code') in KNOWN_UNAVAILABLE_CODES and item.get('trackId') in refs
                             for ref in known_refs(item['trackId']))
-    return PlaybackConstraints(unavailable, tuple(sorted(aliases.items())))
+    return PlaybackConstraints(unavailable, tuple(sorted(aliases.items())),
+                               tempo_planner.protected_handoff_tempo(state,order))
 
 
 def hint_key(state, order, style):
@@ -188,13 +190,15 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
             else next(iter(seed_names.values())))
     family = 'christian' if style in GENRE_FAMILIES['christian'] else style
     genres = phase_genres or GENRE_FAMILIES.get(family, (style,))
+    handoff = constraints.handoff_tempo[0] if constraints.handoff_tempo else None
     brief = SetBrief(seed, (len(order) + 4) * 150, genres=genres)
     selections = []
     aliases = dict(constraints.public_references)
     for index, row in enumerate(order):
         source, identity = aliases.get(row['id'], recording_ref(row))
+        bpm = handoff if handoff is not None and index == len(order)-1 else row.get('bpm')
         track = Recording(source, identity, row['title'], tuple(credited_names(row.get('artist')).values()), '',
-                          (row['genre'],) if row.get('genre') else (), row.get('bpm'),
+                          (row['genre'],) if row.get('genre') else (), bpm,
                           version=row.get('remix'), camelot=row.get('camelot'))
         selections.append(Selection(track, index * 150, 150, ()))
     direction = SetDirection('requested', genres, brief.target_bpm)
@@ -242,7 +246,8 @@ def propose_native_genre(order, genres, *, folder, tempo, max_shift, candidates=
     previous = credit(order[-1].get('artist'))
     history = work_history(order)
     used = {recording_ref(row) for row in order} | constraints.unavailable_recordings
-    shift = max_shift / 100 if type(max_shift) in (int, float) and 0 <= max_shift <= 8 else .08
+    limit = max_shift if type(max_shift) in (int, float) and 0 <= max_shift <= 8 else 8
+    window = tempo_planner.native_recording_tempo_window(tempo,limit) if valid_bpm(tempo) else None
 
     def eligible(track):
         artist = ', '.join(track.artists)
@@ -250,8 +255,7 @@ def propose_native_genre(order, genres, *, folder, tempo, max_shift, candidates=
                 and opening_genre_matches(genres, track.genres) and not (previous & credit(artist))
                 and normalized(f'{artist} {track.title}') not in excluded
                 and not repeats_work({'title':track.title, 'artist':artist, 'remix':track.version}, history)
-                and valid_bpm(track.bpm) and (not valid_bpm(tempo)
-                                             or tempo / (1 + shift) <= track.bpm <= tempo / (1 - shift)))
+                and valid_bpm(track.bpm) and (window is None or window[0] <= track.bpm <= window[1]))
 
     aliases = (NATIVE_DISCO_COMPOSITE,) if brief.genres == ('disco',) else ()
     records = catalog_evidence(crate, brief, candidates, excluded_ids=unavailable_ids, style_aliases=aliases)
@@ -285,7 +289,8 @@ def propose_era(order, era, *, tempo, max_shift, candidates=(), crate=None, excl
     used_titles = {normalized(row.get('title')) for row in order}
     history = work_history(order)
     target = tempo if type(tempo) in (int, float) and isfinite(tempo) and 40 <= tempo <= 300 else None
-    shift = max_shift / 100 if type(max_shift) in (int, float) and 0 <= max_shift <= 8 else .08
+    limit = max_shift if type(max_shift) in (int, float) and 0 <= max_shift <= 8 else 8
+    window = tempo_planner.native_recording_tempo_window(target,limit) if target is not None else None
 
     def eligible(track):
         artist = ', '.join(track.artists)
@@ -295,7 +300,7 @@ def propose_era(order, era, *, tempo, max_shift, candidates=(), crate=None, excl
                 and bool(artists) and not previous & artists
                 and normalized(f'{artist} {track.title}') not in excluded
                 and not repeats_work({'title':track.title,'artist':artist,'remix':track.version}, history)
-                and (target is None or not valid_bpm(bpm) or target / (1 + shift) <= bpm <= target / (1 - shift)))
+                and (window is None or not valid_bpm(bpm) or window[0] <= bpm <= window[1]))
 
     native = catalog_evidence(crate, brief, candidates, excluded_ids=unavailable_ids)
     leads = recommend_opening(brief, evidence=tuple(track for track in native if eligible(track)),
@@ -434,8 +439,8 @@ class HyphyCuratorRefill:
             if lookup.scope == scope and 0 <= now-lookup.requested_at < PENDING_LOOKUP_SECONDS:
                 return lookup.future.result()
         folder = state['catalogFolder']['id']
-        tempo = state.get('quickTargetBpm') or order[-1]['bpm']
         constraints = exact_playback_constraints(state,order)
+        tempo,max_shift = constraints.handoff_tempo or (state.get('quickTargetBpm') or order[-1]['bpm'],max_shift)
         order = tuple({**row,'catalog':dict(row.get('catalog') or {})} for row in order)
         excluded_ids = frozenset(excluded_ids)
         future = Future()
@@ -576,8 +581,8 @@ class HyphyCuratorRefill:
                                     if row.get('code') in KNOWN_UNAVAILABLE_CODES)
             if genres and not era:
                 unavailable |= frozenset(state.get('draftPreparationMissIds', ()))
-            tempo = state.get('quickTargetBpm') or snapshot[-1].get('bpm')
-            max_shift = state.get('maxTempoShift', 8)
+            tempo,max_shift = constraints.handoff_tempo or (state.get('quickTargetBpm') or snapshot[-1].get('bpm'),
+                                                          state.get('maxTempoShift',8))
             folder = (state.get('catalogFolder') or {}).get('id')
 
         def work():

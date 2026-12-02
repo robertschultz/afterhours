@@ -5,7 +5,7 @@ from time import monotonic
 import logging
 import re
 
-from hyphy_engine import copilot_commands, curated_opening, dj_settings, genre_redirect, genre_trajectory
+from hyphy_engine import copilot_commands, curated_opening, dj_settings, genre_redirect, genre_trajectory, tempo_planner
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, locator_digest, recording_id
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.hyphy_curator_refill import RelatedArtist, hint_key, requested_era, requested_opening_genres
@@ -116,6 +116,12 @@ def timed_style(state, tail, direction_limit=None):
     if genre in DIRECTED_GENRES:
         return timed_genre(genre)
     return '' if redirect else timed_genre(tail.get('genre'))
+
+def discovery_tempo_window(state, order, handoff):
+    if handoff is not None:
+        return tempo_planner.native_recording_tempo_window(*handoff)
+    target = state.get('quickTargetBpm') or order[-1]['bpm']
+    return max(40,target*.90), min(300,target*1.11)
 
 
 @dataclass(frozen=True)
@@ -1305,7 +1311,8 @@ class RollingQueue:
             return None
         return (timed_reserve_scope(current,session.folder),session._transport_generation,
                 current['index'],plan.get('id'),order_ids,current.get('maxTempoShift',8),
-                tuple((deck['deck'],deck.get('id'),deck.get('loaded')) for deck in current_pair))
+                tuple((deck['deck'],deck.get('id'),deck.get('loaded')) for deck in current_pair),
+                tempo_planner.protected_handoff_tempo(current))
 
     def recall_archived_preparation_leads(self, session, state, order, provider, eligible, matches_preparation, lease):
         ready = getattr(self.hyphy_curator,'ready_archive_native_hints',None)
@@ -1750,6 +1757,7 @@ class RollingQueue:
         expected_order = tuple(row['id'] for row in staged)
         staged_ids = set(expected_order)
         plan_id = (state.get('executionPlan') or {}).get('id')
+        handoff = tempo_planner.protected_handoff_tempo(state,staged)
 
         def authorize():
             current = session.state
@@ -1771,17 +1779,17 @@ class RollingQueue:
                     or (final_tail and (not timed_tail_relation_allowed(current,pending,scope)
                                         or tuple(row['id'] for row in pending['tracks'])!=expected_order))
                     or (revision is None and (pending or tuple(row['id'] for row in current['order'])!=expected_order))
+                    or (handoff is not None and handoff != tempo_planner.protected_handoff_tempo(current,staged))
                     or session.background_job is not job_owner):
                 raise BridgeError('The related-artist search lost its current playback window.')
 
-        target = staged[-1]['bpm']
+        low, high = discovery_tempo_window(state,staged,handoff)
         if displaced:
             # This is the same worker's generic same-credit lookup. Keep its
             # results and yield the catalog before issuing any peer search.
             displaced.finish('The automatic same-artist lookup yielded to a related artist.')
         try:
-            session.discover_more(relation.name,bpm_min=max(40,target*.90),bpm_max=min(300,target*1.11),
-                                  authorize=authorize)
+            session.discover_more(relation.name,bpm_min=low,bpm_max=high,authorize=authorize)
         except (ValueError,BridgeError):
             return False
         job = session.catalog_job
@@ -1904,6 +1912,8 @@ class RollingQueue:
                genre_request=None, genre_window=None, early_authority=None, trajectory_only=False, only_leads=None,
                trajectory_member=None, reserve_supply=False, inferred_genre_page=False, tail_retry=None):
         tail = order[-1]
+        handoff = tempo_planner.protected_handoff_tempo(state,order)
+        low, high = discovery_tempo_window(state,order,handoff)
         tail_retry_scope = tail_retry.scope if tail_retry else None
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         exact_subject = direction_limit and direction_limit.kind != 'genre'
@@ -2050,7 +2060,6 @@ class RollingQueue:
                 continue
             if not genre_page:
                 searched.add(key)
-            target = state.get('quickTargetBpm') or tail['bpm']
             if (dated_curator or genres) and term in identified:
                 lead = identified[term]
                 # A generic title can occupy an entire provider result window
@@ -2063,7 +2072,7 @@ class RollingQueue:
             if not query:
                 continue
             try:
-                session.discover_more(query, bpm_min=max(40, target * .90), bpm_max=min(300, target * 1.11))
+                session.discover_more(query,bpm_min=low,bpm_max=high)
             except (ValueError, BridgeError):
                 continue
             job = session.catalog_job
@@ -2207,7 +2216,8 @@ class RollingQueue:
                 def authorize():
                     with session.lock:
                         current = session.state
-                        if timed_catalog_scope(current,session.folder) != scope or not timed_refill_allowed(current):
+                        if (timed_catalog_scope(current,session.folder) != scope or not timed_refill_allowed(current)
+                                or (handoff is not None and handoff != tempo_planner.protected_handoff_tempo(current,order))):
                             raise BridgeError('The timed catalog request changed. The playing queue was kept.')
                         if authorize_genre:
                             authorize_genre()

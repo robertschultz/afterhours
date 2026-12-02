@@ -2257,7 +2257,8 @@ class DJAgent:
             request = self.playback_request
             startup = s.get('startup') or {}
             if (request and request.get('status')=='starting' and s.get('active') is False
-                    and startup.get('rejectedLoad') and self.retry_rejected_curated_opening(request,startup)):
+                    and (startup.get('rejectedLoad') or startup.get('stalledOpening'))
+                    and self.retry_rejected_curated_opening(request,startup)):
                 return
             self.settle_interrupted_start(s)
             if (s.get('copilot') or {}).get('mode')=='off':
@@ -3253,7 +3254,8 @@ class DJAgent:
                     **({'first_release':proof} if proof else {}),
                     **({'manual_playing':request['manualWitness'],'authorize_request':self.manual_opening_authority(request)}
                        if manual_playing else {}),
-                    **({'replaces_rejected':request['replacesRejected']} if request.get('replacesRejected') else {}))
+                    **({'replaces_rejected':request['replacesRejected']} if request.get('replacesRejected') else {}),
+                    **({'replaces_stalled':True} if request.get('replacesStalled') else {}))
                 self.session.update(agentDirection=request['intent'],
                     rollingEra=selector if selector and selector['kind']=='era' else None,
                     curatorOpeningGenres=rolling_genres if not selector else [])
@@ -4159,9 +4161,11 @@ class DJAgent:
             self.playback_request.update(status='failed',message=str(exc));raise
 
     def retry_rejected_curated_opening(self, request, startup):
-        """Reuse this shortlist after an owned and conclusively rejected Load."""
+        """Reuse this shortlist after a rejected Load or verified paused stall."""
         match = self.curated_opening_match
-        rejection = startup.get('rejectedLoad') or {}
+        stall = startup.get('stalledOpening') or {}
+        stalled = stall.get('pauseVerified') is True and not startup.get('rejectedLoad')
+        rejection = stall if stalled else startup.get('rejectedLoad') or {}
         rejected = tuple(request.get('rejectedOpeners') or ())
         track_id = rejection.get('trackId')
         selection = rejection.get('selectionId')
@@ -4185,6 +4189,12 @@ class DJAgent:
             snapshot = self.session.snapshot()
             control = snapshot['copilot']
             order = snapshot['order']
+            if stalled:
+                telemetry = snapshot.get('telemetry') or {}
+                decks = telemetry.get('decks') or ()
+                if (telemetry.get('crossfader')!=0 or not all(row.get('playing') is False for row in decks)
+                        or not any(row.get('deck')==1 and row.get('id')==track_id for row in decks)):
+                    return False
             if (self.playback_request is not request or request['revision']!=self.state['revision']
                     or snapshot['id']!=request['sessionId'] or snapshot.get('startup')!=startup
                     or [row['id'] for row in order]!=[track_id]
@@ -4215,11 +4225,15 @@ class DJAgent:
             request.update(sessionId=fresh['id'],status='choosing',orderIds=None,firstRecordSearch=nonce,
                            firstRecordEpoch=dj_settings.selection_epoch(fresh),firstRecordDeadline=cutoff,
                            rejectedOpeners=[*rejected,track_id],replacesRejected=selection,
-                           message='The opening stream was rejected. Checking the next verified option.')
+                           replacesStalled=stalled,
+                           message=('The stalled opening is paused. Checking the next verified option.' if stalled
+                                    else 'The opening stream was rejected. Checking the next verified option.'))
             request.pop('startupId',None)
             self.curated_opening_match=(nonce,tuple(check for _,check in searches),match[2])
-            self.session.event('Opening stream rejected before Play. Checking another provider or recording.',
-                               'queue-skipped',trackId=track_id,code='native-stream-rejected')
+            self.session.event(('The opening clock did not advance. Checking the next verified recording.' if stalled
+                                else 'Opening stream rejected before Play. Checking another provider or recording.'),
+                               'queue-skipped',trackId=track_id,
+                               code='native-opener-stalled' if stalled else 'native-stream-rejected')
             try:
                 self.session.discover_more(None,opening_shortlist=searches,opening_nonce=nonce,
                                            search_services=True,authorize=authorize_retry)

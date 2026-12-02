@@ -1,0 +1,272 @@
+"""Exact single-record stall recovery with test-owned native playback."""
+from contextlib import contextmanager, nullcontext
+from threading import Lock
+import re
+import unittest
+from unittest.mock import Mock, patch
+
+from hyphy_engine.catalog import locator_digest, recording_id
+from hyphy_engine.dj_bridge import BridgeDeadlineReached
+from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+from hyphy_engine.opening_playback import start_and_prepare
+from hyphy_engine.playback import PlaybackError
+from hyphy_engine.vdj_catalog import PausedTargetChanged
+from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.virtualdj_playback import VirtualDJConnection
+
+
+class OpeningPeer:
+    def __init__(self, case):
+        self.case = case
+        self.connection = VirtualDJConnection(self)
+        self.locator = 'netsearch://ap12345'
+        self.folder = 'applemusic:'
+        self.playing = [False]*4
+        self.position_ms = -4
+        self.beat = -.008
+        self.scratch = {}
+        self.starts = 0
+        self.pauses = 0
+        self.guards = []
+        self.stage_hook = None
+        self.now = 0
+        self.deadline = None
+        self.in_flight = None
+
+    def read(self, reading):
+        return self.connection.read(reading)
+
+    @contextmanager
+    def native_deadline(self, cutoff):
+        previous = self.deadline
+        self.deadline = min(previous,cutoff) if previous is not None else cutoff
+        try:
+            yield
+        finally:
+            self.deadline = previous
+
+    def check_budget(self):
+        if self.deadline is not None and self.now>=self.deadline:
+            raise BridgeDeadlineReached('Synthetic native deadline elapsed.')
+
+    def guarded_service_opening(self, **options):
+        if options.get('actions') is None:
+            self.starts += 1
+            self.playing[0] = True
+            if self.case=='lost Play receipt':
+                raise PlaybackError('Opening dispatch is unconfirmed.')
+            if self.case=='another deck playing':
+                self.playing[3] = True
+
+    def guarded_stalled_opening_pause(self, **options):
+        return self.connection.guarded_stalled_opening_pause(**options)
+
+    def query(self, script, _kind=None):
+        self.check_budget()
+        if script=='get_browsed_folder_path':
+            return self.folder
+        if script=='get_browsed_folder':
+            return 'Apple Music'
+        if script.startswith('get_var '):
+            return self.scratch[script.split()[1]]
+        if script.startswith('deck '):
+            _, deck, command = script.split(maxsplit=2)
+            return {'get_deck':int(deck), 'play':self.playing[int(deck)-1], 'loaded':deck=='1',
+                    'get_filepath':self.locator,'deck_has_error':False,'get_time total absolute':400_000,
+                    'eq_low_freq':.5,'eq_mid_freq':.5,'eq_high_freq':.5,'level':.7}.get(command,.5)
+        return {'get_decks':4,'automix':False,'crossfader':0,'mixermode':True,'fake_eq':False,'fake_mixer':False,
+                'get_vu_meter':0,'get_level':.2 if self.starts and self.case=='signal on master' else 0}[script]
+
+    def send_text(self, command, value):
+        self.scratch[command.split()[1]] = value
+        if self.stage_hook:
+            self.stage_hook()
+
+    def send(self, command):
+        self.check_budget()
+        if command.startswith('set_var '):
+            _, slot, value = command.split()
+            if self.case=='unclear guard cleanup' and slot=="'$hop'" and value=='0':
+                raise OSError('Synthetic guard cleanup failure.')
+            self.scratch[slot] = int(value)
+            return
+        self.guards.append(command)
+        if self.case in ('delayed native packet','unclear guard cleanup'):
+            self.now = self.deadline+.01
+            self.in_flight = command
+            return
+        self.apply_guard(command)
+
+    def apply_guard(self, command):
+        ready = int(re.search(r"param_equal `get_var '\$hop'` (\d+)",command)[1])
+        position = float(re.search(r'param_equal `deck 1 get_time elapsed absolute` ([\d.-]+)',command)[1])
+        beat = float(re.search(r'param_equal `deck 1 get_beatpos` ([\d.-]+)',command)[1])
+        if self.case=='clock recovers at dispatch':
+            self.position_ms = 140
+            self.beat = .3
+        elif self.case=='foreign deck at dispatch':
+            self.locator = 'netsearch://ap54321'
+        marker = "'$hop'"
+        if self.scratch[marker]!=ready:
+            return
+        if (self.locator!=self.scratch["'$hor'"] or self.position_ms!=position or self.beat!=beat
+                or not self.playing[0] or any(self.playing[1:])):
+            self.scratch[marker] = ready+2
+            return
+        self.pauses += 1
+        self.playing[0] = False
+        if self.case!='lost Pause receipt':
+            self.scratch[marker] = ready+1
+
+
+class StalledOpeningTests(unittest.TestCase):
+    def run_opening(self, case='stalled'):
+        peer = OpeningPeer(case)
+        session = DJSession(Lock())
+        self.addCleanup(session.crate.close)
+        digest = locator_digest(peer.locator)
+        identity = recording_id('virtualdj',digest)
+        folder_id = locator_digest(peer.folder)
+        track = {'id':identity,'title':'Quiet fixture','artist':'Fixture artist','bpm':121,
+                 'engine':{'selection_id':digest,'folder_id':folder_id}}
+        session.folder = {'id':folder_id}
+        session.update(order=[track],phase='loading',active=True,startedAt=None)
+        session.sleep = lambda _:None
+
+        def telemetry(_client, *, clock_only=False):
+            position_ms = peer.position_ms
+            beat = peer.beat
+            if peer.starts and case=='open clock advances':
+                beat += .5
+                position_ms += 250
+            if peer.starts and case=='elapsed moves without beat':
+                position_ms += 125
+            exact = {'deck':1,'id':recording_id('virtualdj',locator_digest(peer.locator)),
+                     'bpm':121,'playing':peer.playing[0],'beatPosition':beat,'position':position_ms/1000,
+                     'level':.2 if peer.starts and case=='signal on deck' else 0}
+            state = {'decks':[exact,{'deck':2,'playing':peer.playing[1]}],'crossfader':0}
+            session.update(telemetry=state)
+            return state
+
+        session.telemetry = telemetry
+        session.connect = lambda **_:nullcontext(peer)
+        session.load = Mock(side_effect=AssertionError('The exact preloaded recording is already owned.'))
+        if case=='approval changes during staging':
+            peer.stage_hook = lambda:session.state['copilot'].update(selectionEpoch=1)
+        run_rolling = Mock()
+        with patch('hyphy_engine.opening_playback.prepare_rolling_opener',run_rolling):
+            session.control_lock.acquire()
+            session._work(lambda client:start_and_prepare(session,client,[track],single=True,startup_id='a'*32))
+        self.assertEqual(peer.starts,1)
+        session.load.assert_not_called()
+        return session.snapshot(),peer,run_rolling
+
+    def test_one_native_pause_for_a_quiet_exact_stall_then_publish_receipt(self):
+        state,peer,rolling = self.run_opening()
+        self.assertEqual(state['phase'],'error')
+        self.assertEqual(state['startup']['stalledOpening']['pauseVerified'],True)
+        self.assertIsNone(state['startedAt'])
+        self.assertEqual(peer.pauses,1)
+        self.assertFalse(any(peer.playing))
+        self.assertTrue(all(value==0 for value in peer.scratch.values()))
+        self.assertEqual(state['recordingAvailability'],[])
+        rolling.assert_not_called()
+        script, = peer.guards
+        self.assertLessEqual(len(script.encode('ascii'))+len('/vdj/'),NATIVE_SCRIPT_LIMIT)
+        self.assertIn('param_equal `deck 1 get_time elapsed absolute` -4',script)
+        self.assertIn('param_equal `deck 1 get_beatpos` -0.008',script)
+        self.assertIn('param_smaller `get_level` 1%',script)
+        self.assertIn('deck 4 play ?',script)
+        self.assertNotIn('netsearch://',script)
+
+    def test_merely_active_or_ambiguous_opening_gets_no_recovery_pause(self):
+        for case in ('lost Play receipt','another deck playing','signal on master','signal on deck',
+                     'elapsed moves without beat','approval changes during staging'):
+            with self.subTest(case=case):
+                state,peer,rolling = self.run_opening(case)
+                self.assertNotIn('stalledOpening',state['startup'])
+                self.assertEqual(peer.pauses,0)
+                self.assertEqual(peer.guards,[])
+                self.assertTrue(peer.playing[0])
+                rolling.assert_not_called()
+
+    def test_native_guard_refuses_an_advancing_or_changed_recording(self):
+        for case in ('clock recovers at dispatch','foreign deck at dispatch'):
+            with self.subTest(case=case):
+                state,peer,rolling = self.run_opening(case)
+                self.assertEqual(len(peer.guards),1)
+                self.assertEqual(peer.pauses,0)
+                self.assertNotIn('stalledOpening',state['startup'])
+                self.assertTrue(peer.playing[0])
+                rolling.assert_not_called()
+
+    def test_unknown_pause_dispatch_never_becomes_a_replacement_receipt(self):
+        state,peer,rolling = self.run_opening('lost Pause receipt')
+        self.assertEqual(peer.pauses,1)
+        self.assertEqual(len(peer.guards),1)
+        self.assertNotIn('stalledOpening',state['startup'])
+        self.assertTrue(all(value==0 for value in peer.scratch.values()))
+        rolling.assert_not_called()
+
+    def test_paused_opener_guard_is_revoked_before_delayed_packet_can_pause(self):
+        state,peer,_ = self.run_opening('delayed native packet')
+        self.assertNotIn('stalledOpening',state['startup'])
+        self.assertIsNotNone(peer.in_flight)
+        self.assertTrue(all(value==0 for value in peer.scratch.values()))
+        peer.apply_guard(peer.in_flight)
+        self.assertTrue(peer.playing[0])
+        self.assertEqual(peer.pauses,0)
+
+    def test_unconfirmed_guard_cleanup_blocks_another_launch(self):
+        state,peer,_ = self.run_opening('unclear guard cleanup')
+        self.assertNotIn('stalledOpening',state['startup'])
+        self.assertTrue(state['resumeBlocked'])
+        self.assertEqual(peer.scratch["'$hor'"],0)
+        self.assertTrue(peer.playing[0])
+        self.assertEqual(peer.pauses,0)
+
+    def test_advancing_opening_continues_to_rolling_without_a_recovery_guard(self):
+        state,peer,rolling = self.run_opening('open clock advances')
+        self.assertIsNotNone(state['startedAt'])
+        self.assertEqual(peer.pauses,0)
+        rolling.assert_called_once()
+
+    def test_replacement_load_uses_the_guarded_exact_paused_occupant(self):
+        session = DJSession(Lock())
+        self.addCleanup(session.crate.close)
+        session.folder = {'id':locator_digest('applemusic:')}
+        client = object()
+        old = locator_digest('netsearch://ap1')
+        new = locator_digest('netsearch://ap2')
+        row = {'id':recording_id('virtualdj',new),'engine':{'selection_id':new},
+               'catalog':{'provider':'apple-music','track_id':'2'}}
+        target = {'loaded':True,'selectionId':old}
+        with (patch.object(session.loader,'paused_target',return_value=target) as observe,
+              patch.object(session.loader,'load_restored',return_value={'verified':True}) as load,
+              patch.object(session,'locate_for_load') as browser,
+              session.preparation_authority(lambda:None)):
+            session.load(client,row,1,stalled_occupant=old)
+            observe.assert_called_once_with(client,1)
+            self.assertEqual(load.call_args.args[2].value_for(new),'netsearch://ap2')
+            self.assertIs(load.call_args.kwargs['atomic_target'],target)
+            browser.assert_not_called()
+
+    def test_replacement_never_uses_browser_load_if_the_stalled_owner_is_gone(self):
+        session = DJSession(Lock())
+        self.addCleanup(session.crate.close)
+        session.folder = {'id':locator_digest('applemusic:')}
+        owner = locator_digest('netsearch://ap1')
+        different = locator_digest('netsearch://ap2')
+        row = {'id':recording_id('virtualdj',different),'engine':{'selection_id':different}}
+        for readback in ({'loaded':False}, {'loaded':True,'selectionId':different}):
+            with (patch.object(session.loader,'paused_target',return_value=readback),
+                  patch.object(session.loader,'load_restored') as load,patch.object(session,'locate_for_load') as browser,
+                  session.preparation_authority(lambda:None)):
+                with self.assertRaises(PausedTargetChanged):
+                    session.load(object(),row,1,stalled_occupant=owner)
+                load.assert_not_called()
+                browser.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

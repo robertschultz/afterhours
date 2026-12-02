@@ -896,6 +896,36 @@ class CuratedOpeningTests(unittest.TestCase):
                 discover.assert_not_called()
                 self.assertEqual(self.agent.playback_request['status'],'failed')
 
+    def test_stalled_curated_replacement_requires_verified_pause_and_same_deck(self):
+        for case in ('voice','typed','unknown pause','foreign paused deck','another deck playing'):
+            with self.subTest(case=case):
+                failed = self.rejected_curated_session(witnessed=False)
+                request = self.agent.playback_request
+                if case=='typed':
+                    request['source'] = 'typed'
+                    self.agent.state['messages'][-1]['source'] = 'typed'
+                receipt = self.session.state['startup']
+                receipt['stalledOpening']={'trackId':failed['id'],'selectionId':failed['engine']['selection_id'],
+                    'folderId':self.session.folder['id'],'pauseVerified':case!='unknown pause'}
+                deck_id = 'foreign' if case=='foreign paused deck' else failed['id']
+                self.session.update(telemetry={'crossfader':0,'decks':[{'deck':1,'id':deck_id,'playing':False},
+                    {'deck':2,'id':None,'playing':case=='another deck playing'}]})
+                with patch.object(self.session,'discover_more') as discover:
+                    self.agent.tick(force=True)
+                    if case in ('voice','typed'):
+                        discover.assert_called_once()
+                        allowed = discover.call_args.kwargs['opening_shortlist'][0][1]
+                        self.assertFalse(allowed(failed))
+                        self.assertTrue(allowed(self.native_opening(locator='netsearch://bp12')))
+                        self.assertTrue(request['replacesStalled'])
+                        self.assertEqual(request['replacesRejected'],failed['engine']['selection_id'])
+                        self.assertEqual(request['status'],'choosing')
+                    else:
+                        discover.assert_not_called()
+                        self.assertEqual(request['status'],'failed')
+                self.planner.assert_not_called()
+                self.resolver.assert_not_called()
+
     def test_single_worker_publishes_rejection_only_for_conclusive_load_errors(self):
         failures = (NativeStreamRejected('Native stream rejected.'),BridgeError('Native readback unconfirmed.'))
         for index, failure in enumerate(failures, start=11):

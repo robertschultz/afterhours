@@ -183,6 +183,10 @@ class VirtualDJPlayback:
             yield VirtualDJConnection(client)
 
 
+class StalledOpeningCleanupUnconfirmed(PlaybackError):
+    """The paused-opening nonce or temporary recording could not be cleared."""
+
+
 class VirtualDJConnection:
     supports_local_first_beat = True
     supports_stems = True
@@ -421,6 +425,85 @@ class VirtualDJConnection:
                         raise PlaybackError('The native opening guard scratch value was not cleared.')
                 except (PlaybackError,OSError):
                     raise PlaybackError('The native opening guard cleanup is unconfirmed. No Play was repeated.') from None
+
+    def guarded_stalled_opening_pause(self, *, selection_id, folder_id, deck_count, beat, position_ms,
+                                      cutoff, dispatch):
+        """Pause addressed Deck A once if its exact admitted source is still frozen and quiet."""
+        from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+        from hyphy_engine.opening_playback import OPENING_STALL_METER_LIMIT
+
+        if (type(deck_count) is not int or deck_count not in (2,4)
+                or type(beat) not in (float,int) or not -10_000<=beat<=100_000
+                or type(position_ms) not in (float,int) or not -3_600_000<=position_ms<=3_600_000):
+            return False
+        client = self.client
+        locator = client.query('deck 1 get_filepath','text')
+        source,_ = catalog_reference(locator) if isinstance(locator,str) else (None,None)
+        root = {'beatport':'beatport:','apple-music':'applemusic:'}.get(source.id) if source else None
+        if (not root or locator_digest(root)!=folder_id or locator_digest(locator)!=selection_id
+                or client.query('get_browsed_folder_path','text')!=root):
+            return False
+
+        marker,slot = '$hop','$hor'
+        look = f"get_var '{slot}'"
+        ready = 3*(secrets.randbelow(999_999)+1)
+        accepted,rejected = ready+1,ready+2
+        command = f"deck 1 pause & set_var '{marker}' {accepted}"
+        forbidden = ['automix','fake_mixer','crossfader_disable','crossfader_hamster','deck 1 loop']
+        forbidden.extend(f'deck {deck} play' for deck in range(2,deck_count+1))
+        required = [f'get_decks {deck_count}', 'mixermode','deck 1 play',"deck 1 cross_assign 'left'",
+                    'param_equal `crossfader` 0%', f'param_equal `get_browsed_folder_path` "{root}"',
+                    f'param_equal `deck 1 get_filepath` `{look}`',
+                    f'param_equal `deck 1 get_beatpos` {beat!r}',
+                    f'param_equal `deck 1 get_time elapsed absolute` {position_ms:.12g}']
+        required.extend(f'param_smaller `{meter}` {OPENING_STALL_METER_LIMIT:.0%}'
+                        for meter in ('get_vu_meter','get_level','deck 1 get_level'))
+        for condition in reversed(forbidden):
+            command = f'{condition} ? nothing : ( {command} )'
+        for condition in reversed(required):
+            command = f'{condition} ? ( {command} ) : nothing'
+        command = (f"( param_equal `get_var '{marker}'` {ready} ? "
+                   f"( set_var '{marker}' {rejected} & ( {command} ) ) : nothing )")
+        if len(command.encode('ascii'))+len('/vdj/') > NATIVE_SCRIPT_LIMIT:
+            return False
+
+        def receipt():
+            return str(client.query(f"get_var '{marker}'",'text')).removesuffix('.0')
+
+        staged = False
+        try:
+            # Allow the native nonce to be revoked even when Pause readback
+            # uses the entire mutation budget or never comes back.
+            with client.native_deadline(cutoff-.35):
+                client.check_budget()
+                staged = True
+                client.send_text(f"set_var '{slot}'",locator)
+                if client.query(look,'text')!=locator:
+                    return False
+                client.send(f"set_var '{marker}' {ready}")
+                if receipt()!=str(ready) or client.query('deck 1 get_filepath','text')!=locator:
+                    return False
+                dispatch(command)
+                outcome = receipt()
+                if outcome==str(rejected):
+                    return False
+                if outcome!=str(accepted):
+                    raise PlaybackError('The stalled opening Pause was not confirmed. No command was repeated.')
+                return client.query('deck 1 get_filepath','text')==locator
+        finally:
+            if staged:
+                failed = False
+                for scratch in (marker,slot):
+                    try:
+                        client.send(f"set_var '{scratch}' 0")
+                    except (PlaybackError,OSError):
+                        failed = True
+                try:
+                    if failed or any(client.query(f"get_var '{scratch}'",'text') not in (0,0.0,'0','0.0')
+                                     for scratch in (marker,slot)):
+                        raise PlaybackError('The stalled opening guard was not cleared.')
+                except (PlaybackError,OSError) as exc:
+                    raise StalledOpeningCleanupUnconfirmed('The stalled opening guard could not be cleared.') from exc
 
     def console_controls(self, deck, loaded):
         from hyphy_engine.vdj_controls import bounded_controls

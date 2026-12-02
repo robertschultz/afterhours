@@ -13,7 +13,7 @@ import statistics
 from hyphy_engine import tempo_planner
 
 from hyphy_engine.audio_analysis import read_scan
-from hyphy_engine.vdj_mixing import transition_recipe
+from hyphy_engine.vdj_mixing import SHORT_EQ_FADE_BEATS, transition_recipe
 
 
 VERSION = 'afterhours.cues.v1'
@@ -516,6 +516,44 @@ def _cadence_tempo_prefix(plan, report, order, *, eligible, retained, anchor):
     return route[:through] if through is not None else None
 
 
+def _short_overlap_bars(cue, edge):
+    """Two decoded bars on the cue's replay-verified, fixed native grid."""
+    measured = cue.get('bassBars')
+    bars = measured.get(edge) if isinstance(measured,dict) else None
+    if not isinstance(bars,(list,tuple)) or len(bars) < 2:
+        return None
+    first_two = bars[:2]
+    if any(not isinstance(bar,(list,tuple)) or len(bar) != 3
+           or any(type(value) not in (int,float) or not math.isfinite(value) for value in bar)
+           or not 0 <= bar[2] <= 1
+           for bar in first_two):
+        return None
+    return first_two
+
+
+def _supported_short_entries(outgoing, current, entries):
+    reference = _short_overlap_bars(outgoing,'exit')
+    original = _short_overlap_bars(current,'entry')
+    if reference is None or original is None:
+        return ()
+
+    def deficit(bars):
+        return tuple(max(0, previous[0]-incoming[0]) for previous,incoming in zip(reference,bars,strict=True))
+
+    initial = deficit(original)
+    if not any(initial):
+        return ()
+    choices = []
+    for cue in entries:
+        bars = _short_overlap_bars(cue,'entry')
+        if bars is None or any(new[2]>old[2] for new,old in zip(bars,original,strict=True)):
+            continue
+        delta = deficit(bars)
+        if delta != initial and all(new<=old for new,old in zip(delta,initial,strict=True)):
+            choices.append((max(delta),sum(delta),abs(cue['entryBeat']-current['entryBeat']),cue))
+    return tuple(row[-1] for row in sorted(choices,key=lambda row:row[:3]))
+
+
 def _background_fit(snapshot, order, measured, reason, protected, transitions=None, tempo_targets=None,
                     standing_style=None, cue_choices=None, *, fit_provisional_tail=False):
     """Keep the agent's selection; fit verified cues locally without a paid call.
@@ -559,6 +597,7 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
     committed_cues = {row['trackId']:row['id'] for row in old.get('selections',())} if fit_provisional_tail else {}
     last_index = len(order)-1
     alternatives = {}
+    short_entries = set()
     chosen=[];cues=[]
     for i,track in enumerate(order):
         source=evidence.get(track['id'])
@@ -596,6 +635,10 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                         candidates = reserve
                 if len(candidates) > 1 and protected <= i and track['id'] not in retained and (i < last_index or new_tail):
                     alternatives[i] = sorted(candidates, key=cost)
+                    if (can_fit_tail and i and not offered[i-1] and (i == last_index or not offered[i])
+                            and source.get('variableTempo') is False
+                            and evidence[ids[i-1]].get('variableTempo') is False):
+                        short_entries.add(i)
                 def cadence_error(c):
                     return min((abs(exit_beat-c['entryBeat']-target) for exit_beat in exits
                                 if exit_beat-c['entryBeat'] >= 16), default=math.inf)
@@ -672,14 +715,15 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                 cue.get('replayVerified') is True and cue['maxBlendBeats'] >= fade
                 and cue['endBeat']-cue['exitBeat']+1e-4 >= fade for cue in tail_exits))
 
-        def error(candidate_plan, index):
+        def error(candidate_plan, index, *, wall_clock=False):
             try:
                 exits = evidence[ids[index]]['cueCandidates']
                 interval = cadence_interval(cadence, index, cadence_anchor)
+                margin = {'wall_clock':True,'ramp_margin':2} if wall_clock else {}
                 if index == last_index:
-                    return max((_verified_cadence_error(candidate_plan,index,exits,interval,fade_beats=fade)
+                    return max((_verified_cadence_error(candidate_plan,index,exits,interval,fade_beats=fade,**margin)
                                 for fade in provisional_fades), default=math.inf)
-                return _verified_cadence_error(candidate_plan,index,exits,interval)
+                return _verified_cadence_error(candidate_plan,index,exits,interval,**margin)
             except (KeyError, TypeError, ArithmeticError):
                 return math.inf
 
@@ -706,6 +750,38 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                     continue
                 cues, chosen, fitted_review, plan = draft, selections, candidate_review, candidate_plan
                 errors = {**other_errors, index:fit}
+            if index not in short_entries or plan['transitions'][index-1]['fadeBeats'] != SHORT_EQ_FADE_BEATS:
+                continue
+            supported = _supported_short_entries(cues[index-1],cues[index],entries)
+            if not supported:
+                continue
+            baseline_wall = {i:error(plan,i,wall_clock=True) for i in errors}
+            for cue in supported:
+                draft = cues.copy()
+                draft[index] = cue
+                selections = chosen.copy()
+                selections[index] = {**chosen[index], 'candidateId':cue['id'],
+                                     'reason':'Local measured cue fit: the opening bars better support the short overlap.'}
+                try:
+                    candidate_review, candidate_plan = build(draft,selections)
+                except ValueError:
+                    continue
+                if any(new['fadeBeats'] != old['fadeBeats'] for new,old in
+                       zip(candidate_plan['transitions'],plan['transitions'],strict=True)):
+                    continue
+                fitted_errors = {i:error(candidate_plan,i) for i in errors}
+                if (fitted_errors[index] > TIMED_CUE_FIT_SECONDS
+                        or any(value > errors[i]+.05 or errors[i] <= TIMED_CUE_FIT_SECONDS < value
+                               for i,value in fitted_errors.items())):
+                    continue
+                wall = {i:error(candidate_plan,i,wall_clock=True) for i in baseline_wall}
+                if (wall[index] > TIMED_CUE_FIT_SECONDS
+                        or any(value > baseline_wall[i]+.05 or baseline_wall[i] <= TIMED_CUE_FIT_SECONDS < value
+                               for i,value in wall.items())):
+                    continue
+                cues, chosen, fitted_review, plan = draft, selections, candidate_review, candidate_plan
+                errors = fitted_errors
+                break
     if fit_provisional_tail and cadence and snapshot.get('rollingQueue') and not snapshot.get('tempoTargets'):
         eligible = {a['id'] for a,b in zip(order,order[1:])
             if all(sources.get(track['id'])=='planner' and track['id'] not in retained for track in (a,b))}

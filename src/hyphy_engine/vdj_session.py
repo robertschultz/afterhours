@@ -49,6 +49,7 @@ from hyphy_engine.record_crate import EXACT_RECALL_LIMIT, RecordCrate, WORKING_L
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.dj_discovery import normalized
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
+from hyphy_engine.vdj_catalog import PausedTargetChanged
 from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         timed_catalog_scope, timed_refill_allowed, timed_reserve_scope, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
@@ -1321,19 +1322,38 @@ class DJSession:
             raise Cancelled()
 
     @contextmanager
-    def preparation_authority(self, authorize, *, failed_occupant=None):
+    def preparation_authority(self, authorize, *, failed_occupant=None, trace_first_successor=False,
+                              first_successor_target=None):
         """Fence provisional paused-deck writes on the current playback worker."""
         scope = self._preparation_authority
         previous = getattr(scope, 'authorize', None)
         previous_occupant = getattr(scope, 'failed_occupant', None)
+        previous_trace = getattr(scope, 'trace_first_successor', False)
+        previous_target = getattr(scope, 'first_successor_target', None)
         scope.authorize = authorize
         scope.failed_occupant = failed_occupant or previous_occupant
+        scope.trace_first_successor = trace_first_successor or previous_trace
+        scope.first_successor_target = first_successor_target or previous_target
         try:
             authorize()
             yield
         finally:
             scope.authorize = previous
             scope.failed_occupant = previous_occupant
+            scope.trace_first_successor = previous_trace
+            scope.first_successor_target = previous_target
+
+    @contextmanager
+    def first_successor_load_span(self, stage, deck):
+        if not getattr(self._preparation_authority, 'trace_first_successor', False):
+            yield
+            return
+        began = time.monotonic()
+        try:
+            yield
+        finally:
+            logging.getLogger(__name__).warning('HYPHY_FIRST_SUCCESSOR_REARM %s deck=%d elapsed=%.3f',
+                                               stage, deck, time.monotonic()-began)
 
     @contextmanager
     def observed_tempo_preparation(self, enabled):
@@ -4079,10 +4099,59 @@ class DJSession:
             raise
         return (None, target) if prefer_restored else None
 
+    def first_successor_rearm(self, queued, track, index):
+        """Prefer exact restoration only for the verified first rolling successor."""
+        from hyphy_engine.native_sources import exact_native_catalog_reference
+
+        if (index!=0 or self.decks!=deck_rotation.TWO or not self.native_analysis
+                or getattr(self.loader,'supports_exact_automatic_preparation',False) is not True
+                or getattr(self.loader,'supports_scoped_load',False) is not True
+                or getattr(self.loader,'supports_atomic_target',False) is not True):
+            return False
+        track_id = track['id']
+        reserve = queued.get('timedReserveScope') or {}
+        sources = queued.get('sourceById') or {}
+        policy = self.state['setlist']
+        if (not queued.get('timedScope') or queued.get('source')!='planner' or sources.get(track_id)!='planner'
+                or queued.get('rollingTrackId')!=track_id
+                or reserve.get('source')!='curator-reference' or reserve.get('trackIds')!=[track_id]
+                or not isinstance(reserve.get('openingPair'),list)
+                or track_id in self.state.get('setPins',()) or track_id in policy.get('lockedIds',())
+                or policy.get('sourceById',{}).get(track_id)=='operator'):
+            return False
+        prepared = queued.get('partialPrepared') or queued.get('prepared') or {}
+        tracks = queued.get('partialTracks') or queued.get('tracks') or ()
+        evidence = (prepared.get('analysis') or {}).get('tracks') or ()
+        cues = (prepared.get('executionPlan') or {}).get('selections') or ()
+        if (len(tracks)!=2 or len(evidence)!=2 or len(cues)!=2
+                or tracks[1].get('id')!=track_id or evidence[1].get('id')!=track_id or cues[1].get('trackId')!=track_id
+                or evidence[1].get('cuePreparationScope')!=cue_planner.FIRST_SUCCESSOR_CUE_SCOPE):
+            return False
+        engine = track.get('engine') or {}
+        target = tracks[1].get('engine') or {}
+        folder = (self.folder or {}).get('id')
+        reference = exact_native_catalog_reference(track_id,track.get('catalog'))
+        return (bool(folder and reference) and engine.get('folder_id')==target.get('folder_id')==folder
+                and engine.get('selection_id')==target.get('selection_id')==recording_digest(track_id,namespace='virtualdj')
+                and exact_native_catalog_reference(track_id,tracks[1].get('catalog'))==reference)
+
+    @staticmethod
+    def require_first_successor_pair(state, witness):
+        try:
+            playing, paused = copilot_commands.playing_pair(state)
+        except ValueError:
+            raise PausedTargetChanged('The published opening pair is no longer confirmed. No Load was sent.') from None
+        loaded = paused.get('loaded')
+        if (type(loaded) is not bool or loaded != bool(paused.get('id'))
+                or witness != [playing['deck'],paused['deck'],paused.get('id'),loaded]):
+            raise PausedTargetChanged('The paused incoming recording changed after cue preparation. No Load was sent.')
+        return playing, paused
+
     def load(self, client, track, deck, *, reuse_selected=False, measured_rearm=False):
         self.availability.require_track(track)
         authorize = getattr(self._preparation_authority, 'authorize', None)
         failed_occupant = getattr(self._preparation_authority, 'failed_occupant', None)
+        first_successor_target = getattr(self._preparation_authority, 'first_successor_target', None)
         dispatch = {}
         if authorize is not None or getattr(self._preparation_authority,'observed_tempo',False):
             if getattr(self.loader, 'supports_scoped_load', False) is not True:
@@ -4098,6 +4167,26 @@ class DJSession:
                 dispatch['expected_occupant'] = failed_occupant[1]
         restored = None
         folder = self.folder['id']
+        if first_successor_target is not None:
+            if (not measured_rearm or failed_occupant or authorize is None
+                    or getattr(self.loader,'supports_atomic_target',False) is not True):
+                raise PausedTargetChanged('The first successor cannot confirm the paused incoming deck. No Load was sent.')
+            with self.lock:
+                _, expected = self.require_first_successor_pair(self.state,first_successor_target)
+            paused = self.loader.paused_target(client,deck)
+            expected_loaded = expected['loaded']
+            expected_id = recording_digest(expected.get('id'),namespace=self.loader.namespace)
+            if (expected['deck']!=deck or paused['loaded']!=expected_loaded
+                    or expected_loaded and (not expected_id or paused['selectionId']!=expected_id)):
+                raise PausedTargetChanged('The paused incoming recording changed. No Load was sent.')
+            dispatch['atomic_target'] = paused
+
+            def dispatch_first_successor(script):
+                with self.lock:
+                    self.require_first_successor_pair(self.state,first_successor_target)
+                    return self.send(client,script)
+
+            dispatch['dispatch'] = dispatch_first_successor
         if measured_rearm:
             self.check()
             self.require_recording_identity(track)
@@ -4110,11 +4199,15 @@ class DJSession:
                 retained = self.loader.find(track['engine']['selection_id'])
             if retained is not None:
                 target_options = {'require_empty':True} if dispatch.get('require_empty') else {}
-                restored = (retained,self.loader.paused_target(client,deck,**target_options))
+                target = dispatch.get('atomic_target') or self.loader.paused_target(client,deck,**target_options)
+                restored = (retained,target)
         if restored is None:
             if failed_occupant:
                 raise BridgeError('No exact measured replacement is available. No catalog Load was sent.')
-            restored = self.locate_for_load(client, track, deck, reuse_selected=reuse_selected)
+            if first_successor_target is not None:
+                raise PausedTargetChanged('The verified first successor lost its exact recording handle. No Load was sent.')
+            with self.first_successor_load_span('browser-lookup',deck):
+                restored = self.locate_for_load(client, track, deck, reuse_selected=reuse_selected)
         # Both paths keep their one-dispatch confirmation contract. A private
         # locator never falls back to a second Load after a lost/wrong readback.
         def before_dispatch():
@@ -4125,36 +4218,38 @@ class DJSession:
                 authorize()
             self.availability.require_track(track)
 
-        if restored:
-            recording, target = restored
-            result = self.loader.load_restored(client, deck, recording, track['engine']['selection_id'],
-                                          folder, target, before_dispatch=before_dispatch,
-                                          wait=lambda seconds: self.wait_observed(client, seconds), **dispatch)
-        else:
-            result = self.loader.load_selected(client, deck, track['engine']['selection_id'], folder,
-                                   before_dispatch=before_dispatch, wait=lambda seconds: self.wait_observed(client, seconds), **dispatch)
+        with self.first_successor_load_span('exact-load-readback' if restored else 'selected-load-readback',deck):
+            if restored:
+                recording, target = restored
+                result = self.loader.load_restored(client, deck, recording, track['engine']['selection_id'],
+                                              folder, target, before_dispatch=before_dispatch,
+                                              wait=lambda seconds: self.wait_observed(client, seconds), **dispatch)
+            else:
+                result = self.loader.load_selected(client, deck, track['engine']['selection_id'], folder,
+                                       before_dispatch=before_dispatch, wait=lambda seconds: self.wait_observed(client, seconds), **dispatch)
         if result.get('verified'):
             return
         # Downloads may outlast the immediate command budget. Read the same
         # deck for up to 12 additional seconds; never re-send Load.
-        until = time.monotonic() + 12
-        while time.monotonic() < until:
-            self.wait_observed(client, .25)
-            try:
-                failed = as_bool(self.read(client, 'load_error', deck))
-                loaded = as_bool(self.read(client, 'loaded', deck))
-                exact = loaded and self.matches_recording(client, track, deck)
-                paused = not failed or not as_bool(self.read(client, 'playing', deck))
-            except BridgeError:
-                continue
-            if failed:
-                message = 'The playback software reports a streamed-track error.'
-                if result.get('sent') is True and paused and (not loaded or exact):
-                    raise NativeStreamRejected(message,
-                        failed_occupant=(deck,track['engine']['selection_id'] if loaded else None))
-                raise BridgeError(message)
-            if exact:
-                return
+        with self.first_successor_load_span('extended-load-readback',deck):
+            until = time.monotonic() + 12
+            while time.monotonic() < until:
+                self.wait_observed(client, .25)
+                try:
+                    failed = as_bool(self.read(client, 'load_error', deck))
+                    loaded = as_bool(self.read(client, 'loaded', deck))
+                    exact = loaded and self.matches_recording(client, track, deck)
+                    paused = not failed or not as_bool(self.read(client, 'playing', deck))
+                except BridgeError:
+                    continue
+                if failed:
+                    message = 'The playback software reports a streamed-track error.'
+                    if result.get('sent') is True and paused and (not loaded or exact):
+                        raise NativeStreamRejected(message,
+                            failed_occupant=(deck,track['engine']['selection_id'] if loaded else None))
+                    raise BridgeError(message)
+                if exact:
+                    return
         raise BridgeError('Track load remains unconfirmed. No repeat load or Play was sent.')
 
     @staticmethod
@@ -5434,6 +5529,11 @@ class DJSession:
                 guarded_pitch={'guarded_pitch':True} if current_flat_tempo is not None else {}
                 next_track = tracks[index+1]
                 next_recipe = copy.deepcopy(candidate_plan['transitions'][index])
+                reserve_scope = queued.get('timedReserveScope') or {}
+                opening_pair = reserve_scope.get('openingPair')
+                source = prepared['analysis']['tracks'][index+1]
+                early_successor = (index==0 and ('openingPair' in reserve_scope
+                    or source.get('cuePreparationScope')==cue_planner.FIRST_SUCCESSOR_CUE_SCOPE))
                 refined = False
 
                 def choose_exit(outgoing):
@@ -5453,7 +5553,7 @@ class DJSession:
                     return revision_is_current() and (
                         not grid_change or timed_reserve_scope(self.state, self.folder) == cadence_scope)
 
-                def prepare_current(operation,*args,**kwargs):
+                def prepare_current(operation,*args,first_successor=False,**kwargs):
                     scoped = (queued.get('timedScope') or
                               automatic_queue_revision(queued) and getattr(self.loader,'supports_scoped_load',False) is True)
                     if not scoped:
@@ -5463,9 +5563,18 @@ class DJSession:
                         with self.lock:
                             if not revision_is_current():
                                 raise TimedRefillRevoked('The automatic queue request changed. The playing track was kept.')
+                            current = self.state['queuedUpdate']
+                            if first_successor and (not self.first_successor_rearm(current,next_track,index)
+                                    or current['timedReserveScope']['openingPair']!=opening_pair):
+                                raise TimedRefillRevoked('The first successor no longer owns automatic cue preparation.')
 
-                    with self.preparation_authority(require_continuation_revision):
-                        return operation(*args,**kwargs)
+                    trace = first_successor and os.getenv('HYPHY_FIRST_SUCCESSOR_TRACE')=='1'
+                    with self.preparation_authority(require_continuation_revision,trace_first_successor=trace,
+                                                    first_successor_target=opening_pair if first_successor else None):
+                        if not trace:
+                            return operation(*args,**kwargs)
+                        with self.first_successor_load_span('paused-cue-preparation',incoming):
+                            return operation(*args,**kwargs)
 
                 def confirm_tail_body(cued):
                     if not queued.get('ordinaryTailScope') or all(
@@ -5478,15 +5587,23 @@ class DJSession:
                     return False
 
                 try:
-                    outgoing, _ = copilot_commands.playing_pair({**pending, 'telemetry': reading})
+                    current_pair = {**pending,'telemetry':reading}
+                    if early_successor:
+                        outgoing, _ = self.require_first_successor_pair(current_pair,opening_pair)
+                    else:
+                        outgoing, _ = copilot_commands.playing_pair(current_pair)
                     choose_exit(outgoing)
                     self.verify_analysis_receipts({'tracks': prepared['analysis']['tracks'][index:index+2]})
                     with self.lock:
                         if not revision_is_current():
                             return None
+                        if early_successor and (not self.first_successor_rearm(self.state['queuedUpdate'],next_track,index)
+                                or self.loader.automatic_preparation_handle(next_track) is None):
+                            raise PausedTargetChanged('The verified first successor lost its exact preparation. No Load was sent.')
                     try:
                         prepare_current(ready,client,next_track,incoming,target,index+1,override=candidate_plan,
-                                        effective_tempo=current_flat_tempo)
+                                        effective_tempo=current_flat_tempo,first_successor=early_successor,
+                                        measured_rearm=early_successor)
                     except (CueGridOriginChanged, TrackMetadataChanged) as correction:
                         with self.lock:
                             if not revision_is_current():
@@ -5543,6 +5660,8 @@ class DJSession:
                 except TimedRefillRevoked:
                     self.retire_stale_queue_revision()
                     return None
+                except PausedTargetChanged as exc:
+                    raise MixerControlChanged(str(exc)) from exc
                 except NativeStreamRejected as exc:
                     attempted = queued.get('rollingTrackIds') or [queued.get('rollingTrackId')]
                     if next_track['id'] not in attempted:

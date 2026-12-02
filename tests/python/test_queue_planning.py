@@ -3618,6 +3618,8 @@ class QueuePlanningTests(unittest.TestCase):
                     self.assertEqual(pending['status'],'ready')
                     self.assertEqual(pending['rollingTrackId'],next_track['id'])
                     self.assertEqual(pending['protectedIds'],[first['id']])
+                    self.assertEqual(pending['timedReserveScope']['openingPair'],
+                                     [opening_deck,3-opening_deck,prior['id'],True])
                     self.assertTrue(session.queue_revision_authorized(pending))
                     compiled = pending['prepared']['executionPlan']
                     proposed = {**session.snapshot(),**pending['prepared'],

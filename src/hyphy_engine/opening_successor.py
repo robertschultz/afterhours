@@ -276,8 +276,8 @@ class OpeningSuccessor:
             if (not lease or self.rolling.opening_archive_scope(s)!=self.scope
                     or s.state['startup']['status']!='ready' or s.state.get('timedContinuation')):
                 return
-            current, _ = copilot_commands.playing_pair(s.state)
-            if not self.observe_program_clock(current):
+            current, paused = copilot_commands.playing_pair(s.state)
+            if type(paused.get('loaded')) is not bool or not self.observe_program_clock(current):
                 return
             previous_candidates = s.state['candidates']
             provider = self.scope[1][-1]
@@ -297,7 +297,8 @@ class OpeningSuccessor:
                                reason=f"Continuing the set with {self.track['title']}.",source='planner',announce=False)
                 draft = s.state['queuedUpdate']
                 draft.update(status='analyzing',rollingTrackId=track_id,timedScope=self.scope[1][0],
-                             timedReserveScope={'scope':self.scope[1],'trackIds':[track_id],'source':'curator-reference'})
+                             timedReserveScope={'scope':self.scope[1],'trackIds':[track_id],
+                                                'source':'curator-reference','openingPair':list(self.scope[7])})
                 if s.queue_revision_authorized(draft):
                     published = s.fit_prepared_prefix(s.snapshot(),draft,{track_id:self.measurement},complete=True,
                                                       accept=self.proves_following_exit)

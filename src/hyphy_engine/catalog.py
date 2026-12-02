@@ -101,6 +101,11 @@ class RecordingLoader(Protocol):
     `expected_occupant` or `require_empty` on `load_restored`. The native
     Load guard requires the exact failed recording or an empty, paused deck.
 
+    Adapters advertising `supports_atomic_target = True` accept a paused
+    target from `paused_target` as `atomic_target` on `load_restored`. They
+    require the same occupant (or empty deck) and paused state in the native
+    Load action, without requiring a stream error.
+
     Adapters may also advertise `supports_exact_automatic_preparation = True`.
     Their `automatic_preparation_handle(track)` performs a bounded in-memory
     lookup for a verified restoration handle before any spare deck is claimed.

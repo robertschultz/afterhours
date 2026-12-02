@@ -212,6 +212,10 @@ class AutomaticSpareOccupied(BridgeError):
     """The native gate proved that it did not touch the now-occupied spare."""
 
 
+class PausedTargetChanged(BridgeError):
+    """A guarded first-successor Load declined an ownership change."""
+
+
 def paused_load_target(client, deck, *, require_empty=False):
     """Bind an exact restoration to the unchanged, paused target deck."""
     if type(deck) is not int or deck not in (1, 2, 3, 4):
@@ -238,6 +242,15 @@ def paused_load_target(client, deck, *, require_empty=False):
         controls[name] = value
     controls['pfl'] = as_bool(client.query(f'deck {deck} pfl', 'bool'))
     return {'loaded': loaded, 'selectionId': identity(locator) if locator else None, **controls}
+
+
+def require_paused_target(client, deck, target, *, require_empty=False, atomic=False):
+    current = paused_load_target(client,deck,require_empty=require_empty)
+    if (not isinstance(target,dict) or target.keys()!=current.keys()
+            or any(abs(current[k]-target[k])>.0001 if k in ('volume','pitch') else current[k]!=target[k]
+                   for k in current)):
+        error = PausedTargetChanged if atomic else BridgeError
+        raise error('The target recording or controls changed before exact restoration; no load was sent.')
 
 
 def _cleared_native_text(value):
@@ -290,6 +303,37 @@ def dispatch_empty_spare(client, deck, action, *, dispatch, on_skip=None):
                                  dispatch=dispatch,on_skip=on_skip)
 
 
+def _dispatch_unchanged_target(client, deck, action, target, *, dispatch):
+    """Compare the paused recording within the same native action as Load."""
+    if not target['loaded']:
+        return dispatch_empty_spare(client,deck,action,dispatch=dispatch)
+    digest = target['selectionId']
+    try:
+        locator = text_value(client.query(f'deck {deck} get_filepath','text'))
+        ExactRecording(digest,locator).value_for(digest)
+    except (BridgeError,OSError,ValueError):
+        raise PausedTargetChanged('The paused incoming recording could not be confirmed. No Load was sent.') from None
+    slot = f'$hyphy_engine_owner_{deck}'
+    read = f"get_var '{slot}'"
+    try:
+        try:
+            client.send_text(f"set_var '{slot}'",locator)
+            if client.query(read,'text')!=locator:
+                raise BridgeError('Paused ownership text did not match.')
+        except (BridgeError,OSError,ValueError):
+            raise PausedTargetChanged('The paused incoming recording could not be fenced. No Load was sent.') from None
+        required = (f'deck {deck} loaded', f"param_equal `deck {deck} get_filepath` `{read}`")
+        return _dispatch_paused_gate(client,deck,action,required=required,dispatch=dispatch)
+    finally:
+        try:
+            client.send(f"set_var '{slot}' 0")
+            if not _cleared_native_text(client.query(read,'text')):
+                raise BridgeError('Owner slot did not clear.')
+        except (BridgeError,OSError,ValueError):
+            raise ExactRestoreCleanupUnconfirmed(
+                'Private paused ownership cleanup remains unconfirmed. No repeat Load or Play was sent.') from None
+
+
 def _dispatch_failed_occupant(client, deck, action, digest, *, dispatch, on_skip):
     """Permit replacement only while the same conclusively failed row is paused."""
     locator = text_value(client.query(f'deck {deck} get_filepath','text'))
@@ -308,7 +352,7 @@ def _dispatch_failed_occupant(client, deck, action, digest, *, dispatch, on_skip
 
 
 def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, target, before_dispatch=None, *,
-                        dispatch=None, require_empty=False, expected_occupant=None):
+                        dispatch=None, require_empty=False, expected_occupant=None, atomic_target=None):
     """One identity-bound load; the caller owns confirmation and deck cleanup."""
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('Choose a native deck from 1 to 4.')
@@ -317,6 +361,8 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
     if expected_occupant is not None and (require_empty or not is_digest(expected_occupant)
             or not isinstance(target,dict) or not target.get('loaded') or target.get('selectionId') != expected_occupant):
         raise BridgeError('The failed incoming recording changed. No replacement was loaded.')
+    if atomic_target is not None and (require_empty or expected_occupant is not None or atomic_target!=target):
+        raise PausedTargetChanged('The paused incoming recording changed. No Load was sent.')
     value = recording.value_for(expected_id)
     # The installed host loses an implicit OSC argument inside a conditional.
     # Stage literal data with set_var instead and pass it through a text cast.
@@ -334,11 +380,7 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
             raise BridgeError('The catalog folder changed before exact restoration; no load was sent.')
         if as_bool(client.query('automix', 'bool')):
             raise BridgeError('Disable Automix before loading a deck manually')
-        current = paused_load_target(client, deck, require_empty=require_empty)
-        if (not isinstance(target, dict) or target.keys() != current.keys() or
-                any(abs(current[k] - target[k]) > .0001 if k in ('volume', 'pitch') else current[k] != target[k]
-                    for k in current)):
-            raise BridgeError('The target recording or controls changed before exact restoration; no load was sent.')
+        require_paused_target(client,deck,target,require_empty=require_empty,atomic=atomic_target is not None)
         if folder_state(client)['id'] != expected_folder:
             raise BridgeError('The catalog folder changed before exact restoration; no load was sent.')
         # Ownership is latched only after staging and all host checks. The
@@ -353,7 +395,13 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
             return native_send(script)
 
         literal_load = f"( {read} & param_cast 'text' & deck {deck} load ) & {clear}"
-        if require_empty:
+        if atomic_target is not None:
+            # A proved refusal falls through the private cleanup below. Keep
+            # the longer paused-owner condition within the native OSC budget.
+            address, sent = _dispatch_unchanged_target(client,deck,literal_load,atomic_target,dispatch=send)
+            if not sent:
+                raise PausedTargetChanged('The paused incoming recording changed. No Load was sent.')
+        elif require_empty:
             address, sent = dispatch_empty_spare(client,deck,literal_load,dispatch=send,on_skip=clear)
         elif expected_occupant is not None:
             address, sent = _dispatch_failed_occupant(client,deck,literal_load,expected_occupant,
@@ -383,13 +431,15 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
 
 
 def load_exact_recording(client, deck, recording, expected_id, expected_folder, target, wait=None,
-                         before_dispatch=None, *, dispatch=None, expected_occupant=None, require_empty=False):
+                         before_dispatch=None, *, dispatch=None, expected_occupant=None, require_empty=False,
+                         atomic_target=None):
     # Decks 3 and 4 are loaded here only by a four-deck rotation, never while
     # track preparation holds them: the session releases the deck first.
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('The foreground loader owns decks 1 to 4 only.')
     address = dispatch_exact_load(client,deck,recording,expected_id,expected_folder,target,before_dispatch,
-                                  dispatch=dispatch,expected_occupant=expected_occupant,require_empty=require_empty)
+                                  dispatch=dispatch,expected_occupant=expected_occupant,require_empty=require_empty,
+                                  atomic_target=atomic_target)
     return _confirm_loaded(client, deck, expected_id, address,
                            {'id': expected_id, 'folder': {'id': expected_folder}, 'source': 'native-exact-recording'}, wait)
 
@@ -494,6 +544,7 @@ class VirtualDJRecordingLoader:
     supports_scoped_load = True
     supports_guarded_occupant = True
     supports_exact_automatic_preparation = True
+    supports_atomic_target = True
 
     def __init__(self, recordings=None):
         self.recordings = recordings if recordings is not None else RECORDINGS
@@ -524,10 +575,10 @@ class VirtualDJRecordingLoader:
         return load_selected(connection, deck, digest, scope, True, wait=wait, before_dispatch=before_dispatch, dispatch=dispatch)
 
     def load_restored(self, connection, deck, handle, digest, scope, target, *, wait, before_dispatch, dispatch=None,
-                      expected_occupant=None, require_empty=False):
+                      expected_occupant=None, require_empty=False, atomic_target=None):
         return load_exact_recording(connection, deck, handle, digest, scope, target, wait=wait,
                                     before_dispatch=before_dispatch, dispatch=dispatch,expected_occupant=expected_occupant,
-                                    require_empty=require_empty)
+                                    require_empty=require_empty,atomic_target=atomic_target)
 
     def dispatch_selected(self, connection, deck, digest, scope, *, before_dispatch, dispatch=None):
         require_selection(connection, digest, scope)

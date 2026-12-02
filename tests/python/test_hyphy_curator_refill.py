@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.hyphy_curator_refill import (
     HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, PlaybackConstraints, RelatedArtist, SearchMemory,
-    exact_playback_constraints, hint_scope, propose, propose_era, propose_native_genre, unqualified_artist,
+    exact_playback_constraints, hint_key, hint_scope, observed_house_genre, propose, propose_era,
+    propose_native_genre, unqualified_artist,
 )
 from hyphy_engine.native_sources import linked_apple_recording, native_recording_id
 from hyphy_engine.vdj_catalog import VirtualDJCatalog
@@ -24,6 +25,75 @@ def exact_track(key, artist, provider, provider_id, folder='active'):
 
 
 class HyphyCuratorRefillTests(unittest.TestCase):
+    @staticmethod
+    def observed_ambient_order():
+        def observed(number, artist):
+            row = exact_track('a',artist,'beatport',str(number))
+            identifier = native_recording_id(('beatport',str(number)))
+            return {**row, 'id':identifier, 'title':f'Heard recording {number}',
+                    'genre':'Ambient House','engineChecked':True,
+                    'engine':{**row['engine'],'selection_id':identifier.split(':')[1]}}
+
+        return [observed(1,'Opening Artist'), observed(2,'First Peer'),
+                observed(3,'Second Peer'), observed(4,'Another Artist')]
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_timed_house_refill_can_recover_a_cached_subgenre_without_displacing_a_lead(self):
+        from hyphy_curator.catalog import Recording
+
+        order = self.observed_ambient_order()
+        state = {'catalogFolder':{'id':'active'},'entryCadence':[30],'index':0}
+        ambient = Recording('beatport','5','Far horizon',('Ambient peer',),'',('Ambient House',),124)
+        deep = Recording('beatport','6','After dark',('Deep peer',),'',('Deep House',),125)
+        for broad in (None,deep):
+            with self.subTest(prior_lead=bool(broad)):
+                available = (ambient,broad) if broad else (ambient,)
+                public = Mock(search_artist=Mock(return_value=available),search_genre=Mock(return_value=()))
+                refill = HyphyCuratorRefill(enabled=True,artist_relations=Mock())
+                with patch('hyphy_curator.sources.public_catalog_search',return_value=public):
+                    self.assertEqual(refill.hints(state,order,'house',()),())
+                    rows = refill.future.result(timeout=2)
+                self.assertEqual([lead['public_reference'] for lead in rows],[(broad or ambient).ref])
+                self.assertEqual(public.search_genre.call_args.args,('house',))
+                self.assertEqual(public.search_genre.call_count,1)
+                self.assertEqual(public.search_artist.call_count,1)
+                self.assertNotIn('native_reference',rows[0])
+
+    def test_timed_house_observed_genre_is_scoped_to_distinct_checked_catalog_records(self):
+        order = self.observed_ambient_order()
+        state = {'catalogFolder':{'id':'active'},'entryCadence':[30],'index':0}
+        exact = hint_key(state,order,'house')
+        self.assertEqual(observed_house_genre(state,order,'house'),'ambient house')
+        for update in ({'entryCadence':None}, {'index':-1}, {'curatorOpeningGenres':['house']},
+                       {'curatorGenrePhase':{'genres':('house',)}}, {'agentDirection':'Play house'},
+                       {'rollingEra':{'kind':'era','startYear':1990,'endYear':1999}}):
+            with self.subTest(update=update):
+                self.assertIsNone(observed_house_genre({**state,**update},order,'house'))
+        tail = order[-1]
+        for change in ({'artist':'Opening Artist & Another Artist'}, {'engineChecked':False}, {'genre':'Deep House'},
+                       {'catalog':{'provider':'beatport','track_id':'9'}},
+                       {'engine':{**tail['engine'],'folder_id':'foreign'}}):
+            with self.subTest(change=change):
+                altered = [*order[:-1],{**tail,**change}]
+                self.assertIsNone(observed_house_genre(state,altered,'house'))
+                self.assertNotEqual(hint_key(state,altered,'house'),exact)
+        self.assertIsNone(observed_house_genre(state,order[:2],'house'))
+        self.assertIsNone(observed_house_genre(state,order*4,'house'))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_observed_subgenre_keeps_a_corroborated_public_artist_direction(self):
+        from hyphy_curator.catalog import Recording
+        from hyphy_curator.curation import SetDirection
+
+        ambient = Recording('beatport','5','Far horizon',('Ambient peer',),'',('Ambient House',),124)
+        public = Mock(search_artist=Mock(return_value=()),search_genre=Mock(return_value=()))
+        memory = SearchMemory(search=public,catalog={ambient.ref:ambient},
+                              artist_direction=SetDirection('artist-catalog',('tech house',),124))
+        self.assertEqual(propose(self.observed_ambient_order(),'house',(),memory=memory,excluded=(),
+                                 requested_artist='Opening Artist',infer_artist_genre=True,
+                                 observed_genre='ambient house'),())
+        self.assertEqual(public.search_genre.call_args.args,('tech house',))
+
     @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
     def test_artist_profile_displaces_an_opener_tag_with_same_budget_and_exact_related_results(self):
         from hyphy_curator.catalog import Recording

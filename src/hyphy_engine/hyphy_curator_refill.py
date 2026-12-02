@@ -25,6 +25,7 @@ LOG = logging.getLogger(__name__)
 RETRY_INTERVAL = 20
 PENDING_LOOKUP_SECONDS = 30
 CATALOG_CACHE_LIMIT = 512
+OBSERVED_GENRE_REFILL_RESERVE = range(3,6)
 KNOWN_UNAVAILABLE_CODES = frozenset(LIFETIMES) | {PREVIEW_ONLY}
 PUBLIC_LOOKUP_SOURCES = frozenset(('itunes-store', 'listenbrainz-tags', 'musicbrainz', 'apple-music', 'beatport'))
 PUBLIC_LOOKUP_STATUSES = frozenset(('searched', 'unsupported', 'unavailable', 'provider-error'))
@@ -146,12 +147,38 @@ def unqualified_artist(state):
     return artist
 
 
-def hint_scope(state, style):
+def observed_house_genre(state, order, style):
+    """Corroborate a native house label while the measured reserve can absorb discovery."""
+    folder = (state.get('catalogFolder') or {}).get('id')
+    index = state.get('index',-1)
+    if (style != 'house' or not folder or len(order) < 2 or not state.get('entryCadence')
+            or type(index) is not int or not 0 <= index < len(order)
+            or len(order)-index-1 not in OBSERVED_GENRE_REFILL_RESERVE
+            or requested_era(state) or requested_opening_genres(state) or state.get('curatorGenrePhase')
+            or genre_redirect.active(state) or style_for(state.get('agentDirection'))):
+        return None
+    opener, tail = order[0], order[-1]
+    genre = normalized(opener.get('genre'))
+    initial_credit, tail_credit = credit(opener.get('artist')), credit(tail.get('artist'))
+    if (not genre.endswith(' house') or style_for(genre) != style or normalized(tail.get('genre')) != genre
+            or not initial_credit or not tail_credit or initial_credit & tail_credit or opener['id'] == tail['id']):
+        return None
+    for row in (opener, tail):
+        engine = row.get('engine') or {}
+        if (row.get('engineChecked') is not True or engine.get('folder_id') != folder
+                or engine.get('selection_id') != recording_digest(row['id'], namespace='virtualdj')
+                or not exact_native_catalog_reference(row['id'],row.get('catalog'))):
+            return None
+    return genre
+
+
+def hint_scope(state, style, *, observed_genre=None):
     phase = state.get('curatorGenrePhase') or {}
     # The source tag and the inferred style belong to the same artist request.
     style = None if unqualified_artist(state) else style
     return (*playback_feedback_scope(state), dj_settings.selection_epoch(state), style, requested_era(state),
             requested_opening_genres(state), normalized(curated_artist_name(state.get('curatorOpeningArtist'))),
+            observed_genre,
             phase.get('requestId'), phase.get('phaseIndex'), phase.get('genres'))
 
 
@@ -179,7 +206,8 @@ def exact_playback_constraints(state, order):
 
 
 def hint_key(state, order, style):
-    return (hint_scope(state, style), tuple(row['id'] for row in order), exact_playback_constraints(state, order))
+    return (hint_scope(state, style, observed_genre=observed_house_genre(state,order,style)),
+            tuple(row['id'] for row in order), exact_playback_constraints(state, order))
 
 
 def phase_hint_current(previous, current):
@@ -321,7 +349,7 @@ def infer_artist_set_direction(seed, now, memory, constraints):
 
 
 def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints(), phase_genres=(),
-            requested_artist=None, infer_artist_genre=False, receipt=None):
+            requested_artist=None, infer_artist_genre=False, receipt=None, observed_genre=None):
     """Translate the full existing queue into a Hyphy Curator continuation brief."""
     from hyphy_curator.catalog import ArtistRadio, Recording
     from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
@@ -369,10 +397,17 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
     else:
         direction = SetDirection('requested', genres, brief.target_bpm)
     prefix = SetProposal(brief, tuple(selections), 4 * 150, direction)
-    plan, attempts = memory.curator(brief, radio).refill(
+    curator = memory.curator(brief, radio)
+    feedback = PlaybackFeedback(unavailable_recordings=constraints.unavailable_recordings)
+    plan, attempts = curator.refill(
         now, prefix=prefix, max_new_tracks=4, search_budget=2-len(profile_attempts), excluded_queries=excluded,
-        playback_feedback=PlaybackFeedback(unavailable_recordings=constraints.unavailable_recordings),
+        playback_feedback=feedback,
     )
+    if (len(plan.selections)==len(order) and observed_genre and not phase_genres
+            and not (infer_artist_genre and memory.artist_direction)):
+        observed = SetDirection('native-rolling-genre',(observed_genre,),brief.target_bpm)
+        plan, _ = curator.refill(now,prefix=replace(prefix,direction=observed),max_new_tracks=4,search_budget=0,
+                                 excluded_queries=excluded,playback_feedback=feedback)
     attempts = (*profile_attempts, *attempts)
     if receipt is not None:
         try:
@@ -676,7 +711,8 @@ class HyphyCuratorRefill:
         if not self.enabled or not order or not (style or era or artist_scope):
             return ()
         key = hint_key(state, order, style)
-        scope, _, constraints = key
+        _, _, constraints = key
+        scope = hint_scope(state,style)
         renewing_native = _native_candidates is not None
         neighbors = () if era else tuple(neighbors)
         excluded = frozenset(searched)
@@ -757,6 +793,8 @@ class HyphyCuratorRefill:
         phase_options = {'phase_genres':phase_genres or genres} if phase_genres or genres else {}
         if self.lookup is propose:
             phase_options['receipt'] = receipt
+            if observed_genre := observed_house_genre(state,order,style):
+                phase_options['observed_genre'] = observed_genre
         if requested_artist := curated_artist_name(state.get('curatorOpeningArtist')):
             phase_options['requested_artist'] = requested_artist
         if artist_scope and self.lookup is propose:

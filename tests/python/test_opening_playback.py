@@ -13,7 +13,7 @@ from hyphy_engine.background_analysis import BackgroundAnalysis
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.native_recording import ExactRecording
-from hyphy_engine.opening_playback import OpeningHandoffHeld,measured_plan,start_and_prepare
+from hyphy_engine.opening_playback import OpeningHandoffHeld,measured_plan,start_and_prepare,start_manual_and_prepare
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.vdj_discovery import CatalogSearch
 from test_analysis_cleanup import CleanupPeer
@@ -24,6 +24,24 @@ from hyphy_engine.vdj_session import Cancelled,DJSession,TrackMetadataChanged
 
 
 class OpeningTests(unittest.TestCase):
+    def test_manual_cadence_anchors_to_the_confirmed_program_clock(self):
+        session=DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        order=[{'id':'opener','title':'Requested opener'}]
+        session.folder={'id':identity('beatport:'),'name':'Beatport'}
+        session.restore_lead_mode('off')
+        session.update(active=True,order=order,phase='loading')
+        session.mixer=Mock(baselines={2:{'level':.7}})
+        reading={'sampledAt':102.4,'decks':[{'deck':1,'playing':False},
+            {'deck':2,'id':'opener','playing':True,'beatPosition':8.2,'position':4.35,'bpm':120}]}
+        startup={'id':'manual-fixture','requestedAt':95}
+        with (patch('hyphy_engine.manual_opening.replace',return_value=(reading,2,0,0)),
+              patch('hyphy_engine.opening_playback.prepare_rolling_opener') as prepare):
+            start_manual_and_prepare(session,object(),order,startup,session.snapshot(),{'deck':1},lambda:None,None)
+        self.assertEqual((session.state['startedAt'],startup['entryBeat'],startup['entrySeconds']), (102.4,8.2,4.35))
+        self.assertEqual(prepare.call_args.args[3]['entryBeat'],8.2)
+        self.assertEqual(session.active_deck,2)
+
     def setup_session(self):
         _,report,_=fixture(3)
         order=copy.deepcopy(report['tracks'])

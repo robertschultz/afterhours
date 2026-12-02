@@ -298,12 +298,15 @@ def start_manual_and_prepare(session, client, order, startup, snapshot, outgoing
 
     session.update(startup=copy.deepcopy(startup),index=0,phase='loading',
                    message='Loading the requested opener on the other deck.')
-    reading, deck, entry_beat, entry_seconds = replace(session,client,outgoing,first,folder_id,authorize)
+    reading, deck, _, _ = replace(session,client,outgoing,first,folder_id,authorize)
     current = reading['decks'][deck-1]
     with session.lock:
         authorize()
-        startup.update(status='analyzing',deck=deck,entryBeat=entry_beat,entrySeconds=entry_seconds,
-                       openingId=first['id'],playingAt=time.time(),targetBpm=current['bpm'])
+        # The new program begins at the confirmed routing change. Earlier
+        # muted proof and fading should not shorten the first on-air interval.
+        startup.update(status='analyzing',deck=deck,entryBeat=current['beatPosition'],
+                       entrySeconds=current['position'],openingId=first['id'],
+                       playingAt=reading['sampledAt'],targetBpm=current['bpm'])
         session.active_deck=deck
         session.state['copilot'].update(mode='leading',held=False)
         session.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,

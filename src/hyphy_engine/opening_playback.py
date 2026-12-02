@@ -23,6 +23,10 @@ from hyphy_engine.track_metadata import musical_key, repeats_work, work_history
 
 
 OPENING_VARIETY_PROBE_SECONDS = .25
+OPENING_TEMPO_GUARD_BPM = .15
+OPENING_SETTLEMENT_MAX_BPM = .35
+OPENING_SETTLEMENT_MAX_RATIO = .0025
+OPENING_SETTLEMENT_AGREEMENT_BPM = .03
 ROLLING_OPENER_PREPARE = (Action('reset_pitch',1),Action('key_lock',1),Action('seek_first_beat',1),
                           Action('set_crossfader',args=(0,)))
 
@@ -201,6 +205,8 @@ def confirm_ready_alternate(session, client, candidate, plan, opener, authorize)
 
 def prepare_rolling_opener(session, client, snapshot, startup, order, observe, rolling):
     """Verify the already playing opener's exits, then release it to rolling refill."""
+    from hyphy_engine.vdj_session import number
+
     s=session
     first=order[0]
     owner=(snapshot['id'],startup['id'],startup['playingAt'])
@@ -215,6 +221,19 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
                     or (state['id'],(state.get('startup') or {}).get('id'),state.get('startedAt'))!=owner
                     or [row['id'] for row in state['order']]!=[first['id']] or state.get('queuedUpdate')):
                 raise OpeningHandoffHeld('The opening preparation lost its current playback authority.')
+
+    def verify_settled_tempo(reading):
+        authorize()
+        native = number(s.read(client,'original_bpm',1),40,300)
+        pitch = number(s.read(client,'pitch_slider',1),0,1)
+        if (abs(native - measured['bpm']) > OPENING_SETTLEMENT_AGREEMENT_BPM
+                or abs(reading['bpm'] - native) > OPENING_SETTLEMENT_AGREEMENT_BPM
+                or abs(reading['bpm'] - started_bpm) > settlement_limit
+                or abs(pitch - .5) > .0001
+                or as_bool(s.read(client,'loop_active',1))
+                or s.read(client,'selection_id',1) != first['engine']['selection_id']
+                or not as_bool(s.read(client,'playing',1))):
+            raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
 
     try:
         with s.lock:
@@ -250,11 +269,31 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         measured=job.result[0]
         first.update(bpm=measured['bpm'],camelot=measured.get('camelot'),engineChecked=True)
         current,_=observe()
-        if abs(current['bpm']-startup['targetBpm'])>.15:
-            raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+        started_bpm = startup['targetBpm']
+        delta = abs(current['bpm'] - started_bpm)
+        settlement_limit = min(OPENING_SETTLEMENT_MAX_BPM, started_bpm * OPENING_SETTLEMENT_MAX_RATIO)
+        settled = delta > OPENING_TEMPO_GUARD_BPM
+        if settled:
+            if delta > settlement_limit:
+                raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+            verify_settled_tempo(current)
+            s.sleep(.12)
+            fresh,_=observe()
+            verify_settled_tempo(fresh)
+            if (fresh['beatPosition'] <= current['beatPosition'] + .01
+                    or fresh['position'] <= current['position']
+                    or abs(fresh['bpm'] - current['bpm']) > OPENING_SETTLEMENT_AGREEMENT_BPM):
+                raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+            current = fresh
+        fitted_bpm = current['bpm']
         prepared=measured_plan({**snapshot,'startup':startup},order,job.result,current)
         cue_planner.verify_receipts(prepared['analysis'])
         current,_=observe()
+        if settled:
+            verify_settled_tempo(current)
+        tolerance = OPENING_SETTLEMENT_AGREEMENT_BPM if settled else OPENING_TEMPO_GUARD_BPM
+        if abs(current['bpm'] - fitted_bpm) > tolerance:
+            raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
         t=s.state['telemetry']
         plan=prepared['executionPlan']
         plan['applied']=True
@@ -264,8 +303,13 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         with s.lock:
             authorize()
             startup.update(status='ready',preparedAt=time.time())
+            if settled:
+                startup['targetBpm'] = fitted_bpm
             s.update(order=order,**prepared,startup=copy.deepcopy(startup),mixPlans=[],
                      backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening cue verified. Finding the next track.'})
+        if settled:
+            s.event(f'Opening recording settled at its measured native tempo of {fitted_bpm:.2f} BPM.','analysis',
+                    trackId=first['id'],initialBpm=started_bpm,settledBpm=fitted_bpm)
         s.event('Opening cue verified while music played. Searching for the next compatible recording.','queue-ready')
         return order,plan,t,window
     except (BridgeError,ValueError,OSError) as exc:

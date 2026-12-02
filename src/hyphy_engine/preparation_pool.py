@@ -13,7 +13,7 @@ from hyphy_engine import cue_planner
 def fresh_queue_recording_ids(draft):
     reserve = draft.get('timedReserveScope') or {}
     ids = list(reserve.get('trackIds', ())) if reserve.get('source') == 'curator-reference' else []
-    if draft.get('ordinaryTailScope') and (recheck := draft.get('metadataRecheckId')):
+    if (draft.get('ordinaryTailScope') or draft.get('pausedCueRecheck')) and (recheck := draft.get('metadataRecheckId')):
         ids.append(recheck)
     return frozenset(ids)
 

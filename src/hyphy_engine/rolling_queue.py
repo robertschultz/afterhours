@@ -578,6 +578,9 @@ class RollingQueue:
             if session.retire_stale_queue_revision():
                 return
             state = session.state
+            pending = state.get('queuedUpdate') or {}
+            if pending.get('pausedCueRecheck') and not session.queue_revision_authorized(pending):
+                return
             self.observe_genre_redirect(session, state)
             rolling = state.get('rollingQueue') or {}
             ordinary_reservation = not state.get('entryCadence') and rolling.get('reason')=='curator-pending'

@@ -974,6 +974,18 @@ class SessionTests(unittest.TestCase):
     def test_timed_grid_remeasurement_discards_reads_from_an_old_cadence(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='cue-cadence')
 
+    def test_independently_ready_timed_successor_remeasures_a_non_bar_cue_move(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='moved-cue')
+
+    def test_repeated_non_bar_cue_move_uses_another_recording(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='moved-cue-repeat')
+
+    def test_moved_cue_recovery_requires_unchanged_paused_recording_and_a_numeric_clock(self):
+        for reason in ('missing','wrong-deck','cadence','foreign-during-scan','missing-during-scan','seek-during-scan'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='moved-cue-'+reason)
+
     def test_rolling_set_never_commits_or_dispatches_when_preload_exhausts_the_verified_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='exhausted')
 
@@ -1377,14 +1389,21 @@ class SessionTests(unittest.TestCase):
         shorter_exit = bool(rolling_rescue and rolling_rescue.startswith('shorter-exit'))
         short_exit_settle = rolling_rescue in ('shorter-exit-replaced-after-load','shorter-exit-pin-after-load')
         short_exit_adoption = rolling_rescue in ('shorter-exit-replaced-before-adoption','shorter-exit-pin-before-adoption')
-        changed_during_rescan = rolling_rescue == 'metadata-replacement-during-scan'
-        missing_during_rescan = rolling_rescue == 'metadata-missing-read'
+        seek_during_rescan = rolling_rescue == 'moved-cue-seek-during-scan'
+        changed_during_rescan = (seek_during_rescan or rolling_rescue in
+                                 ('metadata-replacement-during-scan','moved-cue-foreign-during-scan'))
+        missing_during_rescan = rolling_rescue in ('metadata-missing-read','moved-cue-missing-during-scan')
         rescan_interruptions = []
         cue_recheck = bool(rolling_rescue and rolling_rescue.startswith('cue-'))
-        metadata_recheck = cue_recheck or bool(rolling_rescue and rolling_rescue.startswith('metadata-'))
-        metadata_fallback = rolling_rescue in ('metadata-halftime','metadata-repeat','cue-repeat')
-        metadata_revoked = rolling_rescue in ('metadata-stop','metadata-finite','metadata-wrong-deck','cue-wrong-deck')
-        recovery_basis = 'native-cue-grid-changed' if cue_recheck else 'native-metadata-changed'
+        moved_cue = bool(rolling_rescue and rolling_rescue.startswith('moved-cue'))
+        cue_cadence_changed = rolling_rescue in ('cue-cadence','moved-cue-cadence')
+        measured_cue = moved_cue or cue_recheck
+        metadata_recheck = measured_cue or bool(rolling_rescue and rolling_rescue.startswith('metadata-'))
+        metadata_fallback = rolling_rescue in ('metadata-halftime','metadata-repeat','cue-repeat','moved-cue-repeat')
+        metadata_revoked = rolling_rescue in ('metadata-stop','metadata-finite','metadata-wrong-deck','cue-wrong-deck',
+                                              'moved-cue-missing','moved-cue-wrong-deck')
+        recovery_basis = ('native-paused-cue-moved' if moved_cue else
+                          'native-cue-grid-changed' if cue_recheck else 'native-metadata-changed')
         metadata_updates = []
         metadata_declines = []
         stale_cue_read = []
@@ -1654,7 +1673,7 @@ class SessionTests(unittest.TestCase):
                     # preserves the audio timestamp at the same verified cue.
                     beat = deck['beatPosition'] - deck.get('gridFixtureOffset',0)
                     deck.update(position=beat*60/155,controls={})
-            if rolling_rescue=='cue-cadence' and len(stale_cue_read)==1 and kwargs.get('clock_only'):
+            if cue_cadence_changed and len(stale_cue_read)==1 and kwargs.get('clock_only'):
                 s.update(entryCadenceRevision='new-cadence')
                 native = copy.deepcopy(decks)
                 native[0]['id'] = '3'
@@ -1794,11 +1813,11 @@ class SessionTests(unittest.TestCase):
                 raise TrackMetadataChanged({**track,'camelot':'1A'})
             rescue_load = rolling_rescue and not changed_preload and track['id']=='2' and s.state['index']==1
             if rescue_load:
-                if ordinary_metadata:
-                    self.assertEqual(keep_loaded, bool(metadata_updates))
+                if ordinary_metadata or moved_cue:
+                    self.assertEqual(keep_loaded, bool(metadata_updates) and not cue_cadence_changed)
                 self.assertEqual([row['id'] for row in s.state['order']], ['0','1'])
                 self.assertEqual(s.state['queuedUpdate']['status'], 'ready')
-                if rolling_rescue=='cue-cadence' and len(stale_cue_read)==2:
+                if cue_cadence_changed and len(stale_cue_read)==2:
                     self.assertEqual(s.state['queuedUpdate']['id'], stale_cue_read[0])
                     self.assertNotIn('metadataRecheckId', s.state['queuedUpdate'])
                     stale_cue_read.append('kept')
@@ -1823,8 +1842,27 @@ class SessionTests(unittest.TestCase):
                 decks[deck-1]['error'] = False
             if metadata_recheck and rescue_load and len(metadata_updates)<(2 if metadata_fallback and rolling_rescue!='metadata-halftime' else 1):
                 from hyphy_engine.vdj_session import CueGridOriginChanged, TrackMetadataChanged
-                checked_bpm = 155 if cue_recheck else 77.1 if rolling_rescue=='metadata-halftime' else 146 if metadata_updates else 150
+                checked_bpm = 155 if measured_cue else 77.1 if rolling_rescue=='metadata-halftime' else 146 if metadata_updates else 150
                 metadata_updates.append({**track,'bpm':checked_bpm,'engineChecked':True})
+                if moved_cue:
+                    read = s.read
+
+                    def misaligned(peer, field, native_deck=None, argument=None):
+                        if field == 'beat_position':
+                            return cue['entryBeat'] + .8
+                        if field == 'position_ms':
+                            if rolling_rescue == 'moved-cue-missing':
+                                return None
+                            if rolling_rescue == 'moved-cue-wrong-deck':
+                                decks[deck-1]['id']='3'
+                            return (cue['entrySeconds'] + .29) * 1000
+                        return read(peer,field,native_deck,argument)
+
+                    with (patch.object(s,'analyze_deck',return_value=metadata_updates[-1]),
+                          patch.object(s,'execute'),patch.object(s,'read',side_effect=misaligned)):
+                        if cue_cadence_changed:
+                            stale_cue_read.append(s.state['queuedUpdate']['id'])
+                        return DJSession.prepare_deck(s,c,track,deck,target,cue={**cue,'seekCalibration':None})
                 if rolling_rescue=='metadata-stop':
                     s.stop(expected={'sessionId':s.state['id'],'startedAt':s.state['startedAt']})
                 elif rolling_rescue=='metadata-finite':
@@ -1936,6 +1974,7 @@ class SessionTests(unittest.TestCase):
                             (control=='stems-drop' and s.state['index']==0 and deck==2
                              and decks[0]['beatPosition']>=mix_at-9))
             if key=='get_beatpos':return decks[deck-1]['beatPosition']
+            if key=='get_time elapsed absolute' and moved_cue:return decks[deck-1]['position']*1000
             if key=='get_beat_bar':
                 if control=='short-eq-prefader-intro' and s.state['phase']=='mixing':
                     position = now[0]*2+.01  # This peer's synced deck phase advances with its shared clock.
@@ -2087,8 +2126,11 @@ class SessionTests(unittest.TestCase):
                 if metadata_recheck or shorter_exit:
                     wanted = {track['id'] for track in tracks}
                     self.result = [row for row in self.result if row['id'] in wanted]
-                    if metadata_updates and not cue_recheck and '2' in wanted:
+                    if metadata_updates and not measured_cue and '2' in wanted:
                         self.result[0].update(bpm=150)
+                    if moved_cue and (session.state['queuedUpdate'] or {}).get('metadataRecheckId')=='2':
+                        from hyphy_engine.preparation_pool import fresh_queue_recording_ids
+                        self.assert_fresh = fresh_queue_recording_ids(session.state['queuedUpdate']) == {'2'}
                 if rolling_rescue == 'missing-end':
                     self.track_id = tracks[0]['id']
                     self.result = [row for row in self.result if row['id'] == self.track_id]
@@ -2102,7 +2144,10 @@ class SessionTests(unittest.TestCase):
                     self.commands_at_interruption = len(sent)
                     rescan_interruptions.append(self.revision)
                     if changed_during_rescan:
-                        decks[0].update(id='operator-cue',title='Operator cue')
+                        if seek_during_rescan:
+                            decks[0]['beatPosition'] += 12
+                        else:
+                            decks[0].update(id='operator-cue',title='Operator cue')
                         telemetry(c, clock_only=True)
                         return
                     saved = s.state['telemetry']
@@ -2975,7 +3020,7 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual([row['id'] for row in state['order']],['0','1'])
                     after = sent[scan_jobs[1].commands_at_interruption:]
                     self.assertTrue(all('repeat_stop' in cmd for cmd,_,_ in after), after)
-                    self.assertEqual(decks[0]['id'],'operator-cue')
+                    self.assertEqual(decks[0]['id'],'2' if seek_during_rescan else 'operator-cue')
                     self.assertTrue(decks[1]['playing'])
                     self.assertEqual(loads,[('0',1),('1',2),('2',1)])
                     self.assertTrue(any('Your recording was kept' in event.get('reason','')
@@ -2991,9 +3036,10 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(loads,[('0',1),('1',2),('2',1)])
                     self.assertFalse(any(event.get('basis')==recovery_basis for event in terminal['events']))
                     expected_phase = {'metadata-stop':'stopped','metadata-finite':'completed',
-                                      'metadata-wrong-deck':'error','cue-wrong-deck':'takeover'}
+                                      'metadata-wrong-deck':'error','cue-wrong-deck':'takeover',
+                                      'moved-cue-missing':'error','moved-cue-wrong-deck':'error'}
                     self.assertEqual(terminal['phase'], expected_phase[rolling_rescue])
-                    self.assertEqual(decks[1]['playing'],rolling_rescue.endswith('wrong-deck'))
+                    self.assertEqual(decks[1]['playing'],rolling_rescue.endswith('wrong-deck') or moved_cue)
                     if rolling_rescue=='metadata-stop':
                         self.assertEqual(terminal['scopedStop']['status'],'paused')
                     elif rolling_rescue=='metadata-wrong-deck':
@@ -3006,10 +3052,10 @@ class SessionTests(unittest.TestCase):
                     return
                 next_id = '3' if metadata_fallback else '2'
                 retried = rolling_rescue!='metadata-halftime'
-                rescanned = retried and rolling_rescue!='cue-cadence'
+                rescanned = retried and not cue_cadence_changed
                 self.assertEqual(len(scan_jobs),1+int(rescanned)+int(metadata_fallback),state['message'])
                 self.assertEqual([row['id'] for row in state['order']],['0','1',next_id],state['message'])
-                self.assertEqual(state['order'][-1]['bpm'],155 if metadata_fallback or cue_recheck else 150)
+                self.assertEqual(state['order'][-1]['bpm'],155 if metadata_fallback or measured_cue else 150)
                 self.assertEqual([(row['from'],row['to']) for row in state['transitions']],[('0','1'),('1',next_id)])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd=='deck 1 play'],['deck 1 play'])
                 self.assertEqual(loads,[('0',1),('1',2),('2',1)]+[('2',1)]*retried+[('3',1)]*metadata_fallback)
@@ -3019,7 +3065,12 @@ class SessionTests(unittest.TestCase):
                 if cue_recheck:
                     changes = [event for event in state['events'] if event.get('basis')==recovery_basis]
                     self.assertEqual([event['gridOffsetBeats'] for event in changes], [8] * (rescanned+metadata_fallback))
-                if rolling_rescue=='cue-cadence':
+                if moved_cue:
+                    if rescanned:
+                        self.assertTrue(scan_jobs[1].assert_fresh)
+                    changes = [event for event in state['events'] if event.get('basis')==recovery_basis]
+                    self.assertEqual([(row['beatDelta'],row['secondsDelta']) for row in changes],[(.8,.29)]*(rescanned+metadata_fallback))
+                if cue_cadence_changed:
                     self.assertEqual(stale_cue_read[1:], ['returned','kept'])
                 return
             elif changed_preload:

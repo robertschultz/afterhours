@@ -1,7 +1,7 @@
 """Fresh starts, insertion and planning deadlines against disposable sessions."""
 
 from contextlib import contextmanager, nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from importlib.util import find_spec
 import threading
 import time
@@ -3192,8 +3192,10 @@ class QueuePlanningTests(unittest.TestCase):
         draft = session.state['queuedUpdate']
         self.assertEqual(draft['rollingTrackId'],native['c']['id'])
         self.assertEqual(draft['protectedIds'],[native[key]['id'] for key in 'ab'])
-        self.assertEqual(roller.native_genre_anchors(session.state['order'],session.folder['id'],
-                     'beatport',('funky house',)),['', '', 'DJ Dan', 'WhiteNoize', 'Opener'])
+        history = roller.native_genre_history(session.state['order'],session.folder['id'],
+                                              'beatport',('funky house',),session.loader.namespace)
+        self.assertEqual(roller.native_genre_anchors(history,dj_discovery.credit(native['b']['artist'])),
+                         ['', '', 'Opener'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_genre_page_can_pass_one_unreadable_row_and_admit_next_native_recording(self):
@@ -3328,6 +3330,91 @@ class QueuePlanningTests(unittest.TestCase):
             session.service_catalog(client,28,lookahead_seconds=19.9)
         step.assert_not_called()
         self.assertTrue(job.done)
+
+    @staticmethod
+    def genre_peer(name, anchor):
+        return RelatedArtist(name,'00000000-0000-0000-0000-000000000002',
+                             'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
+                             anchor,datetime.now(timezone.utc))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_explicit_genre_reserve_searches_verified_new_peer_without_disturbing_signed_pair(self):
+        from dataclasses import replace
+
+        session,native,ids,_,roller = self.generic_timed_reserve(explicit=True,genre='Disco')
+        curator = roller.hyphy_curator
+        curator.hints.return_value = ()
+        peer = self.genre_peer(native['d']['artist'],native['a']['artist'])
+        curator.related_artists.return_value = (
+            replace(peer,anchor='Unrelated artist'),
+            replace(peer,name=native['b']['artist']),
+            replace(peer,name='Expired artist',observed_at=peer.observed_at-timedelta(days=8)),
+            peer,
+        )
+        plan = session.state['executionPlan']
+        roller.tick(session,45,lookahead_seconds=45)
+        reserve = session.catalog_job
+        self.assertEqual(reserve.terms,[peer.name])
+        self.assertEqual(reserve.max_rows,8)
+        self.assertEqual(reserve.seconds,8)
+        self.assertEqual(reserve.required_folder,session.folder['id'])
+        self.assertCountEqual([row['id'] for row in curator.related_artists.call_args.args[0]],ids[:2])
+        self.assertFalse(reserve.rolling_accepts(native['e']))
+        self.assertFalse(reserve.rolling_accepts({**native['d'],'genre':'Tech House'}))
+        self.assertFalse(reserve.rolling_accepts({**native['d'],'engine':{
+            **native['d']['engine'],'folder_id':locator_digest('another root')}}))
+        first, cued = session.state['order']
+        reserve.authorize()
+        session.update(order=[{**first,'genre':'Tech House'},cued])
+        with self.assertRaises(BridgeError):
+            reserve.authorize()
+        session.update(order=[first,cued])
+        session.update(entryCadenceRevision=2)
+        with self.assertRaises(BridgeError):
+            reserve.authorize()
+        self.assertIsNone(session.state['queuedUpdate'])
+        self.assertIs(session.state['executionPlan'],plan)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_explicit_genre_retry_uses_peer_instead_of_current_credit_and_stages_only_native_match(self):
+        session = self.session
+        roller,native,base = self.exhausted_explicit_genre_tail()
+        peer = self.genre_peer(native['c']['artist'],'Opener')
+        roller.hyphy_curator.related_artists.return_value = (peer,)
+        with patch('hyphy_engine.rolling_queue.monotonic',return_value=10):
+            roller.tick(session,45,tail_runway=45)
+        with patch('hyphy_engine.rolling_queue.monotonic',return_value=19):
+            roller.tick(session,45,tail_runway=45)
+        job = session.catalog_job
+        self.assertIsNot(job,base)
+        self.assertEqual(job.terms,[peer.name])
+        self.assertEqual(roller.timed_genre_tail_retry.attempts,{('replacement',0)})
+        self.assertEqual(job.required_folder,session.folder['id'])
+        wrong_provider = {**native['x'],'artist':peer.name}
+        wrong_style = {**native['d'],'artist':peer.name}
+        job.phase = 'read'
+        self.read_timed_catalog_rows([wrong_provider,wrong_style,native['c']],exact=True)
+        self.assertEqual(job.seen,{native['c']['id']})
+        self.assertEqual(job.native_rejections,{'genreMismatch':1,'provider':1})
+        roller.tick(session,45,tail_runway=45)
+        draft = session.state['queuedUpdate']
+        self.assertEqual(draft['rollingTrackId'],native['c']['id'])
+        self.assertEqual(draft['protectedIds'],[native['a']['id'],native['b']['id']])
+        self.assertTrue(session.queue_revision_authorized(draft))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_explicit_genre_peers_do_not_start_the_general_related_prefetch_during_analysis(self):
+        session,native,_,_,roller = self.generic_timed_reserve(explicit=True,genre='Funky House')
+        roller.hyphy_curator.related_artists.return_value = (self.genre_peer(native['e']['artist'],native['a']['artist']),)
+        roller.hyphy_curator.hints.return_value = ()
+        pending = {'id':'analyzing','status':'analyzing','tracks':[*session.state['order'],native['d']],
+                   'rollingTrackId':native['d']['id']}
+        session.update(queuedUpdate=pending)
+        session.background_job = Mock(revision='analyzing',navigation_idle=Mock(return_value=True))
+        with patch.object(roller,'search_related') as general_prefetch:
+            roller.tick(session,45,lookahead_seconds=45)
+            general_prefetch.assert_not_called()
+        self.assertIs(session.state['queuedUpdate'],pending)
 
 
     def generic_timed_reserve(self, *, committed_count=2, explicit=False, genre='Tech House'):

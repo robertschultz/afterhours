@@ -29,7 +29,7 @@ from hyphy_engine.track_metadata import repeats_work, work_credits, work_history
 LOG = logging.getLogger(__name__)
 MAX_VERIFIED_REFERENCES = 128
 NATIVE_MISSES_BEFORE_FALLBACK = 2
-EXPLICIT_GENRE_NATIVE_ANCHORS = 3
+EXPLICIT_GENRE_HISTORY = 12
 NATIVE_GENRE_PAGE_COOLDOWN = 8
 EXPLICIT_RESERVE_WITNESS_SECONDS = 120
 ORDINARY_RELATED_SEARCH_SECONDS = 4
@@ -418,7 +418,12 @@ class RollingQueue:
                       max_shift=max_shift,excluded_ids=excluded)
             neighbors = ()
             related = getattr(self.hyphy_curator, 'related_artists', None)
-            if not (genres or era) and callable(related):
+            if scope and callable(related):
+                folder = (session.folder or {}).get('id')
+                history = self.native_genre_history(order,folder,reserve[-1],genres,session.loader.namespace)
+                if history:
+                    related(history)
+            elif not (genres or era) and callable(related):
                 anchors = relation_anchors(state,order)
                 neighbors = tuple(edge for edge in related(anchors)
                     if isinstance(edge, RelatedArtist) and edge.public_seed_id()
@@ -643,6 +648,7 @@ class RollingQueue:
                 session.update(rollingQueue={'status': 'held'})
             catalog = session.catalog_job
             related_artists = ()
+            genre_peers = ()
             related_matches = {}
             early_matches = set()
             live_matches = self.live_matches
@@ -734,7 +740,14 @@ class RollingQueue:
                         and getattr(catalog,'rolling',False) and getattr(catalog,'direction_limit',None) != direction_limit):
                     catalog.finish('Discovery now follows the exclusive request. The playing queue was kept.')
                 related = getattr(self.hyphy_curator,'related_artists',None)
-                if (not timed_genres and (not direction_limit or direction_limit.kind == 'genre')
+                if (timed_genres and len(genre_brief)==1 and not (direction_limit or trajectory
+                        or requested_era(state) or genre_redirect.active(state) or state.get('resumeBlocked'))
+                        and callable(related) and order and scope[2]):
+                    provider = timed_reserve_provider(order,scope[2])
+                    history = self.native_genre_history(order,scope[2],provider,genre_brief,session.loader.namespace)
+                    if history:
+                        genre_peers = related(history)
+                elif (not timed_genres and (not direction_limit or direction_limit.kind == 'genre')
                         and callable(related) and order and scope[2]):
                     family = self.inferred_timed_style(state,order[-1],direction_limit)
                     inferred = self.artist_genres(state) if not direction_limit else ()
@@ -1002,7 +1015,7 @@ class RollingQueue:
                                and catalog.clock() < catalog.deadline
                                and self.early_native_authority(session, reserve_page=True) == catalog.early_native_authority)
                 if active_page or ((not catalog or catalog.done)
-                                   and self.start_timed_reserve_page(session,state,order,style)):
+                                   and self.start_timed_reserve_page(session,state,order,style,genre_peers)):
                     return  # Commit a useful pair if the remaining on-air queue can afford this bounded page.
             has_catalog_supply = len(reserve_matches & {row['id'] for row in candidates}) >= 2
             batch_slack = 16 if upcoming >= 2 or has_catalog_supply else 23
@@ -1200,13 +1213,13 @@ class RollingQueue:
                         if resume and monotonic() < resume[1]:
                             return
                         if self.search(session,state,order,style,True,low_reserve=True,tail_retry=retry,
-                                       resumed_attempt=resume[0] if resume else None):
+                                       resumed_attempt=resume[0] if resume else None,relations=genre_peers):
                             return
                 retry.closed = True
                 if state['rollingQueue'].get('status') != 'held':
                     session.update(rollingQueue={'status':'held'})
                 return
-            if reserve_allowed and self.start_timed_reserve_page(session,state,order,style):
+            if reserve_allowed and self.start_timed_reserve_page(session,state,order,style,genre_peers):
                 return
             prioritize_neighbor = timed_set and upcoming <= 2 and lookahead_seconds > RELATED_PREFETCH_START_SECONDS
             early_authority = (self.early_native_authority(session, single_successor=timed_genres)
@@ -2053,16 +2066,37 @@ class RollingQueue:
         return (*genres,*anchors,*artists) if self.native_fallback_round%2 else (*artists,*genres,*anchors)
 
     @staticmethod
-    def native_genre_anchors(order, folder, provider, genres):
-        verified = []
-        for row in reversed(order[-EXPLICIT_GENRE_NATIVE_ANCHORS:]):
+    def native_genre_history(order, folder, provider, genres, namespace):
+        """Favor distinct recent credits but retain the original set anchor."""
+        if not provider or not order:
+            return ()
+        verified = {}
+        for row in (order[-1], order[0], *reversed(order[-EXPLICIT_GENRE_HISTORY:-1])):
             reference = exact_native_catalog_reference(row['id'], row.get('catalog'))
-            if ((row.get('engine') or {}).get('folder_id') == folder and reference
-                    and reference[0] == provider and curated_opening.rolling_native_genre_matches(genres,row)):
-                verified.append(row)
-        labels = [str(row.get('label') or '').strip() for row in verified]
-        artists = [name for row in verified for name in credited_names(row.get('artist')).values()]
-        return labels + artists[:EXPLICIT_GENRE_NATIVE_ANCHORS * 2]
+            names = credit(row.get('artist'))
+            if (names and timed_catalog_identity(row,folder,namespace) and reference and reference[0]==provider
+                    and curated_opening.rolling_native_genre_matches(genres,row)):
+                verified.setdefault(frozenset(names),row)
+        return tuple(verified.values())
+
+    @staticmethod
+    def native_genre_anchors(history, previous):
+        labels = [str(row.get('label') or '').strip() for row in history]
+        artists = [name for row in history for name in credited_names(row.get('artist')).values()
+                   if previous.isdisjoint(credit(name))]
+        return labels + artists
+
+    def native_genre_peer(self, history, relations, previous):
+        """Select a proven search lead without granting its suggested recording authority."""
+        if not isinstance(relations,(list,tuple)):
+            return None
+        history_credits = set().union(*(credit(row.get('artist')) for row in history))
+        return next((edge for edge in relations if isinstance(edge,RelatedArtist) and edge.public_seed_id()
+                     and edge.artist_id not in self.related_artist_ids
+                     and normalized(edge.name) not in self.related_searched
+                     and normalized(edge.name) not in self.searched
+                     and credit(edge.name) and not credit(edge.name) & (previous | history_credits)
+                     and any(artist_matches(row,edge.anchor) for row in history)),None)
 
     def update_opening_genre_pages(self, scope, job):
         if scope != self.opening_genre_scope:
@@ -2086,10 +2120,11 @@ class RollingQueue:
             backoff = job.genre_page_index, retry_at, job.clock
         self.opening_genre_pages[job.genre_page] = offset, backoff
 
-    def start_timed_reserve_page(self, session, state, order, style):
+    def start_timed_reserve_page(self, session, state, order, style, relations=()):
         authority = self.early_native_authority(session, reserve_page=True)
         return bool(authority and authority[0] != self.early_native_slot
-                    and self.search(session,state,order,style,True,early_authority=authority,reserve_supply=True))
+                    and self.search(session,state,order,style,True,early_authority=authority,reserve_supply=True,
+                                    relations=relations))
 
     def early_native_authority(self, session, *, single_successor=False, reserve_page=False):
         """Bind an early catalog step to the fresh native pair and the prepared route."""
@@ -2204,8 +2239,8 @@ class RollingQueue:
         else:
             terms = [str(track.get('artist') or '').strip() for track in reversed(order[-3:])]
         anchors = relation_anchors(state,(order[0],order[-1]))
-        sourced = tuple(row for row in relations if not (exact_subject or dated_curator or genres)
-                        and isinstance(row, RelatedArtist) and row.public_seed_id()
+        sourced = () if exact_subject or dated_curator or genres else tuple(
+                        row for row in relations if isinstance(row, RelatedArtist) and row.public_seed_id()
                         and any(artist_matches(anchor,row.anchor) for anchor in anchors))
         excluded = self.searched | genre_window['searched'] if genre_request else self.searched
         leads = () if trajectory_member is not None or reserve_supply or inferred_genre_page or tail_retry_scope else only_leads
@@ -2233,6 +2268,10 @@ class RollingQueue:
                 session,state,order,style,sourced,None):
             return True
         identified = {f"{lead['artist']} {lead['title']}": lead for lead in leads}
+        peer = None
+        peer_attempt = (*scope,state['index']) if strict_reserve or tail_retry_scope else None
+        peer_scope = None
+        peer_anchor = None
         if dated_curator or genres:
             terms = []
             if (genres and not ordinary_reservation and only_leads is None
@@ -2241,7 +2280,18 @@ class RollingQueue:
                 terms = ([] if tail_retry_scope and not tail_retry.resume_page
                          else list(genres if recover_genre else genres[:1]))
                 if genre_source:
-                    terms.extend(self.native_genre_anchors(order, state['catalogFolder']['id'], genre_source, genres))
+                    history = self.native_genre_history(order,state['catalogFolder']['id'],genre_source,
+                                                       genres,session.loader.namespace)
+                    terms.extend(self.native_genre_anchors(history,previous))
+                    if (peer_attempt is not None and self.related_attempt!=peer_attempt and len(opening_genres)==1
+                            and not (resumed_attempt or direction_limit or requested_era(state)
+                                     or trajectory or genre_redirect.active(state))):
+                        peer = self.native_genre_peer(history,relations,previous)
+                        if peer:
+                            peer_scope = timed_reserve_scope(session.state,session.folder)
+                            anchor = next(row for row in history if artist_matches(row,peer.anchor))
+                            peer_anchor = anchor['id'], ordinary_tail_catalog_witness(anchor)
+                            terms.insert(0,peer.name)
         elif timed_set and not exact_subject:
             suggestions = DISCOVERY.hints(style, order, searched=self.searched) if style in HOUSE_STYLES else []
             terms = [f"{row['artist']} {row['title']}" for row in suggestions] + terms
@@ -2278,6 +2328,7 @@ class RollingQueue:
         for term, kind in (*fallback,*standard):
             key = normalized(term)
             genre_page = bool(genres and term not in identified)
+            genre_peer = peer if genre_page and peer and term == peer.name else None
             if genre_page:
                 page = (*genre_page_scope, key)
                 offset, backoff = self.opening_genre_pages.get(page, (0, None))
@@ -2368,6 +2419,8 @@ class RollingQueue:
                         return 'duplicateRecording'
                     if previous & credit(row.get('artist')):
                         return 'adjacentArtist'
+                    if genre_peer and not artist_matches(row,genre_peer.name):
+                        return 'relatedArtistMismatch'
                     if repeats_work(row,used_works):
                         return 'duplicateWork'
                     if tail_retry and self.archive_preflight_misses.get(row['id'])==timed_reserve_catalog_witness(row):
@@ -2456,7 +2509,7 @@ class RollingQueue:
 
                 job.authorize = authorize_genre_search
             if timed_set:
-                expected_order = tuple(row['id'] for row in order) if kind else ()
+                expected_order = tuple(row['id'] for row in order) if kind or genre_peer else ()
                 authorize_genre = job.authorize if genres else None
 
                 def authorize():
@@ -2472,13 +2525,19 @@ class RollingQueue:
                             authorize_genre()
                         if tail_retry_scope and self.explicit_genre_tail_scope(session) != tail_retry_scope:
                             raise RollingCatalogRevoked()
+                        if genre_peer and (timed_reserve_scope(current,session.folder)!=peer_scope
+                                           or not genre_peer.public_seed_id()
+                                           or not any(row['id']==peer_anchor[0]
+                                                      and ordinary_tail_catalog_witness(row)==peer_anchor[1]
+                                                      for row in current['order'])):
+                            raise RollingCatalogRevoked()
                         if (genre_page and len(opening_genres)==1 and tuple(row['id'] for row in order)==tuple(
                                 row['id'] for row in current['order'])
                                 and discovery_genre_tempo(current,current['order']) != tempo_scope):
                             raise RollingCatalogRevoked()
-                        if kind and (current['phase']!='playing' or current.get('resumeBlocked')
-                                     or current['index']!=state['index']
-                                     or tuple(row['id'] for row in current['order'])!=expected_order):
+                        if expected_order and (current['phase']!='playing' or current.get('resumeBlocked')
+                                               or current['index']!=state['index']
+                                               or tuple(row['id'] for row in current['order'])!=expected_order):
                             raise BridgeError('The native fallback lost its playback window. The playing queue was kept.')
                         if ((kind or genres) and early_authority
                                 and self.early_native_authority(session, single_successor=bool(genres),
@@ -2519,7 +2578,16 @@ class RollingQueue:
                     job.max_rows = 12
                     job.seconds = 18
             reason = {'reason':'native-reserve'} if reserve_supply else {}
-            if inferred_genre_page or recover_genre and genre_page:
+            if genre_peer:
+                self.related_attempt = peer_attempt
+                self.related_artist_ids.add(genre_peer.artist_id)
+                self.related_searched.add(key)
+                reason = {'reason':'native-related-genre-page'}
+                session.event('Checking a related artist in this set’s current music catalog.',
+                              'hyphy-curator-discovery',stage=reason['reason'],
+                              **({'retryPage':len(tail_retry.attempts),'retryPageLimit':EXPLICIT_TAIL_RETRY_PAGES}
+                                 if tail_retry else {}))
+            elif inferred_genre_page or recover_genre and genre_page:
                 reason = {'reason':'native-style-page'}
                 session.event(f'Checking the next catalog page for {style} recordings that fit this set.',
                               'hyphy-curator-discovery', stage=reason['reason'],

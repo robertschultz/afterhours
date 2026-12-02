@@ -32,6 +32,9 @@ OPENING_SETTLEMENT_AGREEMENT_BPM = .03
 OPENING_SETTLEMENT_CLOCK_SLACK_SECONDS = .5
 OPENING_STALL_BEAT_LIMIT = .025
 OPENING_STALL_SECONDS_LIMIT = .025
+OPENING_CONFIRM_BEAT_ADVANCE = .05
+OPENING_CONFIRM_CLOCK_SLACK_SECONDS = .25
+OPENING_CONFIRM_GRID_SLACK_BEATS = .125
 ROLLING_OPENER_PREPARE = (Action('reset_pitch',1),Action('key_lock',1),Action('seek_first_beat',1),
                           Action('set_crossfader',args=(0,)))
 
@@ -114,16 +117,63 @@ def quiet_opening_cue(current, entry_beat, entry_seconds):
             and abs(seconds-entry_seconds)<=OPENING_STALL_SECONDS_LIMIT and level==0)
 
 
-def confirm_started(session, client, deck, track_id, entry_beat, *, stalled_entry=None):
+def require_solo_opening_route(session, client, deck, track_id, roster, reading):
+    """Check peers outside the regular A/B telemetry as well as observed controls."""
+    if (reading.get('crossfader')!=0 or any(row.get('playing') is not False for row in reading['decks'] if row['deck']!=deck)
+            or session.read(client,'deck_count')!=len(roster)
+            or as_bool(session.read(client,'automix'))
+            or not as_bool(session.read(client,'crossfader_side',deck,'left'))
+            or any(as_bool(session.read(client,'playing',peer)) for peer in roster if peer!=deck)
+            or session.read(client,'crossfader')!=0
+            or session.read(client,'recording_id',deck)!=track_id
+            or not as_bool(session.read(client,'playing',deck))):
+        raise BridgeError('The solo opening route changed while verifying playback. No second Play was sent.')
+
+
+def confirm_started(session, client, deck, track_id, entry_beat, *, stalled_entry=None, play_requested_at=None,
+                    solo_roster=()):
     """A Play flag alone does not confirm that the native audio clock is running."""
     stayed_quiet = stalled_entry is not None
+    previous = (entry_beat,stalled_entry,None,play_requested_at,play_requested_at) if stayed_quiet else None
+    sampled_after_play = False
     for _ in range(12):
         session.sleep(.2)
+        before_read = time.monotonic() if previous is not None else None
         reading=session.telemetry(client)
+        after_read = time.monotonic() if previous is not None else None
         current=reading['decks'][deck-1]
         if not current.get('playing') or current.get('id')!=track_id:
             raise BridgeError('Playback was not confirmed. No second Play was sent.')
-        if current['beatPosition']>entry_beat+.05:return reading
+        beat = current['beatPosition']
+        if previous is None:
+            if beat>entry_beat+OPENING_CONFIRM_BEAT_ADVANCE:
+                return reading
+            continue  # Other playback paths retain their original confirmation rules.
+        seconds,bpm = current.get('position'),current.get('bpm')
+        if (any(type(value) not in (float,int) or not math.isfinite(value) for value in (beat,seconds,bpm))
+                or not 40<=bpm<=300):
+            raise BridgeError('The opening clock reading was unavailable. No second Play was sent.')
+        if solo_roster:
+            require_solo_opening_route(session,client,deck,track_id,solo_roster,reading)
+        previous_beat, previous_seconds, previous_bpm, previous_start, previous_end = previous
+        elapsed_advance = seconds-previous_seconds
+        beat_advance = beat-previous_beat
+        # Deck A's value can arrive well before the other deck reads finish.
+        # The latest possible current reading minus the earliest prior reading bounds its advance.
+        if (elapsed_advance < -OPENING_STALL_SECONDS_LIMIT or previous_start is not None
+                and elapsed_advance > max(0,after_read-previous_start)+OPENING_CONFIRM_CLOCK_SLACK_SECONDS):
+            raise BridgeError('The opening position changed while verifying playback. No second Play was sent.')
+        skew = after_read-before_read + (previous_end-previous_start if sampled_after_play else 0)
+        min_beats = max(0,elapsed_advance-skew)*min(bpm,previous_bpm or bpm)/60-OPENING_CONFIRM_GRID_SLACK_BEATS
+        max_beats = max(0,elapsed_advance+skew)*max(bpm,previous_bpm or bpm)/60+OPENING_CONFIRM_GRID_SLACK_BEATS
+        if beat_advance>max_beats or beat_advance < -OPENING_CONFIRM_GRID_SLACK_BEATS:
+            raise BridgeError('The opening beat grid changed while verifying playback. No second Play was sent.')
+        if (sampled_after_play and before_read>previous_end and beat_advance>=min_beats
+                and elapsed_advance>OPENING_STALL_SECONDS_LIMIT and seconds>stalled_entry+OPENING_STALL_SECONDS_LIMIT
+                and beat_advance>OPENING_CONFIRM_BEAT_ADVANCE and beat>entry_beat+OPENING_CONFIRM_BEAT_ADVANCE):
+            return reading
+        previous = (beat,seconds,bpm,before_read,after_read)
+        sampled_after_play = True
         if stayed_quiet:
             stayed_quiet = (reading.get('crossfader')==0 and quiet_opening_cue(current,entry_beat,stalled_entry)
                             and all(row.get('playing') is False for row in reading['decks'] if row is not current))
@@ -682,11 +732,14 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                    openingId=first['id'],targetBpm=number(before['decks'][0]['bpm'],40,300),status='starting')
     s.update(order=order,startup=copy.deepcopy(startup),mixerBaselines=copy.deepcopy(s.mixer.baselines))
     s.availability.require_track(first)
+    play_requested_at = time.monotonic() if single else None
     if single:guarded_opening()
     else:s.execute(client, Action('start', 1))
     try:
         t=confirm_started(s,client,1,first['id'],startup['entryBeat'],
-                          **({'stalled_entry':startup['entrySeconds']} if single else {}))
+                          **({'stalled_entry':startup['entrySeconds'],'play_requested_at':play_requested_at,
+                              'solo_roster':single_roster}
+                             if single else {}))
     except OpeningClockStalled:
         startup['status']='blocked'
         paused_cue = pause_stalled_opening(s,client,first,startup,folder_id,single_roster,authorize_solo_opening)
@@ -704,15 +757,19 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
     except BridgeError:
         startup['status']='blocked';s.update(startup=copy.deepcopy(startup));raise
     target=number(t['decks'][0]['bpm'],40,300)
-    if single:
-        startup['deck'] = 1
-    startup.update(status='analyzing',playingAt=time.time(),targetBpm=target,skipped=copy.deepcopy(skipped))
-    s.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,phase='playing',
-             message=f'Playing {first["title"]}. Preparing the next handoff on muted spare decks.')
+    signal = t['decks'][0].get('level')
+    clock_evidence = {'clockBasis':'native-elapsed-and-beat',
+                      'deckSignalObserved':signal>0 if type(signal) in (float,int) and math.isfinite(signal) else None}
     with s.lock:
+        if single:
+            authorize_solo_opening()
+            startup['deck'] = 1
+        startup.update(status='analyzing',playingAt=time.time(),targetBpm=target,skipped=copy.deepcopy(skipped))
+        s.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,phase='playing',
+                 message=f'Playing {first["title"]}. Preparing the next handoff on muted spare decks.')
         s.state['copilot'].update(mode='mix' if s.state['copilot']['mode']=='mix' else 'leading',held=False)
-    s.event('Opening recording confirmed playing before audio analysis.','playing',
-            secondsToPlayback=startup['playingAt']-startup['requestedAt'])
+        s.event('Opening recording confirmed playing before audio analysis.','playing',
+                secondsToPlayback=startup['playingAt']-startup['requestedAt'],**(clock_evidence if single else {}))
     initial_incoming=t['decks'][1].get('id')
     committed_ids=[row['id'] for row in order]
     rejected={}

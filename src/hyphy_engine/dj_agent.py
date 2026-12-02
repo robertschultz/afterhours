@@ -3084,6 +3084,7 @@ class DJAgent:
             self.remaining-=1
             self.turn_budget-=1
         self.curated_job={
+            'started': self.clock(),
             'requireNewOpening':bool(manual or known_direction or (self.playback_request or {}).get('freshQueue')),
             'manual':manual,
             'lead':lead,
@@ -3119,20 +3120,25 @@ class DJAgent:
             return True
         if self.clock()>=job['expiresAt']:
             self.curated_job=None
-            self.fail_curated_opening(job['id'],'The opening shortlist did not arrive in time.')
+            self.fail_curated_opening(job['id'],'The opening shortlist did not arrive in time.',
+                                     diagnostics={'shortlistSeconds':round(self.clock()-job['started'],3),
+                                                  'shortlistOutcome':'deadline'})
             return True
         if not job['future'].done():
             return True
         self.curated_job=None
+        diagnostics = {'shortlistSeconds': round(self.clock() - job['started'], 3)}
         try:
             opening=job['future'].result()
         except (ValueError,TypeError,KeyError,OSError,ImportError) as error:
-            self.fail_curated_opening(job['id'],'The opening shortlist could not be resolved. '+str(error))
+            self.fail_curated_opening(job['id'],'The opening shortlist could not be resolved. '+str(error),
+                                     diagnostics={**diagnostics, 'shortlistOutcome':'lookup-error'})
             return True
         request=self.playback_request or {}
         if opening.mode!='open':
             if job.get('requireNewOpening'):
-                self.fail_curated_opening(job['id'], 'Curator could not resolve a new opener for this request.')
+                self.fail_curated_opening(job['id'], 'Curator could not resolve a new opener for this request.',
+                                         diagnostics={**diagnostics, 'shortlistOutcome':'no-opening'})
                 return True
             self.state.update(status='pending',message='Checking what the request needs.')
             return False
@@ -3146,9 +3152,12 @@ class DJAgent:
             opening = curated_opening.restrict_literal_opening(opening,literal)
         searches=curated_opening.shortlist(opening,self.session.catalog.keywords,request_text=latest['text'])
         if not searches:
-            self.fail_curated_opening(job['id'],'No catalog-backed opening matched that direction.')
+            self.fail_curated_opening(job['id'],'No catalog-backed opening matched that direction.',
+                                     diagnostics={**diagnostics, 'shortlistOutcome':'no-match'})
             return True
         native_title = opening.native_title is not None
+        diagnostics.update(shortlistOutcome='native-exact-title' if native_title else 'ranked',
+                           rankedSearches=len(searches))
         if manual_playing:
             try:
                 copilot_commands.check_context(snapshot,job['controlContext'])
@@ -3178,7 +3187,7 @@ class DJAgent:
             'freshQueue':True, 'intent':latest['text'], 'scope':'ongoing',
             'firstRecordSearch':nonce, 'firstRecordEpoch':dj_settings.selection_epoch(snapshot),
             'firstRecordDeadline':self.clock()+35,
-            'curatedOpening':True,
+            'curatedOpening':True, 'openingDiagnostics':diagnostics,
             'message':('Checking the exact requested recording in VirtualDJ.' if native_title else
                        'Verifying the top opening recordings in VirtualDJ.'),
         }
@@ -3225,6 +3234,9 @@ class DJAgent:
         catalog=snapshot.get('catalogSearch') or {}
         same_search=bool(nonce and catalog.get('openingNonce')==nonce)
         status=catalog.get('status') if same_search else None
+        native_diagnostics=catalog.get('openingDiagnostics') if status in ('complete','error') else None
+        if native_diagnostics:
+            request.setdefault('openingDiagnostics',{})['native']=native_diagnostics
         verified=status=='complete' and bool(catalog.get('firstPlayableId'))
         expired=self.clock()>=request.get('firstRecordDeadline',float('inf'))
         worker=self.session.worker
@@ -3249,7 +3261,7 @@ class DJAgent:
         self.fail_curated_opening(request['id'],message)
         return True
 
-    def fail_curated_opening(self, message_id, message):
+    def fail_curated_opening(self, message_id, message, *, diagnostics=None):
         request=self.playback_request or {}
         if request.get('id')!=message_id:
             latest=next((row for row in reversed(self.state['messages']) if row.get('id')==message_id),{})
@@ -3261,6 +3273,8 @@ class DJAgent:
         self.awaiting_catalog=False
         self.curated_opening_match=None
         self.playback_request.update(status='failed', message=message)
+        if diagnostics is not None:
+            self.playback_request['openingDiagnostics'] = diagnostics
         self.state.update(status='error',message=message)
         self.save()
 
@@ -4381,6 +4395,7 @@ class DJAgent:
             if grant_recovery:
                 request['stalledRecoveryGranted'] = True
             request.pop('startupId',None)
+            (request.get('openingDiagnostics') or {}).pop('native',None)
             self.curated_opening_match=(nonce,tuple(check for _,check in searches),match[2])
             self.session.event(('The opening clock did not advance. Checking the next verified recording.' if stalled
                                 else 'Opening stream rejected before Play. Checking another provider or recording.'),

@@ -410,10 +410,10 @@ def start_manual_and_prepare(session, client, order, startup, snapshot, outgoing
                        entrySeconds=current['position'],openingId=first['id'],
                        playingAt=reading['sampledAt'],targetBpm=current['bpm'])
         session.active_deck=deck
-        session.state['copilot'].update(mode='leading',held=False)
         session.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,
                        phase='playing',mixerBaselines=copy.deepcopy(session.mixer.baselines),
                        message=f'Playing {first["title"]}. Preparing the next handoff.')
+        session.accept_manual_opening_lead()
     session.event('The requested opener replaced the manual recording.','playing',
                   deck=deck,manualHandoff=True,secondsToPlayback=startup['playingAt']-startup['requestedAt'])
 

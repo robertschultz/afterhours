@@ -288,6 +288,7 @@ class DJSession:
         self._voice_stop = None
         self._voice_stop_request = threading.local()
         self._transport_generation = 0
+        self._manual_stop_lead_owner = None
         self._draft_failure_scope = None
         self._draft_failure_ids = ()
         self._voice_stop_admission = None
@@ -2006,6 +2007,15 @@ class DJSession:
         return {'sessionId': state['id'], 'startedAt': started,
                 'startupId': startup_id if valid_opening else None}
 
+    def accept_manual_opening_lead(self):
+        """Lead the exact program that just replaced a manual recording."""
+        with self.lock:
+            control = self.state['copilot']
+            scope = self._voice_stop_scope()
+            if control['mode']=='off' and scope['startupId'] and scope['startedAt']:
+                self._manual_stop_lead_owner = scope, self._transport_generation, dj_settings.selection_epoch(self.state)
+            control.update(mode='leading',held=False)
+
     def _voice_stop_recording(self, client, recordings, before=None):
         """Read optional evidence without extending or blocking the normal Stop budget."""
         try:
@@ -2156,6 +2166,7 @@ class DJSession:
             self.event('Internal session error; commands were not replayed.', 'error')
         finally:
             voice_pause = None
+            clean_pause = False
             # A lost connection never justifies replaying Start/Load/Mix. An
             # explicit Stop sends the idempotent pause command once, separately.
             if self.stop_audio:
@@ -2213,6 +2224,7 @@ class DJSession:
                             if self.handoff is None or stopped_crossfader is not None:
                                 telemetry['sampledAt']=time.time()
                         if paused:
+                            clean_pause = not cleanup_failed and not cleanup_error
                             self.state.update(activeHandoff=None,transitionControl=None)
                             scoped = self.state.get('scopedStop')
                             if scoped is not None and scoped.get('status')=='pending':
@@ -2253,6 +2265,17 @@ class DJSession:
                     else:
                         self._copilot_result('unconfirmed', 'Scheduling ended before the control was confirmed. Inspect the mixer; no retry was sent.')
                 self.update(active=False,copilotTargets=None)
+                # A real pause ends this temporary delegation. An explicit
+                # lead command changes selectionEpoch even when mode stays on.
+                owner = self._manual_stop_lead_owner
+                self._manual_stop_lead_owner = None
+                if (owner is not None and clean_pause and self.stop_audio and self.state['phase']=='stopped'
+                        and not self.state.get('resumeBlocked') and command.get('status')!='pending'
+                        and self.state['copilot']['mode']=='leading' and playback_requests.idle_decks(self.state)
+                        and owner == (self._voice_stop_scope(),self._transport_generation,
+                                      dj_settings.selection_epoch(self.state))):
+                    self.restore_lead_mode('off')
+                    self.event('Manual control restored after the set stopped.', 'copilot')
             if self.catalog_job and not self.catalog_job.done:
                 if getattr(self.catalog_job, 'provisional_opening', False):
                     self.catalog_job.done = True

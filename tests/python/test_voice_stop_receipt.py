@@ -4,10 +4,12 @@ from hashlib import sha256
 import threading
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from hyphy_engine import copilot_commands, dj_settings
 from hyphy_engine.dj_agent import DJAgent
-from hyphy_engine.dj_bridge import BridgeDeadlineReached
+from hyphy_engine.opening_playback import start_manual_and_prepare
+from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.vdj_session import DJSession, Cancelled
 from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.voice_stop_requests import HISTORY_LIMIT, MESSAGES, WAIT_SECONDS
@@ -62,16 +64,33 @@ class Peer:
 
 
 class VoiceStopReceiptTests(unittest.TestCase):
-    def active(self, case='exact'):
+    def active(self, case='exact', *, manual_handoff=None):
         peer = Peer(case)
         session = DJSession(threading.Lock(), client_factory=lambda *args, **kwargs: nullcontext(peer))
         self.addCleanup(session.crate.close)
         ready, release = threading.Event(), threading.Event()
         track = recording_id('virtualdj', locator_digest('fixture'))
+        if manual_handoff is not None:
+            session.restore_lead_mode(manual_handoff)
+            session.folder = {'id':locator_digest('fixture folder')}
+
         def program(client):
             started = time.time()
-            session.update(phase='playing', startedAt=started, endedAt=None, index=0,
-                           order=[{'id': track}], startup={'id': 'a' * 32, 'playingAt': started})
+            if manual_handoff is None:
+                session.update(phase='playing', startedAt=started, endedAt=None, index=0,
+                               order=[{'id': track}], startup={'id': 'a' * 32, 'playingAt': started})
+            else:
+                order = [{'id':track,'title':'Requested opener'}]
+                session.update(order=order)
+                session.mixer = Mock(baselines={})
+                reading = {'sampledAt':started,'crossfader':0,'decks':[
+                    {'deck':1,'id':track,'loaded':True,'playing':True,'position':1,'beatPosition':2,'bpm':120},
+                    {'deck':2,'id':'manual-record','playing':False}]}
+                session.update(telemetry=reading)
+                with (patch('hyphy_engine.manual_opening.replace',return_value=(reading,1,2,1)),
+                      patch('hyphy_engine.opening_playback.prepare_rolling_opener')):
+                    start_manual_and_prepare(session,client,order,{'id':'a'*32,'requestedAt':started-.2},
+                                             session.snapshot(),{'deck':2},lambda:None,Mock())
             ready.set()
             if not release.wait(5):
                 raise AssertionError('The test did not release the worker')
@@ -287,6 +306,42 @@ class VoiceStopReceiptTests(unittest.TestCase):
             other.message('Stop.',source='voice',message_id=f'new-{index}')
         self.assertIsNone(other.snapshot(voice_stop_request_id='prior')['voiceStopRequest'])
         self.assertEqual(len(other.voice_stop_requests.requests),HISTORY_LIMIT)
+
+    def test_confirmed_stop_returns_only_a_still_owned_manual_delegation(self):
+        for case, expected in (
+                ('scoped','off'), ('voice','off'), ('originally leading','all'),
+                ('explicit on','all'), ('explicit mix','mix'), ('different startup','all'),
+                ('unconfirmed pause','all'), ('unconfirmed cleanup','all')):
+            with self.subTest(case=case):
+                peer_case = 'unconfirmed-pause' if case=='unconfirmed pause' else 'exact'
+                original_lead = 'all' if case=='originally leading' else 'off'
+                session, peer, release, _ = self.active(peer_case,manual_handoff=original_lead)
+                before = session.snapshot()
+                self.assertEqual(dj_settings.lead(before),'all')
+                self.assertNotIn('manualStopLeadOwner',before)
+                if case in ('explicit on','explicit mix'):
+                    session.copilot_command(case.removeprefix('explicit '),'new-lead',
+                                            copilot_commands.context(before))
+                if case=='different startup':
+                    session.update(startup={**before['startup'],'id':'b'*32})
+                if case=='unconfirmed cleanup':
+                    session.retry_paused_cleanup = Mock(side_effect=BridgeError('Synthetic cleanup was not verified.'))
+                if case=='voice':
+                    session.stop_voice('manual-stop')
+                else:
+                    session.stop(expected={'sessionId':before['id'],'startedAt':before['startedAt']})
+                state = self.finish(session,release)
+                self.assertEqual(dj_settings.lead(state),expected)
+                restored = [event for event in state['events']
+                            if event['text']=='Manual control restored after the set stopped.']
+                self.assertEqual(len(restored),int(expected=='off'))
+                self.assertEqual(peer.commands,['deck 1 pause & deck 2 pause'])
+                if case=='voice':
+                    self.assertEqual(state['voiceStop']['status'],'paused')
+                    self.assertEqual(state['voiceStop']['requestIdDigest'],sha256(b'manual-stop').hexdigest())
+                else:
+                    self.assertEqual(state['scopedStop']['status'],
+                                     'pending' if case=='unconfirmed pause' else 'paused')
 
     def test_only_the_first_voice_stop_owns_the_active_pause(self):
         session, peer, release, track = self.active()

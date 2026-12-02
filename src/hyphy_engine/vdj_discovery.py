@@ -513,7 +513,7 @@ class CatalogSearch:
                 self.examined+=1
                 self.phase='skip-unreadable-row'
                 return
-            if self.related_prefetch or self.genre_page or exact_peer:
+            if self.genre_page or exact_peer or (self.related_prefetch and isinstance(error,BridgeDeadlineReached)):
                 raise
             selected=None
         except BridgeError:

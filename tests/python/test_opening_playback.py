@@ -14,7 +14,8 @@ from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.native_recording import ExactRecording
 from hyphy_engine.opening_playback import (
-    OpeningHandoffHeld, measured_plan, prepare_rolling_opener, start_and_prepare, start_manual_and_prepare,
+    OpeningHandoffHeld, measured_plan, prepare_rolling_opener, provisional_catalog_tempo,
+    start_and_prepare, start_manual_and_prepare,
 )
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.vdj_discovery import CatalogSearch
@@ -1110,6 +1111,86 @@ class OpeningTests(unittest.TestCase):
                     send.assert_not_called()
                     client.assert_not_called()
                 self.assertTrue(session.state['telemetry']['decks'][0]['playing'])
+
+    def test_catalog_tempo_is_provisional_only_for_exact_neutral_unverified_stream(self):
+        exact = identity('netsearch://bp123456')
+        track = {'id':'virtualdj:'+exact,'bpm':77.,'catalog':{'provider':'beatport','track_id':'123456'}}
+        reading = {'id':track['id'],'bpm':77.,'playing':True,'sync':False,
+                   'controls':{'originalBpm':77.,'pitch':0.,'loop':False}}
+        self.assertTrue(provisional_catalog_tempo(track,reading))
+        self.assertFalse(provisional_catalog_tempo({**track,'engineChecked':True},reading))
+        self.assertFalse(provisional_catalog_tempo({**track,'catalog':None},reading))
+        self.assertFalse(provisional_catalog_tempo({**track,'bpm':80.},reading))
+        self.assertFalse(provisional_catalog_tempo(track,{**reading,'sync':True}))
+        self.assertFalse(provisional_catalog_tempo(track,{**reading,'controls':{**reading['controls'],'pitch':.04}}))
+
+    def test_large_provisional_opening_settlement_keeps_audio_and_rebases_verified_grid(self):
+        for outcome in ('passive decoder','catalog unproven','changed recording','operator pitch','operator sync',
+                        'operator loop','playhead jump','variable grid','different grid','different spare tempo'):
+            with self.subTest(outcome=outcome):
+                _, report, _ = fixture(1)
+                measured = report['tracks'][0]
+                exact = identity('netsearch://bp123456')
+                tempo = 124.001220703125
+                rate = tempo / 60
+                measured.update(id='virtualdj:'+exact,bpm=tempo,variableTempo=outcome=='variable grid')
+                measured['bpm'] += .5 if outcome=='different spare tempo' else 0
+                grid = 0 if outcome=='different grid' else -64
+                cue = measured['cueCandidates'][0]
+                cue.update(entryBeat=0,entrySeconds=(0-grid)/rate,exitBeat=112,endBeat=144,
+                           exitSeconds=(112-grid)/rate,endSeconds=(144-grid)/rate)
+                order = [{**measured,'bpm':77.,'engine':{'selection_id':exact}}]
+                session = DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                startup = {'id':'opening','status':'analyzing','playingAt':1.,'entryBeat':0.,
+                           'entrySeconds':0.,'targetBpm':77.}
+                session.state['copilot'].update(mode='leading',held=False)
+                session.update(order=order,active=True,phase='playing',startedAt=1.,startup=startup.copy(),
+                               rollingQueue={'status':'ready'},entryCadence=[60,30],secondsPerTrack=30)
+                clock = [126.]
+
+                def observe():
+                    clock[0] += .12
+                    position = clock[0]-100
+                    if outcome=='playhead jump':
+                        position += 10
+                    reading = {'deck':1,'id':measured['id'],'playing':True,'bpm':tempo,
+                               'beatPosition':position*rate-64,'position':position,
+                               'sync':outcome=='operator sync','controls':{'pitch':0.,'loop':False}}
+                    session.update(telemetry={'decks':[reading],'crossfader':0.})
+                    return reading, 190.
+
+                def read(_client,field,deck):
+                    self.assertEqual(deck,1)
+                    return {'original_bpm':tempo,'playing':True,'loop_active':outcome=='operator loop',
+                            'selection_id':identity('other stream') if outcome=='changed recording' else exact,
+                            'pitch_slider':.503 if outcome=='operator pitch' else .5}[field]
+
+                job = Mock(done=True,error=None,cache={},result=[measured],
+                           snapshot=Mock(return_value={'message':'Exact recording measured.'}))
+                client = Mock()
+                witness = None if outcome=='catalog unproven' else (100.,0.)
+                with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',return_value=job),
+                      patch('hyphy_engine.opening_playback.time.monotonic',side_effect=lambda:clock[0]),
+                      patch('hyphy_engine.cue_planner.verify_receipts'),
+                      patch.object(session,'read',side_effect=read),
+                      patch.object(session,'send') as send,
+                      patch.object(session,'sleep',side_effect=lambda delay:clock.__setitem__(0,clock[0]+delay))):
+                    args = (session,client,session.snapshot(),startup,order,observe,None)
+                    if outcome=='passive decoder':
+                        _, plan, _, window = prepare_rolling_opener(*args,provisional_start=witness)
+                        self.assertEqual(plan['targetBpm'],tempo)
+                        self.assertAlmostEqual(window['entryBeat'],-64.)
+                        self.assertAlmostEqual(session.state['startup']['entryBeat'],-64.)
+                        self.assertEqual(session.state['startup']['status'],'ready')
+                    else:
+                        with self.assertRaises(OpeningHandoffHeld):
+                            prepare_rolling_opener(*args,provisional_start=witness)
+                        self.assertIsNone(session.state['executionPlan'])
+                        self.assertEqual(session.state['startup']['targetBpm'],77.)
+                    send.assert_not_called()
+                    client.assert_not_called()
+                    self.assertTrue(session.state['telemetry']['decks'][0]['playing'])
 
     def test_curated_opening_binds_optional_cadence_before_start(self):
         for value, expected in (('', None), ('30, 60', [30, 60]), ('20,60', None), ('bad', None)):

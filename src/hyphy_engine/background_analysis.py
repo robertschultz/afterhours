@@ -318,6 +318,11 @@ class MailboxClient:
                 self.job.end_midtrack_cues(self.cue_budget)
             self.cue_budget = None
 
+    def midtrack_cue_time_left(self):
+        if self.cue_budget is None:
+            return 0
+        return max(0,self.job.guard_optional_cue(self.cue_budget)-time.monotonic())
+
     def query(self,script,kind=None):
         return self.job.request('query',script,kind,cue_budget=self.cue_budget)
 

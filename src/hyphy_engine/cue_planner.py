@@ -213,6 +213,15 @@ def propose_offsets(evidence, rows, anchor_seconds, bpm, target_bpm, seconds, li
               'medianRmsDb':round(median,2)}
     if bridge:
         policy['midtrackOffsets'] = tuple(bridge)
+    if len(bridge) == 2 and first_distant-bridge[-1] > 3*blend:
+        # Keep both near windows. An additional farther window is useful only
+        # when the far fallback still leaves a large gap after those proofs.
+        prior = bridge[-1]
+        later_bridge = [offset for _,offset in possibilities
+                        if prior+blend <= offset <= prior+2*blend and offset < first_distant]
+        if later_bridge:
+            target = prior+3*blend/2
+            policy['laterMidtrackOffset'] = min(later_bridge,key=lambda offset:(abs(offset-target),offset))
     return policy
 
 def first_successor_offsets(offsets, span, blend, following_seconds, tempo):

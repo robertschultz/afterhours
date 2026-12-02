@@ -3933,6 +3933,7 @@ class DJSession:
                     calibration = {'duration':observed,'reportDigest':digest}
         seek_kind = 'seek_fraction_if_paused' if calibration else 'seek_fraction'
         seek_duration = calibration['duration'] if calibration else saved
+        settle_seconds = .12
 
         def read_cue(*, grid_anchor=False, optional=False):
             try:
@@ -3947,10 +3948,10 @@ class DJSession:
         def at(offset, *, grid_anchor=False, optional=False):
             guard(optional=optional)
             self.execute(client, Action('seek_first_beat', deck))
-            self.sleep(.12)
+            self.sleep(settle_seconds)
             if offset:
                 self.execute(client, Action('seek_beats', deck, (offset,)))
-                self.sleep(.12)
+                self.sleep(settle_seconds)
             # VirtualDJ may place its grid origin just before the first audio
             # sample (Free Your Mind reads -2 ms). Preserve that measured
             # origin for offset selection, using the same bounded allowance
@@ -3961,18 +3962,26 @@ class DJSession:
         def replays(beat, seconds, seek_seconds, *, optional=False):
             guard(optional=optional)
             self.execute(client,Action(seek_kind,deck,(seek_seconds/seek_duration,)))
-            self.sleep(.12)
+            self.sleep(settle_seconds)
             if calibration:
                 guard(optional=optional)
             replay_beat,replay_time=read_cue(optional=optional)
             return abs(replay_beat-beat)<=.2 and abs(replay_time-seconds)<=.2
 
-        def measure_candidate(offset, policy, *, replay_exit=False, optional=False):
+        def measure_candidate(offset, policy, *, replay_exit=False, optional=False, readbacks=None, later=False):
             optional = optional or replay_exit
-            entry,entry_time=at(offset,optional=optional)
-            intro,intro_time=at(offset+policy['blendBeats'],optional=optional)
-            exit_beat,exit_time=at(offset+policy['spanBeats'],optional=optional)
-            end,end_time=at(offset+policy['spanBeats']+policy['blendBeats'],optional=optional)
+            intro_offset = offset+policy['blendBeats']
+            exit_offset = offset+policy['spanBeats']
+            end_offset = exit_offset+policy['blendBeats']
+            if later:
+                # Only entry-side positions from completed proofs in this same
+                # spare lease may be reused. Both are replayed again below.
+                guard(optional=True)
+            entry,entry_time = readbacks[offset] if later and offset in readbacks else at(offset,optional=optional)
+            intro,intro_time = (readbacks[intro_offset] if later and intro_offset in readbacks
+                                else at(intro_offset,optional=optional))
+            exit_beat,exit_time = at(exit_offset,optional=optional)
+            end,end_time = at(end_offset,optional=optional)
             # A fluid grid's absolute beat numbering can shift across tempo
             # regions. Validate the measured span, not a global offset guess.
             if (abs((intro-entry)-policy['blendBeats'])>.2 or
@@ -3989,15 +3998,20 @@ class DJSession:
             # Confirm the absolute cue on the paused analysis deck. The
             # optional live opener window also replays its earlier exit.
             if (not replays(entry,entry_time,cue['entrySeconds'],optional=optional)
-                    or replay_exit and not replays(exit_beat,exit_time,cue['exitSeconds'],optional=True)):
+                    or replay_exit and not replays(exit_beat,exit_time,cue['exitSeconds'],optional=True)
+                    or later and not (replays(intro,intro_time,intro_time,optional=True)
+                                      and replays(end,end_time,cue['endSeconds'],optional=True))):
                 self.event('Absolute cue could not be reproduced; skipped.','analysis',trackId=track['id'])
                 return None
             if replay_exit:
-                guard()
+                guard(optional=optional)
                 cue['exitReplayVerified'] = True
             cue['replayVerified']=True
             if calibration:
                 cue['seekCalibration'] = calibration.copy()
+            if readbacks is not None and not later:
+                readbacks.update({offset:(entry,entry_time),intro_offset:(intro,intro_time),
+                                  exit_offset:(exit_beat,exit_time),end_offset:(end,end_time)})
             return cue
 
         anchor,anchor_time=at(0,grid_anchor=True)
@@ -4057,9 +4071,22 @@ class DJSession:
                     with optional_budget() as allowed:
                         if allowed:
                             try:
+                                readbacks = {}
+                                original_count = len(result)
                                 for offset in midtrack_offsets:
-                                    if cue := measure_candidate(offset, policy, optional=True):
+                                    if cue := measure_candidate(offset, policy, optional=True,readbacks=readbacks):
                                         result.append(cue)
+                                later = policy.get('laterMidtrackOffset')
+                                remaining = getattr(client,'midtrack_cue_time_left',None)
+                                if (later is not None and len(result)==original_count+len(midtrack_offsets)
+                                        and callable(remaining)):
+                                    # Four absolute replays and two seeks for
+                                    # each boundary not already observed.
+                                    saved = sum(offset in readbacks for offset in (later,later+policy['blendBeats']))
+                                    if remaining()>(12-2*saved)*settle_seconds:
+                                        if cue := measure_candidate(later,policy,replay_exit=True,optional=True,
+                                                                    readbacks=readbacks,later=True):
+                                            result.append(cue)
                             except OptionalCueReadUnavailable:
                                 # Reconfirm the isolated recording while spare time remains.
                                 # If it still cannot respond, leave ownership verification to

@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from hyphy_engine import copilot_commands, cue_planner
+from hyphy_engine.background_analysis import OptionalCueBudgetReached
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.opening_successor import OpeningSuccessor
 from hyphy_engine.playback import PlaybackReadTimeout
@@ -84,7 +85,8 @@ class NativeCueAnchorTests(unittest.TestCase):
 
     def test_timed_variable_outros_add_nearer_exit_without_losing_original_windows(self):
         class VariableGridPeer(PausedGridPeer):
-            def __init__(self, *, lost_reply=False, foreign=False, runway=True, guard_read=None, guard_timeouts=1):
+            def __init__(self, *, lost_reply=False, foreign=False, runway=True, guard_read=None, guard_timeouts=1,
+                         time_left=4, late_failure=None):
                 super().__init__(anchor=.38, bpm=126.45527648925781)
                 self.lost_reply = lost_reply
                 self.foreign = foreign
@@ -93,6 +95,8 @@ class NativeCueAnchorTests(unittest.TestCase):
                 self.guard_timeouts = guard_timeouts
                 self.in_optional_probe = False
                 self.guard_replies_lost = 0
+                self.time_left = time_left
+                self.late_failure = late_failure
 
             @contextmanager
             def optional_midtrack_cues(self):
@@ -101,6 +105,9 @@ class NativeCueAnchorTests(unittest.TestCase):
                     yield self.runway
                 finally:
                     self.in_optional_probe = False
+
+            def midtrack_cue_time_left(self):
+                return self.time_left if self.in_optional_probe else 0
 
             def query(self, script, kind=None):
                 if self.in_optional_probe and script == self.guard_read and self.guard_replies_lost < self.guard_timeouts:
@@ -114,6 +121,16 @@ class NativeCueAnchorTests(unittest.TestCase):
                     if self.lost_reply and self.stage == 'replay' and abs(self.beat - 112) < .03:
                         self.wrong_recording = self.foreign
                         raise PlaybackReadTimeout('Optional candidate reply missing.')
+                    if self.in_optional_probe and self.stage=='replay' and abs(self.beat-240)<.03:
+                        if self.late_failure=='expired':
+                            raise OptionalCueBudgetReached()
+                        if self.late_failure=='moved':
+                            return reading+4
+                        if self.late_failure=='foreign':
+                            self.wrong_recording = True
+                    if (self.in_optional_probe and self.stage=='replay' and abs(self.beat-208)<.03
+                            and self.late_failure=='stale-intro'):
+                        return reading+4
                     if self.beat > 320:
                         return reading + 4
                 return reading
@@ -129,8 +146,22 @@ class NativeCueAnchorTests(unittest.TestCase):
         result = self.measure(peer,timed=True,isolated=True,variable_tempo=True,reserve_midtrack_outros=True)
         self.assertEqual(result[:len(baseline)],baseline)
         self.assertEqual(peer.commands[:len(ordinary.commands)],ordinary.commands)
-        self.assertEqual(offsets(result[len(baseline):]), [112,128])
-        self.assertLessEqual(len(peer.commands)-len(ordinary.commands),18)
+        self.assertEqual(offsets(result[len(baseline):]), [112,128,176])
+        older_peer = VariableGridPeer(time_left=.9)
+        legacy_optional = self.measure(older_peer,timed=True,isolated=True,variable_tempo=True,
+                                       reserve_midtrack_outros=True)
+        self.assertEqual(legacy_optional,result[:-1])
+        self.assertEqual(older_peer.commands,peer.commands[:len(older_peer.commands)])
+        self.assertEqual(len(peer.commands)-len(older_peer.commands),8)
+        self.assertTrue(result[-1]['exitReplayVerified'])
+        for failure in ('expired','moved','stale-intro'):
+            with self.subTest(failure=failure):
+                partial = self.measure(VariableGridPeer(late_failure=failure),timed=True,isolated=True,
+                                       variable_tempo=True,reserve_midtrack_outros=True)
+                self.assertEqual(partial,legacy_optional)
+        with self.assertRaisesRegex(BridgeError,'recording changed'):
+            self.measure(VariableGridPeer(late_failure='foreign'),timed=True,isolated=True,variable_tempo=True,
+                         reserve_midtrack_outros=True)
         # A short deadline can require a distant measured window displaced in
         # the original implementation, despite its lower ranking score.
         kept = baseline[-3]['exitBeat']
@@ -147,6 +178,11 @@ class NativeCueAnchorTests(unittest.TestCase):
         self.assertGreaterEqual(nearer['exitBeat'],needed)
         self.assertLess(nearer['exitBeat'],230)
         self.assertGreater(distant['exitBeat'] - nearer['exitBeat'],100)
+        for fade in (8,16):
+            later = copilot_commands.verified_outro(result,242.309,159.673,fade,allow_bar_shift=True)
+            old = copilot_commands.verified_outro(legacy_optional,242.309,159.673,fade,allow_bar_shift=True)
+            self.assertEqual(later['exitBeat'],244)
+            self.assertGreater(old['exitBeat']-later['exitBeat'],100)
         fixed = self.measure(VariableGridPeer(),timed=True,isolated=True)
         self.assertEqual(self.measure(VariableGridPeer(),timed=True,isolated=True,
                                      reserve_midtrack_outros=True),fixed)

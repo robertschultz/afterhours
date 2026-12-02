@@ -6053,9 +6053,14 @@ class DJSession:
                     self.event(next_recipe['leadControlNote'], 'technique')
                 if short_exit_target is not None:
                     self.event('Using a later verified exit with an eight-beat blend.', 'timing',
-                               stage='shorter-rolling-handoff',mixAtBeat=next_window['mixAtBeat'])
+                               stage='shorter-rolling-handoff',mixAtBeat=next_window['mixAtBeat'],
+                               observedBeat=outgoing['beatPosition'],
+                               requestedEntryInterval=next_window.get('requestedEntryInterval'))
                 else:
-                    self.event('Upcoming tracks are ready. Using the verified exit on the playing recording.', 'timing')
+                    self.event('Upcoming tracks are ready. Using the verified exit on the playing recording.', 'timing',
+                               stage='rolling-exit-selected',mixAtBeat=next_window['mixAtBeat'],
+                               observedBeat=outgoing['beatPosition'],
+                               requestedEntryInterval=next_window.get('requestedEntryInterval'))
                 return revised, fresh, next_recipe, next_window
 
             def advance_verified_track(incoming, expected):

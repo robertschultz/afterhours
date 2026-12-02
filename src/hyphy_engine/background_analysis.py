@@ -113,6 +113,7 @@ def cleanup_descriptor(value):
 def merge_cleanup_pending(*sources):
     """Keep known cleanup and any independent unknown latch through recovery."""
     names=[];decks={};loops={};conflicts=set();loop_conflicts=set();unknown=False
+    mixer_arm_scratch = False
     for source in sources:
         if not isinstance(source,dict):unknown=True;continue
         ramps=source.get('ramps',[])
@@ -148,12 +149,14 @@ def merge_cleanup_pending(*sources):
                 unknown = True
             else:
                 loops[deck] = row
+        mixer_arm_scratch |= source.get('mixerArmScratch') is True
         unknown=unknown or bool(source.get('unknown'))
     analysis=[row for deck,row in sorted(decks.items()) if deck not in conflicts]
     retained_loops = [row for deck, row in sorted(loops.items()) if deck not in loop_conflicts]
-    result={'ramps':sorted(set(names)),'unknown':unknown or not (names or analysis or retained_loops)}
+    result={'ramps':sorted(set(names)),'unknown':unknown or not (names or analysis or retained_loops or mixer_arm_scratch)}
     if analysis:result['analysis']=analysis
     if retained_loops:result['loops']=retained_loops
+    if mixer_arm_scratch:result['mixerArmScratch']=True
     return result
 
 def cleanup_analysis_deck(client, descriptor, *, verify_only=False):

@@ -797,17 +797,21 @@ class TransitionMixer(PlaybackAutomation):
         beats=self.recipe['fadeBeats']
         self.ramp(client,'in_level',self.incoming,'level',level*self.recipe['entryLevel'],level,beats//2)
 
-    def unstarted_arm_readback(self, client, recipe):
+    def unstarted_arm_readback(self, client, recipe, *, exact=False):
         if self.recipe is not recipe or self.arm_readback is None or self.ramps or self.done:
             return {}
         actual = self.read(client,self.incoming)
         expected = self.armed[self.incoming]
         before,written = self.arm_readback
+        # A diagnostic can tolerate transport precision. Restoring a control
+        # requires the precise value that the arm originally read back.
+        if exact and actual != expected:
+            return {}
         if any(name not in actual or abs(actual[name]-position)>.001
                for settings in (expected,written) for name,position in settings.items()):
             return {}
         return {name:{'before':before[name],'observed':actual[name]} for name in written
-                if abs(actual[name]-before[name])>.001}
+                if abs(actual[name]-before[name])>(0 if exact else .001)}
 
     @staticmethod
     def signal_observation(incoming, outgoing):

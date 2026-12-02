@@ -911,7 +911,90 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual(start.call_args.args,(catalog['firstPlayableId'],))
         self.assertEqual(start.call_args.kwargs['expected_folder'],identity(root))
         self.assertEqual(self.agent.playback_request['openingRecovery'],'native-genre')
+        diagnostics = self.agent.playback_request['openingDiagnostics']['native']
+        self.assertEqual(diagnostics['outcome'],'verified')
+        recovery = diagnostics['attempts'][-1]
+        self.assertEqual((recovery['path'],recovery['rowsRead'],recovery['eligibleRows']),
+                         ('genre-recovery',8,4))
+        self.assertEqual(recovery['rejections'],{'genreMismatch':1,'providerScope':1,'duration':2})
         self.planner.assert_not_called()
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_failed_genre_opener_retains_scoped_native_attempt_causes(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.playback import PlaybackReadTimeout
+
+        self.resolver.return_value = curated_opening.OpeningSelection(
+            'open', OpeningBrief(genres=('disco',)), opening().leads)
+        jobs = []
+
+        def capture(*args, **kwargs):
+            job = CatalogSearch(*args, clock=lambda: self.now, **kwargs)
+            jobs.append(job)
+            return job
+
+        def resolve(work):
+            self.now += .75
+            return completed(work())
+
+        with (patch('hyphy_engine.vdj_session.CatalogSearch', side_effect=capture),
+              patch.object(self.session, '_launch', side_effect=lambda work, phase: self.session.update(
+                  active=True, phase=phase)),
+              patch('hyphy_engine.curated_opening.begin', side_effect=resolve)):
+            self.agent.message("Put on some disco. I'd like extended grooves.", source='voice',
+                               message_id='failed-native-genre', approved=True)
+
+        root, apple = 'beatport:', 'applemusic:'
+
+        class Peer(ExactSearchPeer):
+            def query(self, script, kind=None):
+                if script == 'get_browsed_genre' and self.rows:
+                    return 'Disco'
+                return super().query(script, kind)
+
+        peer = Peer(root, {
+            (apple, 'Exact opener'): (('netsearch://ap12', 'Private unrelated title', 300_000),),
+            (root, 'disco'): (('netsearch://bp13', 'Private matching genre', 300_000),),
+        })
+        job, = jobs
+        original_read = self.session.catalog.selected
+
+        def read(client, details):
+            if peer.folder == root and job.terms[job.term_index] == 'An alternate':
+                raise PlaybackReadTimeout('Private native failure text')
+            return original_read(client, details)
+
+        with (patch.object(self.session.catalog, 'selected', side_effect=read),
+              patch('hyphy_curator.opening.recommend_opening', return_value=()) as rank):
+            for _ in range(100):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .25
+
+        self.assertTrue(job.done)
+        self.assertIsNone(job.first_playable)
+        rank.assert_called_once()
+        self.session.update(active=False, phase='catalog-ready')
+        with patch.object(self.session, 'start_rolling_opening') as start:
+            self.agent.tick(force=True)
+        start.assert_not_called()
+        request = self.agent.playback_request
+        self.assertEqual(request['status'], 'failed')
+        diagnosis = request['openingDiagnostics']
+        self.assertEqual(diagnosis['shortlistSeconds'], .75)
+        self.assertEqual(diagnosis['rankedSearches'], 2)
+        self.assertEqual(diagnosis['native']['outcome'], 'rank-no-match')
+        self.assertEqual([(a['provider'], a['outcome']) for a in diagnosis['native']['attempts']], [
+            ('beatport', 'no-row-observed'), ('apple-music', 'filtered'),
+            ('beatport', 'read-timeout'), ('apple-music', 'no-row-observed'),
+            ('beatport', 'rank-no-match'),
+        ])
+        self.assertEqual(diagnosis['native']['attempts'][-1]['eligibleRows'], 1)
+        self.assertGreater(diagnosis['native']['elapsedSeconds'], 0)
+        self.assertEqual(diagnosis['native']['firstQueryAttemptSeconds'], 0)
+        for private in ('Private', 'netsearch:', 'Exact opener', 'An alternate', request['firstRecordSearch']):
+            self.assertNotIn(private, json.dumps(diagnosis))
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_genre_recovery_does_not_relax_an_artist_track_era_or_multiple_styles(self):
@@ -1705,10 +1788,12 @@ class CuratedOpeningTests(unittest.TestCase):
               patch.object(self.session,'discover_more'), patch.object(self.session,'start_rolling_opening') as start):
             self.agent.message('Play a 90s dance set',source='voice',message_id='fresh-opener',approved=True)
             request = self.agent.playback_request
-            catalog = {'status':'complete','openingNonce':'a'*32,'firstPlayableId':self.native_opening()['id']}
+            catalog = {'status':'complete','openingNonce':'a'*32,'firstPlayableId':self.native_opening()['id'],
+                       'openingDiagnostics':{'outcome':'verified'}}
             self.session.update(active=True,phase='discovering',catalogSearch=catalog)
             self.agent.tick(force=True)
             self.assertEqual(request['status'],'choosing')
+            self.assertNotIn('native',request['openingDiagnostics'])
 
             self.now = request['firstRecordDeadline']
             self.session.update(catalogSearch={**catalog,'openingNonce':request['firstRecordSearch']})

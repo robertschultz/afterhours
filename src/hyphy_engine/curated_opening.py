@@ -690,15 +690,22 @@ class NativeGenreRecovery:
     query: str
 
     def accepts(self, track, *, cached=False):
+        return self.rejection(track,cached=cached) is None
+
+    def rejection(self, track, *, cached=False):
         from hyphy_curator.opening import opening_genre_matches
 
+        if not exact_native_catalog_reference(track.get('id'),track.get('catalog')):
+            return 'recordingIdentity'
         duration = track.get('duration')
+        if (type(duration) not in (int,float) or not isfinite(duration)
+                or duration < MIN_DURATION_SECONDS or short_or_overlong(track)):
+            return 'duration'
         tag = track.get('genre') or ''
         tags = rolling_native_genre_tags(self.direction.genres, tag) if cached else native_genre_tags(tag)
-        return (bool(exact_native_catalog_reference(track.get('id'), track.get('catalog')))
-                and type(duration) in (int, float) and isfinite(duration) and duration >= MIN_DURATION_SECONDS
-                and not short_or_overlong(track)
-                and opening_genre_matches(self.direction.genres,tags))
+        if not opening_genre_matches(self.direction.genres,tags):
+            return 'genreMismatch' if isinstance(tag,str) and tag.strip() else 'genreMissing'
+        return None
 
     def pick(self, tracks):
         from hyphy_curator.opening import recommend_opening

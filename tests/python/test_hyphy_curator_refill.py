@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.hyphy_curator_refill import (
     HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, PlaybackConstraints, RelatedArtist, SearchMemory,
-    exact_playback_constraints, propose, propose_era, propose_native_genre,
+    exact_playback_constraints, hint_scope, propose, propose_era, propose_native_genre,
 )
-from hyphy_engine.native_sources import linked_apple_recording
+from hyphy_engine.native_sources import linked_apple_recording, native_recording_id
 from hyphy_engine.vdj_catalog import VirtualDJCatalog
 from hyphy_engine.rolling_queue import RollingQueue, discovery_style
 
@@ -323,6 +323,112 @@ class HyphyCuratorRefillTests(unittest.TestCase):
             self.assertTrue(worker.hints(state, order, 'house', (), activity=activity))
         self.assertEqual([call.kwargs['stage'] for call in activity.call_args_list], ['searching','leads'])
         self.assertIn('lead for Hyphy Engine to verify', activity.call_args.args[0])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_current_lookup_activity_distinguishes_empty_catalog_rejected_rows_and_source_failure(self):
+        from hyphy_curator.catalog import CatalogSearchReceipt, CatalogSearchResult, Recording
+
+        opener = exact_track('a','Opening Artist','beatport','100')
+        opener['id'] = native_recording_id(('beatport','100'))
+        unrelated = Recording('itunes-store','private-recording-id','Unrelated',('Other Artist',),
+                              'https://example.org/catalog?token=secret',('rock',),124)
+        state = {'id':'set','startedAt':1}
+        for rows, failure, reason in (((), False, 'no-catalog-results'),
+                                      ((unrelated,), False, 'no-eligible-leads'),
+                                      ((), True, 'providers-unavailable')):
+            with self.subTest(reason=reason):
+                status = 'unavailable' if failure else 'searched'
+                result = CatalogSearchResult(rows, (
+                    CatalogSearchReceipt('itunes-store',status,len(rows)),
+                    CatalogSearchReceipt('listenbrainz-tags','unsupported',0),
+                    CatalogSearchReceipt('https://example.org/?token=secret',status,len(rows)),
+                ))
+                catalog = Mock(spec=['search_artist'])
+                catalog.search_artist.return_value = result
+                activity = Mock()
+                worker = HyphyCuratorRefill(enabled=True)
+                with patch('hyphy_curator.sources.public_catalog_search',return_value=catalog):
+                    self.assertFalse(worker.hints(state,[opener],'house',(),activity=activity))
+                    if failure:
+                        with self.assertRaises(RuntimeError):
+                            worker.future.result(timeout=2)
+                    else:
+                        self.assertEqual(worker.future.result(timeout=2),())
+                    for _ in range(2):
+                        self.assertFalse(worker.hints(state,[opener],'house',(),activity=activity))
+                self.assertEqual(activity.call_count,2)
+                receipt = activity.call_args.kwargs['lookupReceipt']
+                self.assertEqual(receipt['outcome'],reason)
+                self.assertEqual(receipt['returnedCandidates'],len(rows))
+                self.assertEqual(receipt['newCatalogCandidates'],len(rows))
+                self.assertEqual(receipt['eligibleLeads'],0)
+                self.assertEqual(receipt['attempts'][0]['query'],{'kind':'artist','term':'Opening Artist'})
+                self.assertEqual(receipt['attempts'][0]['providers'],[
+                    {'source':'itunes-store','status':status,'candidates':len(rows)},
+                    {'source':'listenbrainz-tags','status':'unsupported','candidates':0},
+                ])
+                self.assertNotIn('private-recording-id',str(receipt))
+                self.assertNotIn('token=',str(receipt))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_lookup_receipt_aggregates_already_seen_rows_and_omits_private_seed(self):
+        from hyphy_curator.catalog import CatalogSearchReceipt, CatalogSearchResult, Recording
+
+        opener = {'id':'local-private-id','title':'Private Recording','artist':'An Unreleased Demo'}
+        candidate = Recording('itunes-store','103','Shareable Title',('Shared Artist',),'',('rock',),124)
+        catalog = Mock(spec=['search_artist'])
+        catalog.search_artist.return_value = CatalogSearchResult((candidate,), (
+            CatalogSearchReceipt('itunes-store','searched',1),
+        ))
+        state = {'id':'set','startedAt':1}
+        worker = HyphyCuratorRefill(enabled=True)
+        worker.scope = hint_scope(state,'house')
+        worker.memory = SearchMemory(search=catalog,catalog={candidate.ref:candidate})
+        activity = Mock()
+        excluded = {'shared artist shareable title'}
+        worker.hints(state,[opener],'house',(),activity=activity,searched=excluded)
+        self.assertEqual(worker.future.result(timeout=2),())
+        worker.hints(state,[opener],'house',(),activity=activity,searched=excluded)
+
+        receipt = activity.call_args.kwargs['lookupReceipt']
+        self.assertEqual(receipt['attempts'][0]['query'],{'kind':'artist'})
+        self.assertEqual(receipt['outcome'],'catalog-duplicates')
+        self.assertEqual(receipt['returnedCandidates'],1)
+        self.assertEqual(receipt['newCatalogCandidates'],0)
+        self.assertEqual(receipt['excludedCatalogCandidates'],1)
+        self.assertNotIn('An Unreleased Demo',str(receipt))
+        self.assertNotIn('Shareable Title',str(receipt))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_lookup_receipt_distinguishes_unusable_public_lead_and_unsupported_genre_source(self):
+        from hyphy_curator.catalog import CatalogSearchReceipt, CatalogSearchResult, Recording
+
+        opener = exact_track('a','Opening Artist','beatport','100')
+        lead = Recording('itunes-store','103','Public Lead',('Related Artist',),'',('house',),124)
+        catalog = Mock(spec=['search_artist','search_genre','supports_genre_refresh'])
+        catalog.supports_genre_refresh = False
+        catalog.search_artist.return_value = CatalogSearchResult((lead,), (
+            CatalogSearchReceipt('itunes-store','searched',1),
+        ))
+        catalog.search_genre.return_value = CatalogSearchResult((), (
+            CatalogSearchReceipt('listenbrainz-tags','unsupported',0),
+        ))
+        state = {'id':'set','startedAt':1}
+        worker = HyphyCuratorRefill(enabled=True)
+        activity = Mock()
+        with patch('hyphy_curator.sources.public_catalog_search',return_value=catalog):
+            worker.hints(state,[opener],'house',(),activity=activity)
+            self.assertEqual(len(worker.future.result(timeout=2)),1)
+            self.assertFalse(worker.hints(state,[opener],'house',(),activity=activity,
+                                         searched={'related artist public lead'}))
+
+        receipt = activity.call_args.kwargs['lookupReceipt']
+        self.assertEqual(receipt['outcome'],'leads-already-searched')
+        self.assertEqual(receipt['leadsAlreadySearched'],1)
+        self.assertEqual(receipt['attempts'][1],{
+            'query':{'kind':'genre','term':'house','page':0}, 'status':'unsupported', 'candidates':0,
+            'providers':[{'source':'listenbrainz-tags','status':'unsupported','candidates':0}],
+        })
 
     def test_opening_prefetch_reuses_exact_genre_future_after_cue_measurement(self):
         opener = exact_track('a','Opening Artist','beatport','100')

@@ -3256,6 +3256,87 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertFalse(roller.missed & rejected_ids)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_historical_browser_match_cannot_mask_a_viable_archive_refill(self):
+        for case in ('co-credit','frozen pitch','live alternate','new route','explicit artist','operator pick'):
+            with self.subTest(case=case):
+                self.session.crate.close()
+                self.setUp()
+                session, native, ids, _, roller = self.generic_timed_reserve(explicit=True,genre='Funky House')
+                first, tail, historical = native['a'],native['b'],dict(native['d'])
+                archive = native['e']
+                repeated_artist = case in ('co-credit','explicit artist','operator pick')
+                if repeated_artist:
+                    historical['artist'] = tail['artist'] if case=='explicit artist' else tail['artist']+', Collaborator'
+                else:
+                    historical['bpm'] = 148
+                session.crate.upsert(archive)
+                working = [first,tail,historical]
+                native_seen = {historical['id']}
+                if case=='live alternate':
+                    working.append(archive)
+                    native_seen.add(archive['id'])
+                plan = session.state['executionPlan']
+                frozen = [{**row,'fromBpm':165,'toBpm':165,'durationBeats':0} for row in plan['tempoSchedule']]
+                route = plan if repeated_artist else {**plan,'targetBpm':165,'tempoSchedule':frozen}
+                telemetry = {'sampledAt':time.time(),'crossfader':0,'decks':[
+                    {'deck':1,'id':tail['id'],'playing':True,'loaded':True},
+                    {'deck':2,'id':first['id'],'playing':False,'loaded':True}]}
+                session.update(index=1,candidates=working,executionPlan=route,telemetry=telemetry,
+                               startup={'requestedIds':[first['id']],'playingAt':session.state['startedAt']})
+                if case=='explicit artist':
+                    session.update(agentDirection=f"Play only {tail['artist']}")
+                if case=='operator pick':
+                    session.update(timedContinuation=[{**historical,'queueSource':'operator'}])
+                session.catalog_job.seen = native_seen
+                if case=='explicit artist':
+                    session.catalog_job.timed_scope = timed_catalog_scope(session.state,session.folder)
+                curator = HyphyCuratorRefill(lookup=Mock(return_value=()),enabled=True,artist_relations=Mock())
+                roller.hyphy_curator = curator
+
+                with (patch.object(session,'discover_more',side_effect=BridgeError('Fixture browser exhausted')),
+                      patch.object(session,'revise_queue',wraps=session.revise_queue) as revise,
+                      patch.object(session,'send') as send):
+                    roller.tick(session,60,tail_runway=60)
+                    if case in ('frozen pitch','new route'):
+                        revise.assert_called_once()
+                        self.assertEqual(set(roller.archive_preflight_misses),{historical['id']})
+                        self.assertIsNone(curator.archive_native_lookup)
+                        self.assertIsNone(session.state['queuedUpdate'])
+                    if case=='new route':
+                        session.update(executionPlan={**plan,'id':'new measured route'})
+                        roller.tick(session,60,tail_runway=60)
+                        self.assertFalse(roller.archive_preflight_misses)
+                    if case in ('co-credit','frozen pitch'):
+                        if case=='co-credit':
+                            revise.assert_not_called()
+                        else:
+                            roller.tick(session,60,tail_runway=60)
+                        recalled = curator.archive_native_lookup.future.result(timeout=2)
+                        self.assertEqual([row['id'] for _,row in recalled],[archive['id']])
+                        roller.tick(session,60,tail_runway=60)
+                    else:
+                        self.assertIsNone(curator.archive_native_lookup)
+                    if case=='live alternate':
+                        staged = session.state['queuedUpdate']
+                        roller.tick(session,60,tail_runway=60)
+                        self.assertIs(session.state['queuedUpdate'],staged)
+                        self.assertIsNone(curator.archive_native_lookup)
+                    send.assert_not_called()
+
+                draft = session.state['queuedUpdate']
+                wanted = archive if case in ('co-credit','frozen pitch','live alternate') else historical
+                self.assertEqual(draft['tracks'][-1]['id'],wanted['id'])
+                self.assertEqual(draft['protectedIds'],ids[:2])
+                self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+                self.assertIs(session.state['telemetry'],telemetry)
+                if case in ('co-credit','frozen pitch'):
+                    self.assertEqual(draft['timedReserveScope']['source'],'curator-reference')
+                    self.assertEqual(draft['status'],'needs-analysis')
+                if case=='operator pick':
+                    self.assertEqual(draft['source'],'operator')
+
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_tail_renews_expired_curator_result_without_retrying_browser_queries(self):
         from concurrent.futures import Future
 

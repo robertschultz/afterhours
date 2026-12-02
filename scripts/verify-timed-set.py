@@ -128,6 +128,7 @@ def main():
     counts = {'handoffs': 0, 'passedHandoffs': 0, 'queueChanges': 0, 'catalogMatches': 0}
     last_order = ()
     last_event = 0
+    last_draft = None
     last_entry = None
     max_observation_gap = 0
     last_music = None
@@ -157,10 +158,18 @@ def main():
             counts['queueChanges'] += 1
             emit('queue', index=state['index'], order=[titles[k] for k in ordered_ids], at=time.time())
             last_order = ordered_ids
+        draft = state.get('queuedUpdate') or {}
+        draft_change = draft.get('id'), draft.get('status'), draft.get('error')
+        if draft_change != last_draft and (last_draft is not None or draft):
+            emit('draft', index=state['index'], revision=draft_change[0], status=draft_change[1],
+                 error=draft_change[2], recordingIds=draft.get('rollingTrackIds') or
+                 ([draft['rollingTrackId']] if draft.get('rollingTrackId') else []), at=time.time())
+        last_draft = draft_change
         for event in state.get('events', []):
             if event['at'] <= last_event:
                 continue
-            if event.get('kind') in ('catalog', 'queue-ready', 'queue-applied', 'loaded'):
+            if event.get('kind') in ('analysis', 'catalog', 'error', 'loaded', 'queue-applied', 'queue-ready',
+                                     'queue-skipped', 'stream-recovered', 'timing'):
                 emit(event['kind'], detail=event['text'], at=event['at'])
             if 'currentCatalogMatch' in event:
                 counts['catalogMatches'] += int(event['currentCatalogMatch'])

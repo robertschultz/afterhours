@@ -1014,7 +1014,8 @@ class OpeningTests(unittest.TestCase):
                         admit()
                         self.assertEqual([track['id'] for track in session.snapshot()['order']], [first['id']])
                         start.assert_called_once_with(immediate=True, initialize_mixer=True, rolling_queue=True,
-                            startup_id='a'*32, entry_cadence=expected, _single_rolling_opener=True)
+                            startup_id='a'*32, _single_rolling_opener=True,
+                            **({'entry_cadence':expected} if expected else {}))
                     self.assertFalse(trace)
 
     def test_play_precedes_analysis_and_only_opening_pair_blocks_first_handoff(self):

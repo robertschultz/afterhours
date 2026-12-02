@@ -2138,6 +2138,36 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['d']['id'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_artist_tail_pages_verified_style_when_exact_leads_run_out(self):
+        rows = [{**track(key), 'artist':artist, 'genre':genre, 'duration':300}
+                for key, artist, genre in (('a','Opener','House'), ('b','Tail Artist','House'),
+                                            ('c','Wrong Genre','Trance'), ('d','Tail Artist','House'),
+                                            ('e','Distinct Artist','House'), ('f','Opener','House'))]
+        rows[-1].update(title='A (Extended Mix)', remix='Extended Mix')
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        session.update(agentDirection='Play something by Opener',entryCadence=[30,60],
+                       startup={'requestedIds':[native['a']['id']]})
+        curator = Mock(enabled=True, hints=Mock(return_value=()), related_artists=Mock(return_value=()),
+                       pending_hints=Mock(return_value=False))
+        roller = RollingQueue(curator)
+        roller.timed_scope = timed_catalog_scope(session.snapshot(),session.folder)
+        roller.searched = {'opener','tail artist','house'}
+
+        from hyphy_engine.rolling_queue import DISCOVERY
+        with patch.object(DISCOVERY,'hints',return_value=()):
+            roller.tick(session,40,tail_runway=40)
+        job = session.catalog_job
+        self.assertEqual(job.terms,['house'])
+        self.assertEqual(job.genre_page_start,0)
+        self.assertTrue(job.opening_genre_catalog)
+        job.phase = 'read'
+        self.read_timed_catalog_rows([native[key] for key in 'cdfe'])
+        self.assertEqual((job.examined,job.seen,job.genre_page_next),(4,{native['e']['id']},4))
+        roller.tick(session,35,tail_runway=35)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['e']['id'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_genre_early_page_yields_at_the_prepared_handoff_reserve(self):
         native = self.timed_set(['a','b'],seen=[])
         session = self.session

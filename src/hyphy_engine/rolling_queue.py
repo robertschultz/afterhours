@@ -865,6 +865,11 @@ class RollingQueue:
                                     direct_neighbor=prioritize_neighbor, low_reserve=upcoming<=1,
                                     direction_limit=direction_limit, ordinary_reservation=ordinary_reservation,
                                     early_authority=early_authority)
+            if (not searching and discovery_allowed and timed_set and upcoming <= 2 and style
+                    and len((session.state.get('startup') or {}).get('requestedIds', ())) == 1
+                    and self.hyphy_curator.enabled and not (direction_limit or era or trajectory or redirect
+                                                            or requested_era(state) or timed_genres)):
+                searching = self.search(session,state,order,style,True,inferred_genre_page=True)
             if not searching and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
                                if timed_set and (not style or not folder) else {})})
@@ -1391,7 +1396,7 @@ class RollingQueue:
     def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False,
                low_reserve=False, direction_limit=None, ordinary_reservation=False,
                genre_request=None, genre_window=None, early_authority=None, trajectory_only=False, only_leads=None,
-               trajectory_member=None, reserve_supply=False):
+               trajectory_member=None, reserve_supply=False, inferred_genre_page=False):
         tail = order[-1]
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         exact_subject = direction_limit and direction_limit.kind != 'genre'
@@ -1407,10 +1412,12 @@ class RollingQueue:
                     or style not in NATIVE_FALLBACK_GENRES):
                 return False
             genres = (style,)
+        if inferred_genre_page:
+            genres = (style,)
         if genres and not (state.get('catalogFolder') or {}).get('id'):
             return False
         if genres:
-            if not reserve_supply:
+            if not (reserve_supply or inferred_genre_page):
                 from hyphy_curator.opening import opening_genre_matches
             if timed_set and not direction_limit:
                 style = genres[0]
@@ -1457,7 +1464,7 @@ class RollingQueue:
                         and isinstance(row, RelatedArtist) and row.public_seed_id()
                         and any(artist_matches(anchor,row.anchor) for anchor in (order[0],order[-1])))
         excluded = self.searched | genre_window['searched'] if genre_request else self.searched
-        leads = () if trajectory_member is not None or reserve_supply else only_leads
+        leads = () if trajectory_member is not None or reserve_supply or inferred_genre_page else only_leads
         if leads is None:
             discovery_options = {'crate':session.crate} if dated_curator or genres else {}
             leads = () if exact_subject or (not timed_set and not ordinary_curator_allowed(state)) else self.hyphy_curator.hints(
@@ -1562,7 +1569,8 @@ class RollingQueue:
                     and not repeats_work(row,used_works)
                     and timed_catalog_identity(row,folder,session.loader.namespace)
                     and not curated_opening.short_or_overlong(row)
-                    and (timed_catalog_recording(row,folder,style,session.loader.namespace) if reserve_supply
+                    and (timed_catalog_recording(row,folder,style,session.loader.namespace)
+                         if reserve_supply or inferred_genre_page
                          else opening_genre_matches(genres, (row.get('genre') or '',)))
                     and (not native_reference
                          or exact_native_catalog_reference(row['id'],row.get('catalog')) == native_reference))
@@ -1608,6 +1616,9 @@ class RollingQueue:
                             or dj_settings.lead(current) != 'all' or not current['setlist']['allowReorder']
                             or not ordinary_curator_allowed(current) or genre_trajectory.refill_target(current)
                             or requested_opening_genres(current) != opening_genres
+                            or (inferred_genre_page and (not current['order'] or requested_era(current)
+                                or genre_redirect.active(current)
+                                or timed_style(current,current['order'][-1]) != style))
                             or (reserve_supply and (not current['order'] or requested_era(current)
                                 or genre_redirect.active(current)
                                 or timed_reserve_scope(current,session.folder) != job.timed_reserve_scope
@@ -1667,6 +1678,10 @@ class RollingQueue:
                     job.max_rows = 12
                     job.seconds = 18
             reason = {'reason':'native-reserve'} if reserve_supply else {}
+            if inferred_genre_page:
+                reason = {'reason':'native-style-page'}
+                session.event(f'Checking the next catalog page for {style} recordings that fit this set.',
+                              'hyphy-curator-discovery', stage=reason['reason'])
             if kind:
                 self.exact_native_misses = 0
                 self.native_fallback_round += 1

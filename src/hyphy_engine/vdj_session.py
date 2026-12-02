@@ -4954,8 +4954,8 @@ class DJSession:
                 state['order'][0]['firstRelease'] = copy.deepcopy(first_release)
             try:
                 return self.start(immediate=True,initialize_mixer=True,rolling_queue=True,startup_id=startup_id,
-                                  entry_cadence=entry_cadence,
                                   _single_rolling_opener=True,
+                                  **({'entry_cadence':entry_cadence} if entry_cadence else {}),
                                   **({'_replaces_rejected':replaces_rejected} if replaces_rejected else {}))
             except (BridgeError,ValueError,OSError):
                 self.state.clear()

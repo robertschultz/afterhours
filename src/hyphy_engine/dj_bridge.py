@@ -241,6 +241,24 @@ class VirtualDJ:
         return {"connected": True, "master_bpm": master_bpm, "decks": decks,
                 "automix": as_bool(self.query("automix", "bool"))}
 
+    def transport_status(self):
+        """Read the entire physical deck roster without changing transport."""
+        count = self.query("get_decks")
+        if type(count) not in (int, float) or count not in (2, 4):
+            raise BridgeError("VirtualDJ did not confirm a two- or four-deck physical roster.")
+        automix = as_bool(self.query("automix", "bool"))
+        decks = []
+        for deck in range(1, int(count) + 1):
+            observed = self.query(f"deck {deck} get_deck")
+            if type(observed) not in (int, float) or observed != deck:
+                raise BridgeError(f"VirtualDJ did not confirm physical deck {deck}.")
+            decks.append({"deck": deck, "playing": as_bool(self.query(f"deck {deck} play", "bool"))})
+        if self.query("get_decks") != count:
+            raise BridgeError("The VirtualDJ physical deck roster changed during the transport read.")
+        if as_bool(self.query("automix", "bool")) != automix:
+            raise BridgeError("VirtualDJ Automix changed during the transport read.")
+        return {"connected": True, "deckCount": int(count), "decks": decks, "automix": automix}
+
 
 def action_plan(action, deck):
     if deck not in (1, 2):

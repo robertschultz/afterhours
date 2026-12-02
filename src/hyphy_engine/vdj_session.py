@@ -26,7 +26,8 @@ from hyphy_engine.track_metadata import musical_key, remember_work, repeats_work
 from hyphy_engine.catalog import (CatalogTemporarilyUnavailable, is_digest, locator_digest as identity,
                                   recording_digest, search_terms as split_search_terms)
 from hyphy_engine.vdj_mixing import (
-    NativeHandoff, TransitionMixer, MixerControlChanged, ShortEQEndpointUnverified, ShortEQInputUnverified,
+    NativeHandoff, TransitionMixer, MixerControlChanged,
+    ShortEQControlUnverified, ShortEQEndpointUnverified, ShortEQInputUnverified,
     SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, SHORT_EQ_TEMPO_TOLERANCE_BPM, SHORT_EQ_TREBLE_MAX,
     mixer_control_readback, transition_recipe,
 )
@@ -45,7 +46,9 @@ from hyphy_engine import genre_redirect, genre_trajectory
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis, fresh_queue_recording_ids
-from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
+from hyphy_engine.background_analysis import (
+    OptionalCueBudgetReached, OptionalCueReadUnavailable, cleanup_analysis_deck, guard_isolation, merge_cleanup_pending,
+)
 from hyphy_engine.record_crate import EXACT_RECALL_LIMIT, RecordCrate, WORKING_LIMIT, recalled_metadata_body
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.dj_discovery import normalized
@@ -2145,12 +2148,13 @@ class DJSession:
         except MixerControlChanged as exc:
             if cleanup_failed:
                 message=(str(exc)+' Automation cancellation is unconfirmed. Inspect the mixer before resuming.'
-                         if isinstance(exc,ShortEQEndpointUnverified) else
+                         if isinstance(exc,(ShortEQControlUnverified,ShortEQEndpointUnverified)) else
                          'Mixer controls changed and automation cancellation is unconfirmed. Inspect the mixer before resuming.')
                 self.update(phase='error',message=message,lastError=message)
                 self.event(message,'error')
             else:
-                if isinstance(exc,(ShortEQInputUnverified,ShortEQEndpointUnverified,PausedMetadataCueChanged)):
+                if isinstance(exc,(ShortEQControlUnverified,ShortEQEndpointUnverified,ShortEQInputUnverified,
+                                   PausedMetadataCueChanged)):
                     message = str(exc)+' Automatic mixing is paused.'
                 elif str(exc).startswith('Deck tempos moved'):
                     message = 'Deck tempos changed. Automatic mixing is paused; the current track keeps playing.'
@@ -3915,20 +3919,29 @@ class DJSession:
         return observed
 
     def measure_cues(self,client,track,evidence,target_bpm,seconds,deck=1,isolated=None, *, timed=False,
-                     first_successor_cadence=None,solo_opening_cadence=None):
+                     first_successor_cadence=None,solo_opening_cadence=None,reserve_midtrack_outros=False):
         isolated=deck in (3,4) if isolated is None else isolated is True
         if deck not in ((1,2,3,4) if isolated else (1,)):raise ValueError('Cue analysis uses paused deck A or an isolated spare deck.')
         if solo_opening_cadence is not None and (not isolated or not timed or first_successor_cadence is not None):
             raise ValueError('The live opening cadence needs its own timed analysis on a muted spare.')
-        def guard():
+        optional_budget = getattr(client,'optional_midtrack_cues',None)
+        bridge = (reserve_midtrack_outros and timed and isolated and evidence.get('variableTempo') is True
+                  and first_successor_cadence is None and solo_opening_cadence is None
+                  and callable(optional_budget))
+
+        def guard(*, optional=False):
             self.check_cue_authority()
-            if isolated:
-                from hyphy_engine.background_analysis import guard_isolation
-                guard_isolation(client,deck)
-            elif any(as_bool(self.read(client,'playing', d)) for d in (1,2)):
-                raise BridgeError('A deck started manually. Cue analysis stopped without changing playback.')
-            if not self.matches_recording(client, track, deck):
-                raise BridgeError('The recording changed during cue analysis.')
+            try:
+                if isolated:
+                    guard_isolation(client,deck)
+                elif any(as_bool(self.read(client,'playing', d)) for d in (1,2)):
+                    raise BridgeError('A deck started manually. Cue analysis stopped without changing playback.')
+                if not self.matches_recording(client, track, deck):
+                    raise BridgeError('The recording changed during cue analysis.')
+            except PlaybackReadTimeout as exc:
+                if not (optional and bridge):
+                    raise
+                raise OptionalCueReadUnavailable() from exc
         if self.analysis_backend is not None:
             rows = cue_planner.measured_rows(evidence, read_features=self.analysis_backend.read_features)
         else:
@@ -3948,9 +3961,7 @@ class DJSession:
                     calibration = {'duration':observed,'reportDigest':digest}
         seek_kind = 'seek_fraction_if_paused' if calibration else 'seek_fraction'
         seek_duration = calibration['duration'] if calibration else saved
-
-        class OptionalCueReadUnavailable(Exception):
-            pass
+        settle_seconds = .12
 
         def read_cue(*, grid_anchor=False, optional=False):
             try:
@@ -3963,12 +3974,12 @@ class DJSession:
                 raise OptionalCueReadUnavailable() from exc
 
         def at(offset, *, grid_anchor=False, optional=False):
-            guard()
+            guard(optional=optional)
             self.execute(client, Action('seek_first_beat', deck))
-            self.sleep(.12)
+            self.sleep(settle_seconds)
             if offset:
                 self.execute(client, Action('seek_beats', deck, (offset,)))
-                self.sleep(.12)
+                self.sleep(settle_seconds)
             # VirtualDJ may place its grid origin just before the first audio
             # sample (Free Your Mind reads -2 ms). Preserve that measured
             # origin for offset selection, using the same bounded allowance
@@ -3977,19 +3988,28 @@ class DJSession:
             return read_cue(grid_anchor=grid_anchor,optional=optional)
 
         def replays(beat, seconds, seek_seconds, *, optional=False):
-            guard()
+            guard(optional=optional)
             self.execute(client,Action(seek_kind,deck,(seek_seconds/seek_duration,)))
-            self.sleep(.12)
+            self.sleep(settle_seconds)
             if calibration:
-                guard()
+                guard(optional=optional)
             replay_beat,replay_time=read_cue(optional=optional)
             return abs(replay_beat-beat)<=.2 and abs(replay_time-seconds)<=.2
 
-        def measure_candidate(offset, policy, *, replay_exit=False):
-            entry,entry_time=at(offset,optional=replay_exit)
-            intro,intro_time=at(offset+policy['blendBeats'],optional=replay_exit)
-            exit_beat,exit_time=at(offset+policy['spanBeats'],optional=replay_exit)
-            end,end_time=at(offset+policy['spanBeats']+policy['blendBeats'],optional=replay_exit)
+        def measure_candidate(offset, policy, *, replay_exit=False, optional=False, readbacks=None, later=False):
+            optional = optional or replay_exit
+            intro_offset = offset+policy['blendBeats']
+            exit_offset = offset+policy['spanBeats']
+            end_offset = exit_offset+policy['blendBeats']
+            if later:
+                # Only entry-side positions from completed proofs in this same
+                # spare lease may be reused. Both are replayed again below.
+                guard(optional=True)
+            entry,entry_time = readbacks[offset] if later and offset in readbacks else at(offset,optional=optional)
+            intro,intro_time = (readbacks[intro_offset] if later and intro_offset in readbacks
+                                else at(intro_offset,optional=optional))
+            exit_beat,exit_time = at(exit_offset,optional=optional)
+            end,end_time = at(end_offset,optional=optional)
             # A fluid grid's absolute beat numbering can shift across tempo
             # regions. Validate the measured span, not a global offset guess.
             if (abs((intro-entry)-policy['blendBeats'])>.2 or
@@ -4005,16 +4025,21 @@ class DJSession:
             except ValueError:return None  # Native readback may invalidate an estimated window.
             # Confirm the absolute cue on the paused analysis deck. The
             # optional live opener window also replays its earlier exit.
-            if (not replays(entry,entry_time,cue['entrySeconds'],optional=replay_exit)
-                    or replay_exit and not replays(exit_beat,exit_time,cue['exitSeconds'],optional=True)):
+            if (not replays(entry,entry_time,cue['entrySeconds'],optional=optional)
+                    or replay_exit and not replays(exit_beat,exit_time,cue['exitSeconds'],optional=True)
+                    or later and not (replays(intro,intro_time,intro_time,optional=True)
+                                      and replays(end,end_time,cue['endSeconds'],optional=True))):
                 self.event('Absolute cue could not be reproduced; skipped.','analysis',trackId=track['id'])
                 return None
             if replay_exit:
-                guard()
+                guard(optional=optional)
                 cue['exitReplayVerified'] = True
             cue['replayVerified']=True
             if calibration:
                 cue['seekCalibration'] = calibration.copy()
+            if readbacks is not None and not later:
+                readbacks.update({offset:(entry,entry_time),intro_offset:(intro,intro_time),
+                                  exit_offset:(exit_beat,exit_time),end_offset:(end,end_time)})
             return cue
 
         anchor,anchor_time=at(0,grid_anchor=True)
@@ -4035,7 +4060,8 @@ class DJSession:
             if probe_budget == 0:
                 break
             policy=cue_planner.propose_offsets(evidence,rows,anchor_time,track['bpm'],target_bpm,seconds,
-                                              limit=10 if timed else 8,timed=timed,span_beats=span)
+                                              limit=10 if timed else 8,timed=timed,span_beats=span,
+                                              reserve_midtrack_outros=bridge)
             result=[]
             if (solo_opening_cadence is not None and span==preferred_span
                     and evidence.get('variableTempo') is False):
@@ -4062,13 +4088,43 @@ class DJSession:
             for offset in offsets:
                 if probe_budget is not None:
                     probe_budget -= 1
-                cue=measure_candidate(offset,policy)
+                cue = measure_candidate(offset, policy)
                 if cue is None:
                     continue
                 result.append(cue)
                 if first_successor_cadence is not None and len(result)==cue_planner.FIRST_SUCCESSOR_CUE_LIMIT:
                     break
             if result:
+                if midtrack_offsets := policy.get('midtrackOffsets'):
+                    with optional_budget() as allowed:
+                        if allowed:
+                            try:
+                                readbacks = {}
+                                original_count = len(result)
+                                for offset in midtrack_offsets:
+                                    if cue := measure_candidate(offset, policy, optional=True,readbacks=readbacks):
+                                        result.append(cue)
+                                later = policy.get('laterMidtrackOffset')
+                                remaining = getattr(client,'midtrack_cue_time_left',None)
+                                if (later is not None and len(result)==original_count+len(midtrack_offsets)
+                                        and callable(remaining)):
+                                    # Four absolute replays and two seeks for
+                                    # each boundary not already observed.
+                                    saved = sum(offset in readbacks for offset in (later,later+policy['blendBeats']))
+                                    if remaining()>(12-2*saved)*settle_seconds:
+                                        if cue := measure_candidate(later,policy,replay_exit=True,optional=True,
+                                                                    readbacks=readbacks,later=True):
+                                            result.append(cue)
+                            except OptionalCueReadUnavailable:
+                                # Reconfirm the isolated recording while spare time remains.
+                                # If it still cannot respond, leave ownership verification to
+                                # the ordinary spare cleanup before the verified cues are adopted.
+                                try:
+                                    guard(optional=True)
+                                except (OptionalCueReadUnavailable, OptionalCueBudgetReached):
+                                    pass
+                            except OptionalCueBudgetReached:
+                                pass
                 if span!=preferred_span:
                     self.event(f'{track["title"]}: verified a shorter {span//4}-bar excerpt for this handoff.',
                                'analysis',trackId=track['id'])
@@ -6027,9 +6083,14 @@ class DJSession:
                     self.event(next_recipe['leadControlNote'], 'technique')
                 if short_exit_target is not None:
                     self.event('Using a later verified exit with an eight-beat blend.', 'timing',
-                               stage='shorter-rolling-handoff',mixAtBeat=next_window['mixAtBeat'])
+                               stage='shorter-rolling-handoff',mixAtBeat=next_window['mixAtBeat'],
+                               observedBeat=outgoing['beatPosition'],
+                               requestedEntryInterval=next_window.get('requestedEntryInterval'))
                 else:
-                    self.event('Upcoming tracks are ready. Using the verified exit on the playing recording.', 'timing')
+                    self.event('Upcoming tracks are ready. Using the verified exit on the playing recording.', 'timing',
+                               stage='rolling-exit-selected',mixAtBeat=next_window['mixAtBeat'],
+                               observedBeat=outgoing['beatPosition'],
+                               requestedEntryInterval=next_window.get('requestedEntryInterval'))
                 return revised, fresh, next_recipe, next_window
 
             def advance_verified_track(incoming, expected):
@@ -6743,8 +6804,8 @@ class DJSession:
                     def short_budget(cutoff):
                         return native_budget(cutoff) if callable(native_budget) else nullcontext()
 
-                    def prove_pair(fader, *, require_master=True):
-                        if ((self.native_analysis and self.read(client,'deck_count') != len(physical_decks))
+                    def prove_pair(fader, *, require_master=True, endpoint_retry=False):
+                        if (((self.native_analysis or endpoint_retry) and self.read(client,'deck_count') != len(physical_decks))
                                 or not self.matches_recording(client,track,active)
                                 or not self.matches_recording(client,expected,incoming)
                                 or (require_master and not as_bool(self.read(client,'master_deck',active)))
@@ -6753,7 +6814,7 @@ class DJSession:
                                        for deck in physical_decks if deck not in (active,incoming))
                                 or not all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck)))
                                            for deck in (active,incoming))
-                                or abs(number(self.read(client,'crossfader'),0,1)-fader)>.005):
+                                or abs(number(self.read(client,'crossfader'),0,1)-fader)>(.001 if endpoint_retry else .005)):
                             raise MixerControlChanged('The playing pair or crossfader changed during the short EQ handoff.')
 
                     def read_short_phase(deck):
@@ -6802,16 +6863,43 @@ class DJSession:
                                 or self.pair_decks!=(active,incoming) or self.state.get('resumeBlocked')):
                             raise MixerControlChanged('The routed treble signal recheck lost its playback authority.')
 
+                    def require_endpoint_retry_scope():
+                        require_short_mix()
+                        control = self.state['copilot']
+                        if ((self.timed_play_retry_scope(),self._transport_generation)!=overlap_scope
+                                or self.pair_decks!=(active,incoming) or self.state.get('resumeBlocked')
+                                or control['held'] or control['mode']=='off'
+                                or (control.get('command') or {}).get('status')=='pending'):
+                            raise MixerControlChanged('The short crossfade endpoint recheck lost its playback authority.')
+
+                    def endpoint_master():
+                        masters = [deck for deck in (active,incoming)
+                                   if as_bool(self.read(client,'master_deck',deck))]
+                        if len(masters)!=1:
+                            raise MixerControlChanged('The master deck could not be confirmed at the short crossfade endpoint.')
+                        return masters[0]
+
                     def recheck_routed_treble(first, cutoff, last_beat):
                         # A quiet routed reading can be brief while the incoming
                         # bands finish their ramps. Never substitute a source meter.
                         stage = self.handoff.short_fade
-                        delay = min(.12,.25*60/incoming_reading['bpm'])
+                        now = time.monotonic()
+                        beat_seconds = 60/incoming_reading['bpm']
+                        delay = min(.12,.25*beat_seconds)
+                        dispatch = self.mixer.short_midrange_dispatch
+                        if dispatch and self.mixer.ramps.get('in_mid')==incoming:
+                            sent_at,beats = dispatch
+                            # Use the exact sent duration to choose when to read.
+                            # Only actual readback can establish a settled band.
+                            delay = max(delay,sent_at+beats*beat_seconds-now)
                         if (first['status']!='signal-quiet' or not first['level']
                                 or stage['phase']!='overlap' or abs(t['crossfader']-stage['hold'])>.005
-                                or 'outgoingTrebleSignalRetry' in stage or cutoff-time.monotonic()<=delay+.08):
+                                or 'outgoingTrebleSignalRetry' in stage or cutoff-now<=delay+.08):
                             return first
-                        stage['outgoingTrebleSignalRetry'] = retry = {'first':first}
+                        readback = {}
+                        stage['outgoingTrebleSignalRetry'] = retry = {
+                            'first':first,'scheduledWaitSeconds':delay,'controlReadback':readback,
+                        }
                         self.sleep(delay)
                         with self.lock:
                             require_treble_scope()
@@ -6829,7 +6917,15 @@ class DJSession:
                             level = number(self.read(client,'signal_level',incoming),0,1)
                             if time.monotonic()>=cutoff:
                                 raise BridgeError('The short EQ step out_high missed its timing window. No late EQ was sent.')
-                            self.mixer.verify_short_fade_controls(client,before_treble=True)
+                            try:
+                                self.mixer.verify_short_fade_controls(client,before_treble=True,readback=readback)
+                            except ShortEQControlUnverified as exc:
+                                if time.monotonic()>=cutoff:
+                                    raise BridgeError('The short EQ step out_high missed its timing window. No late EQ was sent.') from exc
+                                raise
+                            finally:
+                                if readback:
+                                    retry['controlReadbackWithinWindow'] = time.monotonic()<cutoff
                             location = 'during the short EQ treble recheck'
                             out_now = sample_short_clock(active,outgoing_reading,location)
                             in_now = sample_short_clock(incoming,incoming_reading,location)
@@ -6895,6 +6991,7 @@ class DJSession:
                         stage['endpointReadRetries'] = 0
                         stage['outgoingTreble'] = {'status':'unverified'}
                         treble_attempted = False
+                        retry_master = None
                         while time.monotonic()<finish_by:
                             with self.lock:
                                 require_short_mix()
@@ -6903,6 +7000,8 @@ class DJSession:
                                 with short_budget(cutoff):
                                     fader = number(self.read(client,'crossfader'),0,1)
                                     at_endpoint = abs(fader-endpoint)<=.001
+                                    if retry_master is not None and not at_endpoint:
+                                        raise MixerControlChanged('The crossfader moved during the short crossfade endpoint recheck.')
                                     if at_endpoint:
                                         beat = number(self.read(client,'beat_position',active),-10000,100000)
                                         if beat<stage['finalStartBeat']+SHORT_EQ_FINAL_BEATS-.25:
@@ -6921,14 +7020,34 @@ class DJSession:
                                     raise ShortEQEndpointUnverified({
                                         'status':'timing-unverified','lateObservation':exc.proof,
                                     }) from exc
-                                raise
+                                diagnostic = exc.proof
+                                delay = min(.08,.25*60/final_clocks[1]['bpm'])
+                                if (stage['endpointReadRetries'] or diagnostic['status']!='signal-quiet'
+                                        or diagnostic['meter']!='signal_level' or diagnostic['level']<=0
+                                        or finish_by-time.monotonic()<=delay+.08):
+                                    raise
+                                try:
+                                    with short_budget(cutoff):
+                                        prove_pair(endpoint,require_master=False,endpoint_retry=True)
+                                        retry_master = endpoint_master()
+                                except (PlaybackReadTimeout,BridgeDeadlineReached):
+                                    raise exc from None
+                                if time.monotonic()>=cutoff or finish_by-time.monotonic()<=delay+.08:
+                                    raise
+                                with self.lock:
+                                    require_endpoint_retry_scope()
+                                stage['endpointReadRetries'] = 1
+                                stage['endpointSignalRetry'] = {'first':diagnostic}
+                                self.sleep(delay)
+                                self.check()
+                                continue
                             except (PlaybackReadTimeout,BridgeDeadlineReached):
                                 if stage['endpointReadRetries'] or time.monotonic()>=finish_by:
                                     break
                                 stage['endpointReadRetries'] = 1
                                 continue  # Restart the complete read-only proof on fresh clocks.
                             if at_endpoint:
-                                return proof, cutoff
+                                return proof, cutoff, retry_master
                             # One read within the still-audible fade, bracketed by
                             # actual fader readback in the intended direction.
                             travel = (fader-stage['hold'])/(endpoint-stage['hold'])
@@ -7277,14 +7396,27 @@ class DJSession:
                     continue
                 try:
                     if staged_eq:
-                        signal_proof, cutoff = await_short_endpoint()
+                        signal_proof, cutoff, retry_master = await_short_endpoint()
                         evidence['completedAt'] = time.time()
+                        if retry_master is not None:
+                            # Recheck both program roles after the new meter. Keep
+                            # the native reads outside the lock so Stop can cancel.
+                            try:
+                                with short_budget(cutoff):
+                                    self.mixer.verify_handoff(client)
+                                    prove_pair(self.handoff.short_fade['end'],require_master=False,endpoint_retry=True)
+                                    if endpoint_master()!=retry_master:
+                                        raise MixerControlChanged('The master deck changed during the short crossfade endpoint recheck.')
+                            except (PlaybackReadTimeout,BridgeDeadlineReached,OSError) as exc:
+                                raise BridgeError('The short crossfade endpoint recheck expired. No outgoing Pause was sent.') from exc
                         # Pause is outside the read-only retry. Uncertain sends are never replayed.
                         try:
                             with self.lock,short_budget(cutoff):
                                 require_short_mix()
                                 if not self.matches_recording(client,track,active):
                                     raise MixerControlChanged('The outgoing recording changed. No Pause was sent.')
+                                if retry_master is not None:
+                                    require_endpoint_retry_scope()
                                 if time.monotonic()>=cutoff:
                                     raise BridgeError('The short crossfade endpoint proof expired. No outgoing Pause was sent.')
                                 self.execute(client, Action('pause', active))

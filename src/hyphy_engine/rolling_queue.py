@@ -1099,12 +1099,22 @@ class RollingQueue:
                         if not operator and repeats_work(track, work_history(picked)):
                             continue
                     automatic_rotation = rotate_artists and not operator and track['id'] not in pins
-                    if automatic_rotation and alternates_recent_artists(prefix,credit(track.get('artist'))):
-                        if picked:
-                            break  # Stage the independent prefix before seeking another artist.
-                        runway = min(slack,lookahead_seconds if upcoming else artist_tail_runway)
-                        if self.defer_timed_artist_cycle(session,state,order,style,related_artists,runway):
-                            return
+                    if automatic_rotation:
+                        names = credit(track.get('artist'))
+                        cycle = alternates_recent_artists(prefix,names)
+                        short_genre_return = distinct_rotation and names & recent_credits(prefix[-3:])
+                        provider = timed_reserve_provider(order,folder) if short_genre_return else None
+                        if cycle or provider:
+                            tail_budget = artist_tail_runway if cycle else tail_runway
+                            available = lookahead_seconds if upcoming else tail_budget
+                            runway = min(slack,available) if cycle or finite(available) else 0
+                            if picked:
+                                # Stage the independent prefix without delaying the prepared mix.
+                                if cycle or runway > RELATED_PREFETCH_YIELD_SECONDS:
+                                    break
+                            elif self.defer_timed_artist_repeat(session,state,order,style,related_artists,runway,
+                                                               native_provider=provider):
+                                return
                     if redirect and not operator_deferred and track['id'] not in exact_ids:
                         # Try frozen-route validation for every exact crate match
                         # before deciding whether the destination needs a search.
@@ -1289,8 +1299,8 @@ class RollingQueue:
                 (state.get('executionPlan') or {}).get('id'),tuple(row['id'] for row in state['order']),
                 tempo_planner.protected_handoff_tempo(state))
 
-    def defer_timed_artist_cycle(self, session, state, order, style, relations, runway):
-        """Give independently credited exact leads one slot before a two-artist cycle."""
+    def defer_timed_artist_repeat(self, session, state, order, style, relations, runway, *, native_provider=None):
+        """Give independently credited exact leads one bounded slot before a repeat."""
         folder = (session.folder or {}).get('id')
         if not self.hyphy_curator.enabled or not style or not folder or not ordinary_curator_allowed(session.state):
             return False
@@ -1299,6 +1309,10 @@ class RollingQueue:
         slack = runway-RELATED_PREFETCH_YIELD_SECONDS
         probe = self.artist_rotation_probe
         current = session.catalog_job
+        identity = current.rolling_identity if current else None
+        linked = identity[-1] if identity else None
+        can_borrow = not native_provider or bool(linked and identity[3]
+                                                and linked[0]==native_provider and current.required_folder==folder)
         recent = recent_credits(order)
         displaced = None
         if probe and probe.scope==scope:
@@ -1307,7 +1321,7 @@ class RollingQueue:
                     current.finish('The artist search yielded to the next measured handoff.')
                 return False
             if probe.job is not None:
-                return current is probe.job and not current.done
+                return current is probe.job and not current.done and (probe.owns_job or can_borrow)
         else:
             if not finite(slack) or slack<=0:
                 return False
@@ -1315,13 +1329,14 @@ class RollingQueue:
         if current and not current.done:
             stamped = getattr(current,'artist_rotation_anchor',None)
             owner, anchor = stamped if isinstance(stamped,tuple) else (None,None)
-            identity = current.rolling_identity
             related = current.related_prefetch
             requested = identity[0] if identity else credit(related.name) if isinstance(related,RelatedArtist) else anchor
             if (not current.rolling or current.timed_scope!=self.timed_scope or current.external_request_id is not None
                     or not requested):
                 return False
             if requested.isdisjoint(recent):
+                if not can_borrow:
+                    return False
                 # Give an existing exact search a short chance. Its original
                 # owner still controls the job, even if this wait expires.
                 probe.job = current
@@ -1365,8 +1380,17 @@ class RollingQueue:
                     or monotonic()>=probe.deadline):
                 raise RollingCatalogRevoked()
 
+        def accepts(row):
+            if not independent(row.get('artist')):
+                return False
+            if native_provider:
+                reference = exact_native_catalog_reference(row['id'],row.get('catalog'))
+                if not reference or reference[0]!=native_provider:
+                    return False
+            return prior_accepts(row)
+
         job.authorize = authorize
-        job.rolling_accepts = lambda row: independent(row.get('artist')) and prior_accepts(row)
+        job.rolling_accepts = accepts
         session.event('Checking for a different artist before the next mix.', 'hyphy-curator-discovery',
                       stage='artist-rotation-search')
         return True

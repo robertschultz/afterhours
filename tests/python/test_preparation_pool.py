@@ -81,6 +81,24 @@ class PoolTests(unittest.TestCase):
         self.assertIsNone(pool.exact_load_miss)
         self.assertIsNone(pool.jobs[0].exact_preparation)
 
+    def test_reserve_midtrack_outros_only_for_later_timed_native_planner_revisions(self):
+        for index, source, control, expected in ((1,'planner',{},True), (0,'planner',{},False),
+                 (1,'operator',{},False), (1,'planner',{'cueChoices':{'chosen':'operator'}},False)):
+            with self.subTest(index=index,source=source,control=control):
+                session=DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                track=self.track('netsearch://bp19','Original','beatport','19')
+                identity=track['id']
+                session.update(active=True,phase='playing',index=index,entryCadence=[30,60],
+                    rollingQueue={'status':'preparing'},queuedUpdate={
+                        'id':'exact-draft','status':'analyzing','tracks':[track],'protectedIds':[],
+                        'sourceById':{identity:source},'rollingTrackIds':[identity],
+                        'timedScope':('exact-scope',),**control})
+                pool=PreparationPool(session,'exact-draft',[track])
+                with patch.object(BackgroundAnalysis,'step',autospec=True):
+                    pool.step(PoolPeer(),35)
+                self.assertEqual(pool.jobs[0].reserve_midtrack_outros,expected)
+
     def test_scoped_queue_requires_fresh_decoder_scan_even_with_verified_archived_features(self):
         for case in ('curator-reference','changed-scan-receipt','ordinary-metadata','ordinary'):
             with self.subTest(case=case):

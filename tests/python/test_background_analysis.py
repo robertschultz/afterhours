@@ -220,6 +220,97 @@ class BackgroundTests(unittest.TestCase):
         self.assertIsInstance(second.get_nowait(),BridgeError)
         self.assertEqual(peer.commands,[seek])
 
+    def test_optional_cue_mailbox_preserves_ordinary_runway_after_queueing(self):
+        from contextlib import contextmanager
+        from hyphy_engine.background_analysis import OptionalCueBudgetReached
+
+        now = 20.0
+        peer = Peer()
+        job = self.job()
+        job.acquire(peer)
+        peer.commands.clear()
+        job.thread = Mock()
+        job.loaded = identity('test')
+        sought = 'deck 3 goto 25%'
+        deadlines = []
+
+        @contextmanager
+        def budget(cutoff):
+            deadlines.append(cutoff)
+            yield
+
+        peer.native_deadline = budget
+        with patch('hyphy_engine.background_analysis.time.monotonic', side_effect=lambda:now):
+            job.clock(suspended=False,seconds_available=19)
+            self.assertIsNone(job.begin_midtrack_cues())
+            job.clock(suspended=False,seconds_available=21)
+            cue_budget = job.begin_midtrack_cues()
+            self.assertEqual(job.guard_optional_cue(cue_budget),24)
+            positive = queue.Queue()
+            job.pending.put(('send',sought,None,positive,cue_budget))
+            job.step(peer,21)
+            self.assertIsNone(positive.get_nowait())
+            self.assertEqual(deadlines,[24])
+
+            shrinking = queue.Queue()
+            job.pending.put(('send',sought,None,shrinking,cue_budget))
+            now = 21.0
+            job.step(peer,15)
+            self.assertIsInstance(shrinking.get_nowait(),OptionalCueBudgetReached)
+            self.assertEqual(peer.commands,[sought])
+
+            resumed = queue.Queue()
+            job.pending.put(('query','get_decks',None,resumed,cue_budget))
+            now = 22.0
+            job.step(peer,40)
+            self.assertIsInstance(resumed.get_nowait(),OptionalCueBudgetReached)
+
+            replacement = job.begin_midtrack_cues()
+            self.assertEqual(job.guard_optional_cue(replacement),26)
+            with self.assertRaises(OptionalCueBudgetReached):
+                job.guard_optional_cue(cue_budget)
+            expired = queue.Queue()
+            job.pending.put(('query','get_decks',None,expired,replacement))
+            now = 26.0
+            job.step(peer,40)
+            self.assertIsInstance(expired.get_nowait(),OptionalCueBudgetReached)
+            self.assertEqual(deadlines,[24])
+
+    def test_optional_cue_mailbox_distinguishes_guard_reads_from_dispatch_errors(self):
+        from contextlib import nullcontext
+        from hyphy_engine.background_analysis import OptionalCueReadUnavailable
+
+        peer = Peer()
+        job = self.job()
+        job.acquire(peer)
+        job.loaded = identity('test')
+        peer.native_deadline = lambda cutoff: nullcontext()
+        job.clock(suspended=False,seconds_available=40)
+        cue_budget = job.begin_midtrack_cues()
+        seek = 'deck 3 goto 25%'
+        read = peer.query
+
+        for getter in ('deck 3 play', 'deck 3 get_filepath'):
+            with self.subTest(getter=getter):
+                def timeout(script, kind=None):
+                    if script == getter:
+                        raise PlaybackReadTimeout('Missing read')
+                    return read(script,kind)
+
+                with (patch.object(peer,'query',side_effect=timeout),
+                      patch.object(peer,'send') as send,
+                      self.assertRaises(OptionalCueReadUnavailable)):
+                    job.service_optional_cue(peer,'send',seek,None,cue_budget)
+                send.assert_not_called()
+
+        with (patch.object(peer,'send',side_effect=PlaybackReadTimeout('Dispatch error')) as send,
+              self.assertRaisesRegex(PlaybackReadTimeout,'Dispatch error')):
+            job.service_optional_cue(peer,'send',seek,None,cue_budget)
+        send.assert_called_once_with(seek)
+        peer.values['deck 3 get_filepath'] = 'changed'
+        with self.assertRaisesRegex(BridgeError,'recording changed'):
+            job.service_optional_cue(peer,'send',seek,None,cue_budget)
+
     def test_provisional_spare_authority_is_checked_after_native_read_before_write(self):
         peer=Peer();job=self.job();job.acquire(peer);job.thread=Mock();peer.commands.clear()
         original=peer.query

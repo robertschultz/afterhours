@@ -93,7 +93,7 @@ class SoloOpeningScopeTests(unittest.TestCase):
               patch('hyphy_engine.opening_playback.BackgroundAnalysis',return_value=opener_pool) as scan,
               patch.object(PreparationPool,'for_opening_successor',return_value=successor_pool) as prepare):
             if variant == 'physical spare playing':
-                with self.assertRaisesRegex(PlaybackError,'started manually'):
+                with self.assertRaisesRegex(PlaybackError,'VirtualDJ deck 4 is playing'):
                     start_and_prepare(session,peer,[first],single=True,rolling=rolling)
             else:
                 with self.assertRaises(Cancelled):

@@ -147,7 +147,8 @@ def excerpt_beats(seconds, target_bpm):
     return min((32,64,128,256,512,1024,2048), key=lambda n: abs(n-desired))
 
 
-def propose_offsets(evidence, rows, anchor_seconds, bpm, target_bpm, seconds, limit=8, *, timed=False, span_beats=None):
+def propose_offsets(evidence, rows, anchor_seconds, bpm, target_bpm, seconds, limit=8, *, timed=False,
+                    span_beats=None, reserve_midtrack_outros=False):
     """Rank candidate grid offsets locally; native seek/readback follows."""
     span = excerpt_beats(seconds, target_bpm) if span_beats is None else span_beats
     blend = min(32 if seconds <= 30 else 64, span//2)
@@ -186,12 +187,42 @@ def propose_offsets(evidence, rows, anchor_seconds, bpm, target_bpm, seconds, li
         if len(ranked)>=min(early_count,limit):break
         if all(abs(offset-other)>=early_spacing for other in ranked):
             ranked.append(offset)
+    early = tuple(ranked)
     for _,offset in sorted(possibilities,reverse=True):
         if len(ranked)>=limit:break
         if all(abs(offset-other)>=32 for other in ranked):
             ranked.append(offset)
-    return {'offsets':sorted(ranked), 'spanBeats':span, 'blendBeats':blend,
-            'medianRmsDb':round(median,2)}
+    later = ranked[len(early):]
+    bridge = []
+    if (reserve_midtrack_outros and timed and len(later) > 1 and early
+            and min(later) - early[-1] > max(32, blend)):
+        # These do not replace the measured exits used by other blend lengths.
+        # The isolated analysis worker can probe them if it has spare runway.
+        previous = early[-1]
+        step = max(16, blend - 16)
+        first_distant = min(later)
+        for _ in range(min(2, len(later) - 1)):
+            nearby = [offset for _,offset in possibilities
+                      if previous + 16 <= offset <= previous + blend and offset < first_distant]
+            if not nearby:
+                break
+            target = previous + step
+            previous = min(nearby, key=lambda offset: (abs(offset - target), offset))
+            bridge.append(previous)
+    policy = {'offsets':sorted(ranked), 'spanBeats':span, 'blendBeats':blend,
+              'medianRmsDb':round(median,2)}
+    if bridge:
+        policy['midtrackOffsets'] = tuple(bridge)
+    if len(bridge) == 2 and first_distant-bridge[-1] > 3*blend:
+        # Keep both near windows. An additional farther window is useful only
+        # when the far fallback still leaves a large gap after those proofs.
+        prior = bridge[-1]
+        later_bridge = [offset for _,offset in possibilities
+                        if prior+blend <= offset <= prior+2*blend and offset < first_distant]
+        if later_bridge:
+            target = prior+3*blend/2
+            policy['laterMidtrackOffset'] = min(later_bridge,key=lambda offset:(abs(offset-target),offset))
+    return policy
 
 def first_successor_offsets(offsets, span, blend, following_seconds, tempo):
     """Probe an early entry, a cadence-near outro, and a reserve outro first."""

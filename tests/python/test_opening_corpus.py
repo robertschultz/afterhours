@@ -94,6 +94,11 @@ class CuratorOpeningCorpusTests(unittest.TestCase):
         self.assertFalse(job.rolling_accepts({**row,'engine':{**row['engine'],'folder_id':'other'}}))
         self.assertFalse(job.rolling_accepts({**row,'catalog':{'provider':'beatport','track_id':'78'}}))
         job.authorize()
+        session.set_reorder_preference(False)
+        with self.assertRaises(RollingCatalogRevoked):
+            job.authorize()
+        session.set_reorder_preference(True)
+        job.authorize()
         session.update(curatorOpeningGenres=['tech house'])
         with self.assertRaises(RollingCatalogRevoked):
             job.authorize()

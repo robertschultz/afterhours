@@ -1522,7 +1522,9 @@ class RollingQueue:
                     if prior_authorization:
                         prior_authorization()
                     current = session.state
-                    if (not ordinary_curator_allowed(current) or genre_trajectory.refill_target(current)
+                    if (session.catalog_job is not job or session.cancel.is_set()
+                            or dj_settings.lead(current) != 'all' or not current['setlist']['allowReorder']
+                            or not ordinary_curator_allowed(current) or genre_trajectory.refill_target(current)
                             or requested_opening_genres(current) != genres
                             or dj_settings.selection_epoch(current) != selection_epoch
                             or (current['copilot'].get('command') or {}).get('id') != command_id

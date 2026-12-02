@@ -728,6 +728,7 @@ class RollingQueue:
             discovery_allowed = not crate_only_redirect and (not trajectory or trajectory['canDiscover'])
             curator_leads = ()
             reserved_until = None
+            native_curator_ids = set()
             if (not tail_retry and discovery_allowed and not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
                     and len(order) - state['index'] - 1 <= 2):
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
@@ -750,10 +751,16 @@ class RollingQueue:
                     candidates.extend(row for row in cached if eligible(row))
             if timed_set:
                 eligible_ids = live_matches | deferred_ids
-                candidates = [track for track in candidates if track['id'] in operator_deferred or (
+                live_candidates = [track for track in candidates if track['id'] in operator_deferred or (
                     track['id'] in eligible_ids
                     and timed_catalog_recording(track,folder,style,session.loader.namespace,requested=requested)
                     and (not direction_limit or direction_limit.matches(track)))]
+                if (not live_candidates and len(requested)==1 and not (strict_era or trajectory or redirect)
+                        and discovery_allowed and len(order)-state['index'] <= 2
+                        and slack >= TIMED_CATALOG_RESERVE_SECONDS):
+                    live_candidates = self.exact_genre_preparation_leads(session,state,order,style,requested,candidates)
+                    native_curator_ids = {track['id'] for track in live_candidates}
+                candidates = live_candidates
                 candidates, facts = rank_candidates(candidates, style, order[-5:], order[-5:], lambda track: (
                     0 if track['id'] in live_matches else 1,
                     transition_cost(tail, track, {}) + (0 if track.get('engineChecked') else 3)),
@@ -822,6 +829,8 @@ class RollingQueue:
                     if session.cancel.is_set():
                         return
                     operator = track['id'] in operator_deferred
+                    if track['id'] in native_curator_ids and previous & credit(track.get('artist')):
+                        continue
                     if trajectory and discovery_allowed and upcoming and not operator and not operator_deferred:
                         member = genre_trajectory.genre_label(track.get('genre'))
                         if ((member not in trajectory['genres'] or tail_credit & credit(track.get('artist'))
@@ -878,9 +887,12 @@ class RollingQueue:
                     if timed_set:
                         queued['timedScope'] = self.timed_scope
                         reserve_ids = [track_id for track_id in selected
-                                       if track_id in reserve_matches or track_id in tail_retry_matches]
+                                       if track_id in reserve_matches or track_id in tail_retry_matches
+                                       or track_id in native_curator_ids]
                         if reserve_ids:
                             queued['timedReserveScope'] = {'scope':self.timed_reserve_scope,'trackIds':reserve_ids}
+                            if native_curator_ids.intersection(selected):
+                                queued['timedReserveScope']['source'] = 'curator-reference'
                     if tail_retry:
                         queued['ordinaryTailScope'] = {'scope':tail_retry.scope,'trackId':selected[0],
                                                        'body':tail_retry.job.ordinary_tail_witness[1]}
@@ -905,6 +917,8 @@ class RollingQueue:
                         if relation := related_matches.get(track['id']):
                             evidence['relatedArtistSupply'] = {'artist':relation.name,'artistId':relation.artist_id,
                                                                'sourceUrl':relation.source_url}
+                        if track['id'] in native_curator_ids:
+                            evidence['nativePreparationSource'] = 'curator-reference'
                         session.event(f"Selected {track['title']} for a measured queue slot.", 'queue',
                                       trackId=track['id'], currentCatalogMatch=track['id'] in live_matches,
                                       musicEvidence=evidence)
@@ -1039,6 +1053,50 @@ class RollingQueue:
         if self.rearm_held_explicit_genre_tail(session,current,tail_runway):
             return  # The next deck sample budgets discovery with the new searching state.
         self.tick(session,slack,lookahead_seconds=lookahead_seconds,tail_runway=tail_runway)
+
+    def exact_genre_preparation_leads(self, session, state, order, style, genres, candidates):
+        """Corroborate ranked native IDs for muted preparation only."""
+        ready = getattr(self.hyphy_curator,'ready_native_hints',None)
+        loader = session.loader
+        folder = (session.folder or {}).get('id')
+        provider = timed_reserve_provider(order,folder)
+        plan = session.state.get('executionPlan') or {}
+        if (not callable(ready) or not provider or not session.native_analysis or state.get('resumeBlocked')
+                or not ordinary_curator_allowed(state) or plan.get('orderIds') != [row['id'] for row in order]
+                or getattr(loader,'supports_exact_automatic_preparation',False) is not True
+                or getattr(loader,'supports_scoped_load',False) is not True):
+            return []
+        try:
+            playing, cued = copilot_commands.playing_pair(session.state)
+        except ValueError:
+            return []
+        if (playing.get('loaded') is not True
+                or (state['index']+1 < len(order) and cued.get('loaded') is not True)):
+            return []
+        leads = ready(state,order,style)
+        if not isinstance(leads,(tuple,list)):
+            return []
+        previous = credit(order[-1].get('artist'))
+        by_reference = {}
+        for track in candidates:
+            reference = exact_native_catalog_reference(track['id'],track.get('catalog'))
+            names = credit(track.get('artist'))
+            if (reference and reference[0] == provider and names and previous.isdisjoint(names)
+                    and timed_catalog_recording(track,folder,style,loader.namespace,requested=genres)):
+                by_reference[reference] = track
+        found = {}
+        for lead in leads[:3]:
+            reference = lead.get('native_reference') if isinstance(lead,dict) else None
+            if not isinstance(reference,tuple) or len(reference)!=2 or not all(isinstance(part,str) for part in reference):
+                continue
+            track = by_reference.get(reference)
+            if (track is not None
+                    and normalized(lead.get('title')) == normalized(track.get('title'))
+                    and credit(lead.get('artist')) == credit(track.get('artist'))
+                    and normalized(lead.get('version')) == normalized(track.get('remix'))
+                    and loader.automatic_preparation_handle(track) is not None):
+                found.setdefault(track['id'],track)
+        return list(found.values())
 
     @staticmethod
     def matches_era(era, lead, track):

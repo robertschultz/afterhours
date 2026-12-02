@@ -3185,8 +3185,13 @@ class DJSession:
             with self.lock:
                 if (self.state.get('queuedUpdate') or {}).get('id') != q['id'] or not self.queue_revision_authorized(q):return
                 existing = {track['id'] for track in (self.state.get('analysis') or {}).get('tracks', [])}
-                todo = [track for track in q['tracks'] if track['id'] not in existing]
-                self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
+                reserve = q.get('timedReserveScope') or {}
+                fresh_ids = set(reserve['trackIds']) if reserve.get('source')=='curator-reference' else set()
+                todo = [track for track in q['tracks'] if track['id'] not in existing or track['id'] in fresh_ids]
+                # A catalog reference cannot stand in for a guarded live load.
+                cache = ({key:row for key,row in self.analysis_cache.items() if key not in fresh_ids}
+                         if fresh_ids else self.analysis_cache)
+                self.background_job=job=BackgroundAnalysis(self,q['id'],todo,cache)
                 job.draft_failure_scope=self.draft_failure_scope()
                 if automatic_queue_revision(q):
                     def authorize():

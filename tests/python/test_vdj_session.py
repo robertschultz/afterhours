@@ -998,6 +998,12 @@ class SessionTests(unittest.TestCase):
                 self.simulate_run(30,8,128,background=True,late_background=True,
                                   rolling_rescue='moved-cue-'+reason)
 
+    def test_recovered_timed_cue_keeps_same_recording_seeks_before_arm_or_adoption(self):
+        for reason in ('seek-after-preparation','seek-before-adoption','seek-during-adoption-read'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='moved-cue-'+reason)
+
     def test_rolling_set_never_commits_or_dispatches_when_preload_exhausts_the_verified_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='exhausted')
 
@@ -1415,9 +1421,12 @@ class SessionTests(unittest.TestCase):
         seek_before_restamp = rolling_rescue == 'moved-cue-before-restamp'
         unstamped_seek = []
         takeover_during_scan = rolling_rescue in ('moved-cue-spare-during-scan','moved-cue-automix-during-scan')
-        physical_takeover = takeover_during_scan or rolling_rescue in (
+        prepared_seek = rolling_rescue in ('moved-cue-seek-after-preparation','moved-cue-seek-before-adoption',
+                                           'moved-cue-seek-during-adoption-read')
+        physical_takeover = takeover_during_scan or prepared_seek or rolling_rescue in (
             'moved-cue-spare-after-preparation','moved-cue-spare-before-adoption')
         physical_claims = []
+        final_cue_frames = []
         metadata_fallback = seek_before_restamp or rolling_rescue in (
             'metadata-halftime','metadata-repeat','cue-repeat','moved-cue-repeat')
         metadata_revoked = rolling_rescue in ('metadata-stop','metadata-finite','metadata-wrong-deck','cue-wrong-deck',
@@ -1699,10 +1708,15 @@ class SessionTests(unittest.TestCase):
                 native[0]['id'] = '3'
                 stale_cue_read.append('returned')
                 return {'decks':native,'crossfader':cross[0],'sampledAt':now[0]}
-            if (rolling_rescue=='moved-cue-spare-before-adoption' and not physical_claims
+            if (rolling_rescue in ('moved-cue-spare-before-adoption','moved-cue-seek-before-adoption',
+                                  'moved-cue-seek-during-adoption-read') and not final_cue_frames
                     and len(loads)==4 and s.mixer and (s.mixer.outgoing,s.mixer.incoming)==(2,1)
                     and (s.state.get('queuedUpdate') or {}).get('status')=='ready'):
-                physical_claims.append(len(sent))
+                final_cue_frames.append(True)
+                if rolling_rescue=='moved-cue-seek-before-adoption':
+                    seek_prepared_cue(1)
+                elif rolling_rescue=='moved-cue-spare-before-adoption':
+                    physical_claims.append(len(sent))
             if (ready_priority and s.state['index']==1 and ('2',1) not in loads
                     and (s.state.get('queuedUpdate') or {}).get('status') == 'ready'):
                 clock_only = kwargs.get('clock_only', False)
@@ -1929,6 +1943,15 @@ class SessionTests(unittest.TestCase):
                 raise CueGridOriginChanged(track, 8)
             if rolling_rescue=='moved-cue-spare-after-preparation' and rescue_load and keep_loaded:
                 physical_claims.append(len(sent))
+            if rolling_rescue=='moved-cue-seek-after-preparation' and rescue_load and keep_loaded:
+                seek_prepared_cue(deck)
+
+        def seek_prepared_cue(deck):
+            paused = decks[deck-1]
+            paused['beatPosition'] += 24
+            paused['position'] = (paused['beatPosition']-paused.get('gridFixtureOffset',0))*60/155
+            physical_claims.append(len(sent))
+
         def send(c,script):
             sent.append((script,now[0],copy.deepcopy(decks)))
             if script=='crossfader 0%':cross[0]=0
@@ -1994,7 +2017,10 @@ class SessionTests(unittest.TestCase):
                     head,amount=command.rsplit(' ',1);_,deck,key=head.split(maxsplit=2)
                     controls[int(deck)][key]=float(amount.rstrip('%'))/100
         def query(c,script,kind=None):
-            if script=='get_decks':return 4 if physical_takeover else len(decks)
+            if script=='get_decks':
+                if rolling_rescue=='moved-cue-seek-during-adoption-read' and final_cue_frames and not physical_claims:
+                    seek_prepared_cue(1)
+                return 4 if physical_takeover else len(decks)
             if script=='automix' and moved_cue:
                 return bool(physical_claims) and rolling_rescue=='moved-cue-automix-during-scan'
             if script in ('deck 3 play','deck 4 play') and physical_takeover:
@@ -3079,6 +3105,10 @@ class SessionTests(unittest.TestCase):
                     self.assertTrue(decks[1]['playing'])
                     self.assertEqual(len(loads),3 if takeover_during_scan else 4)
                     self.assertTrue(all('repeat_stop' in command for command,_,_ in sent[cut:]), sent[cut:])
+                    if prepared_seek:
+                        self.assertIn('cue',state['message'].lower())
+                        self.assertEqual(decks[0]['id'],'2')
+                        self.assertGreater(decks[0]['beatPosition'],80)
                     return
                 if changed_during_rescan:
                     self.assertEqual(len(scan_jobs),2,state['message'])

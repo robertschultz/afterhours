@@ -72,6 +72,7 @@ MIXER_ARM_DIAGNOSTIC_MAX_AGE = 2
 CUE_DURATION_MATCH_SECONDS = .05
 PAUSED_CUE_WITNESS_SECONDS = .003
 PAUSED_CUE_WITNESS_BEATS = .02
+CUE_REPLAY_TOLERANCE = .2
 MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
 
 
@@ -185,11 +186,12 @@ class PausedCueMoved(BridgeError):
         super().__init__('The selected cue moved after analysis. Prepare and plan again; playback was not started.')
 
 
-def paused_cue_clock_matches(beat, position, witness):
+def paused_cue_clock_matches(beat, position, witness, *, replay=False):
     if any(type(value) not in (int,float) or not math.isfinite(value) for value in (beat,position)):
         return None
-    return (abs(beat-witness['beat']) <= PAUSED_CUE_WITNESS_BEATS
-            and abs(position-witness['position']) <= PAUSED_CUE_WITNESS_SECONDS)
+    max_beats = CUE_REPLAY_TOLERANCE if replay else PAUSED_CUE_WITNESS_BEATS
+    max_seconds = CUE_REPLAY_TOLERANCE if replay else PAUSED_CUE_WITNESS_SECONDS
+    return abs(beat-witness['beat']) <= max_beats and abs(position-witness['position']) <= max_seconds
 
 
 def number(value, low, high):
@@ -4882,9 +4884,9 @@ class DJSession:
                 position=number(self.read(client,'position_ms', deck),0,1200000)/1000
                 delta = beat - cue['entryBeat']
                 offset = round(delta/4)*4
-                if abs(position-cue['entrySeconds'])<=.2 and offset and abs(delta-offset)<=.2:
+                if abs(position-cue['entrySeconds'])<=CUE_REPLAY_TOLERANCE and offset and abs(delta-offset)<=CUE_REPLAY_TOLERANCE:
                     raise CueGridOriginChanged(actual, offset)
-                if abs(beat-cue['entryBeat'])>.2 or abs(position-cue['entrySeconds'])>.2:
+                if abs(delta)>CUE_REPLAY_TOLERANCE or abs(position-cue['entrySeconds'])>CUE_REPLAY_TOLERANCE:
                     guard()
                     raise PausedCueMoved(actual, deck, beat, position, cue)
             self.match_tempo(client,track,deck,target_bpm,**({'guarded_pitch':True} if guarded_pitch else {}))
@@ -5918,7 +5920,7 @@ class DJSession:
                             or not self.matches_recording(client,next_track,incoming)):
                         raise PausedTargetChanged('The paused recording changed during handoff preparation.')
 
-                def require_timed_cue_pair(clock=None):
+                def require_timed_cue_pair(clock=None, *, replay=False):
                     count = number(self.read(client,'deck_count'),2,4)
                     if (count not in (2,4) or (cue_witness and count != cue_witness['deckCount'])
                             or as_bool(self.read(client,'automix'))
@@ -5931,10 +5933,18 @@ class DJSession:
                     if clock is not None:
                         beat = number(self.read(client,'beat_position',incoming),-10000,100000)
                         position = number(self.read(client,'position_ms',incoming),-1200000,1200000)/1000
-                        if not paused_cue_clock_matches(beat,position,clock):
+                        if not paused_cue_clock_matches(beat,position,clock,replay=replay):
                             raise PausedMetadataCueChanged('The paused cue changed during verification. Your cue was kept.')
                     self.guard_paused_cue(client,next_track,incoming)
                     return int(count)
+
+                def require_recovered_cue(cued):
+                    selection = candidate_plan['selections'][index+1]
+                    clock = {'beat':selection['entryBeat'], 'position':selection['entrySeconds']}
+                    if (selection.get('replayVerified') is not True or selection.get('trackId') != next_track['id']
+                            or not paused_cue_clock_matches(cued.get('beatPosition'),cued.get('position'),clock,replay=True)):
+                        raise PausedMetadataCueChanged('The recovered cue did not match the verified handoff. Your cue was kept.')
+                    require_timed_cue_pair(clock,replay=True)
 
                 def recovery_is_current(grid_change):
                     return (revision_is_current()
@@ -6097,12 +6107,12 @@ class DJSession:
                                      rows[index]['toBpm'] if rows else outgoing['bpm'])
                     if abs(cued['bpm']-incoming_target) > .15:
                         if cue_witness:
-                            require_timed_cue_pair()
+                            require_recovered_cue(cued)
                         with timing.span('tempoRealign'):
                             prepare_current(self.match_tempo,client,next_track,incoming,incoming_target,**guarded_pitch)
                     if self.mixer:
                         if cue_witness:
-                            require_timed_cue_pair()
+                            require_recovered_cue(cued)
                         with timing.span('mixerArm'):
                             prepare_current(self.mixer.arm,client,active,incoming,next_recipe)
                     fresh = read_deck_clocks()
@@ -6111,7 +6121,7 @@ class DJSession:
                         return None
                     next_window = choose_exit(outgoing)
                     if cue_witness:
-                        require_timed_cue_pair()
+                        require_recovered_cue(cued)
                 except TimedRefillRevoked:
                     self.retire_stale_queue_revision()
                     return None

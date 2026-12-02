@@ -1405,6 +1405,32 @@ class QueuePlanningTests(unittest.TestCase):
                 self.assertEqual(held['status'], 'blocked')
                 self.assertNotIn('measuredFitMissId', held)
 
+    def test_timed_single_draft_does_not_blame_its_track_for_a_generic_fit_error(self):
+        session = self.session
+        rows = [{**track(label),'artist':f'Artist {label}'} for label in 'abc']
+        self.timed_set(['a','b'],rows=rows)
+        roller = RollingQueue()
+        roller.tick(session,30)
+        pending = session.state['queuedUpdate']
+        rejected = pending['tracks'][-1]
+        self.assertEqual(pending['rollingTrackId'],rejected['id'])
+        self.assertEqual(len(pending['tracks']),len(pending['protectedIds'])+1)
+        job = Mock(revision=pending['id'],done=True,error=None,result=[rejected],cache={})
+        job.snapshot.return_value = {'message':'Spare recording measured.'}
+        session.native_analysis = True
+        session.background_job = job
+        error = 'The protected queue changed during background preparation.'
+
+        with patch.object(session,'fit_background_tracks',side_effect=ValueError(error)):
+            session.service_background(Mock(),30)
+        roller.tick(session,30)
+
+        held = session.state['queuedUpdate']
+        self.assertEqual((held['id'],held['status'],held['error']),(pending['id'],'blocked',error))
+        self.assertNotIn('measuredFitMissId',held)
+        self.assertFalse(roller.measured_fit_misses)
+        self.assertFalse(roller.measured_fit_works)
+
     def test_ordinary_phrase_refill_replaces_only_a_measured_route_failure(self):
         self.session.plan(['a', 'b'])
         self.session.update(index=1, active=True, phase='playing', rollingQueue={'status': 'ready'},
@@ -3835,7 +3861,8 @@ class QueuePlanningTests(unittest.TestCase):
         job.result = [first, second]
         job.cache = {}
         job.snapshot.return_value = {'message':'Both tracks have measured cues.'}
-        with patch.object(self.session, 'fit_background_tracks', side_effect=ValueError('No protected tempo route')):
+        failure = tempo_planner.TempoRouteError(second,'No protected tempo route')
+        with patch.object(self.session,'fit_background_tracks',side_effect=failure):
             self.session.service_background(Mock(), 24)
         self.assertEqual(self.session.state['queuedUpdate']['measuredFitMissId'], second['id'])
         self.assertEqual([track['id'] for track in self.session.state['order']], [native['a']['id'],native['b']['id'],first['id']])

@@ -3247,7 +3247,8 @@ class DJSession:
                         rejected = exc.track['id']
                         if any(row['id'] == rejected for row in job.result):
                             fit_miss = rejected
-                    elif fitting and isinstance(exc,ValueError) and len(staged_ids)==1:
+                    elif (fitting and not self.state.get('entryCadence') and isinstance(exc,ValueError)
+                          and len(staged_ids)==1):
                         fit_miss = staged_ids[0]
                     if not unprotected_automatic_choice(self.state,pending,fit_miss,keep_siblings=True):
                         fit_miss = None

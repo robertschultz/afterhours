@@ -57,6 +57,53 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertIs(VirtualDJConnection(peer).read(Reading('automix')),False)
         peer.query.assert_called_once_with('automix','bool')
 
+    def test_typed_funky_house_reports_manual_mode_then_uses_the_curated_opening(self):
+        text='play a funky house set'
+        self.agent.disable()
+        self.session.restore_lead_mode('off')
+        state=self.agent.message(text,source='typed',message_id='manual-house',
+                                 approved=True,approve_preparation=True)
+        self.assertEqual(state['messages'][-2]['source'],'typed')
+        self.assertEqual(state['playbackRequest']['status'],'failed')
+        self.assertIn('manual mode',state['playbackRequest']['message'])
+        self.assertFalse(state['allowance']['typedTurn'])
+        self.resolver.assert_not_called()
+        self.planner.assert_not_called()
+
+        self.session.restore_lead_mode('all')
+        selections=opening()
+        self.resolver.return_value=curated_opening.OpeningSelection('open',
+            SimpleNamespace(start_year=None,end_year=None,genres=('funky house',)),selections.leads)
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover,
+              patch.object(self.session,'start_rolling_opening') as start):
+            state=self.agent.message(text,source='typed',message_id='curated-house',
+                                     approved=True,approve_preparation=True)
+            request=state['playbackRequest']
+            self.assertEqual((request['id'],request['source'],request['status']),
+                             ('curated-house','typed','choosing'))
+            self.assertTrue(request['curatedOpening'])
+            self.assertTrue(state['allowance']['typedTurn'])
+            self.assertEqual(state['allowance']['remaining'],2)
+            self.assertIsNone(state['curation'])
+            self.resolver.assert_called_once()
+            discover.assert_called_once()
+            self.assertTrue(discover.call_args.kwargs['search_services'])
+            self.assertEqual([term for term,_ in discover.call_args.kwargs['opening_shortlist']],
+                             ['Exact opener','An alternate'])
+            witness={**self.native_opening(), 'genre':'Funky House'}
+            folder=witness['engine']['folder_id']
+            self.session.folder={'id':folder,'name':'Beatport'}
+            self.session.update(phase='catalog-ready',candidates=[witness],catalogSearch={
+                'status':'complete','folder':folder,'openingNonce':request['firstRecordSearch'],
+                'firstPlayableId':witness['id'],'foundIds':[witness['id']]})
+            self.agent.tick(force=True)
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args,(witness['id'],))
+            self.assertEqual(self.agent.playback_request['status'],'starting')
+            self.assertEqual(self.session.state['curatorOpeningGenres'],['funky house'])
+        self.planner.assert_not_called()
+
     def test_spoken_set_uses_curated_recordings_and_starts_one_verified_edition(self):
         spoken = 'Could you take me back to a late-90s club floor for a while?'
         jobs = []

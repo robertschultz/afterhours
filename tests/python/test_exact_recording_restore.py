@@ -239,6 +239,36 @@ class ExactRestoreTests(unittest.TestCase):
                 self.assertEqual(peer.values['deck 2 get_filepath'],original)
                 self.assertNotIn('$hyphy_engine_failed_occupant_2',peer.variables)
 
+    def test_steady_recovery_into_empty_deck_refuses_native_occupancy_and_never_replays(self):
+        digest = identity('netsearch://bp711')
+        track = {**TRACK,'id':'virtualdj:'+digest,'engine':{'selection_id':digest},
+                 'catalog':{'provider':'beatport','track_id':'711'}}
+        for change in ('unchanged','sample already occupied','occupied during dispatch','unconfirmed receipt'):
+            with self.subTest(change=change):
+                session,peer = self.session(),Peer()
+                occupy = lambda:peer.values.update({'deck 2 loaded':True,'deck 2 get_filepath':'Operator record'})
+                if change == 'sample already occupied':
+                    occupy()
+                if change == 'occupied during dispatch':
+                    peer.after_guards = occupy
+                if change == 'unconfirmed receipt':
+                    peer.lost_gate_receipt = True
+                with (patch.object(session,'select',side_effect=AssertionError('No browser fallback')),
+                      session.preparation_authority(lambda:None,failed_occupant=(2,None))):
+                    if change == 'unchanged':
+                        session.load(peer,track,2,measured_rearm=True)
+                        self.assertEqual(peer.values['deck 2 get_filepath'],'netsearch://bp711')
+                    else:
+                        with self.assertRaises(BridgeError):
+                            session.load(peer,track,2,measured_rearm=True)
+                        if change != 'unconfirmed receipt':
+                            self.assertEqual(peer.values['deck 2 get_filepath'],'Operator record')
+                self.assertEqual(len(peer.sent),0 if change == 'sample already occupied' else 1)
+                if peer.sent:
+                    script, _ = peer.sent[0]
+                    self.assertIn('deck 2 play ?',script)
+                    self.assertIn('deck 2 loaded ?',script)
+
     def test_manual_cancellation_during_lookup_prevents_load(self):
         session = self.session()
         peer = Peer()

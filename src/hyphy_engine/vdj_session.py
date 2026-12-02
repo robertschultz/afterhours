@@ -105,7 +105,11 @@ class RecordingLookupIncomplete(BridgeError):
 
 
 class NativeStreamRejected(BridgeError):
-    """The playback adapter rejected a load on a paused deck."""
+    """The playback adapter confirmed a stream rejection on a paused deck."""
+
+    def __init__(self, message, *, failed_occupant=None):
+        super().__init__(message)
+        self.failed_occupant = failed_occupant
 
 
 class RollingContinuationHeld(BridgeError):
@@ -1717,7 +1721,8 @@ class DJSession:
                     or abs(number(self.read(client, 'crossfader'), 0, 1)-deck_rotation.crossfader_end(outgoing))>.001):
                 raise MixerControlChanged('The paused stream and successor could not be verified for recovery.')
             if as_bool(self.read(client, 'load_error', incoming)):
-                raise NativeStreamRejected('The paused replacement reports a streamed-track error.')
+                raise NativeStreamRejected('The paused replacement reports a streamed-track error.',
+                                           failed_occupant=(incoming,successor['engine']['selection_id']))
             self.availability.require_track(successor)
             reason = f"{failed['title']} lost its stream. Starting the next prepared track."
             self.availability.record(failed['id'], 'native-stream-rejected', reason)
@@ -1735,12 +1740,16 @@ class DJSession:
             self.sleep(.08)
             with self.lock:
                 authorize()
-                if not self.matches_recording(client, successor, incoming):
+                loaded = as_bool(self.read(client,'loaded',incoming))
+                if loaded and not self.matches_recording(client, successor, incoming):
                     raise MixerControlChanged('The recovery deck changed after Play.')
                 if as_bool(self.read(client, 'load_error', incoming)):
                     if as_bool(self.read(client, 'playing', incoming)):
                         raise BridgeError('The failed replacement still reports Play. No further Play was sent.')
-                    raise NativeStreamRejected('The prepared replacement also reported a streamed-track error.')
+                    raise NativeStreamRejected('The prepared replacement also reported a streamed-track error.',
+                        failed_occupant=(incoming,successor['engine']['selection_id'] if loaded else None))
+                if not loaded:
+                    raise MixerControlChanged('The recovery deck changed after Play.')
                 if (as_bool(self.read(client, 'playing', incoming))
                         and number(self.read(client, 'position_ms', incoming), -3_600_000, 3_600_000) > entry + 15):
                     switch(pair, ids, deck_count, promote=True, dispatch=dispatch)
@@ -3921,7 +3930,10 @@ class DJSession:
             if (not measured_rearm or failed_occupant[0] != deck
                     or getattr(self.loader,'supports_guarded_occupant',False) is not True):
                 raise BridgeError('The failed incoming target cannot be bound. No replacement was loaded.')
-            dispatch['expected_occupant'] = failed_occupant[1]
+            if failed_occupant[1] is None:
+                dispatch['require_empty'] = True
+            else:
+                dispatch['expected_occupant'] = failed_occupant[1]
         restored = None
         folder = self.folder['id']
         if measured_rearm:
@@ -3935,7 +3947,8 @@ class DJSession:
             else:
                 retained = self.loader.find(track['engine']['selection_id'])
             if retained is not None:
-                restored = (retained,self.loader.paused_target(client,deck))
+                target_options = {'require_empty':True} if dispatch.get('require_empty') else {}
+                restored = (retained,self.loader.paused_target(client,deck,**target_options))
         if restored is None:
             if failed_occupant:
                 raise BridgeError('No exact measured replacement is available. No catalog Load was sent.')
@@ -3975,7 +3988,8 @@ class DJSession:
             if failed:
                 message = 'The playback software reports a streamed-track error.'
                 if result.get('sent') is True and paused and (not loaded or exact):
-                    raise NativeStreamRejected(message)
+                    raise NativeStreamRejected(message,
+                        failed_occupant=(deck,track['engine']['selection_id'] if loaded else None))
                 raise BridgeError(message)
             if exact:
                 return
@@ -4424,7 +4438,7 @@ class DJSession:
         self.verify_analysis_receipts(prepared['analysis'])
         return order,prepared
 
-    def substitute_rejected_preload(self, index, *, metadata_change=None, interrupted=None):
+    def substitute_rejected_preload(self, index, *, metadata_change=None, interrupted=None, failed_occupant=None):
         """Remove a rejected planner pick and refit the existing measured tail."""
         with self.lock:
             state = self.snapshot()
@@ -4459,9 +4473,11 @@ class DJSession:
                     telemetry = state['telemetry']
                     current = deck_rotation.row(telemetry, outgoing)
                     incoming = deck_rotation.row(telemetry, receiving)
+                    target = (receiving,None) if incoming.get('loaded') is False else (
+                        (receiving,rejected['engine']['selection_id']) if incoming.get('id') == track_id else None)
                     if (self.pair_decks != interrupted or current.get('id') != order[index-1]['id']
                             or any(deck.get('playing') is not False for deck in telemetry['decks'])
-                            or not (incoming.get('id') == track_id or incoming.get('loaded') is False)
+                            or target is None or target != failed_occupant
                             or abs(telemetry['crossfader']-deck_rotation.crossfader_end(outgoing)) > .001):
                         raise NativeStreamRejected('The paused pair changed while replacing the rejected stream.')
                 elif not timed:
@@ -5047,7 +5063,7 @@ class DJSession:
                 self.refresh_preparing_queue(revised)
                 order,planned=revised,newplan
                 self.event(f"{track['title']}: native key refined; upcoming handoff recalculated locally.",'analysis')
-        def preload_following(client,deck,target,index,*,effective_tempo=None,interrupted=None):
+        def preload_following(client,deck,target,index,*,effective_tempo=None,interrupted=None,failed_occupant=None):
             nonlocal order,planned
             prefer_exact = (rolling is not None and bool(planned and planned.get('applied'))
                             and recording_digest(order[index]['id'],namespace=self.loader.namespace) is not None)
@@ -5056,12 +5072,28 @@ class DJSession:
                 while index < len(order):
                     self.check()
                     try:
-                        ready(client,order[index],deck,target,index,measured_rearm=prefer_exact,
-                              effective_tempo=effective_tempo)
-                    except NativeStreamRejected:
+                        authority = nullcontext()
+                        if failed_occupant is not None:
+                            scope = self.timed_play_retry_scope(),self._transport_generation
+
+                            def authorize_replacement():
+                                self.check()
+                                if (not self.owns_timed_play_window(scope[0][0],interrupted)
+                                        or (self.timed_play_retry_scope(),self._transport_generation) != scope
+                                        or not self.state.get('rollingQueue') or self.state.get('resumeBlocked')
+                                        or dj_settings.lead(self.state) != 'all' or not self.state['setlist']['allowReorder']):
+                                    raise MixerControlChanged('Stream replacement lost playback ownership.')
+
+                            authority = self.preparation_authority(authorize_replacement,failed_occupant=failed_occupant)
+                        with authority:
+                            ready(client,order[index],deck,target,index,measured_rearm=prefer_exact or failed_occupant is not None,
+                                  effective_tempo=effective_tempo)
+                    except NativeStreamRejected as exc:
                         if not entry_cadence or interrupted:
                             self.telemetry(client,clock_only=True)
-                        order,planned = self.substitute_rejected_preload(index,interrupted=interrupted)
+                        failed_occupant = exc.failed_occupant if interrupted else None
+                        order,planned = self.substitute_rejected_preload(index,interrupted=interrupted,
+                                                                        failed_occupant=failed_occupant)
                     except TrackMetadataChanged as exc:
                         if interrupted or metadata_recovered or not rolling or not entry_cadence:
                             raise
@@ -5672,11 +5704,13 @@ class DJSession:
                                 try:
                                     recovered_stream = self.recover_interrupted_stream(client,pair,(track,expected),scope)
                                     break
-                                except NativeStreamRejected:
+                                except NativeStreamRejected as exc:
                                     self.telemetry(client,clock_only=True)
-                                    order,planned = self.substitute_rejected_preload(index+1,interrupted=pair)
+                                    order,planned = self.substitute_rejected_preload(index+1,interrupted=pair,
+                                                                                    failed_occupant=exc.failed_occupant)
                                     if index+1 < len(order):
-                                        preload_following(client,incoming,target,index+1,interrupted=pair)
+                                        preload_following(client,incoming,target,index+1,interrupted=pair,
+                                                          failed_occupant=exc.failed_occupant)
                             if recovered_stream:
                                 break
                             raise NativeStreamRejected('The playing stream failed and no prepared replacement was available.')

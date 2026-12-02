@@ -9,7 +9,7 @@ from hyphy_engine import ai_mix, cue_planner, deck_rotation
 from hyphy_engine.playback import Action, PlaybackError, PlaybackReadTimeout
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_mixing import NativeHandoff, TransitionMixer
-from hyphy_engine.vdj_session import Cancelled, DJSession
+from hyphy_engine.vdj_session import Cancelled, DJSession, NativeStreamRejected
 from hyphy_engine.virtualdj_playback import VirtualDJConnection
 from test_cue_planner import fixture
 
@@ -98,9 +98,12 @@ class PlaybackPeer:
             kind, deck, args = action.kind, action.deck, action.args
             if kind in ('start', 'start_synced', 'pause'):
                 self.decks[deck]['playing'] = kind != 'pause'
-                if (kind == 'start' and self.failure == 'replacement rejected after play'
+                if (kind == 'start' and self.failure in ('replacement rejected after play',
+                        'replacement dropped after play','empty replacement overwritten')
                         and self.decks[deck]['id'] == record_id(1)):
                     self.decks[deck].update(playing=False, error=True)
+                    if self.failure != 'replacement rejected after play':
+                        self.decks[deck]['id'] = None
             elif kind == 'unload_if_paused':
                 assert not self.decks[deck]['playing']
                 self.decks[deck]['id'] = None
@@ -146,7 +149,9 @@ class StreamFailoverTests(unittest.TestCase):
         peer.failure = failure
         session = DJSession(Lock(), playback=peer)
         self.addCleanup(session.crate.close)
-        retry = failure in ('replacement already rejected', 'replacement rejected after play')
+        retry = failure in ('replacement already rejected','replacement rejected after play',
+                            'replacement dropped after play','paused replacement overwritten',
+                            'empty replacement overwritten','next replacement load rejected')
         ready_tail = failure == 'ready tail after stream error'
         _, report, response = fixture(count=4 if retry else 3)
         order = report['tracks']
@@ -190,7 +195,7 @@ class StreamFailoverTests(unittest.TestCase):
                 session.stop()
             elif failure == 'foreign deck':
                 peer.decks[3].update(id='foreign', playing=True)
-            elif failure == 'replacement already rejected':
+            elif failure in ('replacement already rejected','paused replacement overwritten','next replacement load rejected'):
                 peer.decks[2]['error'] = True
             elif failure == 'background observed stream error':
                 self.assertIsNotNone(session.tempo_ramp.row)
@@ -204,8 +209,24 @@ class StreamFailoverTests(unittest.TestCase):
             peer.inject_drop = inject_drop
         if failure == 'stop before promotion':
             peer.before_promote = session.stop
+
+        def prepare(client,track,deck,bpm,**options):
+            occupied = getattr(session._preparation_authority,'failed_occupant',None)
+            if track['id'] == record_id(2) and deck == 2 and failure in (
+                    'paused replacement overwritten','empty replacement overwritten'):
+                peer.decks[2].update(id='operator',error=False)
+            if occupied is not None:
+                expected = 'virtualdj:'+occupied[1] if occupied[1] is not None else None
+                if occupied[0] != deck or peer.decks[deck]['id'] != expected:
+                    raise PlaybackError('The guarded incoming target changed.')
+                self.assertTrue(options['measured_rearm'])
+            peer.prepare(client,track,deck,bpm,**options)
+            if track['id'] == record_id(2) and deck == 2 and failure == 'next replacement load rejected':
+                peer.decks[2].update(id=None,error=True)
+                raise NativeStreamRejected('Replacement cleared during a failed load.',failed_occupant=(2,None))
+
         with (patch.object(session, 'verify_analysis_receipts'),
-              patch.object(session, 'prepare_deck', side_effect=peer.prepare),
+              patch.object(session, 'prepare_deck', side_effect=prepare),
               patch.object(session, 'choose_rotation', return_value=rotation),
               patch.object(session, 'sleep', side_effect=peer.sleep),
               patch('hyphy_engine.vdj_session.time.monotonic', side_effect=lambda: peer.now),
@@ -301,7 +322,7 @@ class StreamFailoverTests(unittest.TestCase):
         self.assertFalse(any(deck['playing'] for deck in peer.decks.values()))
 
     def test_definitively_rejected_replacement_is_omitted_in_queue_order(self):
-        for failure in ('replacement already rejected', 'replacement rejected after play'):
+        for failure in ('replacement already rejected','replacement rejected after play','replacement dropped after play'):
             with self.subTest(failure=failure):
                 result, peer = self.run_set(failure)
                 self.assertEqual(result['phase'], 'completed', result['message'])
@@ -312,6 +333,27 @@ class StreamFailoverTests(unittest.TestCase):
                                  [(record_id(2), record_id(3))])
                 promoted = [switch[1][1] for switch in peer.switches if switch[-1]]
                 self.assertEqual(promoted, [record_id(2)])
+
+    def test_guarded_replacement_preserves_a_manually_loaded_paused_record(self):
+        for failure in ('paused replacement overwritten','empty replacement overwritten'):
+            with self.subTest(failure=failure):
+                result, peer = self.run_set(failure)
+                self.assertIn('guarded incoming target changed',result['message'])
+                self.assertEqual(peer.decks[2]['id'],'operator')
+                self.assertEqual(peer.prepared,[(1,record_id(0)),(2,record_id(1))])
+                self.assertEqual(result['index'],0)
+                self.assertEqual(result['transitions'],[])
+                self.assertFalse(any(switch[-1] for switch in peer.switches))
+
+    def test_two_confirmed_rejections_keep_the_next_prepared_recording_in_order(self):
+        result, peer = self.run_set('next replacement load rejected')
+        self.assertEqual(result['phase'],'completed',result['message'])
+        self.assertEqual([track['id'] for track in result['order']],[record_id(0),record_id(3)])
+        self.assertEqual([row['trackId'] for row in result['events'] if row['kind']=='queue-skipped'],
+                         [record_id(1),record_id(2)])
+        self.assertEqual(peer.prepared,[(1,record_id(0)),(2,record_id(1)),(2,record_id(2)),(2,record_id(3))])
+        self.assertEqual([switch[1][1] for switch in peer.switches if switch[-1]],[record_id(3)])
+        self.assertEqual(result['transitions'],[])
 
 
 class NativeGuardPeer:

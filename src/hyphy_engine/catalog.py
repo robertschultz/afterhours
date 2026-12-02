@@ -98,8 +98,8 @@ class RecordingLoader(Protocol):
     `before_dispatch`. Keep confirmation waits and private cleanup separate.
 
     Adapters advertising `supports_guarded_occupant = True` accept
-    `expected_occupant` on `load_restored`. Check that the supplied digest
-    still names the same failed, paused native recording in the Load guard.
+    `expected_occupant` or `require_empty` on `load_restored`. The native
+    Load guard requires the exact failed recording or an empty, paused deck.
 
     Adapters may also advertise `supports_exact_automatic_preparation = True`.
     Their `automatic_preparation_handle(track)` performs a bounded in-memory

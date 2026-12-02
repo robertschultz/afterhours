@@ -383,13 +383,13 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
 
 
 def load_exact_recording(client, deck, recording, expected_id, expected_folder, target, wait=None,
-                         before_dispatch=None, *, dispatch=None, expected_occupant=None):
+                         before_dispatch=None, *, dispatch=None, expected_occupant=None, require_empty=False):
     # Decks 3 and 4 are loaded here only by a four-deck rotation, never while
     # track preparation holds them: the session releases the deck first.
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('The foreground loader owns decks 1 to 4 only.')
     address = dispatch_exact_load(client,deck,recording,expected_id,expected_folder,target,before_dispatch,
-                                  dispatch=dispatch,expected_occupant=expected_occupant)
+                                  dispatch=dispatch,expected_occupant=expected_occupant,require_empty=require_empty)
     return _confirm_loaded(client, deck, expected_id, address,
                            {'id': expected_id, 'folder': {'id': expected_folder}, 'source': 'native-exact-recording'}, wait)
 
@@ -524,9 +524,10 @@ class VirtualDJRecordingLoader:
         return load_selected(connection, deck, digest, scope, True, wait=wait, before_dispatch=before_dispatch, dispatch=dispatch)
 
     def load_restored(self, connection, deck, handle, digest, scope, target, *, wait, before_dispatch, dispatch=None,
-                      expected_occupant=None):
+                      expected_occupant=None, require_empty=False):
         return load_exact_recording(connection, deck, handle, digest, scope, target, wait=wait,
-                                    before_dispatch=before_dispatch, dispatch=dispatch,expected_occupant=expected_occupant)
+                                    before_dispatch=before_dispatch, dispatch=dispatch,expected_occupant=expected_occupant,
+                                    require_empty=require_empty)
 
     def dispatch_selected(self, connection, deck, digest, scope, *, before_dispatch, dispatch=None):
         require_selection(connection, digest, scope)

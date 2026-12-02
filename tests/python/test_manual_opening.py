@@ -59,6 +59,8 @@ class Peer:
     def query(self, command, kind=None):
         if command.startswith('get_var'):
             return self.variables.get(command.split("'")[1], '0')
+        if command in ('crossfader_disable','crossfader_hamster'):
+            return False
         deck = self.decks[int(command.split()[1])]
         if command.endswith('get_filepath'):
             return deck.locator
@@ -78,7 +80,7 @@ class Peer:
             self.variables[variable] = value.strip()
             return
         self.native_script = script
-        receipts = re.findall(r"set_var '\$hyphy_manual_open' (\d+)",script)
+        receipts = re.findall(rf"set_var '{re.escape(opening.GUARD)}' (\d+)",script)
         self.variables[opening.GUARD] = next(
             value for value in receipts if int(value) == int(self.variables[opening.GUARD]) + 1)
         return 'sent'
@@ -342,12 +344,13 @@ class ManualOpeningTests(unittest.TestCase):
         guard = opening.NativeGuard(peer,peer,witness,FOLDER,'beatport:',lambda:None)
         guard.actions([opening.Action('pause',1)],(peer.decks[1].id,peer.decks[2].id),
                       playing=(1,2),cross=1,incoming_level=.72)
-        for part in ('param_equal `crossfader` 100%', 'param_equal `get_decks` 4',
-                     'param_equal `get_browsed_folder_path` "beatport:"',
+        for part in ('param_equal `crossfader` 100%', 'get_decks 4',
                      'deck 4 play', 'deck 3 play', 'deck 1 pause',
-                     "`deck 1 get_filepath` `get_var '$hyphy_manual_old'`",
-                     "`deck 2 get_filepath` `get_var '$hyphy_manual_new'`"):
+                     'deck 2 is_audible', 'deck 1 is_audible', 'crossfader_disable', 'crossfader_hamster',
+                     "`deck 1 get_filepath` `get_var '$hm0'`",
+                     "`deck 2 get_filepath` `get_var '$hm1'`"):
             self.assertIn(part,peer.native_script)
+        self.assertLessEqual(len(peer.native_script)+len('/vdj/'), opening.NATIVE_SCRIPT_LIMIT)
 
     def test_capture_rejects_local_playing_or_paused_record_before_curation(self):
         for deck in (1,2):

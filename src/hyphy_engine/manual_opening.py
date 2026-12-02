@@ -17,8 +17,9 @@ SIGNAL_FLOOR = .01
 FADE_STEPS = 8
 FADE_STEP_SECONDS = .34
 MIXER_EPSILON = .003
-GUARD = '$hyphy_manual_open'
-SLOTS = ('$hyphy_manual_old', '$hyphy_manual_new')
+GUARD = '$hmo'
+SLOTS = ('$hm0', '$hm1')
+NATIVE_SCRIPT_LIMIT = 950
 SERVICE_ROOTS = {'beatport': 'beatport:', 'apple-music': 'applemusic:'}
 
 
@@ -50,8 +51,9 @@ def capture(session, client, expected=None):
     if any(read('deck_number', deck) != deck for deck in physical):
         raise PlaybackError('The physical decks do not have unique, addressable numbers.')
     if (as_bool(read('automix')) or as_bool(read('linked_pitch')) or not as_bool(read('internal_mixer'))
-            or as_bool(read('eq_bypassed')) or as_bool(read('mixer_bypassed'))):
-        raise PlaybackError('Manual handoff needs Automix and linked pitch off with an active internal mixer.')
+            or as_bool(read('eq_bypassed')) or as_bool(read('mixer_bypassed'))
+            or as_bool(client.query('crossfader_disable','bool')) or as_bool(client.query('crossfader_hamster','bool'))):
+        raise PlaybackError('Manual handoff needs the internal mixer and normal crossfader routing with Automix and linked pitch off.')
     playing = [deck for deck in physical if as_bool(read('playing', deck))]
     if len(playing) != 1 or playing[0] not in deck_rotation.TWO:
         raise PlaybackError('Manual handoff needs exactly one playing deck on A or B.')
@@ -137,42 +139,53 @@ class NativeGuard:
         return self._dispatch(script, ids, playing=playing, cross=cross,
                               incoming_level=incoming_level,prepare=prepare)
 
-    def _dispatch(self, script, ids, *, playing, cross, incoming_level=None, prepare=False, recovery=False):
+    def _dispatch(self, script, ids, *, playing, cross, incoming_level=None, prepare=False, recovery=False,
+                  routing=False, release=False):
         """Use an atomic native predicate so a stale read cannot pause a changed deck."""
         first, second = self.pair
         count = self.witness['deckCount']
         ready = 3 * (randbelow(999_999) + 1)
         accepted, skipped = ready + 1, ready + 2
         reject = f"set_var '{GUARD}' {skipped}"
-        forbid = ['automix', 'pitch_lock', 'fake_eq', 'fake_mixer', f'deck {first} deck_has_error', f'deck {first} loop']
-        require = [f"param_equal `get_var '{GUARD}'` {ready}", f'param_equal `get_decks` {count}', 'mixermode',
-                   f'param_equal `get_browsed_folder_path` "{self.root}"',
-                   f'param_equal `crossfader` {cross * 100:.8g}%',
-                   f'param_equal `deck {first} level` {self.witness["outgoingLevel"] * 100:.8g}%']
+        loading = incoming_level is None
+        forbid = ['automix']
+        require = [f'get_decks {count}', f'param_equal `crossfader` {cross * 100:.8g}%']
         for deck in range(1, count + 1):
-            require.append(f'param_equal `deck {deck} get_deck` {deck}')
             (require if deck in playing else forbid).append(f'deck {deck} play')
         for deck, identifier, slot in zip(self.pair, ids, SLOTS, strict=True):
             if identifier is None:
                 forbid.append(f'deck {deck} loaded')
             else:
-                require.extend((f'deck {deck} loaded', f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`"))
-            side = deck_rotation.side(deck)
-            require.append(f"deck {deck} cross_assign '{side}'")
-            forbid.append(f"deck {deck} cross_assign '{deck_rotation.side(3-deck)}'")
-        if incoming_level is not None:
-            forbid.append(f'deck {second} loop')
+                require.append(f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`")
+        if loading:
+            require.append(f'param_equal `get_browsed_folder_path` "{self.root}"')
+        else:
+            require.extend(('mixermode', f'param_equal `deck {first} level` {self.witness["outgoingLevel"] * 100:.8g}%',
+                            f'param_equal `deck {second} level` {incoming_level * 100:.8g}%'))
+            forbid.append('fake_mixer')
+            for deck in self.pair:
+                require.append(f"deck {deck} cross_assign '{deck_rotation.side(deck)}'")
             if not recovery:
                 forbid.append(f'deck {second} deck_has_error')
-            if not prepare:
+            if prepare:
+                forbid.append('pitch_lock')
+            else:
                 forbid.append(f'deck {second} pfl')
-                require.append(f'deck {second} key_lock')
-            require.append(f'param_equal `deck {second} level` {incoming_level * 100:.8g}%')
+            if routing or release:
+                forbid.extend(('crossfader_disable','crossfader_hamster'))
+            if release:
+                require.append(f'deck {second} is_audible')
+                forbid.append(f'deck {first} is_audible')
         command = f"( ( {script} ) & set_var '{GUARD}' {accepted} )"
         for predicate in reversed(forbid):
-            command = f'{predicate} ? {reject} : ( {command} )'
+            command = f'{predicate} ? nothing : ( {command} )'
         for predicate in reversed(require):
-            command = f'{predicate} ? ( {command} ) : {reject}'
+            command = f'{predicate} ? ( {command} ) : nothing'
+        # VirtualDJ's installed OSC command path can drop long expressions.
+        # Use one rejection receipt and keep the native command below the verified limit.
+        command = f"( param_equal `get_var '{GUARD}'` {ready} ? ( {reject} & ( {command} ) ) : nothing )"
+        if len(command.encode('ascii')) + len('/vdj/') > NATIVE_SCRIPT_LIMIT:
+            raise PlaybackError('The addressed manual handoff guard is too long. No native control was sent.')
 
         authority = self.authorize_safety if recovery else self.authorize
         if authority is None:
@@ -188,9 +201,9 @@ class NativeGuard:
             # The same native worker still holds the transport when a planning
             # lease expires. It may undo its own output without starting music.
             if recovery:
-                address = self.client.send(f'( {command} )')
+                address = self.client.send(command)
             else:
-                address = self.session.send(self.client, f'( {command} )')
+                address = self.session.send(self.client, command)
         receipt = _receipt(self.client)
         if receipt == skipped:
             raise PlaybackError('A deck, mixer control, or provider root changed before the manual handoff command.')
@@ -209,11 +222,14 @@ class NativeGuard:
                 raise PlaybackError('Recovery can only restore the original route or pause the exact incoming deck.')
             commands = [f'crossfader {original*100:.8g}%' if action.kind=='set_crossfader' else native_action(action)
                         for action in actions]
-            return self._dispatch(' & '.join(commands), ids, recovery=True, **expected)
+            return self._dispatch(' & '.join(commands), ids, recovery=True,
+                                  routing=tuple(actions)!=(pause,),**expected)
         commands = [native_action(action) for action in actions]
         if prepare:
             commands.append(f'deck {self.pair[1]} pfl off')
-        return self.dispatch(' & '.join(commands), ids, prepare=prepare, **expected)
+        routing = any(action.kind=='set_crossfader' for action in actions)
+        release = tuple(actions)==(Action('pause',self.pair[0]),)
+        return self._dispatch(' & '.join(commands),ids,prepare=prepare,routing=routing,release=release,**expected)
 
 
 def _load(session, client, guard, first):
@@ -325,10 +341,13 @@ def replace(session, client, outgoing, first, folder_id, authorize):
     observed_level = 0.
     with _stage_locators(client, guard.pair, ids):
         original_level = number(read('control', incoming, 'level'), 0, 1, 'incoming channel level')
-        controls = {**bands, 'filter': .5, 'level': 0}
-        guard.actions([Action('set_control', incoming, (name, value)) for name, value in controls.items()]
-                      + [Action(kind, incoming) for kind in ('reset_pitch', 'key_lock', 'seek_first_beat')],
-                      ids, playing=(previous,), cross=cross, incoming_level=original_level, prepare=True)
+        guard.actions([Action('set_control', incoming, ('level', 0))],ids,playing=(previous,),
+                      cross=cross,incoming_level=original_level,prepare=True)
+        preparation = [Action('set_control', incoming, (name, value)) for name, value in {**bands,'filter':.5}.items()]
+        preparation.extend(Action(kind, incoming) for kind in ('reset_pitch','key_lock','seek_first_beat'))
+        for offset in range(0,len(preparation),2):
+            guard.actions(preparation[offset:offset+2],ids,playing=(previous,),cross=cross,
+                          incoming_level=0,prepare=True)
         prepared = mixer.read(client, incoming)
         if (any(abs(prepared[name] - value) > MIXER_EPSILON for name, value in {**bands, 'level': 0}.items())
                 or as_bool(client.query(f'deck {incoming} pfl', 'bool'))

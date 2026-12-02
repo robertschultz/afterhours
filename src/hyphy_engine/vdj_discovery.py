@@ -37,6 +37,10 @@ class RollingCatalogRevoked(BridgeError):
         super().__init__('Automatic catalog search ended. The playing queue was kept.')
 
 
+class _CachedOpeningExpired(BridgeDeadlineReached):
+    """An exact cache proof lost its admission window before publication."""
+
+
 def timed_catalog_scope(state, folder):
     return (state['id'], state.get('startedAt'), (folder or {}).get('id'),
             state.get('agentDirection'), dj_settings.selection_epoch(state))
@@ -581,6 +585,19 @@ class CatalogSearch:
                     raise RollingCatalogRevoked()
             if self.authorize:self.authorize()
 
+        def authorize_cached_admission():
+            s.check()
+            authorize()
+            if (s.folder or {}).get('id')!=self.folder['id']:
+                raise BridgeError('The catalog source changed before the cached opener could be verified.')
+            state = s.state
+            decks = (state.get('telemetry') or {}).get('decks') or ()
+            if (state.get('order') or (state['active'] and state['phase']!='discovering')
+                    or not decks or any(deck.get('playing') is not False for deck in decks)):
+                raise BridgeError('The program decks could not be confirmed paused for the cached opener.')
+            if self.clock()>=min(self.cached_opening_deadline,self.deadline):
+                raise _CachedOpeningExpired('The cached opening lookup window ended.')
+
         with guard:
             authorize()
             if self.rolling:
@@ -661,6 +678,9 @@ class CatalogSearch:
         elif current_folder['id']!=self.folder['id']:
             raise BridgeError('Catalog folder changed during discovery. The queue was kept.')
         term=self.terms[self.term_index]
+        idle_cached_opening = (self.cached_opening_deadline is not None and self.search_services
+                               and self.opening_nonce and self.authorize is not None
+                               and self.opening_exclude_id is None and self.opening_previous_order is None)
         if self.phase=='begin':
             self.latest=None
             self.begin_opening_attempt()
@@ -845,15 +865,16 @@ class CatalogSearch:
                     self.finish('The exact recording search window ended.' if exact_peer else
                                 'The related-artist search window ended.');return
             attempt = self.opening_attempt
+            new_native_row = selected and selected['id'] != self.last_id
             if attempt is not None:
                 if empty_row:
                     attempt['emptyObserved'] = True
-                elif selected and selected['id'] != self.last_id:
+                elif new_native_row:
                     attempt['rowsRead'] += 1
-                    if matches:
-                        attempt['eligibleRows'] += 1
-                    else:
+                    if not matches:
                         attempt['rejections'][rejection or 'selectionPolicy'] += 1
+                    elif not idle_cached_opening:
+                        attempt['eligibleRows'] += 1
             if (self.opening_ready or self.opening_picks) and self.clock()>=self.deadline:
                 if self.recovery_rows is not None:self.finish_opening_recovery(client,authorize,timed_out=True)
                 else:self.finish('Search window ended. Keeping the recordings already found.',opening_outcome='deadline')
@@ -890,7 +911,19 @@ class CatalogSearch:
                     self.service_opening_found=True
                 if matches and track['id'] not in self.seen:
                     usable = True
-                    if self.related_prefetch or exact_peer or getattr(self,'genre_redirect',None) or self.genre_page:
+                    if idle_cached_opening:
+                        # Keep this lookup in memory. Analysis can archive the
+                        # recording after the guarded playback path takes over.
+                        try:
+                            usable, inserted = s.keep_scoped_catalog_candidate(
+                                track,term,self.position,authorize=authorize_cached_admission,replace=True)
+                        except _CachedOpeningExpired:
+                            self.end_opening_attempt('deadline')
+                            self.next_ranked_opening_search()
+                            return
+                        if usable and attempt is not None and new_native_row:
+                            attempt['eligibleRows'] += 1
+                    elif self.related_prefetch or exact_peer or getattr(self,'genre_redirect',None) or self.genre_page:
                         # The speculative window has no spare budget for
                         # SQLite contention. Normal analysis archives accepted rows.
                         timed_witness = self.timed_reserve_scope or self.timed_tail_retry_scope
@@ -915,7 +948,8 @@ class CatalogSearch:
                     else:
                         # Keep the archive record even if the working pool is full.
                         _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)
-                    self.seen.add(track['id'])
+                    if usable or not idle_cached_opening:
+                        self.seen.add(track['id'])
                     if usable:
                         if self.recovery_rows is not None:self.recovery_rows[track['id']]=track
                         if self.genre_page:self.genre_page_credits.update(names)

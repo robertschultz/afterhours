@@ -1049,6 +1049,7 @@ class CuratedOpeningTests(unittest.TestCase):
                   patch('hyphy_curator.opening.recommend_opening',wraps=recommend_opening) as rank):
                 request = self.agent.message('Play some disco.',source='voice',message_id='cached-style',approved=True)['playbackRequest']
                 job, = jobs
+                self.session.state['telemetry'] = {'decks':[{'deck':deck,'playing':False} for deck in (1,2)]}
                 peer = GenrePeer(child,{(root,'Recent Disco'):(
                     ('netsearch://bp299','Recent Disco',300_000,'Different Edition',None),
                     ('netsearch://bp202','Recent Disco',300_000,'The Fixture',None),
@@ -1213,6 +1214,7 @@ class CuratedOpeningTests(unittest.TestCase):
         track.update(genre='Disco',catalog={'provider':'apple-music','track_id':'202'})
         track['engine']['folder_id'] = identity(root)
         self.session.crate.upsert(track,source='analysis',analysis='analyzed')
+        self.session.state['telemetry'] = {'decks':[{'deck':deck,'playing':False} for deck in (1,2)]}
         opening_selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
         recovery = curated_opening.native_genre_recovery(opening_selection,self.session.catalog.keywords)
 
@@ -1343,6 +1345,7 @@ class CuratedOpeningTests(unittest.TestCase):
             with self.subTest(fault=fault):
                 session = DJSession(Lock(), client_factory=Mock(side_effect=AssertionError('No native host')))
                 self.addCleanup(session.crate.close)
+                session.state['telemetry'] = {'decks':[{'deck':deck,'playing':False} for deck in (1,2)]}
                 for row in (alternate,same_artist,primary):
                     session.crate.upsert(row,source='analysis',analysis='analyzed')
                 self.now = 10
@@ -1469,6 +1472,108 @@ class CuratedOpeningTests(unittest.TestCase):
                         self.assertLess(job.opening_attempts[0]['elapsedSeconds'],2.35)
                 self.assertTrue(all(script.startswith(('search ','browser_')) for _,script in peer.commands))
                 self.assertFalse(any(session.availability.blocked(row['id']) for row in (primary,alternate)))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_idle_cache_opener_rechecks_deadline_and_authority_at_admission(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.record_crate import RecordCrate
+        from tempfile import TemporaryDirectory
+
+        root = 'beatport:'
+        track = {**self.native_opening('Recent Disco', 'netsearch://bp721'), 'genre':'Disco'}
+        selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        query = self.session.catalog.keywords(track['title'],track['artist'])
+        ranked_id = 'virtualdj:'+identity('netsearch://bp722')
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for fault in ('deadline','request','root','missing','unknown','playing','ready'):
+            with self.subTest(fault=fault):
+                session = DJSession(Lock(), crate=RecordCrate(Path(directory.name)/f'{fault}.sqlite'),
+                                    client_factory=Mock(side_effect=AssertionError('No native host')))
+                self.addCleanup(session.crate.close)
+                session.crate.upsert(track,source='analysis',analysis='analyzed')
+                session.state.update(active=True,phase='discovering',candidates=[track],
+                                     telemetry={'decks':[{'deck':1,'playing':False},{'deck':2,'playing':False}]})
+                previous_position = {'query':'Previous search','position':3}
+                session.positions[track['id']] = previous_position
+                self.now = 10
+                authority = True
+
+                def authorize():
+                    if not authority:
+                        raise BridgeError('Opening authorization ended.')
+
+                class Peer(ExactSearchPeer):
+                    def query(self, script, kind=None):
+                        if self.rows and script == 'get_browsed_genre':
+                            return 'Disco'
+                        return super().query(script,kind)
+
+                peer = Peer(root,{
+                    (root,query):(('netsearch://bp721',track['title'],300_000,track['artist']),),
+                    (root,'Public rank'):(('netsearch://bp722','Public rank',300_000),),
+                })
+                recovery = curated_opening.native_genre_recovery(selection,session.catalog.keywords)
+                job = CatalogSearch(session,['Public rank'],'','',40,300,clock=lambda:self.now,
+                    authorize=authorize,search_services=True,opening_nonce='test',
+                    opening_picks=(lambda row:row['id']==ranked_id,),opening_recovery=recovery)
+                bounded_candidates = session._bounded_candidates
+                staged = []
+
+                def stage(records, **options):
+                    nonlocal authority
+                    prepared = bounded_candidates(records,**options)
+                    if job.cached_opening_deadline is not None and any(row['id']==track['id'] for row in prepared):
+                        staged.append(self.now)
+                        if fault=='deadline':
+                            self.now = job.cached_opening_deadline
+                        elif fault=='request':
+                            authority = False
+                        elif fault=='root':
+                            session.folder = {'id':identity('applemusic:')}
+                        elif fault=='missing':
+                            session.state['telemetry'] = None
+                        elif fault in ('unknown','playing'):
+                            session.state['telemetry']['decks'][0]['playing'] = None if fault=='unknown' else True
+                    return prepared
+
+                def run():
+                    for _ in range(65):
+                        job.step(peer)
+                        if job.done:
+                            return
+                        self.now += .2
+                    self.fail('Catalog search did not finish.')
+
+                with patch.object(session,'_bounded_candidates',side_effect=stage):
+                    if fault in ('request','root','missing','unknown','playing'):
+                        with self.assertRaisesRegex(BridgeError,'authorization ended|catalog.*changed|paused'):
+                            run()
+                    else:
+                        run()
+                self.assertEqual(len(staged),1)
+                self.assertLess(staged[0],15)
+                self.assertIsNone(session.crate.locator(track['id']))
+                self.assertEqual([script for _,script in peer.commands if script.startswith('search ')],
+                                 [f'search "{query}"', 'search "Public rank"'] if fault=='deadline'
+                                 else [f'search "{query}"'])
+                working = next(row for row in session.state['candidates'] if row['id']==track['id'])
+                if fault=='ready':
+                    self.assertEqual(job.first_playable,track['id'])
+                    self.assertEqual(working['bpm'],122)
+                    self.assertEqual(session.positions[track['id']],{'query':query,'position':0})
+                else:
+                    self.assertEqual(working,track)
+                    self.assertEqual(session.positions[track['id']],previous_position)
+                    self.assertNotIn(track['id'],job.seen)
+                    if fault=='deadline':
+                        self.assertEqual(job.first_playable,ranked_id)
+                        self.assertEqual(job.matched,1)
+                        attempt = job.opening_attempts[0]
+                        self.assertEqual((attempt['outcome'],attempt['rowsRead'],attempt['eligibleRows']),('deadline',1,0))
+                    else:
+                        self.assertIsNone(job.first_playable)
+                        self.assertEqual((job.matched,job.added),(0,0))
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_disco_recovery_accepts_affirmative_native_tags_without_punctuation_expansion(self):

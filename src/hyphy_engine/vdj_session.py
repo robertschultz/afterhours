@@ -27,7 +27,7 @@ from hyphy_engine.catalog import (CatalogTemporarilyUnavailable, is_digest, loca
                                   recording_digest, search_terms as split_search_terms)
 from hyphy_engine.vdj_mixing import (
     NativeHandoff, TransitionMixer, MixerControlChanged, ShortEQInputUnverified,
-    SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, mixer_control_readback, transition_recipe,
+    SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, SHORT_EQ_TREBLE_MAX, mixer_control_readback, transition_recipe,
 )
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.audio_analysis import MAX_SCAN_SECONDS, exceeds_scan_duration, scan_track, verified_energy
@@ -6370,13 +6370,16 @@ class DJSession:
                         settle_by = min(deadline,arrival+.20)
                         finish_by = min(deadline,settle_by+.5)
                         stage['endpointReadRetries'] = 0
+                        stage['outgoingTreble'] = {'status':'unverified'}
+                        treble_attempted = False
                         while time.monotonic()<finish_by:
                             with self.lock:
                                 require_short_mix()
                             cutoff = min(finish_by,time.monotonic()+.25)
                             try:
                                 with short_budget(cutoff):
-                                    at_endpoint = abs(number(self.read(client,'crossfader'),0,1)-endpoint)<=.001
+                                    fader = number(self.read(client,'crossfader'),0,1)
+                                    at_endpoint = abs(fader-endpoint)<=.001
                                     if at_endpoint:
                                         beat = number(self.read(client,'beat_position',active),-10000,100000)
                                         if beat<stage['finalStartBeat']+SHORT_EQ_FINAL_BEATS-.25:
@@ -6397,6 +6400,26 @@ class DJSession:
                                 continue  # Restart the complete read-only proof on fresh clocks.
                             if at_endpoint:
                                 return proof, cutoff
+                            # One read within the still-audible fade, bracketed by
+                            # actual fader readback in the intended direction.
+                            travel = (fader-stage['hold'])/(endpoint-stage['hold'])
+                            if not treble_attempted and .67<=travel<=.85 and .05<fader<.95:
+                                treble_cutoff = min(time.monotonic()+.055,arrival)
+                                if time.monotonic()<treble_cutoff:
+                                    treble_attempted = True
+                                    try:
+                                        with short_budget(treble_cutoff):
+                                            treble = number(self.read(client,'control',active,'eq_high_freq'),0,1)
+                                            after_fader = number(self.read(client,'crossfader'),0,1)
+                                    except (BridgeError,OSError,ValueError):
+                                        pass  # An optional measurement does not control either deck.
+                                    else:
+                                        after_travel = (after_fader-stage['hold'])/(endpoint-stage['hold'])
+                                        if time.monotonic()<treble_cutoff and travel<=after_travel<1 and .05<after_fader<.95:
+                                            stage['outgoingTreble'] = {
+                                                'status':'verified' if treble <= SHORT_EQ_TREBLE_MAX else 'above-target',
+                                                'deck':active,'value':treble,'crossfader':after_fader,'sampledAt':time.time(),
+                                            }
                             remaining = settle_by-time.monotonic()
                             if remaining<=0:
                                 raise MixerControlChanged('The short crossfade did not reach its verified endpoint. No outgoing Pause was sent.')

@@ -1103,6 +1103,14 @@ class SessionTests(unittest.TestCase):
     def test_short_eq_fade_waits_for_confirmed_frequency_controls(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq')
 
+    def test_short_eq_confirms_treble_with_native_ramp_lag(self):
+        self.simulate_run(30,8,128,bpms=[125]*4,control='short-eq-treble-lag')
+
+    def test_short_eq_reports_unsettled_or_expired_treble_without_interrupting_transport(self):
+        for control in ('short-eq-treble-unsettled','short-eq-treble-expired'):
+            with self.subTest(control=control):
+                self.simulate_run(30,8,128,bpms=[125]*4,control=control)
+
     def test_short_overlap_stream_rejection_skips_only_the_failed_recording(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-stream-rejected')
 
@@ -1378,7 +1386,7 @@ class SessionTests(unittest.TestCase):
                 start,initial,endpoint,tempo,actual_blend=fade[0];fraction=min(1,(now[0]-start)/(actual_blend*60/tempo))
                 cross[0]=initial+(endpoint-initial)*fraction
             for start,deck,key,a,b,duration in ramps.values():
-                fraction=min(1,(now[0]-start)/duration)
+                fraction=max(0,min(1,(now[0]-start)/duration))
                 controls[deck][key]=a+(b-a)*fraction
                 if key=='pitch':
                     d=decks[deck-1];d['bpm']=pool[int(d['id'])]['bpm']*(1+(controls[deck][key]-.5)*.16)
@@ -1633,7 +1641,10 @@ class SessionTests(unittest.TestCase):
             elif 'repeat_start_fade' in script:
                 clock_deck,name,a,b,beats,deck,key=re.fullmatch(r"(?:deck (\d) )?repeat_start_fade '([^']+)' ([\d.]+) ([\d.]+) (\d+)bt & deck (\d) ([\w ]+)",script).groups()
                 self.assertEqual(clock_deck,deck)
-                ramps[name]=(now[0],int(deck),key,float(a),float(b),int(beats)*60/decks[int(deck)-1]['bpm'])
+                lag = 0
+                if name=='hyphy_engine_out_high':
+                    lag = {'short-eq-treble-lag':.18,'short-eq-treble-unsettled':2}.get(control,0)
+                ramps[name]=(now[0]+lag,int(deck),key,float(a),float(b),int(beats)*60/decks[int(deck)-1]['bpm'])
             elif 'repeat_stop ' in script:
                 for command in script.split(' & '):
                     name=command.split("'")[1]
@@ -1678,6 +1689,10 @@ class SessionTests(unittest.TestCase):
                     from hyphy_engine.playback import PlaybackReadTimeout
                     raise PlaybackReadTimeout('Fixture lost the pre-fader read.')
                 return 0 if control=='short-eq-prefader-silent' else .2
+            if (control=='short-eq-treble-expired' and key=='eq_high_freq'
+                    and s.handoff and s.handoff.short_fade and s.handoff.short_fade['phase']=='finishing'
+                    and deck==s.mixer.outgoing and .05<cross[0]<.95):
+                sleep(.070)
             if (short_eq and control.startswith('short-eq-endpoint-') and s.state['index']==0 and
                     s.state['phase']=='mixing' and cross[0]>=.999 and key=='get_filepath' and deck==1):
                 from hyphy_engine.playback import PlaybackReadTimeout
@@ -2261,7 +2276,8 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual([decks[int(command.split()[1])-1]['id'] for command,_,decks in sent
                                   if command.endswith(' play_sync')],['1','2','3'])
                 return
-            elif short_eq and control not in ('short-eq','short-eq-endpoint-timeout-once','short-eq-prefader-intro',
+            elif short_eq and control not in ('short-eq','short-eq-treble-lag','short-eq-treble-unsettled',
+                                               'short-eq-treble-expired','short-eq-endpoint-timeout-once','short-eq-prefader-intro',
                                                'short-eq-final-runway-a','short-eq-final-runway-b'):
                 from hyphy_engine.playback import PlaybackError
                 from hyphy_engine.vdj_session import Cancelled
@@ -2412,6 +2428,22 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(all(row['shortFade']['finalDispatchedAt']>row['shortFade']['firstDispatchedAt'] for row in transitions))
             self.assertTrue(all(row['shortFade']['incomingSignalProof']['meter']=='signal_level' for row in transitions))
             self.assertTrue(all(row['shortFade']['endpointSignalProof']['level']>.01 for row in transitions))
+            for row in transitions:
+                stage = row['shortFade']
+                treble = stage['outgoingTreble']
+                if control=='short-eq-treble-expired':
+                    self.assertEqual(treble,{'status':'unverified'})
+                    continue
+                self.assertEqual(treble['deck'],row['mixerSamples'][-1]['outgoingDeck'])
+                if control=='short-eq-treble-unsettled':
+                    self.assertEqual(treble['status'],'above-target')
+                    self.assertGreater(treble['value'],.30)
+                else:
+                    self.assertEqual(treble['status'],'verified')
+                    self.assertLessEqual(treble['value'],.30)
+                self.assertTrue(.05<treble['crossfader']<.95)
+                self.assertGreater(treble['sampledAt'],stage['finalDispatchedAt'])
+                self.assertLess(treble['sampledAt'],row['completedAt'])
             if final_runway:
                 self.assertEqual(len(final_runway_delay),1)
                 receipt = transitions[late_index]['shortFade']

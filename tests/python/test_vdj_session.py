@@ -1,5 +1,5 @@
 """State and guard regressions. Synthetic engine; live evidence is separate."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import copy
 import re
 import threading
@@ -1103,6 +1103,14 @@ class SessionTests(unittest.TestCase):
     def test_short_eq_fade_waits_for_confirmed_frequency_controls(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq')
 
+    def test_short_eq_confirms_treble_with_native_ramp_lag(self):
+        self.simulate_run(30,8,128,bpms=[125]*4,control='short-eq-treble-lag')
+
+    def test_short_eq_reports_unsettled_or_expired_treble_without_interrupting_transport(self):
+        for control in ('short-eq-treble-unsettled','short-eq-treble-expired'):
+            with self.subTest(control=control):
+                self.simulate_run(30,8,128,bpms=[125]*4,control=control)
+
     def test_short_overlap_stream_rejection_skips_only_the_failed_recording(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-stream-rejected')
 
@@ -1148,6 +1156,19 @@ class SessionTests(unittest.TestCase):
         for scenario in ('silent','offphase','meter-drift','unavailable'):
             with self.subTest(scenario=scenario):
                 self.simulate_run(30,8,128,bpms=[120]*4,control=f'short-eq-prefader-{scenario}')
+
+    def test_short_eq_rechecks_one_quiet_incoming_bass_sample_inside_its_window(self):
+        self.simulate_run(30,8,128,bpms=[124]*4,control='short-eq-bass-retry-transient')
+
+    def test_short_eq_early_bass_recheck_preserves_hold_and_operator_authority(self):
+        for case in ('persistent','insufficient','late','phase','silent','owner','cue','low-guard','stream-error'):
+            with self.subTest(case=case):
+                self.simulate_run(30,8,128,bpms=[124]*4,control=f'short-eq-bass-retry-{case}')
+
+    def test_short_eq_bass_recheck_bounds_prerequisite_reads_and_late_replies(self):
+        for case in ('low-timeout','low-late'):
+            with self.subTest(case=case):
+                self.simulate_run(30,8,128,bpms=[124]*4,control=f'short-eq-bass-retry-{case}')
 
     def test_short_eq_takeover_reports_actual_unverified_input(self):
         from hyphy_engine.vdj_mixing import ShortEQInputUnverified
@@ -1203,7 +1224,14 @@ class SessionTests(unittest.TestCase):
         overlap_foreign = control=='short-eq-stream-rejected-foreign'
         overlap_failed = []
         overlap_restored = []
-        pre_fader = short_eq and control.startswith('short-eq-prefader-')
+        bass_retry = (control.removeprefix('short-eq-bass-retry-')
+                      if short_eq and control.startswith('short-eq-bass-retry-') else None)
+        bass_retry_reads = []
+        bass_retry_waits = []
+        bass_read_cutoffs = []
+        first_bass_cutoffs = []
+        native_deadlines = []
+        pre_fader = short_eq and (control.startswith('short-eq-prefader-') or bass_retry is not None)
         final_runway = short_eq and control.startswith('short-eq-final-runway-')
         late_index = 1 if control=='short-eq-final-runway-b' else 0
         final_runway_delay = []
@@ -1350,7 +1378,13 @@ class SessionTests(unittest.TestCase):
             def status(self):return {'automix':False,'decks':decks[:2]}
             def send(self,script):return send(self,script)
             def query(self,script,kind=None):return query(self,script,kind)
-            def native_deadline(self,cutoff):return nullcontext()
+            @contextmanager
+            def native_deadline(self,cutoff):
+                native_deadlines.append(min(cutoff,native_deadlines[-1]) if native_deadlines else cutoff)
+                try:
+                    yield
+                finally:
+                    native_deadlines.pop()
 
             catalog_step_budget = (lambda self,seconds:nullcontext()) if ready_priority or tail=='missing' else None
 
@@ -1378,10 +1412,20 @@ class SessionTests(unittest.TestCase):
                 start,initial,endpoint,tempo,actual_blend=fade[0];fraction=min(1,(now[0]-start)/(actual_blend*60/tempo))
                 cross[0]=initial+(endpoint-initial)*fraction
             for start,deck,key,a,b,duration in ramps.values():
-                fraction=min(1,(now[0]-start)/duration)
+                fraction=max(0,min(1,(now[0]-start)/duration))
                 controls[deck][key]=a+(b-a)*fraction
                 if key=='pitch':
                     d=decks[deck-1];d['bpm']=pool[int(d['id'])]['bpm']*(1+(controls[deck][key]-.5)*.16)
+            if bass_retry and bass_retry_reads and not bass_retry_waits and seconds==.08:
+                bass_retry_waits.append(now[0])
+                if bass_retry=='owner':
+                    s.state['copilot']['command']={'id':'operator-control','action':'hold','status':'pending'}
+                elif bass_retry=='cue':
+                    decks[1]['beatPosition']+=1
+                elif bass_retry=='low-guard':
+                    controls[1]['eq_low_freq']=.5
+                elif bass_retry=='stream-error':
+                    decks[1]['error']=True
         def telemetry(c,**kwargs):
             if overlap_failure and s.state['index'] >= 2:
                 s.update(rollingQueue=None)
@@ -1633,7 +1677,10 @@ class SessionTests(unittest.TestCase):
             elif 'repeat_start_fade' in script:
                 clock_deck,name,a,b,beats,deck,key=re.fullmatch(r"(?:deck (\d) )?repeat_start_fade '([^']+)' ([\d.]+) ([\d.]+) (\d+)bt & deck (\d) ([\w ]+)",script).groups()
                 self.assertEqual(clock_deck,deck)
-                ramps[name]=(now[0],int(deck),key,float(a),float(b),int(beats)*60/decks[int(deck)-1]['bpm'])
+                lag = 0
+                if name=='hyphy_engine_out_high':
+                    lag = {'short-eq-treble-lag':.18,'short-eq-treble-unsettled':2}.get(control,0)
+                ramps[name]=(now[0]+lag,int(deck),key,float(a),float(b),int(beats)*60/decks[int(deck)-1]['bpm'])
             elif 'repeat_stop ' in script:
                 for command in script.split(' & '):
                     name=command.split("'")[1]
@@ -1672,12 +1719,31 @@ class SessionTests(unittest.TestCase):
             if key=='get_level_peak':return source_levels.get(deck,decks[deck-1]['level'])
             if key=='get_level':
                 pre_fader_reads.append((deck,decks[deck-1]['level']))
+                if (bass_retry and s.state['index']==0 and deck==2
+                        and {'out_low','out_lead'} <= s.mixer.done and 'in_low' not in s.mixer.done):
+                    bass_retry_reads.append(now[0])
+                    if not first_bass_cutoffs:
+                        first_bass_cutoffs.append(native_deadlines[-1])
+                    if bass_retry=='insufficient':
+                        last = s.state['executionPlan']['selections'][1]['entryBeat'] + 5
+                        sleep((last-decks[1]['beatPosition'])*60/decks[1]['bpm']-.12)
+                    elif bass_retry=='late' and len(bass_retry_reads)==2:
+                        sleep(.9)
+                    elif bass_retry=='phase':
+                        decks[1]['phase']=.4
+                    elif bass_retry=='silent':
+                        return 0
+                    return .007 if len(bass_retry_reads)==1 or bass_retry=='persistent' else .022
                 if control=='short-eq-prefader-meter-drift':
                     decks[deck-1]['phase']=.4
                 if control=='short-eq-prefader-unavailable':
                     from hyphy_engine.playback import PlaybackReadTimeout
                     raise PlaybackReadTimeout('Fixture lost the pre-fader read.')
                 return 0 if control=='short-eq-prefader-silent' else .2
+            if (control=='short-eq-treble-expired' and key=='eq_high_freq'
+                    and s.handoff and s.handoff.short_fade and s.handoff.short_fade['phase']=='finishing'
+                    and deck==s.mixer.outgoing and .05<cross[0]<.95):
+                sleep(.070)
             if (short_eq and control.startswith('short-eq-endpoint-') and s.state['index']==0 and
                     s.state['phase']=='mixing' and cross[0]>=.999 and key=='get_filepath' and deck==1):
                 from hyphy_engine.playback import PlaybackReadTimeout
@@ -1706,6 +1772,15 @@ class SessionTests(unittest.TestCase):
             if key=='get_filepath':return decks[deck-1]['id']
             if key=='pitch_range':return .08
             if key=='pitch':return .5+(decks[deck-1]['bpm']/pool[int(decks[deck-1]['id'])]['bpm']-1)/.16
+            if (bass_retry in ('low-timeout','low-late') and bass_retry_waits and not bass_read_cutoffs
+                    and deck==1 and key=='eq_low_freq' and 'in_low' not in s.mixer.done):
+                self.assertTrue(native_deadlines,'Outgoing bass prerequisite read needs the original native deadline')
+                cutoff = native_deadlines[-1]
+                bass_read_cutoffs.append(cutoff)
+                sleep(cutoff-now[0]+(.01 if bass_retry=='low-late' else 0))
+                if bass_retry=='low-timeout':
+                    from hyphy_engine.dj_bridge import BridgeDeadlineReached
+                    raise BridgeDeadlineReached('Outgoing bass read reached its native deadline.')
             if (control=='short-eq-dependency-gap' and s.state['phase']=='mixing' and deck==1 and key=='eq_low_freq'
                     and 'out_low' in s.mixer.done and 'in_low' not in s.mixer.done and decks[1]['beatPosition']>=67):
                 sleep(4.9)
@@ -2012,6 +2087,8 @@ class SessionTests(unittest.TestCase):
             self.enterContext(patch.object(TransitionMixer,'verify_short_fade_controls',final_read))
         if control=='short-eq-source-loss':
             self.enterContext(patch('hyphy_engine.vdj_session.swap_for_cues',return_value=None))
+        if bass_retry:
+            record_failure = self.enterContext(patch.object(s.availability,'record',wraps=s.availability.record))
         wire = (nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved or flat_drift=='late-cleanup'
                 else patch.object(s,'send',side_effect=send))
         with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),wire,patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
@@ -2261,7 +2338,8 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual([decks[int(command.split()[1])-1]['id'] for command,_,decks in sent
                                   if command.endswith(' play_sync')],['1','2','3'])
                 return
-            elif short_eq and control not in ('short-eq','short-eq-endpoint-timeout-once','short-eq-prefader-intro',
+            elif short_eq and bass_retry!='transient' and control not in ('short-eq','short-eq-treble-lag','short-eq-treble-unsettled',
+                                               'short-eq-treble-expired','short-eq-endpoint-timeout-once','short-eq-prefader-intro',
                                                'short-eq-final-runway-a','short-eq-final-runway-b'):
                 from hyphy_engine.playback import PlaybackError
                 from hyphy_engine.vdj_session import Cancelled
@@ -2288,7 +2366,18 @@ class SessionTests(unittest.TestCase):
                           'short-eq-prefader-silent':'signal was below',
                           'short-eq-prefader-offphase':'synchronized phase could not be confirmed',
                           'short-eq-prefader-meter-drift':'synchronized phase could not be confirmed',
-                          'short-eq-prefader-unavailable':'signal reading was unavailable'}
+                          'short-eq-prefader-unavailable':'signal reading was unavailable',
+                          'short-eq-bass-retry-persistent':'signal was below',
+                          'short-eq-bass-retry-insufficient':'signal was below',
+                          'short-eq-bass-retry-late':'in_low missed its timing window',
+                          'short-eq-bass-retry-phase':'synchronized phase could not be confirmed',
+                          'short-eq-bass-retry-silent':'signal was below',
+                          'short-eq-bass-retry-owner':'lost its playback authority',
+                          'short-eq-bass-retry-cue':'playhead, tempo or crossfader moved',
+                          'short-eq-bass-retry-low-guard':'Outgoing bass was not confirmed down',
+                          'short-eq-bass-retry-low-timeout':'Outgoing bass read reached its native deadline',
+                          'short-eq-bass-retry-low-late':'in_low missed its timing window',
+                          'short-eq-bass-retry-stream-error':'A playing deck reported an error'}
                 with self.assertRaisesRegex(Cancelled if control=='short-eq-stop' else PlaybackError,errors.get(control,'')):
                     s.start(entry_cadence=[30,60])
                 self.assertEqual(sync_sources,[(2,1)])
@@ -2311,7 +2400,22 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(len(final_runway_delay),1)
                     self.assertGreater(final_runway_delay[0],6)
                     self.assertEqual(s.state['activeHandoff']['shortFade']['phase'],'overlap')
-                if pre_fader or control=='short-eq-silent':
+                if bass_retry:
+                    self.assertEqual(len(bass_retry_reads),2 if bass_retry in ('persistent','late') else 1)
+                    no_wait = bass_retry in ('insufficient','phase','silent')
+                    self.assertEqual(len(bass_retry_waits),0 if no_wait else 1)
+                    receipt = s.state['activeHandoff']
+                    self.assertEqual(receipt['steps'],['out_lead','out_low'])
+                    self.assertFalse(any("'hyphy_engine_in_low'" in cmd for cmd,_,_ in sent))
+                    record_failure.assert_not_called()
+                    if bass_retry in ('low-timeout','low-late'):
+                        self.assertEqual(bass_read_cutoffs,first_bass_cutoffs)
+                    if bass_retry=='persistent':
+                        proof = receipt['shortFade']['incomingBassRetry']
+                        self.assertEqual([proof[turn]['level'] for turn in ('first','retry')],[.007,.007])
+                    elif no_wait:
+                        self.assertNotIn('incomingBassRetry',receipt['shortFade'])
+                elif pre_fader or control=='short-eq-silent':
                     self.assertEqual(s.state['activeHandoff']['steps'],[])
                     proof = s.state['activeHandoff']['shortFade']['inputProof']
                     phase_mismatch = control in ('short-eq-prefader-offphase','short-eq-prefader-meter-drift')
@@ -2412,6 +2516,22 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(all(row['shortFade']['finalDispatchedAt']>row['shortFade']['firstDispatchedAt'] for row in transitions))
             self.assertTrue(all(row['shortFade']['incomingSignalProof']['meter']=='signal_level' for row in transitions))
             self.assertTrue(all(row['shortFade']['endpointSignalProof']['level']>.01 for row in transitions))
+            for row in transitions:
+                stage = row['shortFade']
+                treble = stage['outgoingTreble']
+                if control=='short-eq-treble-expired':
+                    self.assertEqual(treble,{'status':'unverified'})
+                    continue
+                self.assertEqual(treble['deck'],row['mixerSamples'][-1]['outgoingDeck'])
+                if control=='short-eq-treble-unsettled':
+                    self.assertEqual(treble['status'],'above-target')
+                    self.assertGreater(treble['value'],.30)
+                else:
+                    self.assertEqual(treble['status'],'verified')
+                    self.assertLessEqual(treble['value'],.30)
+                self.assertTrue(.05<treble['crossfader']<.95)
+                self.assertGreater(treble['sampledAt'],stage['finalDispatchedAt'])
+                self.assertLess(treble['sampledAt'],row['completedAt'])
             if final_runway:
                 self.assertEqual(len(final_runway_delay),1)
                 receipt = transitions[late_index]['shortFade']
@@ -2422,7 +2542,17 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual([row['shortFade']['endpointReadRetries'] for row in transitions],[1,0,0])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],
                                  ['deck 1 pause','deck 2 pause','deck 1 pause','deck 2 pause'])
-            if pre_fader:
+            if bass_retry:
+                self.assertEqual(len(bass_retry_reads),2)
+                self.assertAlmostEqual(bass_retry_reads[1]-bass_retry_reads[0],.08)
+                proof = transitions[0]['shortFade']['incomingBassRetry']
+                self.assertEqual([proof[turn]['level'] for turn in ('first','retry')],[.007,.022])
+                self.assertEqual([proof[turn]['status'] for turn in ('first','retry')],['signal-quiet','verified'])
+                self.assertLess(proof['retry']['beat'],5)
+                ramps = [at for cmd,at,_ in sent if "repeat_start_fade 'hyphy_engine_in_low'" in cmd]
+                self.assertEqual(len(ramps),3)
+                self.assertGreaterEqual(ramps[0],bass_retry_reads[1])
+            elif pre_fader:
                 self.assertIn((2,.004),pre_fader_reads)
                 early = transitions[0]['shortFade']['earlyInputProof']
                 self.assertEqual((early['clockBasis'],early['step'],early['level'],early['routedLevel']),

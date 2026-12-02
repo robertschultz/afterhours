@@ -14,6 +14,7 @@ from hyphy_engine.playback import Action, PlaybackError as BridgeError, as_bool
 from hyphy_engine.vdj_mixing import TransitionMixer
 from hyphy_engine.background_analysis import SpareLoadIdentityUnconfirmed
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
+from hyphy_engine.opening_successor import OpeningSuccessor
 from hyphy_engine import copilot_commands, cue_planner, deck_rotation, opening_recovery, tempo_planner
 from hyphy_engine.deck_rotation import TWO
 from hyphy_engine.catalog import recording_digest
@@ -217,7 +218,8 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         with s.lock:
             state=s.state
             control=state['copilot']
-            if (not state['active'] or state['phase']!='playing' or state.get('resumeBlocked')
+            cleanup_held = state.get('resumeBlocked') and (successor is None or not successor.quarantine_allows_opener())
+            if (not state['active'] or state['phase']!='playing' or cleanup_held
                     or not state.get('rollingQueue') or control.get('mode')!='leading' or control.get('held')
                     or (control.get('command') or {}).get('status')=='pending'
                     or (state['id'],(state.get('startup') or {}).get('id'),state.get('startedAt'))!=owner
@@ -257,6 +259,7 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
             raise OpeningHandoffHeld('The opening playhead did not advance continuously. The handoff is held.')
         return reading, observation_started
 
+    successor = None
     try:
         with s.lock:
             authorize()
@@ -266,13 +269,18 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         s.background_job=job
         if getattr(s.loader,'supports_scoped_load',False) is True:
             job.authorize=authorize
+        if rolling is not None and s.native_analysis and s.decks==TWO:
+            successor = OpeningSuccessor(s,rolling,startup,authorize)
         previous=None
         while not job.done:
             authorize()
-            _,remaining=observe()
+            observed_at = time.monotonic()
+            current,remaining=observe()
             if remaining<12:
                 raise OpeningHandoffHeld('The opening track is nearly finished and its measured exits are unavailable.')
             job.step(client,remaining)
+            if successor is not None and not job.done:
+                successor.step(client,job,current,remaining,observed_at=observed_at)
             progress=job.snapshot()
             s.update(backgroundAnalysis=progress)
             if progress['message']!=previous:
@@ -321,17 +329,41 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         window=cue_planner.execution_window(plan['selections'][0],current['beatPosition'],0,final=True)
         window.update(entryBeat=startup['entryBeat'],entrySeconds=startup['entrySeconds'],
                       segmentBeats=window['endBeat']-startup['entryBeat'])
+        isolated = successor is not None and successor.quarantine_allows_opener()
+        if isolated:
+            s.verify_preparation_quarantine(client)
+        opening_message = ('Opening cue verified. The isolated spare needs inspection.' if isolated
+                           else 'Opening cue verified. Finding the next track.')
         with s.lock:
             authorize()
             startup.update(status='ready',preparedAt=time.time())
             if settled:
                 startup['targetBpm'] = fitted_bpm
             s.update(order=order,**prepared,startup=copy.deepcopy(startup),mixPlans=[],
-                     backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening cue verified. Finding the next track.'})
+                     backgroundAnalysis={**job.snapshot(),'status':'ready','message':opening_message})
         if settled:
             s.event(f'Opening recording settled at its measured native tempo of {fitted_bpm:.2f} BPM.','analysis',
                     trackId=first['id'],initialBpm=started_bpm,settledBpm=fitted_bpm)
-        s.event('Opening cue verified while music played. Searching for the next compatible recording.','queue-ready')
+        s.event(opening_message,'queue-ready')
+        if successor is not None:
+            # The opener is already ready. Let only an exact, loaded spare
+            # finish within the original early analysis window.
+            successor.opener_ready()
+            while not successor.finished and successor.loading_confirmed():
+                observed_at = time.monotonic()
+                current,remaining=observe()
+                successor.step(client,job,current,remaining,observed_at=observed_at,window=window)
+                if not successor.finished:
+                    s.sleep(.04)
+            successor.close(client)
+            if successor.quarantine_allows_opener():
+                s.verify_preparation_quarantine(client)
+                if not isolated:
+                    s.update(backgroundAnalysis={**job.snapshot(),'status':'ready',
+                        'message':'Opening cue verified. The isolated spare needs inspection.'})
+            authorize()
+            successor.publish(client,observe)
+            t=s.state['telemetry']
         return order,plan,t,window
     except (BridgeError,ValueError,OSError) as exc:
         with s.lock:
@@ -339,6 +371,9 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
                 startup['status']='handoff-held'
                 s.update(startup=copy.deepcopy(startup))
         raise OpeningHandoffHeld(str(exc)) from exc
+    finally:
+        if successor is not None:
+            successor.close(client)
 
 
 def start_manual_and_prepare(session, client, order, startup, snapshot, outgoing, authorize_request, rolling):

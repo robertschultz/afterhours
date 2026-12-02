@@ -2597,8 +2597,10 @@ class DJSession:
             if (self.decks != deck_rotation.TWO or not self.state.get('resumeBlocked')
                     or pending.get('unknown') or pending.get('ramps') or pending.get('loops')
                     or not all(row.get('deck') in (3, 4) and (row.get('identityChanged') or
-                               (row.get('identityUnconfirmed') and row.get('selectionId')
-                                and not row.get('unloadRequested') and not row.get('restoreRequested')))
+                               ((row.get('identityUnconfirmed')
+                                 or (row.get('isolatedPendingLoad') and row.get('loadPending')))
+                                and row.get('selectionId') and not row.get('unloadRequested')
+                                and not row.get('restoreRequested')))
                                for row in analysis)):
                 return ()
             return tuple(row['deck'] for row in analysis)
@@ -2746,7 +2748,8 @@ class DJSession:
             with self.lock:
                 job.related_prefetch_running=False
 
-    def revise_queue(self,ids,reason='',mix_transitions=None,tempo_targets=None,preserve_prefix=0,cue_choices=None, *, source=None):
+    def revise_queue(self,ids,reason='',mix_transitions=None,tempo_targets=None,preserve_prefix=0,cue_choices=None, *,
+                     source=None, announce=True):
         """Stage a future revision without touching the playing/cued prefix."""
         with self.lock:
             s=self.state
@@ -2822,6 +2825,8 @@ class DJSession:
                 'mixTransitions':copy.deepcopy(mix_transitions),'tempoTargets':copy.deepcopy(tempo_targets),
                 'cueChoices':copy.deepcopy(cue_choices) if cue_choices else None,
                 'standingStyle':copy.deepcopy(getattr(self,'standing_style',None))}
+            if not announce:
+                return self.snapshot()
             entries=len(((prepared or {}).get('cueChoices') or {}).get('applied',[]))
             self.state['message']=('Upcoming queue updated. The prepared change will join after the current handoff.'+
                 (f" The DJ chose where {entries} record{'s' if entries!=1 else ''} come{'s' if entries==1 else ''} in." if entries else '') if prepared else
@@ -2857,7 +2862,7 @@ class DJSession:
                 return
             self.fit_prepared_prefix(state, queued, {t['id']: t for t in job.result})
 
-    def fit_prepared_prefix(self, state, queued, measured, *, complete=False):
+    def fit_prepared_prefix(self, state, queued, measured, *, complete=False, accept=None):
         order = state['order']
         ids = [t['id'] for t in order]
         tracks = queued['tracks']
@@ -2881,6 +2886,8 @@ class DJSession:
             selected, prepared = self.fit_background_tracks(state, prefix, tracks[:end],
                 [measured[t['id']] for t in tracks[len(ids):end]], protected)
             self.verify_analysis_receipts(prepared['analysis'])
+            if accept is not None and not accept(prepared):
+                return False
         except (BridgeError, ValueError, OSError):
             return False  # The remaining queue can still use ordinary preparation.
         current = self.state['queuedUpdate']
@@ -3804,7 +3811,8 @@ class DJSession:
             raise BridgeError('The paused deck cue duration could not be confirmed. Prepare the recording again.')
         return observed
 
-    def measure_cues(self,client,track,evidence,target_bpm,seconds,deck=1,isolated=None, *, timed=False):
+    def measure_cues(self,client,track,evidence,target_bpm,seconds,deck=1,isolated=None, *, timed=False,
+                     first_successor_cadence=None):
         isolated=deck in (3,4) if isolated is None else isolated is True
         if deck not in ((1,2,3,4) if isolated else (1,)):raise ValueError('Cue analysis uses paused deck A or an isolated spare deck.')
         def guard():
@@ -3853,15 +3861,30 @@ class DJSession:
                            -6000 if grid_anchor else 0,1200000)/1000)
         anchor,anchor_time=at(0,grid_anchor=True)
         span=cue_planner.excerpt_beats(seconds,target_bpm)
+        if first_successor_cadence is not None:
+            following_seconds, following_tempo = first_successor_cadence
+            if following_seconds < seconds:
+                # A long base excerpt can exclude every usable 30-second
+                # outro. Only the isolated first successor changes its span.
+                span = min(span,cue_planner.excerpt_beats(following_seconds,following_tempo))
         preferred_span=span
+        probe_budget = cue_planner.FIRST_SUCCESSOR_PROBE_LIMIT if first_successor_cadence is not None else None
         # Requested pacing can exceed a short recording's verified audio.
         # Work down through shorter complete phrases without lowering the
         # signal, grid, or replay requirements for any proposed transition.
         while span>=32:
+            if probe_budget == 0:
+                break
             policy=cue_planner.propose_offsets(evidence,rows,anchor_time,track['bpm'],target_bpm,seconds,
                                               limit=10 if timed else 8,timed=timed,span_beats=span)
             result=[]
-            for offset in policy['offsets']:
+            offsets = policy['offsets']
+            if first_successor_cadence is not None:
+                offsets = cue_planner.first_successor_offsets(
+                    offsets,span,policy['blendBeats'],*first_successor_cadence)[:probe_budget]
+            for offset in offsets:
+                if probe_budget is not None:
+                    probe_budget -= 1
                 entry,entry_time=at(offset)
                 intro,intro_time=at(offset+policy['blendBeats'])
                 exit_beat,exit_time=at(offset+policy['spanBeats'])
@@ -3895,6 +3918,8 @@ class DJSession:
                 if calibration:
                     cue['seekCalibration'] = calibration.copy()
                 result.append(cue)
+                if first_successor_cadence is not None and len(result)==cue_planner.FIRST_SUCCESSOR_CUE_LIMIT:
+                    break
             if result:
                 if span!=preferred_span:
                     self.event(f'{track["title"]}: verified a shorter {span//4}-bar excerpt for this handoff.',

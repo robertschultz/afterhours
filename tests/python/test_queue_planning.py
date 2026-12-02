@@ -3312,6 +3312,406 @@ class QueuePlanningTests(unittest.TestCase):
                                  'netsearch://ap2')
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_first_successor_prepares_on_a_second_spare_before_the_first_handoff(self):
+        import copy
+        import queue
+        from types import SimpleNamespace
+        from hyphy_engine import copilot_commands, cue_planner, deck_rotation
+        from hyphy_engine.background_analysis import BackgroundAnalysis
+        from hyphy_engine.opening_playback import OpeningHandoffHeld, prepare_rolling_opener
+        from hyphy_engine.vdj_session import Cancelled
+        from test_analysis_cleanup import CleanupPeer
+        from test_cue_planner import fixture
+
+        for outcome in ('verified','occupied','wrong-provider','changed-root','native-root','stale-receipt',
+                        'stop','late','fit-rejected','cleanup-window','fast-opener','pending-load','unsafe-pending-load',
+                        'four-deck-rotation','working-catalog','working-pinned','working-changed-at-release',
+                        'working-synced','playhead-jump','beat-jump','tempo-jump','loop-started','after-measurement-jump',
+                        'release-clock-jump','initially-frozen','frozen-program','frozen-position','frozen-beat',
+                        'early-native-loop','native-loop-at-release','unknown-loop-at-release',
+                        'next-cadence-unproven','no-following-reserve','inverse-cadence','inverse-cadence-revoked'):
+            with self.subTest(outcome=outcome):
+                if outcome!='verified':
+                    self.setUp()
+                session, native, _, _, roller = self.generic_timed_reserve(explicit=True,genre='Disco')
+                four_decks = outcome=='four-deck-rotation'
+                working = outcome.startswith('working-')
+                inverse = outcome.startswith('inverse-cadence')
+                first_interval, following_interval = (60,30) if inverse else (30,60)
+                stalled = outcome in ('initially-frozen','frozen-program','frozen-position','frozen-beat')
+                opening_deck = 1 if four_decks else 2
+                if four_decks:
+                    session.decks = deck_rotation.FOUR
+                folder = locator_digest('applemusic:')
+                session.folder = {'id':folder}
+                opener_url, successor_url = 'netsearch://ap1', 'netsearch://ap2'
+                if outcome=='wrong-provider':
+                    successor_url = 'netsearch://bp2'
+
+                def recording(template, locator, provider, number):
+                    digest = locator_digest(locator)
+                    return {**template,'id':'virtualdj:'+digest,'bpm':120,
+                            'engine':{'selection_id':digest,'folder_id':folder},
+                            'catalog':{'provider':provider,'track_id':number}}
+
+                first = recording(native['a'],opener_url,'apple-music','1')
+                provider = 'beatport' if outcome=='wrong-provider' else 'apple-music'
+                next_track = recording(native['d'],successor_url,provider,'2')
+                if working:
+                    next_track['engineChecked'] = True
+                    session.crate.upsert(next_track,source='analysis',analysis='analyzed')
+                prior = recording(native['b'],'netsearch://bp1','beatport','1')
+                roller.remember_manual_program(prior)
+                features, report, _ = fixture(2,seconds=first_interval)
+                evidence = {}
+                for deck, track in ((3,first),(4,next_track)):
+                    row = {**report['tracks'][deck-3],**track,'energyMap':{'reportDigest':f'report-{deck}','coverage':1},
+                           'points':[{'label':'realEnd','seconds':238}], 'preparationSeconds':first_interval,
+                           'timedPreparation':True}
+                    cue = row['cueCandidates'][0]
+                    opening_exit = 64+first_interval*2
+                    cue.update(entryBeat=64,entrySeconds=32,exitBeat=opening_exit,exitSeconds=opening_exit/2,
+                               endBeat=opening_exit+32,endSeconds=opening_exit/2+16)
+                    if deck==4:
+                        cue.update(introEndSeconds=48,exitBeat=128,exitSeconds=64,endBeat=160,endSeconds=80,
+                                   spanBeats=64,maxBlendBeats=32)
+                        offsets = ((0,16,32) if outcome=='next-cadence-unproven'
+                                   else (0,48) if outcome=='no-following-reserve' else (0,16,48,112))
+                        variants = []
+                        for offset in offsets:
+                            variant = {**cue,'id':f"successor-{offset}",'offsetBeats':offset}
+                            for field in ('entryBeat','exitBeat','endBeat'):
+                                variant[field] += offset
+                            for field in ('entrySeconds','exitSeconds','endSeconds'):
+                                variant[field] += offset/2
+                            variants.append(variant)
+                        row['cueCandidates'] = variants
+                    evidence[deck] = row
+                elapsed = [0.]
+                begin = time.time()
+                local_clock = SimpleNamespace(monotonic=lambda:elapsed[0],time=lambda:begin+elapsed[0])
+                startup = {'id':'interleaved','status':'analyzing','playingAt':begin,'entryBeat':64,'entrySeconds':32,
+                           'requestedIds':[first['id']],'openingId':first['id'],'deck':opening_deck,'targetBpm':120}
+                session.update(order=[first],candidates=[first,prior]+([next_track] if working else []),
+                               startup=startup.copy(),startedAt=begin,
+                               analysis=None,aiReview=None,executionPlan=None,secondsPerTrack=first_interval,
+                               entryCadence=[first_interval,following_interval])
+                lead = {'native_reference':(provider,'2'),'title':next_track['title'],'artist':next_track['artist']}
+                if working:
+                    roller.hyphy_curator = HyphyCuratorRefill(lookup=Mock(return_value=()),enabled=True,
+                        clock=local_clock.monotonic,artist_relations=Mock())
+                else:
+                    roller.hyphy_curator = Mock(enabled=True,ready_native_hints=Mock(return_value=()),
+                        completed_archive_native_hints=Mock(return_value=((lead,next_track),)))
+                prefetch = roller.prefetch_opening_hints
+
+                def ready_lookup(owner, *, verified_opener):
+                    self.assertIs(verified_opener, True)
+                    prefetch(owner)
+                    if working:
+                        curator = roller.hyphy_curator
+                        self.assertEqual(curator.archive_native_lookup.future.result(timeout=2),())
+                        self.assertEqual([row['native_reference'] for row in curator.future.result(timeout=2)],
+                                         [('apple-music','2')])
+
+                release_timeout_charged = False
+                metadata_changed = False
+                release_seek = False
+                at_release = False
+                cadence_changed = False
+                native_loop_reads = []
+
+                class DeadlinePeer(CleanupPeer):
+                    deadline = None
+
+                    @contextmanager
+                    def native_deadline(self, cutoff):
+                        previous = self.deadline
+                        self.deadline = cutoff if previous is None else min(cutoff,previous)
+                        try:
+                            yield
+                        finally:
+                            self.deadline = previous
+
+                    def query(self, script, kind=None):
+                        nonlocal release_timeout_charged, metadata_changed, release_seek, at_release, cadence_changed
+                        if (outcome=='cleanup-window' and script=='deck 4 play' and not release_timeout_charged
+                                and any(deck==4 for deck,_,_ in trace)):
+                            release_timeout_charged = True
+                            elapsed[0] += .87
+                        if (outcome=='working-changed-at-release' and script=='deck 4 play' and not metadata_changed
+                                and any(deck==4 for deck,_,_ in trace)):
+                            metadata_changed = True
+                            session.update(candidates=[first,prior,{**next_track,'remix':'Replaced working edition'}])
+                        if (outcome=='release-clock-jump' and script=='deck 4 play'
+                                and any(deck==4 for deck,_,_ in trace)):
+                            release_seek = True
+                        if (outcome in ('native-loop-at-release','unknown-loop-at-release') and script=='deck 4 play'
+                                and any(deck==4 for deck,_,_ in trace)):
+                            at_release = True
+                        if (outcome=='inverse-cadence-revoked' and script=='deck 4 play' and not cadence_changed
+                                and any(deck==4 for deck,_,_ in trace)):
+                            cadence_changed = True
+                            session.update(entryCadence=[60,60],entryCadenceRevision='changed-cadence')
+                        if self.deadline is not None and elapsed[0] >= self.deadline:
+                            raise BridgeDeadlineReached('Injected native deadline')
+                        if script==f'deck {opening_deck} loop':
+                            native_loop_reads.append(self.deadline)
+                            if at_release and outcome=='unknown-loop-at-release':
+                                raise PlaybackReadTimeout('Native loop read did not reply.')
+                            return outcome=='early-native-loop' or at_release
+                        return super().query(script,kind)
+
+                peer = DeadlinePeer()
+                if outcome=='occupied':
+                    peer.values.update({'deck 4 loaded':True,'deck 4 get_filepath':'/Fixture/Operator.flac'})
+                trace = []
+                loads = []
+                children = []
+                changed = False
+
+                def observe():
+                    nonlocal changed
+                    if not changed and elapsed[0] >= 8:
+                        changed = True
+                        if outcome=='changed-root':
+                            session.folder = {'id':locator_digest('beatport:')}
+                        elif outcome=='stop':
+                            session.cancel.set()
+                        elif outcome=='working-pinned':
+                            session.update(setPins=[next_track['id']])
+                    changed_clock = 8 <= elapsed[0] < 8.2
+                    seeking = release_seek or changed_clock and outcome in ('playhead-jump','after-measurement-jump')
+                    beat_jump = changed_clock and outcome=='beat-jump'
+                    synced = outcome in ('working-synced','playhead-jump','beat-jump','tempo-jump',
+                                         'loop-started','after-measurement-jump','release-clock-jump') or stalled
+                    movement = max(0,elapsed[0]-.28) if outcome=='initially-frozen' else elapsed[0]
+                    position_seconds = 0 if outcome in ('frozen-program','frozen-position') else movement
+                    beat_seconds = 0 if outcome in ('frozen-program','frozen-beat') else movement
+                    current = {'deck':opening_deck,'id':first['id'],'playing':True,'loaded':True,
+                               'bpm':121 if changed_clock and outcome=='tempo-jump' else 120,
+                               'phaseClock':elapsed[0],'sync':synced,
+                               'controls':{'loop':changed_clock and outcome=='loop-started'},
+                               'position':32+position_seconds+(4 if seeking else 0),
+                               'beatPosition':64+2*beat_seconds+(8 if seeking or beat_jump else 0)}
+                    paused = {'deck':3-opening_deck,'id':prior['id'],'playing':False,'loaded':True}
+                    decks = [current,paused] if four_decks else [paused,current]
+                    if four_decks:
+                        decks.extend({'deck':deck,'playing':False,'loaded':peer.values[f'deck {deck} loaded']}
+                                     for deck in (3,4))
+                    session.update(telemetry={'sampledAt':time.time(),'crossfader':opening_deck-1,'decks':decks})
+                    return current, 200-elapsed[0]
+
+                def load(client, deck, handle, digest, scope, target, *, dispatch, **options):
+                    self.assertIs(client,peer)
+                    self.assertTrue(options['require_empty'])
+                    self.assertEqual(scope,folder)
+                    url = opener_url if deck==3 else successor_url
+                    self.assertEqual(handle.value_for(digest),url)
+                    if deck==4 and outcome=='initially-frozen':
+                        self.assertGreater(elapsed[0],.28)
+                    dispatch(f'deck {deck} load')
+                    loads.append((deck,elapsed[0]))
+                    if deck==3 or outcome not in ('pending-load','unsafe-pending-load'):
+                        peer.values.update({f'deck {deck} loaded':True,f'deck {deck} get_filepath':url})
+
+                def claim(client, deck, action, *, dispatch):
+                    self.assertIs(client,peer)
+                    if peer.values[f'deck {deck} play'] or peer.values[f'deck {deck} loaded']:
+                        return None, False
+                    return dispatch(action), True
+
+                def child(owner, revision, tracks, cache, *, deck):
+                    job = BackgroundAnalysis(owner,revision,tracks,cache,deck=deck)
+                    children.append(job)
+                    identity = tracks[0]['engine']['selection_id']
+                    started = elapsed[0]
+                    complete = (6 if outcome=='fast-opener' else 19.36) if deck==3 else (
+                        20.7 if outcome=='late' else 4 if outcome=='after-measurement-jump' else 19.4)
+
+                    def native_slice(client, runway, kind, script, argument):
+                        response = queue.Queue()
+                        job.pending.put((kind,script,argument,response))
+                        BackgroundAnalysis.step(job,client,runway)
+                        return response.get_nowait()
+
+                    def service(client, runway):
+                        if job.thread is None:
+                            job.acquire(client)
+                            job.thread = Mock()
+                            result = native_slice(client,runway,'load','',{'browserEpoch':0,'track':tracks[0],
+                                'folderId':folder,'located':(job.exact_preparation,object())})
+                            self.assertIsNone(result)
+                            return
+                        if deck==4 and outcome in ('pending-load','unsafe-pending-load'):
+                            if elapsed[0]-started >= 5:
+                                if outcome=='unsafe-pending-load':
+                                    peer.values['deck 4 volume'] = .27
+                                job.error='The muted native load did not settle.'
+                                job.done=True
+                            return
+                        if job.loaded is None and elapsed[0]-started >= (.04 if stalled else 1.8):
+                            job.loaded = identity  # Simulated exact post-Load native reply.
+                        if elapsed[0]-started < complete:
+                            return
+                        result = native_slice(client,runway,'send',f'deck {deck} effect_button 1 1',None)
+                        self.assertIsNone(result)
+                        trace.append((deck,elapsed[0],session.state['startup']['status']))
+                        if deck==3:
+                            job.result = [evidence[deck]]
+                            job.done = True
+                        else:
+                            job.run()
+                    job.step = service
+                    return job
+
+                def decoded(_client, track, sound_end, *, deck, **_options):
+                    self.assertEqual((deck,track['id'],sound_end),(4,next_track['id'],238))
+                    return {'recordingId':track['engine']['selection_id'],'reportDigest':'report-4',
+                            'verifiedAt':begin-1 if outcome=='stale-receipt' else local_clock.time(),
+                            'method':'two-stable-scans-and-native-sound-end'}
+
+                def read_scan(digest):
+                    for source in evidence.values():
+                        if digest==source['engine']['selection_id']:
+                            return {'features':features},source['energyMap']['reportDigest']
+
+                observe()
+                fit = (Mock(return_value=False) if outcome=='fit-rejected' else session.fit_prepared_prefix)
+                read_folder = {'id':locator_digest('beatport:') if outcome=='native-root' else folder}
+                with (patch('hyphy_engine.opening_successor.time',local_clock),
+                      patch('hyphy_engine.opening_playback.time',local_clock),
+                      patch('hyphy_engine.preparation_pool.BackgroundAnalysis',side_effect=child),
+                      patch('hyphy_engine.cue_planner.read_scan',side_effect=read_scan),
+                      patch('hyphy_engine.background_analysis.dispatch_empty_spare',side_effect=claim),
+                      patch('hyphy_engine.background_analysis.track_analysis',return_value={'tracks':[evidence[4]]}),
+                      patch('hyphy_engine.background_analysis.scan_track',side_effect=decoded) as scan,
+                      patch.object(DJSession,'analyze_deck',return_value=next_track),
+                      patch.object(DJSession,'measure_cues',return_value=evidence[4]['cueCandidates']) as cues,
+                      patch.object(session.loader,'dispatch_restored',side_effect=load),
+                      patch.object(session.catalog,'folder',return_value=read_folder),
+                      patch.object(session,'fit_prepared_prefix',side_effect=fit),
+                      patch.object(roller,'prefetch_opening_hints',side_effect=ready_lookup),
+                      patch.object(session,'sleep',side_effect=lambda seconds:elapsed.__setitem__(0,elapsed[0]+seconds))):
+                    args = session,peer,session.snapshot(),startup,[first],observe,roller
+                    if outcome=='stop':
+                        with self.assertRaises(Cancelled):
+                            prepare_rolling_opener(*args)
+                    elif outcome=='unsafe-pending-load':
+                        with self.assertRaises(OpeningHandoffHeld):
+                            prepare_rolling_opener(*args)
+                    else:
+                        _, _, _, window = prepare_rolling_opener(*args)
+                        self.assertEqual(session.state['startup']['status'],'ready')
+                self.assertTrue(session.state['telemetry']['decks'][opening_deck-1]['playing'])
+                self.assertTrue(all(command.startswith(('deck 3 ','deck 4 ')) for command in peer.commands))
+                self.assertFalse(any(command.endswith(' play') for command in peer.commands))
+                self.assertEqual([row['id'] for row in session.state['order']],[first['id']])
+                pending = session.state['queuedUpdate']
+                if outcome in ('verified','cleanup-window','working-catalog','working-synced','initially-frozen',
+                               'inverse-cadence'):
+                    self.assertEqual([deck for deck,_ in loads],[3,4])
+                    self.assertLess(loads[1][1],trace[0][1])
+                    self.assertEqual([sample[2] for sample in trace],['analyzing','ready'])
+                    self.assertLess(trace[1][1],22)
+                    self.assertGreater(trace[0][1]+19.4,30)
+                    self.assertEqual(pending['status'],'ready')
+                    self.assertEqual(pending['rollingTrackId'],next_track['id'])
+                    self.assertEqual(pending['protectedIds'],[first['id']])
+                    self.assertTrue(session.queue_revision_authorized(pending))
+                    compiled = pending['prepared']['executionPlan']
+                    proposed = {**session.snapshot(),**pending['prepared'],
+                                'executionPlan':{**compiled,'applied':True}}
+                    current = session.state['telemetry']['decks'][1]
+                    scheduled = copilot_commands.retime(proposed,current,compiled['transitions'][0]['fadeBeats'],
+                                    entry_interval=first_interval,actual_entry=window,continuation=True)
+                    self.assertEqual(scheduled['plannedEntryInterval'],first_interval)
+                    incoming = compiled['selections'][1]
+                    next_window = copilot_commands.retime({**proposed,'index':1},
+                        {'id':next_track['id'],'bpm':compiled['tempoSchedule'][1]['toBpm'],
+                         'beatPosition':incoming['entryBeat']+12},16,entry_interval=following_interval,continuation=True)
+                    if inverse:
+                        self.assertLessEqual(abs(next_window['plannedEntryInterval']-following_interval),
+                                             cue_planner.TIMED_CUE_FIT_SECONDS)
+                    else:
+                        self.assertEqual(next_window['plannedEntryInterval'],following_interval)
+                    scoped = pending['prepared']['analysis']['tracks'][1]
+                    self.assertEqual(scoped['cuePreparationScope'],cue_planner.FIRST_SUCCESSOR_CUE_SCOPE)
+                    self.assertFalse(cue_planner.cached_cue_preparation(scoped,first_interval,True))
+                    self.assertNotIn(next_track['id'],session.analysis_cache)
+                    self.assertTrue(copilot_commands.continuation_runway(
+                        pending['prepared']['analysis'],session.state['telemetry']['decks'][1]))
+                    scan.assert_called_once()
+                    self.assertEqual(release_timeout_charged,outcome=='cleanup-window')
+                    if release_timeout_charged:
+                        self.assertGreater(elapsed[0],22)
+                else:
+                    self.assertIsNone(pending)
+                    if outcome in ('occupied','wrong-provider','four-deck-rotation',
+                                   'frozen-program','frozen-position','frozen-beat','early-native-loop'):
+                        self.assertEqual([deck for deck,_ in loads],[3])
+                    else:
+                        self.assertEqual([deck for deck,_ in loads],[3,4])
+                    if outcome not in ('stale-receipt','fit-rejected','native-root',
+                                       'working-changed-at-release','after-measurement-jump','release-clock-jump',
+                                       'native-loop-at-release','unknown-loop-at-release',
+                                       'next-cadence-unproven','no-following-reserve','inverse-cadence-revoked'):
+                        scan.assert_not_called()
+                    if outcome in ('after-measurement-jump','release-clock-jump'):
+                        scan.assert_called_once()
+                    self.assertFalse(any('Upcoming tracks queued' in event['text']
+                                         for event in session.state['events']))
+                if outcome in ('pending-load','unsafe-pending-load'):
+                    self.assertTrue(session.state['resumeBlocked'])
+                    retained, = session.state['cleanupPending']['analysis']
+                    self.assertEqual((retained['deck'],retained['selectionId']),(4,next_track['engine']['selection_id']))
+                    self.assertTrue(retained['loadPending'])
+                    self.assertFalse(retained['restoreRequested'])
+                    self.assertFalse(any('unload' in script for script in peer.commands if script.startswith('deck 4 ')))
+                    if outcome=='pending-load':
+                        self.assertTrue(retained['isolatedPendingLoad'])
+                        self.assertEqual(session.quarantined_preparation_decks(),(4,))
+                        self.assertEqual(session.state['startup']['status'],'ready')
+                        self.assertIn('isolated spare needs inspection',session.state['backgroundAnalysis']['message'])
+                    else:
+                        self.assertNotIn('isolatedPendingLoad',retained)
+                        self.assertEqual(session.quarantined_preparation_decks(),())
+                        self.assertEqual(session.state['startup']['status'],'handoff-held')
+                        self.assertEqual(peer.values['deck 4 volume'],.27)
+                else:
+                    self.assertFalse(any(job.owned for job in children if job.deck==4))
+                if outcome=='fast-opener':
+                    self.assertLess(elapsed[0],9)
+                if four_decks:
+                    roller.hyphy_curator.ready_archive_native_hints.assert_called_once()
+                    roller.hyphy_curator.completed_archive_native_hints.assert_not_called()
+                    self.assertFalse(any(script.startswith('deck 4 ') for script in peer.commands))
+                    self.assertLess(elapsed[0],19.6)
+                if working:
+                    roller.hyphy_curator.lookup.assert_not_called()
+                    progress = [event for event in session.state['events']
+                                if event.get('stage') in ('first-successor-decode-started','first-successor-prepared')]
+                    self.assertEqual(len(progress),2 if outcome in ('working-catalog','working-synced') else 1)
+                    self.assertEqual({event['source'] for event in progress},{'working-catalog'})
+                    self.assertFalse(any(successor_url in str(event) for event in progress))
+                    known = next(row for row in session.state['candidates'] if row['id']==next_track['id'])
+                    if outcome=='working-changed-at-release':
+                        self.assertEqual(known['remix'],'Replaced working edition')
+                    else:
+                        self.assertIs(known,next_track)
+                if outcome=='occupied':
+                    self.assertEqual(peer.values['deck 4 get_filepath'],'/Fixture/Operator.flac')
+                if inverse:
+                    self.assertEqual(cues.call_args.args[4],60)
+                    self.assertEqual(cues.call_args.kwargs['first_successor_cadence'],(30,120))
+                    scan.assert_called_once()
+                    self.assertEqual(cadence_changed,outcome=='inverse-cadence-revoked')
+                if outcome in ('early-native-loop','native-loop-at-release','unknown-loop-at-release'):
+                    self.assertEqual(len(native_loop_reads),1 if outcome=='early-native-loop' else 2)
+                    self.assertTrue(all(deadline is not None for deadline in native_loop_reads))
+                    self.assertIs(session.state['telemetry']['decks'][opening_deck-1]['controls']['loop'],False)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_archive_preflight_frozen_route_rejects_batch_and_reads_next_ranked_lead(self):
         from hyphy_engine.record_crate import RecordCrate
 

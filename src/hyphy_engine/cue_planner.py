@@ -16,6 +16,10 @@ from hyphy_engine.vdj_mixing import transition_recipe
 
 
 VERSION = 'afterhours.cues.v1'
+FIRST_SUCCESSOR_CUE_SCOPE = 'first-successor'
+FIRST_SUCCESSOR_CUE_LIMIT = 4
+FIRST_SUCCESSOR_PROBE_LIMIT = 6
+TIMED_CUE_FIT_SECONDS = 2
 
 
 def cadence_interval(pattern, index, anchor=0):
@@ -68,6 +72,7 @@ def padded_cue_duration(saved, energy):
 
 def cached_cue_preparation(cached, seconds, timed):
     if (not cached or not cached.get('cueCandidates') or cached.get('preparationSeconds') != seconds
+            or cached.get('cuePreparationScope')==FIRST_SUCCESSOR_CUE_SCOPE
             or bool(cached.get('timedPreparation')) != timed):
         return False
     return (not timed or not padded_cue_duration(cached.get('duration'),cached.get('energyMap'))
@@ -143,6 +148,17 @@ def propose_offsets(evidence, rows, anchor_seconds, bpm, target_bpm, seconds, li
             ranked.append(offset)
     return {'offsets':sorted(ranked), 'spanBeats':span, 'blendBeats':blend,
             'medianRmsDb':round(median,2)}
+
+def first_successor_offsets(offsets, span, blend, following_seconds, tempo):
+    """Probe an early entry, a cadence-near outro, and a reserve outro first."""
+    if not offsets:
+        return ()
+    target = offsets[0] + following_seconds * tempo / 60 - span
+    shift = max(0,blend-16)
+    ready = sorted(offsets,key=lambda offset:(max(0,offset-target,target-offset-shift),
+                                             abs(offset-target),offset))
+    return tuple(dict.fromkeys((offsets[0],ready[0],offsets[-1],*offsets[:2],
+                               *ready[1:2],*offsets[-2:-1],*offsets)))
 
 
 def bass_bars(rows, start, end, beats):
@@ -576,10 +592,11 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                     continue
                 fit = error(candidate_plan, index)
                 old = errors[index]
-                if fit > 2 or (old <= 2 and fit >= old-.05):
+                if fit > TIMED_CUE_FIT_SECONDS or (old <= TIMED_CUE_FIT_SECONDS and fit >= old-.05):
                     continue
                 other_errors = {i:error(candidate_plan,i) for i in affected if i != index}
-                if any(value > errors[i]+.05 or (errors[i] <= 2 < value) for i,value in other_errors.items()):
+                if any(value > errors[i]+.05 or (errors[i] <= TIMED_CUE_FIT_SECONDS < value)
+                       for i,value in other_errors.items()):
                     continue
                 cues, chosen, fitted_review, plan = draft, selections, candidate_review, candidate_plan
                 errors = {**other_errors, index:fit}

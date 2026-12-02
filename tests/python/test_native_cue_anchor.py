@@ -3,7 +3,9 @@ import threading
 import unittest
 from unittest.mock import patch
 
+from hyphy_engine import copilot_commands, cue_planner
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.opening_successor import OpeningSuccessor
 from test_cue_planner import fixture
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession
@@ -64,13 +66,72 @@ class PausedGridPeer:
 
 
 class NativeCueAnchorTests(unittest.TestCase):
-    def measure(self, peer, seconds=30):
+    def measure(self, peer, seconds=30, **options):
         rows, report, _ = fixture(count=1)
         report['tracks'][0]['duration'] = peer.duration
         track = {**report['tracks'][0], 'engine': {'selection_id': identity(peer.locator)}}
         session = DJSession(threading.Lock())
         with patch('hyphy_engine.cue_planner.measured_rows', return_value=rows), patch.object(session, 'sleep'):
-            return session.measure_cues(peer, track, report['tracks'][0], 155, seconds, deck=3)
+            return session.measure_cues(peer, track, report['tracks'][0], 155, seconds, deck=3, **options)
+
+    def test_first_successor_replays_four_verified_cues_with_cadence_and_recovery_outros(self):
+        whole = self.measure(PausedGridPeer(anchor=.25),timed=True)
+        peer = PausedGridPeer(anchor=.25)
+        bounded = self.measure(peer,timed=True,first_successor_cadence=(60,155))
+        self.assertEqual(len(whole),10)
+        self.assertEqual(len(bounded),4)
+        self.assertTrue(all(cue['replayVerified'] for cue in bounded))
+        self.assertEqual(bounded[0]['id'],whole[0]['id'])
+        continuation = bounded[0]['entryBeat']+155
+        following = copilot_commands.verified_outro([bounded[1]],bounded[0]['entryBeat']+24,
+            continuation,16,allow_bar_shift=True)
+        self.assertLessEqual(abs(following['exitBeat']-continuation),4)
+        self.assertGreater(bounded[2]['exitBeat'],continuation+16)
+        self.assertEqual(sum(command.endswith('%') for command in peer.commands),4)
+
+    def test_first_successor_stops_after_six_native_attempts_when_replays_are_rejected(self):
+        class WrongReplayPeer(PausedGridPeer):
+            def query(self, script, kind=None):
+                value = super().query(script,kind)
+                if script=='deck 3 get_beatpos' and self.stage=='replay':
+                    return value+1
+                return value
+        peer = WrongReplayPeer(anchor=.25)
+        with self.assertRaisesRegex(BridgeError,'No usable measured excerpt'):
+            self.measure(peer,timed=True,first_successor_cadence=(60,155))
+        self.assertEqual(sum(command.endswith('%') for command in peer.commands),6)
+
+    def test_first_successor_on_sixty_second_base_proves_a_thirty_second_following_outro(self):
+        ordinary = self.measure(PausedGridPeer(anchor=.25),seconds=60,timed=True)
+        bounded = self.measure(PausedGridPeer(anchor=.25),seconds=60,timed=True,first_successor_cadence=(30,155))
+        self.assertEqual({cue['spanBeats'] for cue in ordinary},{128})
+        self.assertEqual({cue['spanBeats'] for cue in bounded},{64})
+        self.assertEqual(len(bounded),4)
+        entry = bounded[0]['entryBeat']
+        target = entry+30*155/60
+        following = copilot_commands.verified_outro(bounded,entry+24,target,16,allow_bar_shift=True)
+        self.assertLessEqual(abs(following['exitBeat']-target)*60/155,cue_planner.TIMED_CUE_FIT_SECONDS)
+        self.assertGreaterEqual(copilot_commands.verified_outro(
+            bounded,target+16,target+16,16,allow_bar_shift=True)['exitBeat'],target+16)
+
+    def test_first_successor_uses_the_same_two_second_fit_as_the_ordinary_planner(self):
+        successor = OpeningSuccessor(None,None,{},None)
+        successor.track = {'id':'second'}
+        successor.scope = (None,(None,(30,60),0))
+        for bpm, beat_error, accepted in ((110,4,False),(110,3,True),(120,4,True)):
+            with self.subTest(bpm=bpm,beat_error=beat_error):
+                # Neither window may be shifted earlier, and each leaves the
+                # full native 16-beat measured fade. The later one is reserve.
+                windows = [{'replayVerified':True,'exitBeat':bpm+offset,'endBeat':bpm+offset+16,
+                            'exitSeconds':(bpm+offset)*60/bpm,'endSeconds':(bpm+offset+16)*60/bpm,
+                            'maxBlendBeats':16} for offset in (beat_error,28)]
+                prepared = {'executionPlan':{
+                    'selections':[{}, {'trackId':'second','entryBeat':0,'maxBlendBeats':16}],
+                    'tempoSchedule':[{}, {'toBpm':bpm,'startOffsetBeats':4,'durationBeats':0,'settleBeats':8}],
+                    'transitions':[{'fadeBeats':16}]},
+                    'analysis':{'tracks':[{}, {'id':'second','cueCandidates':windows,
+                                               'cuePreparationScope':cue_planner.FIRST_SUCCESSOR_CUE_SCOPE}]}}
+                self.assertIs(successor.proves_following_exit(prepared),accepted)
 
     def test_negative_native_anchor_keeps_actual_grid_and_all_cues_in_audio(self):
         peer = PausedGridPeer()

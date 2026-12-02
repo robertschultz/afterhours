@@ -2594,11 +2594,15 @@ class DJSession:
         """A new playing loop: the browser may show anything, so the dig searches its name again."""
         self._dig_resume=True
 
-    def service_catalog(self,client,seconds_available,*,lookahead_seconds=0):
+    def service_catalog(self,client,seconds_available,*,lookahead_seconds=0,explicit_retry_deadline=None):
         job=self.catalog_job
         # Audio timing has priority. Metadata work never loads a deck and stops
         # well before the beat-critical handoff. It resumes after that handoff.
         if not job or job.done:return
+        if isinstance(getattr(job,'timed_tail_retry_scope',None),tuple):
+            remaining = (max(0,explicit_retry_deadline-time.monotonic())
+                         if explicit_retry_deadline is not None else 0)
+            seconds_available = min(seconds_available,remaining)
         rolling=getattr(job,'rolling',False)
         if (rolling is True or isinstance(getattr(job,'timed_scope',None),tuple)) and not self.state.get('rollingQueue'):
             job.finish(str(RollingCatalogRevoked()))
@@ -3431,11 +3435,16 @@ class DJSession:
                 replaceable = len(quarantined) == 1 and (replaceable or queued.get('analysisMissId'))
             if not staged and not (rolling and (not queued or replaceable)):
                 return 0
+            return self.recording_preparation_runway(track['id'],current)
+
+    def recording_preparation_runway(self, track_id, current):
+        """Physical playback runway independent of the queue status."""
+        with self.lock:
             # Native console controls can temporarily omit duration during
             # background waveform work. Replay-verified analysis for this
             # exact recording remains valid when that optional read drops.
             measured=next((row.get('duration') for row in (self.state.get('analysis') or {}).get('tracks',[])
-                           if row['id']==track['id']),None)
+                           if row['id']==track_id),None)
         position=current.get('position')
         if type(position) not in (int,float) or not math.isfinite(position) or position<0:
             return 0
@@ -6098,17 +6107,26 @@ class DJSession:
                                 return_to_verified_exit=bool(planned)
                                 revised_final=True;break
                     discovery_slack = min(slack, exit_runway) if final_rolling else slack
+                    explicit_retry_deadline = None
                     if rolling:
-                        clock_elapsed = time.monotonic()-observed_at
+                        now = time.monotonic()
+                        clock_elapsed = now-observed_at
                         options = {'lookahead_seconds':lookahead_slack-clock_elapsed}
                         if (can_budget_catalog and final_rolling and has_rolling_lease
                                 and (not timed_rolling or self.state.get('curatorOpeningGenres'))):
                             # A tail lookup is bounded by the measured exit, whether
                             # it outlives a pending Curator request or an empty native page.
                             options['tail_runway'] = max(0,exit_runway-clock_elapsed)
+                            if timed_rolling:
+                                physical = self.recording_preparation_runway(track['id'],current)
+                                explicit_retry_deadline = observed_at + min(exit_runway,physical)
+                                options['tail_runway'] = max(0,explicit_retry_deadline-now)
+                                rolling.rearm_held_explicit_genre_tail(self,current,options['tail_runway'])
                         rolling.tick(self,discovery_slack,**options)
-                    self.service_catalog(client,discovery_slack,
-                                         lookahead_seconds=lookahead_slack-(time.monotonic()-observed_at))
+                    catalog_options = {'lookahead_seconds':lookahead_slack-(time.monotonic()-observed_at)}
+                    if isinstance(getattr(self.catalog_job,'timed_tail_retry_scope',None),tuple):
+                        catalog_options['explicit_retry_deadline'] = explicit_retry_deadline
+                    self.service_catalog(client,discovery_slack,**catalog_options)
                     self.service_dig(client,discovery_slack)
                     job = self.background_job
                     if entry_cadence and job and not job.done and slack >= 14:

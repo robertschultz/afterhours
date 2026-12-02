@@ -33,6 +33,7 @@ EXPLICIT_RESERVE_WITNESS_SECONDS = 120
 ORDINARY_RELATED_SEARCH_SECONDS = 4
 ORDINARY_RELATED_MAX_ROWS = 4
 ORDINARY_TAIL_CATALOG_SECONDS = 8
+EXPLICIT_TAIL_RETRY_BUDGET = TIMED_CATALOG_RESERVE_SECONDS + ORDINARY_TAIL_CATALOG_SECONDS
 EXPLICIT_RESERVE_BOOTSTRAP_SECONDS = RELATED_PREFETCH_YIELD_SECONDS + ORDINARY_TAIL_CATALOG_SECONDS
 ORDINARY_TAIL_CATALOG_ROWS = 12
 GENRE_REDIRECT_SECONDS = 5
@@ -934,14 +935,13 @@ class RollingQueue:
             retry_scope = (self.explicit_genre_tail_scope(session)
                            if timed_genres and not (era or trajectory or redirect or direction_limit) else None)
             retry_runway = min(slack, tail_runway)
-            retry_budget = TIMED_CATALOG_RESERVE_SECONDS + ORDINARY_TAIL_CATALOG_SECONDS
             retry = self.timed_genre_tail_retry
             if retry_scope and retry and retry[0] == retry_scope and retry[1] is not None:
                 now = monotonic()
-                if retry_runway >= retry_budget and now < retry[1]:
+                if retry_runway >= EXPLICIT_TAIL_RETRY_BUDGET and now < retry[1]:
                     return
                 self.timed_genre_tail_retry = (retry_scope, None)
-                if (retry_runway >= retry_budget
+                if (retry_runway >= EXPLICIT_TAIL_RETRY_BUDGET
                         and self.search(session,state,order,style,True,low_reserve=True,tail_retry_scope=retry_scope)):
                     return
             if reserve_allowed and self.start_timed_reserve_page(session,state,order,style):
@@ -963,15 +963,7 @@ class RollingQueue:
                     and self.hyphy_curator.enabled and not (direction_limit or era or trajectory or redirect
                                                             or requested_era(state) or timed_genres)):
                 searching = self.search(session,state,order,style,True,inferred_genre_page=True)
-            if (not searching and retry_scope and (not retry or retry[0] != retry_scope)
-                    and retry_runway >= retry_budget + NATIVE_GENRE_PAGE_COOLDOWN
-                    and catalog and catalog.done and getattr(catalog,'genre_page_exhausted',False) is True
-                    and getattr(catalog,'genre_page',None) and catalog.genre_page[-1] == normalized(genre_brief[0])
-                    and getattr(catalog,'timed_scope',None) == scope):
-                self.timed_genre_tail_retry = (retry_scope, monotonic() + NATIVE_GENRE_PAGE_COOLDOWN)
-                session.update(rollingQueue={'status':'searching','reason':'native-genre-tail-retry'})
-                session.event('The catalog page is exhausted. A same-genre retry is scheduled while the current track plays.',
-                              'queue',stage='native-genre-tail-retry')
+            if not searching and retry_scope and self.schedule_explicit_genre_tail_retry(session,retry_scope,retry_runway):
                 return
             if not searching and state['rollingQueue'].get('status') != 'held':
                 session.update(rollingQueue={'status':'held',**({'reason':'no-verified-style-or-catalog'}
@@ -981,13 +973,50 @@ class RollingQueue:
     def explicit_genre_tail_scope(session):
         state = session.state
         order = state['order']
-        if (not timed_refill_allowed(state) or state['phase'] != 'playing' or state.get('resumeBlocked')
+        if (not order or not timed_refill_allowed(state) or state['phase'] != 'playing' or state.get('resumeBlocked')
                 or state.get('queuedUpdate') or session.background_job or not ordinary_curator_allowed(state)
                 or len(order) - state['index'] != 1 or len(requested_opening_genres(state)) != 1
                 or requested_era(state) or genre_trajectory.refill_target(state) or genre_redirect.active(state)):
             return None
         scope = timed_reserve_scope(state,session.folder)
         return (scope,state['index'],order[-1]['id']) if scope[-1] else None
+
+    def schedule_explicit_genre_tail_retry(self, session, scope, runway):
+        """Use a completed empty page only as evidence to search fresh in the same scope."""
+        if not finite(runway) or runway < EXPLICIT_TAIL_RETRY_BUDGET + NATIVE_GENRE_PAGE_COOLDOWN:
+            return False
+        retry = self.timed_genre_tail_retry
+        if retry and retry[0] == scope:
+            return False
+        state = session.state
+        genres = requested_opening_genres(state)
+        catalog_scope = scope[0][0]
+        folder = catalog_scope[2]
+        feedback = playback_feedback_scope({**state,'catalogFolder':session.folder})
+        page = (*feedback, dj_settings.selection_epoch(state), genres, scope[0], normalized(genres[0]))
+        job = session.catalog_job
+        if (not job or not job.done or getattr(job,'genre_page_exhausted',False) is not True
+                or job.matched != 0 or job.timed_scope != catalog_scope or job.genre_page != page
+                or job.required_folder != folder or (job.folder or {}).get('id') != folder):
+            return False
+        self.timed_genre_tail_retry = (scope, monotonic() + NATIVE_GENRE_PAGE_COOLDOWN)
+        session.update(rollingQueue={'status':'searching','reason':'native-genre-tail-retry'})
+        session.event('The catalog page is exhausted. A same-genre retry is scheduled while the current track plays.',
+                      'queue',stage='native-genre-tail-retry')
+        return True
+
+    def rearm_held_explicit_genre_tail(self, session, current, verified_runway):
+        """Reopen the catalog retry window when a held penultimate page reaches the tail."""
+        with session.lock:
+            if (session.state.get('rollingQueue') != {'status':'held'} or not self.hyphy_curator.enabled
+                    or session.cancel.is_set() or not finite(verified_runway)
+                    or EXPLICIT_ROTATION_LIMIT.search(normalized(session.state.get('agentDirection')))):
+                return False
+            scope = self.explicit_genre_tail_scope(session)
+            if not scope or current.get('id') != scope[-1] or current.get('playing') is not True:
+                return False
+            runway = min(verified_runway, session.recording_preparation_runway(scope[-1],current))
+            return self.schedule_explicit_genre_tail_retry(session,scope,runway)
 
     @staticmethod
     def matches_era(era, lead, track):

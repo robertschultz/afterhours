@@ -45,7 +45,7 @@ from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis, fresh_curator_recording_ids
 from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
-from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
+from hyphy_engine.record_crate import EXACT_RECALL_LIMIT, RecordCrate, WORKING_LIMIT
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.dj_discovery import normalized
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
@@ -433,13 +433,18 @@ class DJSession:
 
     def _trim_candidates(self, preferred=()):
         """Bound planning memory while retaining all selected/loaded records."""
-        protected = {t['id'] for t in self.state.get('order', [])}
+        self.state['candidates'] = self._bounded_candidates(self.state['candidates'], preferred=preferred)
+        kept = {track['id'] for track in self.state['candidates']}
+        self.positions = {tid: value for tid, value in self.positions.items() if tid in kept}
+
+    def _bounded_candidates(self, records, *, preferred=(), preserve=()):
+        protected = set(preserve)
+        protected.update(t['id'] for t in self.state.get('order', []))
         protected.update(t['id'] for t in (self.state.get('queuedUpdate') or {}).get('tracks', []))
         protected.update((self.state.get('setlist') or {}).get('lockedIds', []))
         protected.update(self.state.get('setPins',[]))
         protected.update(t['id'] for t in self.state.get('timedContinuation', []))
         protected.update(t.get('id') for t in (self.state.get('telemetry') or {}).get('decks', []) if t.get('loaded'))
-        records = self.state['candidates']
         kept = {t['id'] for t in records if t['id'] in protected}
         listened = {t['id'] for t in self.state.get('order', [])[:max(0, self.state.get('index', -1))]}
         limit = WORKING_LIMIT + len(listened & kept) if self.state.get('rollingQueue') else WORKING_LIMIT
@@ -450,8 +455,43 @@ class DJSession:
         room = max(0, limit - len(kept))
         extras = [t['id'] for t in records if t['id'] not in kept]
         kept.update(extras[-room:] if room else [])
-        self.state['candidates'] = [t for t in records if t['id'] in kept]
-        self.positions = {tid: value for tid, value in self.positions.items() if tid in kept}
+        return [t for t in records if t['id'] in kept]
+
+    def admit_recalled_metadata(self, records, *, provider, authorize, preserve=()):
+        """Admit detached exact metadata only while the caller's discovery lease is current."""
+        from hyphy_engine.native_sources import exact_native_catalog_reference
+
+        if (not isinstance(records, (list, tuple)) or len(records) > EXACT_RECALL_LIMIT
+                or not isinstance(provider, str) or not callable(authorize)):
+            raise ValueError('Recall admission needs an exact provider, a lease check and at most three recordings.')
+        with self.lock:
+            if self.cancel.is_set() or authorize() is not True:
+                return ()
+            folder = (self.folder or {}).get('id')
+            if not folder:
+                return ()
+            working = self.state['candidates']
+            known = {row['id'] for row in working}
+            additions = {}
+            for row in records:
+                if not isinstance(row, dict) or not isinstance(engine := row.get('engine'), dict):
+                    continue
+                track_id = row.get('id')
+                digest = recording_digest(track_id, namespace=self.loader.namespace)
+                if (not digest or track_id in known or track_id in additions
+                        or engine.get('selection_id') != digest or engine.get('folder_id') != folder):
+                    continue
+                reference = exact_native_catalog_reference(track_id,row.get('catalog'))
+                if not reference or reference[0] != provider or self.availability.blocked(track_id):
+                    continue
+                additions[track_id] = copy.deepcopy(row)
+            if not additions:
+                return ()
+            bounded = self._bounded_candidates([*working,*additions.values()], preferred=additions, preserve=preserve)
+            admitted = tuple(row['id'] for row in bounded if row['id'] in additions)
+            if admitted:
+                self.state['candidates'] = bounded
+            return admitted
 
     def remember_record(self, track, *, source='discovery', query=None, position=None, analysis=None):
         """Persist first, then keep a bounded selection in the working set."""

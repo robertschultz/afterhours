@@ -8,6 +8,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
+from hyphy_engine.catalog import locator_digest
 from hyphy_engine.catalog_browser import CatalogBrowser, context
 from hyphy_engine.dj_agent import DJAgent, music_context
 from hyphy_engine.dj_bridge import BridgeError
@@ -23,7 +24,41 @@ def track(i, **extra):
             'engine': {'name': 'virtualdj', 'selection_id': digest, 'folder_id': 'a' * 64}, **extra}
 
 
+def service_track(i, *, provider='beatport', **extra):
+    prefix = 'bp' if provider == 'beatport' else 'ap'
+    digest = locator_digest(f'netsearch://{prefix}{i}')
+    return track(i,id='virtualdj:'+digest,
+                 engine={'name':'virtualdj','selection_id':digest,'folder_id':'a'*64},
+                 catalog={'provider':provider,'track_id':str(i)},**extra)
+
+
 class RecordCrateTests(unittest.TestCase):
+    def test_exact_metadata_batch_is_bounded_detached_and_read_only(self):
+        crate = RecordCrate()
+        self.addCleanup(crate.close)
+        a,b,missing = (service_track(i) for i in range(1,4))
+        crate.upsert({**a,'engine':{**a['engine'],'locator':'private native locator'},
+                      'catalog':{**a['catalog'],'locator':'private provider locator'}},
+                     source='discovery',query='private browser query',position=7)
+        crate.upsert(b)
+        before = crate.summary()
+        statements = []
+        crate.db.set_trace_callback(statements.append)
+        recalled = crate.read_exact_metadata([b['id'],missing['id'],a['id']])
+        self.assertEqual(recalled,(b,a))
+        self.assertEqual(len(statements),1)
+        self.assertTrue(statements[0].startswith('SELECT id, metadata '))
+        self.assertEqual(crate.summary(),before)
+        self.assertNotIn('private',str(recalled))
+        recalled[-1]['engine']['folder_id'] = 'changed'
+        self.assertEqual(crate.read_exact_metadata([a['id']]),(a,))
+        with self.assertRaisesRegex(ValueError,'at most three exact'):
+            crate.read_exact_metadata([a['id']]*4)
+        with self.assertRaisesRegex(ValueError,'at most three exact'):
+            crate.read_exact_metadata(['not a recording identity'])
+        crate.close()
+        self.assertEqual(crate.read_exact_metadata([a['id']]),())
+
     def test_persistent_paging_beyond_112_and_exact_id_dedup(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'crate.sqlite3'
@@ -297,6 +332,65 @@ class CrateSessionTests(unittest.TestCase):
         self.assertEqual(state['queuedUpdate']['tracks'], staged)
         supplied = music_context(state, request='Daft Punk Aerodynamic')['catalog']
         self.assertIn(rows[2]['id'], {r['id'] for r in supplied})
+
+    def test_recalled_admission_uses_no_archive_access_and_keeps_protected_rows(self):
+        s = self.session()
+        self.addCleanup(s.crate.close)
+        rows = [service_track(i) for i in range(1,WORKING_LIMIT+1)]
+        s.folder = {'id':'a'*64}
+        s.update(candidates=rows, order=rows[:2], queuedUpdate={'tracks':rows[:3]}, index=0,
+                 telemetry={'decks':[{'loaded':True,'id':rows[3]['id']}]},setPins=[rows[4]['id']],
+                 timedContinuation=[rows[5]])
+        s.state['setlist']['lockedIds'] = [rows[6]['id']]
+        s.positions = {row['id']:{'position':i,'query':'original query'} for i,row in enumerate(rows)}
+        positions = s.positions
+        witness = rows[7]['id']
+        incoming = service_track(100)
+        old = {**rows[-1],'title':'Archived stale title'}
+        foreign = service_track(101,provider='apple-music')
+        with (patch.object(s.crate,'upsert',side_effect=AssertionError('No crate writes')),
+              patch.object(s.crate,'get',side_effect=AssertionError('No crate reads')),
+              patch.object(s.crate,'read_exact_metadata',side_effect=AssertionError('No crate reads'))):
+            self.assertEqual(s.admit_recalled_metadata((incoming,old,foreign),provider='beatport',
+                             authorize=lambda:True,preserve=(witness,)),(incoming['id'],))
+        working = {row['id']:row for row in s.state['candidates']}
+        self.assertEqual(len(working),WORKING_LIMIT)
+        self.assertTrue({row['id'] for row in rows[:8]}.issubset(working))
+        self.assertEqual(working[old['id']],rows[-1])
+        self.assertNotIn(foreign['id'],working)
+        self.assertIs(s.positions,positions)
+        self.assertEqual(len(positions),WORKING_LIMIT)
+        self.assertEqual(s.folder,{'id':'a'*64})
+        incoming['title'] = 'Changed outside admission'
+        self.assertEqual(working[incoming['id']]['title'],'Record 100')
+
+    def test_recalled_admission_refuses_stale_cancelled_or_over_capacity_claim(self):
+        s = self.session()
+        self.addCleanup(s.crate.close)
+        rows = [service_track(i) for i in range(1,WORKING_LIMIT+1)]
+        s.folder = {'id':'a'*64}
+        s.update(candidates=rows)
+        record = service_track(200)
+        before = s.state['candidates']
+        stale = Mock(return_value=False)
+        self.assertEqual(s.admit_recalled_metadata((record,),provider='beatport',authorize=stale),())
+        stale.assert_called_once_with()
+        revoked = Mock(side_effect=BridgeError('Claim lost before admission'))
+        with self.assertRaisesRegex(BridgeError,'Claim lost before admission'):
+            s.admit_recalled_metadata((record,),provider='beatport',authorize=revoked)
+        s.cancel.set()
+        no_call = Mock(side_effect=AssertionError('Cancelled before authorization'))
+        self.assertEqual(s.admit_recalled_metadata((record,),provider='beatport',authorize=no_call),())
+        no_call.assert_not_called()
+        s.cancel.clear()
+        protected = tuple(row['id'] for row in rows)
+        self.assertEqual(s.admit_recalled_metadata((record,),provider='beatport',authorize=lambda:True,
+                         preserve=protected),())
+        wrong_folder = {**record,'engine':{**record['engine'],'folder_id':'b'*64}}
+        wrong_digest = {**record,'engine':{**record['engine'],'selection_id':'b'*64}}
+        self.assertEqual(s.admit_recalled_metadata((wrong_folder,wrong_digest),provider='beatport',
+                         authorize=lambda:True),())
+        self.assertIs(s.state['candidates'],before)
 
     def test_telemetry_and_snapshot_do_not_read_or_write_archive(self):
         s = self.session();s.update(candidates=[track(1)])

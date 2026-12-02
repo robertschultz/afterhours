@@ -13,6 +13,8 @@ import sqlite3
 import threading
 import time
 
+from hyphy_engine.catalog import is_recording_id
+
 
 FIELDS = set(('schema id engine catalog title artist album genre remix label year '
               'bpm key camelot duration energy playback_verified provenance '
@@ -20,6 +22,7 @@ FIELDS = set(('schema id engine catalog title artist album genre remix label yea
 MAX_PAGE_SIZE = 64
 MAX_INCLUDED = 64
 WORKING_LIMIT = 48
+EXACT_RECALL_LIMIT = 3
 OPENING_ANALYSIS_AGE = 24 * 60 * 60
 
 
@@ -87,6 +90,7 @@ def _merge(previous, incoming, *, measured=False):
 class RecordCrate:
     def __init__(self, path=None, clock=time.time):
         self.lock = threading.RLock()
+        self._closed = False
         self.clock = clock
         self.availability = None
         self.path = Path(path) if path is not None else None
@@ -256,6 +260,7 @@ class RecordCrate:
     def close(self):
         with self.lock:
             self.db.close()
+            self._closed = True
 
     def summary(self):
         # No disk work or full-library copies on an engine/UI snapshot.
@@ -282,6 +287,28 @@ class RecordCrate:
     def get(self, track_id):
         with self.lock:
             return self._record(self.db.execute('SELECT * FROM records WHERE id=?', (track_id,)).fetchone())
+
+    def read_exact_metadata(self, ids):
+        """One indexed discovery-worker read, without saved navigation or playback authority."""
+        if (not isinstance(ids, (list, tuple)) or len(ids) > EXACT_RECALL_LIMIT
+                or any(not is_recording_id(track_id) for track_id in ids)):
+            raise ValueError('Recall at most three exact recording identities.')
+        ids = tuple(dict.fromkeys(ids))
+        if not ids:
+            return ()
+        controls = ','.join('?' for _ in ids)
+        with self.lock:
+            if self._closed:
+                return ()
+            rows = self.db.execute(f'SELECT id, metadata FROM records WHERE id IN ({controls})', ids).fetchall()
+        records = {row['id']: json.loads(row['metadata']) for row in rows}
+        for record in records.values():
+            for field, keys in (('engine', ('name','selection_id','folder_id')),
+                                ('catalog', ('provider','track_id'))):
+                value = record.get(field)
+                if isinstance(value, dict):
+                    record[field] = {key: value[key] for key in keys if key in value}
+        return tuple(records[track_id] for track_id in ids if track_id in records)
 
     def locator(self, track_id):
         """Only the saved search/cursor, never a raw provider/file locator."""

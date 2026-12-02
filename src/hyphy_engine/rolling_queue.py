@@ -123,6 +123,10 @@ def discovery_tempo_window(state, order, handoff):
     target = state.get('quickTargetBpm') or order[-1]['bpm']
     return max(40,target*.90), min(300,target*1.11)
 
+def discovery_genre_tempo(state, order):
+    handoff = tempo_planner.protected_handoff_tempo(state,order)
+    return handoff, discovery_tempo_window(state,order,handoff)
+
 
 @dataclass(frozen=True)
 class TimedDirectionLimit:
@@ -1167,17 +1171,19 @@ class RollingQueue:
                 or requested_era(state) or genre_trajectory.refill_target(state) or genre_redirect.active(state)):
             return None
         scope = timed_reserve_scope(state,session.folder)
-        return (scope,state['index'],order[-1]['id']) if scope[-1] else None
+        return (scope,discovery_genre_tempo(state,order),state['index'],order[-1]['id']) if scope[-1] else None
 
     @staticmethod
     def owned_explicit_genre_page(session, scope, job):
         state = session.state
         genres = requested_opening_genres(state)
-        catalog_scope = scope[0][0]
+        reserve, tempo_scope, _, _ = scope
+        catalog_scope = reserve[0]
         folder = catalog_scope[2]
         feedback = playback_feedback_scope({**state,'catalogFolder':session.folder})
-        page = (*feedback, dj_settings.selection_epoch(state), genres, scope[0], normalized(genres[0]))
+        page = (*feedback, dj_settings.selection_epoch(state), genres, reserve, tempo_scope, normalized(genres[0]))
         return (job and job.done and job.matched == 0 and job.timed_scope == catalog_scope and job.genre_page == page
+                and (job.bpm_min,job.bpm_max) == tempo_scope[1]
                 and job.required_folder == folder and (job.folder or {}).get('id') == folder)
 
     @staticmethod
@@ -1940,8 +1946,8 @@ class RollingQueue:
                trajectory_member=None, reserve_supply=False, inferred_genre_page=False, tail_retry=None,
                resumed_attempt=None):
         tail = order[-1]
-        handoff = tempo_planner.protected_handoff_tempo(state,order)
-        low, high = discovery_tempo_window(state,order,handoff)
+        tempo_scope = discovery_genre_tempo(state,order)
+        handoff,(low,high) = tempo_scope
         tail_retry_scope = tail_retry.scope if tail_retry else None
         scope = timed_catalog_scope(state,session.folder) if timed_set else None
         exact_subject = direction_limit and direction_limit.kind != 'genre'
@@ -1982,7 +1988,7 @@ class RollingQueue:
                 style = genres[0]
             genre_page_scope = (*playback_feedback_scope(state), dj_settings.selection_epoch(state), genres)
             if reserve_supply or (timed_set and len(opening_genres)==1):
-                genre_page_scope = (*genre_page_scope, timed_reserve_scope(session.state,session.folder))
+                genre_page_scope = (*genre_page_scope, timed_reserve_scope(session.state,session.folder),tempo_scope)
             self.update_opening_genre_pages(genre_page_scope, session.catalog_job)
         if trajectory and (not trajectory['canDiscover'] or not (state.get('catalogFolder') or {}).get('id')
                            or not ordinary_curator_allowed(state)):
@@ -2251,6 +2257,10 @@ class RollingQueue:
                         if authorize_genre:
                             authorize_genre()
                         if tail_retry_scope and self.explicit_genre_tail_scope(session) != tail_retry_scope:
+                            raise RollingCatalogRevoked()
+                        if (genre_page and len(opening_genres)==1 and tuple(row['id'] for row in order)==tuple(
+                                row['id'] for row in current['order'])
+                                and discovery_genre_tempo(current,current['order']) != tempo_scope):
                             raise RollingCatalogRevoked()
                         if kind and (current['phase']!='playing' or current.get('resumeBlocked')
                                      or current['index']!=state['index']

@@ -2543,7 +2543,8 @@ class QueuePlanningTests(unittest.TestCase):
         from hyphy_engine.vdj_discovery import timed_reserve_catalog_witness
 
         for outcome in ('match','held','stale-pair','unknown-cursor','expired','repeated-timeout',
-                        'continued-read','continued-cap','continued-unread','continued-expired'):
+                        'continued-read','continued-cap','continued-unread','continued-expired',
+                        'continued-new-tempo','continued-new-pitch'):
             with self.subTest(outcome=outcome):
                 if outcome!='match':
                     self.setUp()
@@ -2671,12 +2672,32 @@ class QueuePlanningTests(unittest.TestCase):
                             roller.tick(s,110,tail_runway=verified)
                             self.assertIs(s.catalog_job,retried)
                             clock[0] += .2
+                            if outcome in ('continued-new-tempo','continued-new-pitch'):
+                                next_tempo = 114 if outcome=='continued-new-tempo' else tempo
+                                next_pitch = 7 if outcome=='continued-new-pitch' else 8
+                                new_schedule = [{**row,'fromBpm':next_tempo,'toBpm':next_tempo,
+                                                 'maxPitchPercent':next_pitch} for row in plan['tempoSchedule']]
+                                s.update(executionPlan={**plan,'targetBpm':next_tempo,'tempoSchedule':new_schedule},
+                                         maxTempoShift=next_pitch)
+                                current['bpm'] = next_tempo
+                                refresh_pair()
+                                roller.tick(s,110,tail_runway=verified)
+                                fresh = s.catalog_job
+                                self.assertEqual((fresh.terms,fresh.genre_page_start),(['disco'],0))
+                                self.assertNotEqual(fresh.genre_page,retried.genre_page)
+                                self.assertIsNone(fresh.timed_tail_retry_scope)
+                                self.assertAlmostEqual(fresh.bpm_min,next_tempo/(1+next_pitch/100),places=5)
+                                self.assertFalse(any('resumedOffset' in e for e in s.state['events']))
+                                self.assertIsNone(s.state['queuedUpdate'])
+                                break
                             roller.tick(s,110,tail_runway=verified)
                             expected_offset = retried.genre_page_next
                             retried = s.catalog_job
                             self.assertEqual((retried.terms,retried.genre_page_start),(['disco'],expected_offset))
                             self.assertTrue(any(e.get('resumedOffset')==expected_offset for e in s.state['events']))
                             retried.phase = 'read'
+                        if outcome in ('continued-new-tempo','continued-new-pitch'):
+                            continue
                         if outcome!='continued-read':
                             attempts = roller.timed_genre_tail_retry.attempts
                             if outcome=='continued-cap':

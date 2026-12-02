@@ -23,9 +23,10 @@ RELATED_PREFETCH_YIELD_SECONDS = 20
 CATALOG_RETRY_DELAYS = (1, 2, 4)
 SERVICE_ROOT_NAVIGATION_SECONDS = .8
 OPENING_GENRE_RECOVERY_ROWS = 8
-MAX_OPENING_ATTEMPTS = 8  # Three ranks in two services, a cache probe and genre recovery.
+MAX_OPENING_ATTEMPTS = 9  # Three ranks in two services, two cache probes and genre recovery.
 OPENING_DIAGNOSTIC_PROVIDERS = frozenset(source.id for source in SOURCES.values())
 CACHED_OPENING_SECONDS = 5
+CACHED_OPENING_FIRST_SECONDS = CACHED_OPENING_SECONDS / 2
 GENRE_PAGE_EMPTY_RECHECK_SECONDS = .2
 
 
@@ -34,6 +35,10 @@ class RollingCatalogRevoked(BridgeError):
 
     def __init__(self):
         super().__init__('Automatic catalog search ended. The playing queue was kept.')
+
+
+class _CachedOpeningExpired(BridgeDeadlineReached):
+    """An exact cache proof lost its admission window before publication."""
 
 
 def timed_catalog_scope(state, folder):
@@ -124,6 +129,8 @@ class CatalogSearch:
         self.exact_native_opening=exact_native_opening
         self.opening_recovery=opening_recovery
         self.cached_opening_deadline=None
+        self.cached_opening_attempt_deadline=None
+        self.cached_opening_terms=0
         self.cached_opening_selection_advanced=False
         self.manual_cached_candidate=None
         self.manual_cached_selected=False
@@ -370,13 +377,23 @@ class CatalogSearch:
             return title==self.opening_title and self.opening_artist in artists
         return self.opening_literal==title or self.opening_literal in artists
 
-    def next_ranked_opening_search(self):
+    def next_ranked_opening_search(self, *, retry_cached=True):
         """Try the current lead in each service before moving to a lower rank."""
         self.end_opening_attempt()
         if self.cached_opening_deadline is not None:
-            self.cached_opening_deadline = None
-            self.terms = self.terms[1:]
-            self.opening_picks = self.opening_picks[1:]
+            skip = 1
+            if (retry_cached and self.cached_opening_terms > 1
+                    and self.clock()+self.session.catalog.settle_seconds < self.cached_opening_deadline):
+                self.cached_opening_terms -= 1
+                self.cached_opening_attempt_deadline = self.cached_opening_deadline
+                self.cached_opening_selection_advanced = False
+            else:
+                skip = self.cached_opening_terms
+                self.cached_opening_terms = 0
+                self.cached_opening_attempt_deadline = None
+                self.cached_opening_deadline = None
+            self.terms = self.terms[skip:]
+            self.opening_picks = self.opening_picks[skip:]
         else:
             self.service_index += 1
             if self.service_index == len(self.service_roots):
@@ -402,18 +419,27 @@ class CatalogSearch:
             return False
         session = self.session
         try:
-            track = recovery.cached_pick(session.crate,root['id'],root['provider'],session.availability,
-                                         accepts_candidate=self.accepts_manual_cached_track if self.opening_exclude_id else None)
+            tracks = recovery.cached_picks(session.crate,root['id'],root['provider'],session.availability,
+                                           accepts_candidate=self.accepts_manual_cached_track if self.opening_exclude_id else None,
+                                           alternate=self.opening_exclude_id is None and self.opening_previous_order is None)
             if self.opening_exclude_id:
-                self.manual_cached_candidate = track
-            query = session.catalog.keywords(track['title'],track['artist']) if track else None
+                self.manual_cached_candidate = tracks[0] if tracks else None
+            choices = []
+            for track in tracks:
+                query = session.catalog.keywords(track['title'],track['artist'])
+                if query and len(query)<=160 and ';' not in query:
+                    choices.append((query,track['id']))
         except (CrateError, OSError, ValueError):
             return False  # A missing cache must not change normal discovery.
-        if not query or len(query)>160 or ';' in query:
+        if not choices:
             return False
-        self.terms = [query,*self.terms]
-        self.opening_picks = (lambda row: row['id']==track['id'] and recovery.accepts(row,cached=True), *self.opening_picks)
+        self.terms = [*(query for query,_ in choices),*self.terms]
+        self.opening_picks = (*(lambda row, track_id=track_id: row['id']==track_id and recovery.accepts(row,cached=True)
+                               for _,track_id in choices), *self.opening_picks)
+        self.cached_opening_terms = len(choices)
         self.cached_opening_deadline = min(self.deadline,now+CACHED_OPENING_SECONDS)
+        self.cached_opening_attempt_deadline = (min(self.cached_opening_deadline,now+CACHED_OPENING_FIRST_SECONDS)
+                                                if len(choices)>1 else self.cached_opening_deadline)
         return True
 
     def accepts_manual_cached_track(self, track):
@@ -560,6 +586,19 @@ class CatalogSearch:
                     raise RollingCatalogRevoked()
             if self.authorize:self.authorize()
 
+        def authorize_cached_admission():
+            s.check()
+            authorize()
+            if (s.folder or {}).get('id')!=self.folder['id']:
+                raise BridgeError('The catalog source changed before the cached opener could be verified.')
+            state = s.state
+            decks = (state.get('telemetry') or {}).get('decks') or ()
+            if (state.get('order') or (state['active'] and state['phase']!='discovering')
+                    or not decks or any(deck.get('playing') is not False for deck in decks)):
+                raise BridgeError('The program decks could not be confirmed paused for the cached opener.')
+            if self.clock()>=min(self.cached_opening_deadline,self.deadline):
+                raise _CachedOpeningExpired('The cached opening lookup window ended.')
+
         with guard:
             authorize()
             if self.rolling:
@@ -574,7 +613,7 @@ class CatalogSearch:
                                                       opening_outcome='deadline')
                 else:self.catalog_unavailable()
                 return
-            if self.cached_opening_deadline is not None and now>=self.cached_opening_deadline:
+            if self.cached_opening_attempt_deadline is not None and now>=self.cached_opening_attempt_deadline:
                 self.end_opening_attempt('deadline')
                 self.next_ranked_opening_search()
                 return
@@ -591,22 +630,26 @@ class CatalogSearch:
                     self.timed_tail_retry_revoked = True
                 raise RollingCatalogRevoked()
             raise BridgeError('The opening catalog source changed before the artist correction could be verified.')
+        cached_command_expired = False
+
         def send(client, script):
+            nonlocal cached_command_expired
             with s.lock:
                 authorize()
-                if (self.phase=='recover-cached-selection'
-                        and self.clock()>=self.cached_opening_deadline):
+                if (self.cached_opening_attempt_deadline is not None
+                        and self.clock()>=self.cached_opening_attempt_deadline):
+                    cached_command_expired = True
                     raise BridgeDeadlineReached('The cached opening lookup window ended.')
                 return s.send(client, script)
 
         browser_send = send if scoped else s.send
 
-        def abandon_cached_probe():
+        def abandon_cached_probe(*, retry=False):
             if self.cached_opening_deadline is None:
                 return False
             with guard:
                 authorize()
-                self.next_ranked_opening_search()
+                self.next_ranked_opening_search(retry_cached=retry)
             return True
 
         def browser_step(operation, *args):
@@ -615,7 +658,7 @@ class CatalogSearch:
             except (CatalogTemporarilyUnavailable, BridgeDeadlineReached, PlaybackReadTimeout) as error:
                 if self.opening_attempt is not None:
                     self.opening_attempt['issue'] = self.opening_error_code(error)
-                if not abandon_cached_probe():
+                if not abandon_cached_probe(retry=cached_command_expired):
                     raise
                 return False
             return True
@@ -636,6 +679,9 @@ class CatalogSearch:
         elif current_folder['id']!=self.folder['id']:
             raise BridgeError('Catalog folder changed during discovery. The queue was kept.')
         term=self.terms[self.term_index]
+        idle_cached_opening = (self.cached_opening_deadline is not None and self.search_services
+                               and self.opening_nonce and self.authorize is not None
+                               and self.opening_exclude_id is None and self.opening_previous_order is None)
         if self.phase=='begin':
             self.latest=None
             self.begin_opening_attempt()
@@ -688,6 +734,11 @@ class CatalogSearch:
             return
         with guard:
             if scoped:authorize()
+            if (self.cached_opening_attempt_deadline is not None
+                    and self.clock()>=self.cached_opening_attempt_deadline):
+                self.end_opening_attempt('deadline')
+                self.next_ranked_opening_search()
+                return
         empty_row = False
         try:
             selected = s.catalog.selected(client, True)
@@ -701,7 +752,7 @@ class CatalogSearch:
             if self.opening_attempt is not None:
                 self.opening_attempt['issue'] = self.opening_error_code(error)
             if (isinstance(error,CatalogSelectionNotObserved) and self.cached_opening_deadline is not None
-                    and self.clock()<self.cached_opening_deadline and self.position==0
+                    and self.clock()<self.cached_opening_attempt_deadline and self.position==0
                     and not self.cached_opening_selection_advanced and self.opening_nonce and self.authorize is not None
                     and self.opening_exclude_id is None and self.opening_previous_order is None):
                 # VirtualDJ can leave provider results at the header after a reset.
@@ -709,7 +760,12 @@ class CatalogSearch:
                 self.cached_opening_selection_advanced=True
                 self.phase='recover-cached-selection'
                 return
-            if abandon_cached_probe():return
+            attempt = self.opening_attempt
+            unseen_after_scroll = (isinstance(error,CatalogSelectionNotObserved) and self.position==0
+                                   and self.cached_opening_selection_advanced)
+            mismatch_before_timeout = (isinstance(error,PlaybackReadTimeout) and attempt is not None
+                                       and attempt['rowsRead']>0 and attempt['eligibleRows']==0)
+            if abandon_cached_probe(retry=unseen_after_scroll or mismatch_before_timeout):return
             visible = self.genre_page_visible_rows
             if (isinstance(error,PlaybackReadTimeout) and self.timed_opening_genre_page() and not self.genre_page_skipped_row
                     and visible is not None and self.position + 1 < visible):
@@ -810,23 +866,29 @@ class CatalogSearch:
                     self.finish('The exact recording search window ended.' if exact_peer else
                                 'The related-artist search window ended.');return
             attempt = self.opening_attempt
+            new_native_row = selected and selected['id'] != self.last_id
             if attempt is not None:
                 if empty_row:
                     attempt['emptyObserved'] = True
-                elif selected and selected['id'] != self.last_id:
+                elif new_native_row:
                     attempt['rowsRead'] += 1
-                    if matches:
-                        attempt['eligibleRows'] += 1
-                    else:
+                    if not matches:
                         attempt['rejections'][rejection or 'selectionPolicy'] += 1
+                    elif not idle_cached_opening:
+                        attempt['eligibleRows'] += 1
             if (self.opening_ready or self.opening_picks) and self.clock()>=self.deadline:
                 if self.recovery_rows is not None:self.finish_opening_recovery(client,authorize,timed_out=True)
                 else:self.finish('Search window ended. Keeping the recordings already found.',opening_outcome='deadline')
                 return
-            if self.cached_opening_deadline is not None and self.clock()>=self.cached_opening_deadline:
-                self.end_opening_attempt('deadline')
-                self.next_ranked_opening_search()
-                return
+            if self.cached_opening_attempt_deadline is not None:
+                observed_at = self.clock()
+                # Keep an exact row from the read already in flight at the split.
+                # The shared cutoff still prevents publication of expired proof.
+                if observed_at>=self.cached_opening_attempt_deadline and (
+                        not matches or observed_at>=self.cached_opening_deadline):
+                    self.end_opening_attempt('deadline')
+                    self.next_ranked_opening_search()
+                    return
             self.examined+=1
             repeated_page_row = False
             if self.genre_page:
@@ -850,7 +912,19 @@ class CatalogSearch:
                     self.service_opening_found=True
                 if matches and track['id'] not in self.seen:
                     usable = True
-                    if self.related_prefetch or exact_peer or getattr(self,'genre_redirect',None) or self.genre_page:
+                    if idle_cached_opening:
+                        # Keep this lookup in memory. Analysis can archive the
+                        # recording after the guarded playback path takes over.
+                        try:
+                            usable, inserted = s.keep_scoped_catalog_candidate(
+                                track,term,self.position,authorize=authorize_cached_admission,replace=True)
+                        except _CachedOpeningExpired:
+                            self.end_opening_attempt('deadline')
+                            self.next_ranked_opening_search()
+                            return
+                        if usable and attempt is not None and new_native_row:
+                            attempt['eligibleRows'] += 1
+                    elif self.related_prefetch or exact_peer or getattr(self,'genre_redirect',None) or self.genre_page:
                         # The speculative window has no spare budget for
                         # SQLite contention. Normal analysis archives accepted rows.
                         timed_witness = self.timed_reserve_scope or self.timed_tail_retry_scope
@@ -884,7 +958,7 @@ class CatalogSearch:
                     else:
                         # Keep the archive record even if the working pool is full.
                         _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)
-                    if usable or not artist_rotation:
+                    if usable or not (idle_cached_opening or artist_rotation):
                         self.seen.add(track['id'])
                     if usable:
                         if self.recovery_rows is not None:self.recovery_rows[track['id']]=track

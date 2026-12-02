@@ -718,7 +718,7 @@ class NativeGenreRecovery:
         leads = recommend_opening(self.direction, evidence=records, limit=1, discover=None)
         return by_reference[leads[0].reference]['id'] if leads else None
 
-    def cached_pick(self, crate, folder, provider, availability, *, accepts_candidate=None):
+    def cached_picks(self, crate, folder, provider, availability, *, accepts_candidate=None, alternate=False):
         genres = self.direction.genres
         aliases = (NATIVE_DISCO_COMPOSITE,) if genres == ('disco',) else ()
         rows = crate.opening_style_evidence((*genres, *aliases), limit=8, measured_scope=(folder, provider))
@@ -726,10 +726,18 @@ class NativeGenreRecovery:
                          and (row.get('engine') or {}).get('selection_id')==recording_digest(row['id'],namespace='virtualdj')
                          and not availability.blocked(row['id']) and self.accepts(row,cached=True)
                          and (accepts_candidate is None or accepts_candidate(row)))
-        if not eligible:
-            return None
-        picked = self.pick(eligible)
-        return next((row for row in eligible if row['id']==picked),None)
+        picked = self.pick(eligible) if eligible else None
+        first = next((row for row in eligible if row['id']==picked),None)
+        if first is None:
+            return ()
+        if not alternate:
+            return (first,)
+        remaining = tuple(row for row in eligible if row['id']!=picked)
+        first_credits = credit(first.get('artist'))
+        distinct = tuple(row for row in remaining if first_credits.isdisjoint(credit(row.get('artist'))))
+        next_id = (self.pick(distinct) if distinct else None) or (self.pick(remaining) if remaining else None)
+        second = next((row for row in remaining if row['id']==next_id),None)
+        return (first,second) if second is not None else (first,)
 
 
 def native_genre_recovery(selection, keywords):

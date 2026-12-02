@@ -529,7 +529,7 @@ class DJSession:
             self._trim_candidates()
             return inserted
 
-    def keep_scoped_catalog_candidate(self, record, query, position, *, authorize):
+    def keep_scoped_catalog_candidate(self, record, query, position, *, authorize, replace=False):
         """Commit a speculative candidate and browser position within its admission lease."""
         with self.lock:
             candidates = self.state['candidates']
@@ -537,6 +537,8 @@ class DJSession:
             inserted = all(row['id'] != track_id for row in candidates)
             if inserted:
                 candidates = [*candidates, copy.deepcopy(record)]
+            elif replace:
+                candidates = [copy.deepcopy(record) if row['id']==track_id else row for row in candidates]
             bounded = self._bounded_candidates(candidates)
             kept = {row['id'] for row in bounded}
             if track_id not in kept:

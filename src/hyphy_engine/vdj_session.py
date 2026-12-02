@@ -3067,6 +3067,11 @@ class DJSession:
         self.event(message,'queue-skipped',skipped=[failure])
         return True
 
+    def suspend_background_preparation(self):
+        suspend = getattr(self.background_job,'suspend',None)
+        if callable(suspend):
+            suspend()
+
     def service_background(self,client,seconds_available):
         """One bounded analysis slice between clock reads, never during a mix."""
         self.retire_stale_queue_revision()
@@ -3075,6 +3080,8 @@ class DJSession:
             q = copy.deepcopy({key: value for key, value in queued.items()
                                if key not in ('prepared', 'partialPrepared')}) if queued else None
         job=self.background_job
+        if seconds_available<12:
+            self.suspend_background_preparation()
         revoked = job and getattr(job,'timed_scope_revoked',False) is True
         if job and (revoked or not q or job.revision!=q['id']):
             if seconds_available<12:return
@@ -3157,7 +3164,9 @@ class DJSession:
             self.update(backgroundAnalysis={'revision':q['id'],'status':'blocked','message':failure['reason'],
                         'failure':copy.deepcopy(failure),'completed':0,'total':0,'decks':[],'operations':0,'audioSaved':False})
             return
-        if q['status']=='ready':return
+        if q['status']=='ready':
+            self.suspend_background_preparation()
+            return
         if not self.native_analysis:
             message = 'Automatic spare-deck preparation is unavailable on this backend.'
             with self.lock:
@@ -5795,6 +5804,7 @@ class DJSession:
                         if (current.get('id') == track['id']
                                 and callable(getattr(client,'guarded_stream_switch',None))
                                 and as_bool(self.read(client,'load_error',active))):
+                            self.suspend_background_preparation()
                             pair = active,incoming
                             if final:
                                 with self.lock:
@@ -5878,6 +5888,7 @@ class DJSession:
                     if held:
                         # Current music continues. Do not invent a loop, seek,
                         # substitute cue, or implicit handoff when Hold expires.
+                        self.suspend_background_preparation()
                         self.sleep(.12)
                         continue
                     if (self.mixer and not final and self.mixer.lead_mode=='stems'
@@ -6038,6 +6049,7 @@ class DJSession:
                     if retimed_play_index == index:
                         # This single recovery owns the next measured bar.
                         # Do not spend its short runway on spare or catalog work.
+                        self.suspend_background_preparation()
                         self.sleep(.12)
                         continue
                     lookahead_slack = 0
@@ -6124,6 +6136,9 @@ class DJSession:
                                 self.sleep(min(.012, remaining))
                     else:
                         self.sleep(.12)
+                # A verified transport boundary can bypass the normal
+                # low-slack service call. Neither spare clock runs in the blend.
+                self.suspend_background_preparation()
                 if recovered_stream:
                     elapsed_loop_seconds = 0
                     self.handoff = None

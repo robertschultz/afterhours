@@ -63,6 +63,15 @@ class PreparationPool:
         """Catalog navigation is free once every preparation load is verified."""
         return not self.pending and all(job.done or job.loaded is not None for job in self.jobs)
 
+    def suspend(self):
+        """Stop every child's active-time budget while transport owns the worker."""
+        if self.suspended:
+            return
+        self.suspended=True
+        for job in self.jobs:
+            if not job.done:
+                job.clock(suspended=True)
+
     def release(self,client,deck):
         """The set needs this deck now. End its preparation; its record goes back to the front of the line."""
         for job in self.jobs:
@@ -96,8 +105,11 @@ class PreparationPool:
         self.done=True
 
     def step(self,client,seconds_available):
-        self.suspended=seconds_available<12
-        if self.suspended or self.done or self.closed:return
+        if seconds_available<12:
+            self.suspend()
+            return
+        self.suspended=False
+        if self.done or self.closed:return
         if self.authorize:self.authorize()
         # A deck that joined the playing pair is no longer a spare.
         pair=getattr(self.session,'pair_decks',None) or ()

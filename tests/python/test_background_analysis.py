@@ -4,6 +4,7 @@ from unittest.mock import Mock,patch
 from hyphy_engine.background_analysis import BackgroundAnalysis,MailboxClient,AnalysisCancelled,SpareLoadIdentityUnconfirmed,SpareStreamRejected,guard_deck,guard_isolation,allowed
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.playback import PlaybackReadTimeout
+from hyphy_engine.preparation_pool import PreparationPool
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession
 
@@ -24,6 +25,49 @@ class Peer:
 
 class BackgroundTests(unittest.TestCase):
     def job(self):return BackgroundAnalysis(DJSession(threading.Lock()),'revision',[{'id':'test','title':'Test'}])
+    def test_pool_suspends_both_child_budgets_and_restarts_with_the_next_slice(self):
+        now = [100.]
+        with patch('hyphy_engine.background_analysis.time.monotonic',side_effect=lambda:now[0]):
+            session = DJSession(threading.Lock())
+            self.addCleanup(session.crate.close)
+            pool = PreparationPool(session,'revision',[])
+            jobs = [BackgroundAnalysis(session,'revision',[{'id':f'test-{deck}'}],deck=deck) for deck in (3,4)]
+            for job in jobs:
+                job.thread = Mock()
+                job.loaded = identity(job.tracks[0]['id'])
+            pool.jobs = jobs
+            session.background_job = pool
+            client = Mock()
+
+            # Both children begin with full service. A native handoff takes
+            # a long wall-clock gap without using their analysis budget.
+            pool.step(client,24)
+            pool.step(client,24)
+            now[0] = 102
+            pool.step(client,11.99)
+            now[0] = 124
+            self.assertTrue(pool.suspended)
+            self.assertEqual([job.clock() for job in jobs],[2,2])
+            self.assertTrue(all(job.suspended for job in jobs))
+
+            pool.step(client,12)
+            pool.step(client,12)
+            self.assertFalse(pool.suspended)
+            self.assertTrue(all(not job.suspended for job in jobs))
+            now[0] = 128
+            self.assertEqual([job.clock() for job in jobs],[6,6])
+
+            # A direct transport cutoff can occur without another low-slack
+            # pool service call. The hard wall-clock guard still runs.
+            session.suspend_background_preparation()
+            now[0] = 140
+            self.assertEqual([job.clock() for job in jobs],[6,6])
+            now[0] = 1001
+            for job in jobs:
+                with self.assertRaisesRegex(BridgeError,'exceeded its time limit'):
+                    job.check()
+            self.assertEqual(client.mock_calls,[])
+
     def test_two_deck_alias_and_in_use_deck_send_nothing(self):
         for values in ({'get_decks':2,'deck 3 get_deck':1},{'deck 3 loaded':True},{'deck 3 play':True},{'deck 3 effect_active 1':True}):
             peer=Peer();peer.values.update(values);job=self.job();job.start(peer)

@@ -71,6 +71,7 @@ VOICE_STOP_EVIDENCE_SECONDS = .15
 MIXER_ARM_DIAGNOSTIC_MAX_AGE = 2
 CUE_DURATION_MATCH_SECONDS = .05
 PAUSED_CUE_WITNESS_SECONDS = .003
+PAUSED_CUE_WITNESS_BEATS = .02
 MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
 
 
@@ -176,10 +177,19 @@ class CueGridOriginChanged(BridgeError):
 
 class PausedCueMoved(BridgeError):
     """Valid native cue readback differs from the measured paused cue."""
-    def __init__(self, track, deck, beat_delta, seconds_delta):
+    def __init__(self, track, deck, beat, position, cue):
         self.track, self.deck = track, deck
-        self.beat_delta, self.seconds_delta = beat_delta, seconds_delta
+        self.clock = {'beat':beat, 'position':position}
+        self.beat_delta = beat-cue['entryBeat']
+        self.seconds_delta = position-cue['entrySeconds']
         super().__init__('The selected cue moved after analysis. Prepare and plan again; playback was not started.')
+
+
+def paused_cue_clock_matches(beat, position, witness):
+    if any(type(value) not in (int,float) or not math.isfinite(value) for value in (beat,position)):
+        return None
+    return (abs(beat-witness['beat']) <= PAUSED_CUE_WITNESS_BEATS
+            and abs(position-witness['position']) <= PAUSED_CUE_WITNESS_SECONDS)
 
 
 def number(value, low, high):
@@ -3055,10 +3065,10 @@ class DJSession:
         if incoming['id'] != pending.get('metadataRecheckId'):
             return 'foreign'
         if pending.get('status') != 'ready':
-            position = incoming.get('position')
-            if type(position) not in (int,float) or not math.isfinite(position):
+            same_clock = paused_cue_clock_matches(incoming.get('beatPosition'),incoming.get('position'),stamp['clock'])
+            if same_clock is None:
                 return 'unverified'
-            if abs(position-stamp['position']) > PAUSED_CUE_WITNESS_SECONDS:
+            if not same_clock:
                 return 'foreign'
         return 'original'
 
@@ -4876,7 +4886,7 @@ class DJSession:
                     raise CueGridOriginChanged(actual, offset)
                 if abs(beat-cue['entryBeat'])>.2 or abs(position-cue['entrySeconds'])>.2:
                     guard()
-                    raise PausedCueMoved(actual, deck, delta, position-cue['entrySeconds'])
+                    raise PausedCueMoved(actual, deck, beat, position, cue)
             self.match_tempo(client,track,deck,target_bpm,**({'guarded_pitch':True} if guarded_pitch else {}))
         self.event(f"Deck {deck_rotation.letter(deck)} ready · {track['title']} at {target_bpm:.1f} BPM", 'loaded')
 
@@ -5855,6 +5865,7 @@ class DJSession:
                 next_track = tracks[index+1]
                 next_recipe = copy.deepcopy(candidate_plan['transitions'][index])
                 reserve_scope = queued.get('timedReserveScope') or {}
+                cue_witness = queued.get('pausedCueRecheck')
                 opening_pair = reserve_scope.get('openingPair')
                 source = prepared['analysis']['tracks'][index+1]
                 keep_loaded = bool((queued.get('ordinaryTailScope') or queued.get('pausedCueRecheck'))
@@ -5906,6 +5917,24 @@ class DJSession:
                             or not as_bool(self.read(client,'loaded',incoming))
                             or not self.matches_recording(client,next_track,incoming)):
                         raise PausedTargetChanged('The paused recording changed during handoff preparation.')
+
+                def require_timed_cue_pair(clock=None):
+                    count = number(self.read(client,'deck_count'),2,4)
+                    if (count not in (2,4) or (cue_witness and count != cue_witness['deckCount'])
+                            or as_bool(self.read(client,'automix'))
+                            or any(as_bool(self.read(client,'playing',deck)) for deck in range(3,int(count)+1))
+                            or not as_bool(self.read(client,'playing',active))
+                            or abs(number(self.read(client,'crossfader'),0,1)-deck_rotation.crossfader_end(active)) > .02
+                            or not self.matches_recording(client,tracks[index],active)
+                            or not as_bool(self.read(client,'loaded',incoming))):
+                        raise PausedMetadataCueChanged('The native playback pair changed during cue verification.')
+                    if clock is not None:
+                        beat = number(self.read(client,'beat_position',incoming),-10000,100000)
+                        position = number(self.read(client,'position_ms',incoming),-1200000,1200000)/1000
+                        if not paused_cue_clock_matches(beat,position,clock):
+                            raise PausedMetadataCueChanged('The paused cue changed during verification. Your cue was kept.')
+                    self.guard_paused_cue(client,next_track,incoming)
+                    return int(count)
 
                 def recovery_is_current(grid_change):
                     return (revision_is_current()
@@ -6008,11 +6037,8 @@ class DJSession:
                         if early_successor and (not self.first_successor_rearm(self.state['queuedUpdate'],next_track,index)
                                 or self.loader.automatic_preparation_handle(next_track) is None):
                             raise PausedTargetChanged('The verified first successor lost its exact preparation. No Load was sent.')
-                    if stamp := queued.get('pausedCueRecheck'):
-                        self.guard_paused_cue(client,next_track,incoming)
-                        position = number(self.read(client,'position_ms',incoming),-1200000,1200000)/1000
-                        if abs(position-stamp['position']) > PAUSED_CUE_WITNESS_SECONDS:
-                            raise PausedMetadataCueChanged('The paused cue was moved during remeasurement. Your cue was kept.')
+                    if cue_witness:
+                        require_timed_cue_pair(cue_witness['clock'])
                     try:
                         with timing.span('incomingSetup'):
                             prepare_current(ready,client,next_track,incoming,target,index+1,override=candidate_plan,
@@ -6027,6 +6053,8 @@ class DJSession:
                         outgoing, _ = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
                         choose_exit(outgoing)
                         if isinstance(correction, CueGridOriginChanged):
+                            if cue_witness:
+                                require_timed_cue_pair()
                             analysis, review = prepared['analysis'], prepared['aiReview']
                             source = analysis['tracks'][index+1]
                             with timing.span('cueGridRecheck'):
@@ -6050,6 +6078,8 @@ class DJSession:
                             if not revision_is_current():
                                 return None
                         incoming_target=current_flat_tempo if current_flat_tempo is not None else rows[index+1]['fromBpm'] if rows else target
+                        if cue_witness:
+                            require_timed_cue_pair()
                         with timing.span('incomingSetup'):
                             prepare_current(self.prepare_deck,client,next_track,incoming,incoming_target,
                                             cue=candidate_plan['selections'][index+1],checked=correction.track,**guarded_pitch)
@@ -6066,9 +6096,13 @@ class DJSession:
                     incoming_target=(current_flat_tempo if current_flat_tempo is not None else
                                      rows[index]['toBpm'] if rows else outgoing['bpm'])
                     if abs(cued['bpm']-incoming_target) > .15:
+                        if cue_witness:
+                            require_timed_cue_pair()
                         with timing.span('tempoRealign'):
                             prepare_current(self.match_tempo,client,next_track,incoming,incoming_target,**guarded_pitch)
                     if self.mixer:
+                        if cue_witness:
+                            require_timed_cue_pair()
                         with timing.span('mixerArm'):
                             prepare_current(self.mixer.arm,client,active,incoming,next_recipe)
                     fresh = read_deck_clocks()
@@ -6076,6 +6110,8 @@ class DJSession:
                     if not confirm_tail_body(cued):
                         return None
                     next_window = choose_exit(outgoing)
+                    if cue_witness:
+                        require_timed_cue_pair()
                 except TimedRefillRevoked:
                     self.retire_stale_queue_revision()
                     return None
@@ -6112,15 +6148,7 @@ class DJSession:
                             self.state['queuedUpdate'].update(status='blocked', error=str(exc))
                             raise RollingContinuationHeld(str(exc)) from exc
                     observed = read_deck_clocks()
-                    if timed_cue:
-                        count = number(self.read(client,'deck_count'),2,4)
-                        if (count not in (2,4)
-                                or any(as_bool(self.read(client,'playing',deck)) for deck in range(3,int(count)+1))
-                                or not as_bool(self.read(client,'playing',active))
-                                or abs(number(self.read(client,'crossfader'),0,1)-deck_rotation.crossfader_end(active)) > .02
-                                or not self.matches_recording(client,tracks[index],active)):
-                            raise PausedMetadataCueChanged('The native playback pair changed during cue verification.')
-                        self.guard_paused_cue(client,next_track,incoming)
+                    count = require_timed_cue_pair(exc.clock if moved_cue else None) if timed_cue else None
                     with self.lock:
                         if (not recovery_is_current(grid_change or timed_cue)
                                 or (timed_cue and (self.timed_play_retry_scope(),self._transport_generation)!=continuation_scope)):
@@ -6134,7 +6162,8 @@ class DJSession:
                         failed = {**live, 'status':'blocked', 'metadataMissId':next_track['id'], 'error':str(exc)}
                         checked = exc.track
                         checked_id = (checked.get('engine') or {}).get('selection_id')
-                        paused_position = cued.get('position')
+                        if moved_cue and not paused_cue_clock_matches(cued.get('beatPosition'),cued.get('position'),exc.clock):
+                            raise PausedMetadataCueChanged('The paused cue changed during verification. Your cue was kept.')
                         ordinary = None
                         if not grid_change and ordinary_scope:
                             body = ordinary_tail_catalog_witness(next_track)
@@ -6148,7 +6177,6 @@ class DJSession:
                                     and checked_id and checked_id == (next_track.get('engine') or {}).get('selection_id')
                                     and cued['deck'] == incoming and outgoing['deck'] == active
                                     and (not timed_cue or (cued.get('loaded') is True
-                                         and type(paused_position) in (int,float) and math.isfinite(paused_position)
                                          and not self.state.get('resumeBlocked')
                                          and self.recording_preparation_runway(outgoing['id'],outgoing) >= 16))
                                     and copilot_commands.continuation_runway(self.state['analysis'],outgoing) >= 16)
@@ -6158,6 +6186,9 @@ class DJSession:
                         limit = self.state.get('maxTempoShift',8)/100
                         rates = sorted((checked['bpm'], outgoing['bpm']))
                         disjoint = rates[0]*(1+limit) < rates[1]*(1-limit)
+                        if moved_cue:
+                            live['pausedCueRecheck'] = {'scope':continuation_scope, 'decks':(active,incoming),
+                                                       'clock':exc.clock,'deckCount':count,'trackId':next_track['id']}
                         if disjoint or live.get('metadataRecheckId') == next_track['id']:
                             reason = ('no longer fits the verified tempo range' if disjoint else
                                       'has a cue that changed again after remeasurement' if moved_cue else
@@ -6165,8 +6196,6 @@ class DJSession:
                                       'changed again after remeasurement')
                             message = f"{next_track['title']} {reason}. Looking for another verified handoff."
                             live.update(status='blocked', metadataMissId=next_track['id'], error=message)
-                            if live.get('pausedCueRecheck'):
-                                live['pausedCueRecheck']['position'] = paused_position
                         else:
                             self.availability.require_track(checked)
                             self.analysis_cache.pop(next_track['id'],None)
@@ -6178,9 +6207,6 @@ class DJSession:
                                         tracks=[checked if row['id']==next_track['id'] else row for row in live['tracks']])
                             if ordinary:
                                 live['ordinaryTailScope'] = ordinary
-                            if moved_cue:
-                                live['pausedCueRecheck'] = {'scope':continuation_scope, 'decks':(active,incoming),
-                                                           'position':paused_position,'trackId':next_track['id']}
                             for key in ('partialTracks','partialPrepared','error','failure'):
                                 live.pop(key,None)
                         if moved_cue:

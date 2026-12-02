@@ -1220,7 +1220,11 @@ class RollingQueue:
                                     direct_neighbor=prioritize_neighbor, low_reserve=upcoming<=1,
                                     direction_limit=direction_limit, ordinary_reservation=ordinary_reservation,
                                     early_authority=early_authority)
-            if (not searching and discovery_allowed and timed_set and upcoming <= 2 and style
+            # The next full overlap and preload can leave less than one catalog
+            # window in a 30-second set. Use the last clear window at three.
+            early_inferred_page = (upcoming == 3 and cadence_max == 30 and unqualified_artist(state)
+                                   and lookahead_seconds >= TIMED_CATALOG_RESERVE_SECONDS)
+            if (not searching and discovery_allowed and timed_set and (upcoming <= 2 or early_inferred_page) and style
                     and len((session.state.get('startup') or {}).get('requestedIds', ())) == 1
                     and self.hyphy_curator.enabled and not (direction_limit or era or trajectory or redirect
                                                             or requested_era(state) or timed_genres)):

@@ -938,7 +938,7 @@ class RollingQueue:
             retry = self.timed_genre_tail_retry
             if retry_scope and retry and retry[0] == retry_scope and retry[1] is not None:
                 now = monotonic()
-                if retry_runway >= EXPLICIT_TAIL_RETRY_BUDGET and now < retry[1]:
+                if tail_runway >= EXPLICIT_TAIL_RETRY_BUDGET and now < retry[1]:
                     return
                 self.timed_genre_tail_retry = (retry_scope, None)
                 if (retry_runway >= EXPLICIT_TAIL_RETRY_BUDGET
@@ -1017,6 +1017,11 @@ class RollingQueue:
                 return False
             runway = min(verified_runway, session.recording_preparation_runway(scope[-1],current))
             return self.schedule_explicit_genre_tail_retry(session,scope,runway)
+
+    def tick_explicit_genre_tail(self, session, current, slack, *, lookahead_seconds, tail_runway):
+        if self.rearm_held_explicit_genre_tail(session,current,tail_runway):
+            return  # The next deck sample budgets discovery with the new searching state.
+        self.tick(session,slack,lookahead_seconds=lookahead_seconds,tail_runway=tail_runway)
 
     @staticmethod
     def matches_era(era, lead, track):

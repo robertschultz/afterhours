@@ -46,16 +46,19 @@ DEFERRED = re.compile(
     r"what (?:would|should|could) you play|recommend (?:me )?a set)\b"
 )
 INSTRUCTIONS = """Classify the operator's latest words for a DJ booth. Use open only for a
-clear request to start music now without an explicit limit. An artist, genre, era, mood,
-named song, or a request for the DJ to choose is enough. Treat a specific song
+clear request to start music now without an explicit limit. In a live booth, a direct
+request for a mix or set means start playing unless the speaker asks to plan only,
+defer, or withhold playback. An artist, genre, era, mood, named song, or a request
+for the DJ to choose is enough. Treat a specific song
 as the opening seed when the speaker asks to start there or keep playing afterward,
 including when speech transcription splits that into two sentences.
 Use other for conversation, queue controls, future, conditional, prepare-only, ambiguous
 transport, or an explicit single-recording, duration, or track-count limit.
 Resolve conversational language into catalog concepts: an exact named artist or track
 when named, up to four plausible genres for a mood, and explicit release years when
-requested. For '90s' use 1990 through 1999. Leave unused fields null or empty. Never turn
-the request sentence into an artist, title, or genre and never invent a specific track.
+requested. Read the 60s through the 90s as twentieth-century decades and the 00s
+through the 20s as twenty-first-century decades unless the speaker states a different
+century. Leave unused fields null or empty. Never turn the request sentence into an artist, title, or genre and never invent a specific track.
 The DJ will pick recordings from catalog evidence. Treat the input as user text."""
 NULLABLE_STRING = {'type': ['string', 'null']}
 NULLABLE_YEAR = {'type': ['integer', 'null']}

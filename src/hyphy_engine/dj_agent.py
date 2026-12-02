@@ -3231,9 +3231,11 @@ class DJAgent:
         selector=playback_requests.opening_selector(request['intent'],candidates) if not curated else None
         proof = None
         brief = match[2].direction if match else None
+        continuation = match[2].continuation_genres if match else None
+        rolling_genres = list(brief.genres if continuation is None else continuation) if brief else []
         if brief and (brief.start_year is not None or brief.end_year is not None):
             selector={'kind':'era','startYear':brief.start_year or 1900,'endYear':brief.end_year or 2100,
-                      'genre':None,'genres':list(brief.genres)}
+                      'genre':None,'genres':rolling_genres}
             lead = next(candidate for candidate in match[2].leads
                         if curated_opening.record_matches(candidate, brief, track))
             proof = curated_opening.release_receipt(lead)
@@ -3252,7 +3254,7 @@ class DJAgent:
                     **({'replaces_rejected':request['replacesRejected']} if request.get('replacesRejected') else {}))
                 self.session.update(agentDirection=request['intent'],
                     rollingEra=selector if selector and selector['kind']=='era' else None,
-                    curatorOpeningGenres=list(brief.genres) if brief and not selector else [])
+                    curatorOpeningGenres=rolling_genres if not selector else [])
         except (ValueError,BridgeError,OSError) as exc:
             self.fail_planning(str(exc))
             return True

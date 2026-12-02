@@ -5491,15 +5491,24 @@ class DJSession:
                     return None
 
                 recovered_stream = False
+                read_timeouts = 0
                 while True:
                     observed_at = time.monotonic()
                     timed_ready = ready_timed_continuation() if timed_rolling else None
                     # A near-boundary sample still reads identity, transport,
                     # tempo, meter and phase. Defer only console UI readbacks.
-                    if timed_ready or (not final and current['beatPosition'] >= goal-12):
-                        t = self.telemetry(client, clock_only=True)
-                    else:
-                        t = self.telemetry(client)
+                    clock_only = bool(timed_ready or (not final and current['beatPosition'] >= goal-12))
+                    try:
+                        t = self.telemetry(client, clock_only=True) if clock_only else self.telemetry(client)
+                    except PlaybackReadTimeout:
+                        # An isolated missing clock response does not stop native playback.
+                        # Wait for a fresh sample before deciding or writing any controls.
+                        read_timeouts += 1
+                        if read_timeouts > 2:
+                            raise
+                        self.sleep(.08)
+                        continue
+                    read_timeouts = 0
                     self.check()
                     if retimed_play_index == index:
                         with self.lock:
@@ -5507,8 +5516,20 @@ class DJSession:
                                 raise MixerControlChanged('Control changed before the rescheduled handoff. No Play was sent.')
                     current = t['decks'][active-1]
                     if not current.get('playing') or current.get('id') != track['id']:
-                        if not final and current.get('id') == track['id']:
+                        if (current.get('id') == track['id']
+                                and callable(getattr(client,'guarded_stream_switch',None))
+                                and as_bool(self.read(client,'load_error',active))):
                             pair = active,incoming
+                            if final:
+                                with self.lock:
+                                    if self.owns_timed_play_window(self.timed_play_scope(), pair):
+                                        revised = self.adopt_queue(index)
+                                    else:
+                                        revised = None
+                                if revised:
+                                    order,planned = revised
+                                    if index+1 < len(order):
+                                        preload_following(client,incoming,target,index+1,interrupted=pair)
                             while index+1 < len(order):
                                 expected = order[index+1]
                                 scope = self.timed_play_scope(), self._transport_generation
@@ -5522,6 +5543,7 @@ class DJSession:
                                         preload_following(client,incoming,target,index+1,interrupted=pair)
                             if recovered_stream:
                                 break
+                            raise NativeStreamRejected('The playing stream failed and no prepared replacement was available.')
                         raise BridgeError('A deck changed or was paused. Scheduling stopped for manual control.')
                     cadence_change = self.service_cadence(t, window, elapsed_loop_seconds)
                     if cadence_change:

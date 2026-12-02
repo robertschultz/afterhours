@@ -37,6 +37,7 @@ class PlaybackPeer:
         self.inject_drop = None
         self.failure = None
         self.before_promote = None
+        self.clock_timeouts = 0
 
     @contextmanager
     def connect(self, **_options):
@@ -70,6 +71,9 @@ class PlaybackPeer:
 
     def read(self, reading):
         field, number, argument = reading.field, reading.deck, reading.argument
+        if field == 'beat_position' and self.clock_timeouts:
+            self.clock_timeouts -= 1
+            raise PlaybackReadTimeout('The simulated clock response was lost.')
         if field == 'control':
             return self.controls[number][argument]
         deck = self.decks.get(number, {})
@@ -165,6 +169,9 @@ class StreamFailoverTests(unittest.TestCase):
             if session.state['phase'] != 'playing' or peer.decks[1]['beat'] < 75:
                 return
             peer.inject_drop = None
+            if failure == 'clock read timeout':
+                peer.clock_timeouts = 1
+                return
             peer.decks[1].update(playing=False, error=failure != 'manual pause')
             if failure == 'stop':
                 session.stop()
@@ -208,6 +215,13 @@ class StreamFailoverTests(unittest.TestCase):
         self.assertEqual([action for action in peer.actions if action.kind.startswith('start')], [Action('start', 1)])
         self.assertEqual(peer.switches, [])
         self.assertEqual(peer.crossfader, 0)
+
+    def test_missing_clock_sample_recovers_without_skips_or_repeated_play(self):
+        result, peer = self.run_set('clock read timeout')
+        self.assertEqual(result['phase'], 'completed', result['message'])
+        self.assertEqual(peer.switches, [])
+        self.assertEqual(len([row for row in result['transitions'] if row['verified']]), 2)
+        self.assertEqual(len([action for action in peer.actions if action.kind.startswith('start')]), 3)
 
     def test_explicit_stop_supersedes_a_failed_stream(self):
         result, peer = self.run_set('stop')

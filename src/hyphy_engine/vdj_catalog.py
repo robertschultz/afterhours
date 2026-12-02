@@ -25,6 +25,10 @@ _SEARCH_ROOTS = (
 STALLED_LOAD_SCRATCH = ('$hlg', '$hlo', '$hlr')
 
 
+class CatalogSelectionNotObserved(PlaybackReadTimeout):
+    """The first browser locator read timed out before a row was identified."""
+
+
 def _search_root_descriptor(locator, provider, name):
     return {'id':identity(locator),'provider':provider,'name':name}
 
@@ -92,7 +96,10 @@ def folder_state(client):
 
 def selection(client, include_details=False):
     folder = folder_state(client)
-    locator = text_value(client.query("get_browsed_filepath", "text"))
+    try:
+        locator = text_value(client.query("get_browsed_filepath", "text"))
+    except PlaybackReadTimeout as error:
+        raise CatalogSelectionNotObserved(str(error)) from error
     if not locator:
         return None
     source, provider_id = catalog_reference(locator)

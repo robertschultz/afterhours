@@ -15,6 +15,7 @@ from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.playback_requests import named_recording
 from hyphy_engine.track_metadata import portable_recording_edition, work_credits
+from hyphy_engine.vdj_catalog import CatalogSelectionNotObserved
 
 
 TIMED_CATALOG_RESERVE_SECONDS = 18
@@ -124,6 +125,7 @@ class CatalogSearch:
         self.exact_native_opening=exact_native_opening
         self.opening_recovery=opening_recovery
         self.cached_opening_deadline=None
+        self.cached_opening_selection_advanced=False
         self.manual_cached_candidate=None
         self.manual_cached_selected=False
         self.opening_exclude_id=opening_exclude_id
@@ -592,6 +594,9 @@ class CatalogSearch:
         def send(client, script):
             with s.lock:
                 authorize()
+                if (self.phase=='recover-cached-selection'
+                        and self.clock()>=self.cached_opening_deadline):
+                    raise BridgeDeadlineReached('The cached opening lookup window ended.')
                 return s.send(client, script)
 
         browser_send = send if scoped else s.send
@@ -672,6 +677,9 @@ class CatalogSearch:
         if self.phase=='seek':
             if browser_step(s.catalog.advance,self.position):self.phase='read'
             return
+        if self.phase=='recover-cached-selection':
+            if browser_step(s.catalog.advance,1):self.phase='read'
+            return
         if self.phase=='skip-unreadable-row':
             s.catalog.advance(client,1,send=browser_send)
             self.position+=1
@@ -692,6 +700,15 @@ class CatalogSearch:
         except (BridgeDeadlineReached, PlaybackReadTimeout) as error:
             if self.opening_attempt is not None:
                 self.opening_attempt['issue'] = self.opening_error_code(error)
+            if (isinstance(error,CatalogSelectionNotObserved) and self.cached_opening_deadline is not None
+                    and self.clock()<self.cached_opening_deadline and self.position==0
+                    and not self.cached_opening_selection_advanced and self.opening_nonce and self.authorize is not None
+                    and self.opening_exclude_id is None and self.opening_previous_order is None):
+                # VirtualDJ can leave provider results at the header after a reset.
+                # Advance once under the same lookup authority, then verify an exact row.
+                self.cached_opening_selection_advanced=True
+                self.phase='recover-cached-selection'
+                return
             if abandon_cached_probe():return
             visible = self.genre_page_visible_rows
             if (isinstance(error,PlaybackReadTimeout) and self.timed_opening_genre_page() and not self.genre_page_skipped_row

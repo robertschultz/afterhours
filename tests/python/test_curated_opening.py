@@ -1203,6 +1203,112 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual(peer.commands,[])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cached_apple_opening_retries_only_an_initial_unselected_locator(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.playback import PlaybackReadTimeout
+
+        root = 'applemusic:'
+        locator = 'netsearch://ap202'
+        track = self.native_opening('Recent Disco',locator)
+        track.update(genre='Disco',catalog={'provider':'apple-music','track_id':'202'})
+        track['engine']['folder_id'] = identity(root)
+        self.session.crate.upsert(track,source='analysis',analysis='analyzed')
+        opening_selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        recovery = curated_opening.native_genre_recovery(opening_selection,self.session.catalog.keywords)
+
+        unselected = {'unselected','wrong-row','persistent','ranked','expired','late-folder','revoked','folder'}
+        for fault in ('unselected','already-first','wrong-row','persistent','metadata','confirmation',
+                      'ranked','expired','late-folder','revoked','folder'):
+            with self.subTest(fault=fault):
+                test = self
+                self.now = 10
+                authorized = True
+
+                def authorize():
+                    if not authorized:
+                        raise BridgeError('Opening authorization ended.')
+
+                class Peer(ExactSearchPeer):
+                    term = None
+                    locator_reads = 0
+                    fault_observed = False
+
+                    def send(self, script):
+                        super().send(script)
+                        if script.startswith('search '):
+                            self.term = script.split('"')[1]
+                            self.locator_reads = 0
+                        if (script.startswith('browser_window ') and self.rows
+                                and self.term == ('Public rank' if fault == 'ranked' else 'Recent Disco')
+                                and fault in unselected):
+                            self.index = -1
+
+                    def query(self, script, kind=None):
+                        nonlocal authorized
+                        if script == 'get_browsed_folder_path' and self.fault_observed and fault == 'late-folder':
+                            test.now = max(test.now,15)
+                        if script == 'get_browsed_filepath':
+                            self.locator_reads += 1
+                        if ((script == 'get_browsed_filepath' and self.index == -1)
+                                or (self.term == 'Recent Disco' and (
+                                    (script == 'get_browsed_filepath' and (
+                                        fault == 'persistent' or (fault == 'confirmation' and self.locator_reads == 2)))
+                                    or (script == 'get_browsed_bpm' and fault == 'metadata')))):
+                            self.fault_observed = True
+                            if fault == 'expired':
+                                test.now = 15
+                            elif fault == 'revoked':
+                                authorized = False
+                            elif fault == 'folder':
+                                self.folder = 'beatport:'
+                            raise PlaybackReadTimeout('No selection response.')
+                        if script == 'get_browsed_genre' and self.rows:
+                            return 'Disco'
+                        return super().query(script,kind)
+
+                peer = Peer(root,{
+                    (root,'Recent Disco'):(
+                        (('netsearch://ap203' if fault in ('ranked','wrong-row') else locator),
+                         'Recent Disco',300_000,'The Fixture'),),
+                    (root,'Public rank'):(('netsearch://ap12','Public rank',300_000,'The Fixture'),),
+                })
+                job = CatalogSearch(self.session,['Public rank'],'','',40,300,clock=lambda:self.now,
+                    authorize=authorize,search_services=True,opening_nonce='test',
+                    opening_picks=(lambda row:row['title']=='Public rank',),opening_recovery=recovery)
+
+                def search_until(predicate):
+                    for _ in range(60):
+                        job.step(peer)
+                        if predicate():
+                            return
+                        self.now += .25
+                    self.fail('Catalog search did not reach its expected state.')
+
+                if fault in ('revoked','folder'):
+                    with self.assertRaisesRegex(BridgeError,'authorization ended|folder changed'):
+                        search_until(lambda:job.done)
+                    self.assertIsNone(job.first_playable)
+                elif fault == 'ranked':
+                    search_until(lambda:peer.fault_observed)
+                    self.assertIsNone(job.first_playable)
+                else:
+                    search_until(lambda:job.done)
+                    expected = track['id'] if fault in ('unselected','already-first') else 'virtualdj:'+identity('netsearch://ap12')
+                    self.assertEqual(job.first_playable,expected)
+                commands = [script for _,script in peer.commands]
+                if fault in ('unselected','persistent'):
+                    self.assertEqual(commands.count('browser_scroll +1'),1)
+                elif fault == 'wrong-row':
+                    self.assertNotIn('virtualdj:'+identity('netsearch://ap203'),job.seen)
+                    self.assertEqual(commands.count('browser_scroll +1'),3)
+                elif fault != 'ranked':
+                    self.assertNotIn('browser_scroll +1',commands)
+                else:
+                    # Two ordinary scans past the wrong cached row, then one regular ranked advance.
+                    self.assertEqual(commands.count('browser_scroll +1'),3)
+                self.assertTrue(all(script.startswith(('search ','browser_')) for script in commands))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_disco_recovery_accepts_affirmative_native_tags_without_punctuation_expansion(self):
         from hyphy_curator.opening import OpeningBrief
 

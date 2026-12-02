@@ -6028,7 +6028,7 @@ class QueuePlanningTests(unittest.TestCase):
     def test_short_protected_gap_uses_only_ready_diverse_curator_recordings(self):
         cases = ('ready','preparation-miss','pending','expired','wrong-provider','wrong-folder','wrong-edition',
                  'changed-request','changed-command','changed-cue','wrong-tempo','preflight-miss',
-                 'no-lookahead','operator','stopped')
+                 'once-per-witness','changed-witness','revoked-preflight','no-lookahead','operator','stopped')
         for case in cases:
             with self.subTest(case=case):
                 self.session.crate.close()
@@ -6070,10 +6070,16 @@ class QueuePlanningTests(unittest.TestCase):
                 before_order = session.snapshot()['order']
                 before_plan = session.snapshot()['executionPlan']
                 revise_queue = session.revise_queue
+                attempts = []
 
                 def revise(ids,*args,**kwargs):
+                    attempts.append(ids[-1])
                     if case=='preflight-miss' and ids[-1]==diverse['id']:
                         raise ValueError('No feasible measured route for this candidate.')
+                    if case in ('once-per-witness','changed-witness') and len(attempts)<=2:
+                        raise ValueError('Neither record passed preflight on this slice.')
+                    if case=='revoked-preflight' and len(attempts)==1:
+                        raise TimedRefillRevoked('The pending draft lost its authority.')
                     return revise_queue(ids,*args,**kwargs)
 
                 with (patch.object(curator,'ready_native_hints',wraps=curator.ready_native_hints) as ready,
@@ -6089,6 +6095,17 @@ class QueuePlanningTests(unittest.TestCase):
                         self.assertEqual(draft['rollingTrackId'],diverse['id'])
                         draft.update(status='blocked',analysisMissId=diverse['id'])
                         roller.tick(session,4.8,lookahead_seconds=4.8)
+                    if case in ('once-per-witness','changed-witness','revoked-preflight'):
+                        self.assertIsNone(session.state['queuedUpdate'])
+                        if case=='revoked-preflight':
+                            self.assertFalse(roller.ready_diversity_misses)
+                        if case=='changed-witness':
+                            session.update(candidates=[{**row,'camelot':'3A'} if row['id']==diverse['id'] else row
+                                                       for row in session.state['candidates']])
+                        roller.tick(session,4.8,lookahead_seconds=4.8)
+                        expected_retry = repeat['id'] if case=='once-per-witness' else diverse['id']
+                        expected_first = [diverse['id']] if case=='revoked-preflight' else [diverse['id'],repeat['id']]
+                        self.assertEqual(attempts,[*expected_first,expected_retry])
 
                 draft = session.state['queuedUpdate']
                 self.assertEqual(session.state['order'],before_order)
@@ -6099,8 +6116,9 @@ class QueuePlanningTests(unittest.TestCase):
                     self.assertIsNone(draft)
                     continue
                 self.assertEqual(draft['protectedIds'],[first['id'],tail['id']])
-                self.assertEqual(draft['tracks'][-1]['id'],diverse['id'] if case=='ready' else repeat['id'])
-                if case=='ready':
+                diverse_selected = case in ('ready','changed-witness','revoked-preflight')
+                self.assertEqual(draft['tracks'][-1]['id'],diverse['id'] if diverse_selected else repeat['id'])
+                if diverse_selected:
                     self.assertEqual(draft['status'],'needs-analysis')
                     self.assertEqual(draft['timedReserveScope']['source'],'curator-reference')
                     self.assertEqual(ready.call_args.kwargs,{})

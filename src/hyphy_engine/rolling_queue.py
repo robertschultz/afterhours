@@ -23,7 +23,7 @@ from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, RELATED_
                                         timed_catalog_identity, timed_catalog_scope, timed_refill_allowed,
                                         timed_reserve_catalog_witness, timed_reserve_provider, timed_reserve_scope)
 from hyphy_engine.vdj_mixing import camelot_compatible
-from hyphy_engine.vdj_session import TempoFitError, song_identity
+from hyphy_engine.vdj_session import TempoFitError, TimedRefillRevoked, song_identity
 from hyphy_engine.track_metadata import repeats_work, work_credits, work_history
 
 
@@ -354,6 +354,7 @@ class RollingQueue:
         self.timed_reserve_matches = {}
         self.archive_preflight_scope = None
         self.archive_preflight_misses = {}
+        self.ready_diversity_misses = {}
         self.ordinary_peer_attempt = None
         self.ordinary_peer_window = None
         self.ordinary_tail_retry = None
@@ -906,6 +907,7 @@ class RollingQueue:
             if lease != self.archive_preflight_scope:
                 self.archive_preflight_scope = lease
                 self.archive_preflight_misses.clear()
+                self.ready_diversity_misses.clear()
             distinct_rotation = scoped_genre_refill and requires_distinct_artist_rotation(session.state)
 
             def accepts_adjacent_artist(track, previous):
@@ -976,6 +978,7 @@ class RollingQueue:
             reserved_until = None
             native_curator_ids = set()
             archived_curator_ids = set()
+            ready_diversity_ids = set()
             if (not tail_retry and discovery_allowed and not timed_set and self.hyphy_curator.enabled and ordinary_curator_allowed(state)
                     and len(order) - state['index'] - 1 <= 2):
                 lookup = getattr(self.hyphy_curator, 'related_artists', None)
@@ -1018,7 +1021,8 @@ class RollingQueue:
                             session,state,order,style,requested,candidates,archive_runway=0,
                             eligible=eligible,lease=lease,ready_only=True)
                         live_candidates.extend(diverse)
-                        native_curator_ids.update(track['id'] for track in diverse)
+                        ready_diversity_ids = {track['id'] for track in diverse}
+                        native_curator_ids.update(ready_diversity_ids)
                 if (not live_candidates and scoped_genre_refill
                         and discovery_allowed and near_tail
                         and slack >= TIMED_CATALOG_RESERVE_SECONDS):
@@ -1159,6 +1163,13 @@ class RollingQueue:
                                              reason=f"Continuing the set with {', '.join(t['title'] for t in picked+[track])}.",
                                              source='operator' if operator else 'planner')
                     except (ValueError, BridgeError) as error:
+                        if not picked and track['id'] in ready_diversity_ids:
+                            if (isinstance(error,(TimedRefillRevoked,RollingCatalogRevoked))
+                                    or lease!=self.archive_preparation_scope(session)):
+                                return
+                            # A rejected optional nomination must not retry on
+                            # every timing slice against the unchanged route.
+                            self.ready_diversity_misses[track['id']] = timed_reserve_catalog_witness(track)
                         frozen_tempo_miss = (lease is not None and not operator and isinstance(error,TempoFitError)
                                              and track['id'] in error.reasons)
                         if not picked and (track['id'] in archived_curator_ids or frozen_tempo_miss):
@@ -1732,6 +1743,8 @@ class RollingQueue:
         pins = set(state.get('setPins',()))
         for track in candidates:
             if ready_only and (track['id'] in pins or operator_sources.get(track['id'])=='operator'):
+                continue
+            if ready_only and self.ready_diversity_misses.get(track['id'])==timed_reserve_catalog_witness(track):
                 continue
             reference = exact_native_catalog_reference(track['id'],track.get('catalog'))
             if ((window is None or window[0] <= track['bpm'] <= window[1])

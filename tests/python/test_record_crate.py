@@ -37,8 +37,9 @@ class RecordCrateTests(unittest.TestCase):
         crate = RecordCrate()
         self.addCleanup(crate.close)
         a,b,missing = (service_track(i) for i in range(1,4))
-        crate.upsert({**a,'engine':{**a['engine'],'locator':'private native locator'},
-                      'catalog':{**a['catalog'],'locator':'private provider locator'}},
+        crate.upsert({**a,'engineChecked':True,'playback_verified':True,
+                      'engine':{**a['engine'],'locator':'private native locator','prepared':True},
+                      'catalog':{**a['catalog'],'locator':'private provider locator','playback_verified':True}},
                      source='discovery',query='private browser query',position=7)
         crate.upsert(b)
         before = crate.summary()
@@ -346,12 +347,14 @@ class CrateSessionTests(unittest.TestCase):
         positions = s.positions
         witness = rows[7]['id']
         incoming = service_track(100)
+        spoofed = {**incoming,'engineChecked':True,'playback_verified':True,'firstBeatReadback':{'verified':True},
+                   'engine':{**incoming['engine'],'trusted':True},'catalog':{**incoming['catalog'],'locator':'raw'}}
         old = {**rows[-1],'title':'Archived stale title'}
         foreign = service_track(101,provider='apple-music')
         with (patch.object(s.crate,'upsert',side_effect=AssertionError('No crate writes')),
               patch.object(s.crate,'get',side_effect=AssertionError('No crate reads')),
               patch.object(s.crate,'read_exact_metadata',side_effect=AssertionError('No crate reads'))):
-            self.assertEqual(s.admit_recalled_metadata((incoming,old,foreign),provider='beatport',
+            self.assertEqual(s.admit_recalled_metadata((spoofed,old,foreign),provider='beatport',
                              authorize=lambda:True,preserve=(witness,)),(incoming['id'],))
         working = {row['id']:row for row in s.state['candidates']}
         self.assertEqual(len(working),WORKING_LIMIT)
@@ -361,7 +364,8 @@ class CrateSessionTests(unittest.TestCase):
         self.assertIs(s.positions,positions)
         self.assertEqual(len(positions),WORKING_LIMIT)
         self.assertEqual(s.folder,{'id':'a'*64})
-        incoming['title'] = 'Changed outside admission'
+        self.assertEqual(working[incoming['id']],incoming)
+        spoofed['title'] = 'Changed outside admission'
         self.assertEqual(working[incoming['id']]['title'],'Record 100')
 
     def test_recalled_admission_refuses_stale_cancelled_or_over_capacity_claim(self):

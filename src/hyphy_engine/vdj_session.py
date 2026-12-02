@@ -45,7 +45,7 @@ from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis, fresh_curator_recording_ids
 from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
-from hyphy_engine.record_crate import EXACT_RECALL_LIMIT, RecordCrate, WORKING_LIMIT
+from hyphy_engine.record_crate import EXACT_RECALL_LIMIT, RecordCrate, WORKING_LIMIT, recalled_metadata_body
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.dj_discovery import normalized
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
@@ -484,7 +484,10 @@ class DJSession:
                 reference = exact_native_catalog_reference(track_id,row.get('catalog'))
                 if not reference or reference[0] != provider or self.availability.blocked(track_id):
                     continue
-                additions[track_id] = copy.deepcopy(row)
+                body = recalled_metadata_body(row)
+                if not all(isinstance(body.get(key),str) and body[key].strip() for key in ('title','artist')):
+                    continue
+                additions[track_id] = body
             if not additions:
                 return ()
             bounded = self._bounded_candidates([*working,*additions.values()], preferred=additions, preserve=preserve)

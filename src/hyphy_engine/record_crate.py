@@ -24,6 +24,10 @@ MAX_INCLUDED = 64
 WORKING_LIMIT = 48
 EXACT_RECALL_LIMIT = 3
 OPENING_ANALYSIS_AGE = 24 * 60 * 60
+RECALLED_FACTS = (
+    'schema','id','title','artist','album','genre','remix','label','year',
+    'bpm','key','camelot','duration','energy','artworkUrl',
+)
 
 
 def _known_duration(record):
@@ -51,6 +55,21 @@ def _metadata(track):
     if len(_json(result)) > 64_000:
         raise ValueError('Crate metadata is too large.')
     return result
+
+
+def recalled_metadata_body(track):
+    """Project historical facts without any native analysis or playback grants."""
+    body = {key: value for key in RECALLED_FACTS if key in track
+            and ((value := track[key]) is None or type(value) in (str,int)
+                 or type(value) is float and math.isfinite(value))}
+    for field, keys in (('engine', ('name','selection_id','folder_id')),
+                        ('catalog', ('provider','track_id'))):
+        value = track.get(field)
+        if isinstance(value, dict):
+            body[field] = {key:value[key] for key in keys if isinstance(value.get(key), str)}
+    if track.get('playback_verified') is False:
+        body['playback_verified'] = False
+    return body
 
 
 def _merge(previous, incoming, *, measured=False):
@@ -301,13 +320,7 @@ class RecordCrate:
             if self._closed:
                 return ()
             rows = self.db.execute(f'SELECT id, metadata FROM records WHERE id IN ({controls})', ids).fetchall()
-        records = {row['id']: json.loads(row['metadata']) for row in rows}
-        for record in records.values():
-            for field, keys in (('engine', ('name','selection_id','folder_id')),
-                                ('catalog', ('provider','track_id'))):
-                value = record.get(field)
-                if isinstance(value, dict):
-                    record[field] = {key: value[key] for key in keys if key in value}
+        records = {row['id']: recalled_metadata_body(json.loads(row['metadata'])) for row in rows}
         return tuple(records[track_id] for track_id in ids if track_id in records)
 
     def locator(self, track_id):

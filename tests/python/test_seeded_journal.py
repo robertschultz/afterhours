@@ -109,6 +109,13 @@ class SeededJournalTests(unittest.TestCase):
             options.audio_mode='semantic'
             options.entry_seconds=60
             self.assertNotEqual(digest(baseline),digest(run_manifest(ROOT,b'[]',self.cases,options)))
+            options.entry_seconds=30
+            options.scheduled_fixture_work=True
+            scheduled = run_manifest(ROOT,b'[]',self.cases,options)
+            self.assertNotEqual(digest(baseline),digest(scheduled))
+            with self.assertRaisesRegex(ValueError,'fixture work clock'):
+                Journal(None,scheduled,self.cases).validate(self.result(0),0)
+            Journal(None,scheduled,self.cases).validate({**self.result(0),'fixtureWorkClock':scheduled['workClock']},0)
 
     def pcm_result(self):
         self.cases[0].update(fixtureCadence=[30,60],timedOpening=True)

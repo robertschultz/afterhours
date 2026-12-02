@@ -56,6 +56,7 @@ def revision(package, package_dir):
 
 def run_manifest(root, fixture_bytes, cases, options):
     from hyphy_engine.paths import setting
+    from seeded_work import policy as work_policy
 
     curator = util.find_spec('hyphy_curator')
     if curator is None or not curator.origin:
@@ -82,6 +83,7 @@ def run_manifest(root, fixture_bytes, cases, options):
                               for path in evidence}),
         'python':list(sys.version_info[:3]),
         'audioMode':audio_mode,
+        **({'workClock':work_policy()} if getattr(options,'scheduled_fixture_work',False) else {}),
         **({'pcmPolicy':pcm_policy} if pcm_policy else {}),
         'handoffs':options.handoffs,
         'entrySecondsOverride':options.entry_seconds,
@@ -166,6 +168,8 @@ class Journal:
                 expected[name] = case.get(name,default)
         if any(type(result.get(key)) is not type(value) or result[key] != value for key,value in expected.items()):
             raise ValueError('The receipt does not match the selected case settings.')
+        if result.get('fixtureWorkClock') != self.manifest.get('workClock'):
+            raise ValueError('The receipt does not match the fixture work clock.')
         checks = result.get('checks')
         required = set(REQUIRED_CHECKS)
         if expected['timedOpening']:

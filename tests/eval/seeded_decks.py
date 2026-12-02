@@ -61,6 +61,7 @@ class FixtureTransport:
         self.first_on_air_sample = 0
         self.catalog_budget = local()
         self.audio_frames = audio_frames
+        self.work_schedule = None
 
     def time(self):
         return 1_795_970_000 + self.seconds
@@ -103,7 +104,10 @@ class FixtureTransport:
             self.timeline.append((round(self.seconds, 3), signal))
             if capture:
                 self.audio_frames.append((before,self.audio_frame()))
-        yield_thread(0)
+        if self.work_schedule is None:
+            yield_thread(0)
+        else:
+            self.work_schedule.complete_ready()
 
     @contextmanager
     def connect(self, *, timeout, budget_seconds=None):

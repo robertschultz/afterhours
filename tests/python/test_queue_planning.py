@@ -830,9 +830,11 @@ class QueuePlanningTests(unittest.TestCase):
 
         records = [
             {**track('a'), 'title':'Define', 'artist':'Go Freek, Dom Dolla', 'genre':'Mainstage'},
-            {**track('b'), 'title':'Make Me Feel', 'artist':'John Summit', 'genre':'Tech House'},
+            {**track('b'), 'title':'Make Me Feel', 'artist':'John Summit', 'genre':'Tech House', 'remix':'Original Mix'},
             {**track('c'), 'title':'Make Me Feel', 'artist':'John Summit', 'genre':'Mainstage'},
             {**track('d',bpm=150), 'title':'Make Me Feel', 'artist':'John Summit', 'genre':'Tech House'},
+            {**track('e'), 'title':'Make Me Feel', 'artist':'John Summit', 'genre':'Tech House', 'remix':'Unrelated VIP Remix'},
+            {**track('f'), 'title':'Make Me Feel', 'artist':'John Summit', 'genre':'Tech House', 'remix':'Extended Mix'},
         ]
         for number,record in enumerate(records,100):
             record.update(catalog={'provider':'beatport','track_id':str(number)},
@@ -869,8 +871,8 @@ class QueuePlanningTests(unittest.TestCase):
             job.phase = 'read'
             wrong_folder = {**native['b'],'engine':{**native['b']['engine'],'folder_id':'other'}}
             wrong_provider = {**native['b'],'catalog':{'provider':'apple-music','track_id':'3'}}
-            self.read_timed_catalog_rows([wrong_folder,wrong_provider,native['c'],native['d'],native['b']])
-            self.assertEqual((job.examined,job.matched),(5,1))
+            self.read_timed_catalog_rows([wrong_folder,wrong_provider,*(native[key] for key in 'cdefb')])
+            self.assertEqual((job.examined,job.matched),(7,1))
             self.assertEqual(job.seen,{native['b']['id']})
             job.finish()
             roller.tick(session,30)

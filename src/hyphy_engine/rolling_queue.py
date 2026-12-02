@@ -2199,7 +2199,8 @@ class RollingQueue:
                     job.feedback_scope = playback_feedback_scope(state)
                     job.set_rolling_seed(lead['artist'], lead['title'], version=lead.get('version'),
                                          exact_credits=True, linked_provider_reference=linked,
-                                         public_reference=lead.get('public_reference'))
+                                         public_reference=lead.get('public_reference'),
+                                         strict_edition=bool(inferred and not linked))
             if genres:
                 native_reference = identified.get(term, {}).get('native_reference')
                 folder = (state.get('catalogFolder') or {}).get('id')

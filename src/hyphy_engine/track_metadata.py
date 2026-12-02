@@ -28,6 +28,15 @@ KNOWN_EDITION = re.compile(r'(?:original mix|extended (?:mix|remix|edit|version)
 EDITION_TYPE = re.compile(r'\b(?:mix|remix|edit|version|dub|remaster|remastered)\b')
 
 
+def recording_edition_matches(title, version, native_title, native_version, *, linked=False):
+    """Compare normalized catalog titles with separately or jointly labeled editions."""
+    if version:
+        return ((native_title, native_version) == (title, version)
+                or not native_version and native_title == f'{title} {version}')
+    return ((native_title == title and (native_version in ('','original','original mix') or linked))
+            or bool(native_version and f'{native_title} {native_version}' == title))
+
+
 def work_credits(track):
     """Match track editions by a recognized title suffix and overlapping credits."""
     title = str(track.get('title') or '').strip()

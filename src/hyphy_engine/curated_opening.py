@@ -13,6 +13,7 @@ from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.dj_discovery import credit, credited_names, normalized
 from hyphy_engine.native_sources import exact_native_catalog_reference
+from hyphy_engine.track_metadata import recording_edition_matches
 
 
 INTENT_TIMEOUT = 8
@@ -289,13 +290,7 @@ def record_matches(lead, direction, track):
         native_title = REMASTER_SUFFIX.sub('', native_title)
         if REMASTER_SUFFIX.fullmatch(' ' + native_version):
             native_version = ''
-    if version:
-        edition_matches = ((native_title, native_version) == (title, version)
-                           or not native_version and native_title == f'{title} {version}')
-    else:
-        edition_matches = ((native_title == title and (native_version in ('','original','original mix')
-                                                       or native == lead.reference))
-                           or bool(native_version and f'{native_title} {native_version}' == title))
+    edition_matches = recording_edition_matches(title,version,native_title,native_version,linked=native==lead.reference)
     if not edition_matches or credit(track.get('artist')) != expected_artists:
         return False
     if native[0] == lead.reference[0] and native != lead.reference:

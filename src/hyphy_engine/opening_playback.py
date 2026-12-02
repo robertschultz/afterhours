@@ -199,7 +199,7 @@ def confirm_ready_alternate(session, client, candidate, plan, opener, authorize)
         return None
 
 
-def prepare_rolling_opener(session, client, snapshot, startup, order, observe):
+def prepare_rolling_opener(session, client, snapshot, startup, order, observe, rolling):
     """Verify the already playing opener's exits, then release it to rolling refill."""
     s=session
     first=order[0]
@@ -217,7 +217,10 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe):
                 raise OpeningHandoffHeld('The opening preparation lost its current playback authority.')
 
     try:
-        authorize()
+        with s.lock:
+            authorize()
+            if rolling is not None:
+                rolling.prefetch_opening_hints(s)
         job=BackgroundAnalysis(s,startup['id'],[first],s.analysis_cache)
         s.background_job=job
         if getattr(s.loader,'supports_scoped_load',False) is True:
@@ -274,7 +277,7 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe):
 
 
 def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True,single=False,
-                      replaces_rejected=None):
+                      replaces_rejected=None,rolling=None):
     from hyphy_engine.vdj_session import NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged,number,validate_order
     s=session;snapshot=s.snapshot();order=copy.deepcopy(requested);skipped=[]
     startup={'id':startup_id or uuid.uuid4().hex,'status':'loading','requestedIds':[t['id'] for t in order],
@@ -460,7 +463,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
         return current,duration-current['position']
 
     if single:
-        return prepare_rolling_opener(s,client,snapshot,startup,order,observe)
+        return prepare_rolling_opener(s,client,snapshot,startup,order,observe,rolling)
 
     def require_recovery(successor_id=None):
         try:

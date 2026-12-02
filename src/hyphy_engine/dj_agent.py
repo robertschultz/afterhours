@@ -3021,9 +3021,11 @@ class DJAgent:
             'curatedOpening':True, 'message':'Verifying the top opening recordings in VirtualDJ.',
         }
         self.curated_opening_match=(nonce,tuple(predicate for _,predicate in searches),opening)
+        recovery=curated_opening.native_genre_recovery(opening,self.session.catalog.keywords)
         try:
             self.session.discover_more(None,opening_shortlist=searches,
-                opening_nonce=nonce, search_services=True, authorize=self.general_catalog_authority(snapshot))
+                opening_nonce=nonce, search_services=True, authorize=self.general_catalog_authority(snapshot),
+                **({'opening_recovery':recovery} if recovery else {}))
         except (OSError,ValueError,BridgeError) as error:
             self.fail_curated_opening(job['id'],str(error))
             return True
@@ -3036,18 +3038,46 @@ class DJAgent:
         return True
 
     def settle_opening_search(self, snapshot):
+        request=self.playback_request or {}
+        if not request.get('curatedOpening') or request.get('status')!='choosing':
+            return self.advance_first_record(snapshot)
+        nonce=request.get('firstRecordSearch')
+        current_revision=request.get('revision')==self.state['revision']
+        if not current_revision or request.get('sessionId')!=snapshot['id']:
+            message='The booth or music request changed before the opening could start.'
+            self.awaiting_catalog=False
+            if self.curated_opening_match and self.curated_opening_match[0]==nonce:
+                self.curated_opening_match=None
+            request.update(status='cancelled',message=message)
+            if current_revision:
+                self.state.update(status='idle',message=message)
+            self.save()
+            return True
+        catalog=snapshot.get('catalogSearch') or {}
+        same_search=bool(nonce and catalog.get('openingNonce')==nonce)
+        status=catalog.get('status') if same_search else None
+        verified=status=='complete' and bool(catalog.get('firstPlayableId'))
+        expired=self.clock()>=request.get('firstRecordDeadline',float('inf'))
+        worker=self.session.worker
+        if verified and (snapshot.get('active') or (worker and worker.is_alive())):
+            # The catalog publishes its match before the worker releases the native bridge.
+            if expired:
+                self.fail_curated_opening(request['id'],
+                    'VirtualDJ found an opening recording, but the catalog operation did not release the booth in time.')
+            return True
         if self.advance_first_record(snapshot):
             return True
-        request=self.playback_request or {}
-        catalog=snapshot.get('catalogSearch') or {}
-        if not request.get('curatedOpening') or request.get('status')!='choosing':
-            return False
-        if catalog.get('openingNonce')==request.get('firstRecordSearch') and catalog.get('status') in ('complete','error'):
-            message=catalog.get('message') if catalog.get('status')=='error' else (
-                'VirtualDJ could not verify a playable recording from the opening shortlist.')
-            self.fail_curated_opening(request['id'],message or 'VirtualDJ could not check the opening recordings.')
-        elif self.clock()>=request.get('firstRecordDeadline',float('inf')):
-            self.fail_curated_opening(request['id'],'The VirtualDJ opening lookup expired.')
+        if status=='error':
+            message=catalog.get('message') or 'VirtualDJ could not check the opening recordings.'
+        elif expired:
+            message='The VirtualDJ opening lookup expired.'
+        elif verified:
+            message='VirtualDJ found an opening recording, but the booth or catalog changed before it could start.'
+        elif status=='complete':
+            message=catalog.get('message') or 'VirtualDJ could not verify a playable recording from the opening shortlist.'
+        else:
+            return True
+        self.fail_curated_opening(request['id'],message)
         return True
 
     def fail_curated_opening(self, message_id, message):
@@ -3133,9 +3163,18 @@ class DJAgent:
         track=next((row for row in candidates if row['id']==identifier),None)
         curated=request.get('curatedOpening')
         match=self.curated_opening_match if curated else None
-        if not track or (curated and (not match or match[0]!=catalog.get('openingNonce')
-                                       or not any(predicate(track) for predicate in match[1]))) or (
-                not curated and not self.matches_first_record(request,candidates,track)):
+        matched=False
+        recovered=catalog.get('openingRecovery')=='native-genre'
+        if track and match and match[0]==catalog.get('openingNonce'):
+            if recovered:
+                recovery=curated_opening.native_genre_recovery(match[2],self.session.catalog.keywords)
+                matched=bool(recovery and (track.get('engine') or {}).get('folder_id')==folder
+                             and recovery.accepts(track))
+            else:
+                matched=any(predicate(track) for predicate in match[1])
+        elif track and not curated:
+            matched=self.matches_first_record(request,candidates,track)
+        if not matched:
             self.fail_planning('The catalog match changed before starting. No recording was selected.')
             return True
         if (blocked:=playback_requests.native_start_block(snapshot)):
@@ -3166,6 +3205,7 @@ class DJAgent:
         self.awaiting_catalog=False
         request.update(status='starting',scope='ongoing',orderIds=[identifier],startupId=startup_id,
                        message='Waiting for VirtualDJ to confirm the opening record.')
+        if recovered:request['openingRecovery']='native-genre'
         self.state.update(status='starting',message=request['message'],direction=request['intent'])
         self.save()
         return True

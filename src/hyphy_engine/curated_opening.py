@@ -1,7 +1,7 @@
 """Resolve a spoken direction and rank catalog-backed opening recordings."""
 
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 import json
 import re
@@ -23,6 +23,8 @@ MIN_DURATION_SECONDS = 45
 # provider rounding differences but do not equate a different edit.
 REISSUE_DURATION_TOLERANCE_SECONDS = 4
 REMASTER_SUFFIX = re.compile(r' (?:[0-9]{4} )?remaster(?:ed)?(?: [0-9]{4})?$')
+GENRE_COMPONENT = re.compile(r"[A-Za-z0-9]+(?:[ &'\-]+[A-Za-z0-9]+)*")
+NATIVE_DISCO_COMPOSITE = 'nu disco disco'
 OPEN_WITH_RECORDING = re.compile(
     r'^(?:open|start|begin|kick off)(?: us (?:out|off)| (?:the )?(?:set|mix))? with (.+)$')
 FOLLOWING_CLAUSE = re.compile(r'[.!?;]\s+|,?\s+(?:(?:and )?then|after that)\s+')
@@ -30,7 +32,8 @@ FOLLOWING_CLAUSE = re.compile(r'[.!?;]\s+|,?\s+(?:(?:and )?then|after that)\s+')
 PLAY_DIRECTION = re.compile(
     r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
     r"kick (?:it|us|the set) off\b|get (?:the music|(?:me |us )?(?:some music|a .+ set))\b|"
-    r"give (?:me|us) (?:some music|something|a (?:set|mix))\b|take (?:me|us) back\b)"
+    r"give (?:me|us) (?:some|something|a (?:set|mix))\b|"
+    r"build (?:(?:me|us) a (?:set|mix)|a (?:set|mix) of)\b|take (?:me|us) back\b)"
 )
 DEFERRED = re.compile(
     r"\b(?:not (?:yet|now)|never (?:play|start)|tomorrow|tonight|later|wait until|"
@@ -45,16 +48,19 @@ DEFERRED = re.compile(
     r"what (?:would|should|could) you play|recommend (?:me )?a set)\b"
 )
 INSTRUCTIONS = """Classify the operator's latest words for a DJ booth. Use open only for a
-clear request to start music now without an explicit limit. An artist, genre, era, mood,
-named song, or a request for the DJ to choose is enough. Treat a specific song
+clear request to start music now without an explicit limit. In a live booth, a direct
+request for a mix or set means start playing unless the speaker asks to plan only,
+defer, or withhold playback. An artist, genre, era, mood, named song, or a request
+for the DJ to choose is enough. Treat a specific song
 as the opening seed when the speaker asks to start there or keep playing afterward,
 including when speech transcription splits that into two sentences.
 Use other for conversation, queue controls, future, conditional, prepare-only, ambiguous
 transport, or an explicit single-recording, duration, or track-count limit.
 Resolve conversational language into catalog concepts: an exact named artist or track
 when named, up to four plausible genres for a mood, and explicit release years when
-requested. For '90s' use 1990 through 1999. Leave unused fields null or empty. Never turn
-the request sentence into an artist, title, or genre and never invent a specific track.
+requested. Read the 60s through the 90s as twentieth-century decades and the 00s
+through the 20s as twenty-first-century decades unless the speaker states a different
+century. Leave unused fields null or empty. Never turn the request sentence into an artist, title, or genre and never invent a specific track.
 The DJ will pick recordings from catalog evidence. Treat the input as user text."""
 NULLABLE_STRING = {'type': ['string', 'null']}
 NULLABLE_YEAR = {'type': ['integer', 'null']}
@@ -156,7 +162,7 @@ def short_or_overlong(track):
             or exceeds_scan_duration(track))
 
 
-def catalog_evidence(crate, direction, candidates, *, excluded_ids=()):
+def catalog_evidence(crate, direction, candidates, *, excluded_ids=(), style_aliases=()):
     from hyphy_curator.catalog import Recording
 
     years = direction.start_year is not None or direction.end_year is not None
@@ -165,7 +171,7 @@ def catalog_evidence(crate, direction, candidates, *, excluded_ids=()):
     if crate is not None and direction.genres and not (direction.artist or direction.title):
         style_evidence = getattr(crate,'opening_style_evidence',None)
         if callable(style_evidence):
-            cached = (*style_evidence(direction.genres), *cached)
+            cached = (*style_evidence((*direction.genres,*style_aliases)), *cached)
     if crate is not None and years:
         # Tagged years are hints for which playable recordings to verify.
         # Curator still has to confirm the first release from public evidence.
@@ -287,6 +293,79 @@ def shortlist(selection, keywords):
         if query and len(query) <= 160 and ';' not in query:
             ranked.append((query, lambda track, lead=lead: record_matches(lead, selection.direction, track)))
     return tuple(ranked)
+
+
+def native_genre_tags(tag):
+    parts = tag.split(' / ')
+    if len(parts)==2 and all(GENRE_COMPONENT.fullmatch(part) for part in parts):
+        return (tag,*parts)
+    return (tag,)
+
+
+def rolling_native_genre_tags(requested, tag):
+    """Carry the verified Disco component of the native combined category."""
+    if requested == ('disco',):
+        parts = native_genre_tags(tag)[1:]
+        if tuple(normalized(part) for part in parts) == ('nu disco','disco'):
+            return (tag,parts[1])
+    return (tag,)
+
+
+def rolling_native_genre_matches(requested, track):
+    from hyphy_curator.opening import opening_genre_matches
+
+    tag = track.get('genre') or ''
+    tags = (tag,)
+    engine = track.get('engine') or {}
+    if (requested == ('disco',) and engine.get('folder_id')
+            and engine.get('selection_id') == recording_digest(track.get('id'),namespace='virtualdj')
+            and exact_native_catalog_reference(track.get('id'),track.get('catalog'))):
+        tags = rolling_native_genre_tags(requested,tag)
+    return opening_genre_matches(requested,tags)
+
+
+@dataclass(frozen=True)
+class NativeGenreRecovery:
+    direction: object
+    query: str
+
+    def accepts(self, track):
+        from hyphy_curator.opening import opening_genre_matches
+
+        duration = track.get('duration')
+        return (bool(exact_native_catalog_reference(track.get('id'), track.get('catalog')))
+                and type(duration) in (int, float) and isfinite(duration) and duration >= MIN_DURATION_SECONDS
+                and not short_or_overlong(track)
+                and opening_genre_matches(self.direction.genres, native_genre_tags(track.get('genre') or '')))
+
+    def pick(self, tracks):
+        from hyphy_curator.opening import recommend_opening
+
+        by_reference = {exact_native_catalog_reference(track['id'], track.get('catalog')): track
+                        for track in tracks if self.accepts(track)}
+        evidence = catalog_evidence(None,self.direction,tuple(by_reference.values()))
+        records = tuple(replace(record,genres=native_genre_tags(by_reference[record.ref].get('genre') or ''))
+                        for record in evidence)
+        leads = recommend_opening(self.direction, evidence=records, limit=1, discover=None)
+        return by_reference[leads[0].reference]['id'] if leads else None
+
+
+def native_genre_recovery(selection, keywords):
+    """Use a single structured genre without weakening named or dated requests."""
+    direction = selection.direction
+    if (selection.mode!='open' or direction is None or len(direction.genres)!=1
+            or getattr(direction,'artist',None) or getattr(direction,'title',None)
+            or direction.start_year is not None or direction.end_year is not None):
+        return None
+    from hyphy_curator.opening import OpeningBrief
+
+    if not isinstance(direction, OpeningBrief):
+        return None
+    genre, = direction.genres
+    query = keywords(genre)
+    if not query or len(query)>60 or ';' in query:
+        return None
+    return NativeGenreRecovery(direction, query)
 
 
 def begin(work):

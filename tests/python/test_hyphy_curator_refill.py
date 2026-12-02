@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.hyphy_curator_refill import (
     HyphyCuratorRefill, PlaybackConstraints, RelatedArtist, SearchMemory, exact_playback_constraints, propose, propose_era,
+    propose_native_genre,
 )
 from hyphy_engine.native_sources import linked_apple_recording
 from hyphy_engine.vdj_catalog import VirtualDJCatalog
@@ -58,6 +59,26 @@ class HyphyCuratorRefillTests(unittest.TestCase):
                      searched={'closer artist closest groove','other artist another groove'})
         self.assertEqual(refill.future.result(timeout=2),())
         self.assertEqual(public.call_args.kwargs['phase_genres'],('funky house',))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_native_disco_cache_reuses_only_the_affirmative_disco_component(self):
+        def track(number, artist, tag):
+            digest = locator_digest(f'netsearch://bp{number}')
+            return {**exact_track('a',artist,'beatport',str(number)),'id':f'virtualdj:{digest}',
+                    'engine':{'selection_id':digest,'folder_id':'active'},'title':f'Record {number}',
+                    'genre':tag,'duration':300}
+
+        opener = track(10,'Opening Artist','Nu Disco / Disco')
+        ranked = track(11,'New Artist','Nu Disco / Disco')
+        decoys = (track(12,'Another Artist','Nu Disco'),track(13,'Another Artist','Nu Disco /// Disco'),
+                  track(14,'Another Artist','Funky House / House'),track(15,'Opening Artist','Nu Disco / Disco'))
+        crate = Mock(opening_style_evidence=Mock(return_value=[*decoys,ranked]),planner_facts=Mock(return_value=()))
+        wanted = dict(folder='active',tempo=124,max_shift=8,crate=crate)
+        leads = propose_native_genre([opener],('disco',),**wanted)
+        self.assertEqual([(lead['native_reference'],lead['genres']) for lead in leads],
+                         [(('beatport','11'),('Nu Disco / Disco','Disco'))])
+        crate.opening_style_evidence.assert_called_once_with(('disco','nu disco disco'))
+        self.assertEqual(propose_native_genre([opener],('house',),**wanted),())
 
     def test_related_artist_cache_refresh_never_blocks_playback_and_retains_provenance(self):
         entered, allow_finish = Event(), Event()
@@ -188,6 +209,31 @@ class HyphyCuratorRefillTests(unittest.TestCase):
             self.assertTrue(worker.hints(state, order, 'house', (), activity=activity))
         self.assertEqual([call.kwargs['stage'] for call in activity.call_args_list], ['searching','leads'])
         self.assertIn('lead for Hyphy Engine to verify', activity.call_args.args[0])
+
+    def test_opening_prefetch_reuses_exact_genre_future_after_cue_measurement(self):
+        opener = exact_track('a','Opening Artist','beatport','100')
+        lead = {'artist':'Different Artist','title':'Next Record'}
+        lookup = Mock(return_value=(lead,))
+        curator = HyphyCuratorRefill(lookup, enabled=True)
+        roller = RollingQueue(curator)
+        state = {'id':'set','startedAt':1,'index':0,'entryCadence':[30,60],
+                 'order':[opener],'catalogFolder':{'id':'active'},'setlist':{'allowReorder':True},
+                 'curatorOpeningGenres':['funky house']}
+        session = Mock()
+        session.rolling_queue_snapshot.return_value = state
+        with patch('hyphy_engine.hyphy_curator_refill.propose_native_genre',return_value=()):
+            roller.prefetch_opening_hints(session)
+            future = curator.future
+            future.result(timeout=2)
+            measured = {**state,'order':[{**opener,'engineChecked':True}],
+                        'executionPlan':{'id':'measured','applied':True}}
+            self.assertEqual(curator.hints(measured,measured['order'],'funky house',(),crate=session.crate),(lead,))
+        self.assertIs(curator.future,future)
+        self.assertEqual(curator.requested_plan,'measured')
+        lookup.assert_called_once()
+        self.assertEqual(lookup.call_args.kwargs['phase_genres'],('funky house',))
+        session.discover_more.assert_not_called()
+        session.start.assert_not_called()
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
     def test_dated_continuation_filters_incompatible_and_unsupported_candidates(self):

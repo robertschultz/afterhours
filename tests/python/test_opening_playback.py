@@ -1,6 +1,7 @@
 """Real planning with simulated native I/O; never touches live decks."""
 from contextlib import contextmanager, nullcontext
 import copy
+import os
 import queue
 import threading
 import time
@@ -904,6 +905,15 @@ class OpeningTests(unittest.TestCase):
 
                 session.telemetry=readback
                 active_receipts=[]
+                def prefetch(_roller,owner):
+                    state=owner.snapshot()
+                    self.assertIs(threading.current_thread(),owner.worker)
+                    self.assertEqual(state['startup']['status'],'analyzing')
+                    self.assertTrue(state['telemetry']['decks'][0]['playing'])
+                    self.assertIsNone(state['executionPlan'])
+                    self.assertIsNone(state['queuedUpdate'])
+                    trace.append('prefetch-successor')
+
                 def analyze(owner,revision,tracks,_cache):
                     self.assertIs(threading.current_thread(),owner.worker)
                     self.assertEqual([row['id'] for row in tracks],[first['id']])
@@ -935,7 +945,8 @@ class OpeningTests(unittest.TestCase):
 
                 with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analyze),
                       patch('hyphy_engine.opening_playback.TransitionMixer',return_value=Mock(baselines={1:{'level':.7}})),
-                      patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(RollingQueue,'tick',tick)):
+                      patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(RollingQueue,'tick',tick),
+                      patch.object(RollingQueue,'prefetch_opening_hints',prefetch)):
                     session.start_rolling_opening(first['id'],startup_id='a'*32,
                         expected_session_id=session.state['id'],expected_folder=session.folder['id'])
                     session.worker.join(2)
@@ -950,17 +961,20 @@ class OpeningTests(unittest.TestCase):
                     self.assertFalse(active_receipts)
                     self.assertIn('native opening guard saw',state['message'])
                     self.assertNotIn('deck 1 play',trace)
+                    self.assertNotIn('prefetch-successor',trace)
                     if outcome=='foreign before cue':self.assertEqual(trace,[])
                     continue
                 if outcome.endswith('spare') or outcome=='physical spare busy':
                     self.assertFalse(active_receipts)
                     self.assertNotIn('deck 1 play',trace)
+                    self.assertNotIn('prefetch-successor',trace)
                     self.assertIn('opening start was cancelled',state['message'])
                     if outcome=='physical spare busy':self.assertFalse(trace)
                     continue
                 self.assertEqual(len(active_receipts),1, (state['message'],trace))
                 self.assertEqual(trace.count('deck 1 play'),1)
-                self.assertLess(trace.index('deck 1 play'),trace.index('measure-opener'))
+                self.assertLess(trace.index('deck 1 play'),trace.index('prefetch-successor'))
+                self.assertLess(trace.index('prefetch-successor'),trace.index('measure-opener'))
                 self.assertFalse(any('deck 1 goto' in cmd for cmd in trace[trace.index('deck 1 play')+1:]))
                 self.assertFalse(any('deck 1 pause' in cmd for cmd in trace))
                 self.assertTrue(state['telemetry']['decks'][0]['playing'])
@@ -988,6 +1002,34 @@ class OpeningTests(unittest.TestCase):
                 session.start_rolling_opening(first['id'],startup_id='a'*32,**options)
         self.assertEqual(session.snapshot()['order'],[])
         self.assertEqual(trace,[])
+
+    def test_curated_opening_binds_optional_cadence_before_start(self):
+        for value, expected in (('', None), ('30, 60', [30, 60]), ('20,60', None), ('bad', None)):
+            with self.subTest(value=value):
+                session, report, trace, *_ = self.forrest_opening()
+                selection_id = identity('netsearch://bp101')
+                first = {**report['tracks'][0], 'id':'virtualdj:'+selection_id,
+                         'catalog':{'provider':'beatport', 'track_id':'101'},
+                         'engine':{'selection_id':selection_id, 'folder_id':session.folder['id']}}
+                session.update(order=[], candidates=[first], phase='catalog-ready')
+                with (patch.dict(os.environ, HYPHY_ENGINE_ROLLING_ENTRY_CADENCE=value),
+                      patch.object(session, 'start') as start):
+                    def admit():
+                        return session.start_rolling_opening(first['id'], startup_id='a'*32,
+                            expected_session_id=session.state['id'], expected_folder=session.folder['id'])
+
+                    if value and expected is None:
+                        with self.assertRaisesRegex(ValueError, 'one to eight comma-separated intervals'):
+                            admit()
+                        start.assert_not_called()
+                        self.assertEqual(session.snapshot()['order'], [])
+                    else:
+                        admit()
+                        self.assertEqual([track['id'] for track in session.snapshot()['order']], [first['id']])
+                        start.assert_called_once_with(immediate=True, initialize_mixer=True, rolling_queue=True,
+                            startup_id='a'*32, _single_rolling_opener=True,
+                            **({'entry_cadence':expected} if expected else {}))
+                    self.assertFalse(trace)
 
     def test_play_precedes_analysis_and_only_opening_pair_blocks_first_handoff(self):
         self.check_opening('leading')

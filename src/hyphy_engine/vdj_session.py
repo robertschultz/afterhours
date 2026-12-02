@@ -34,7 +34,7 @@ from hyphy_engine.audio_analysis import MAX_SCAN_SECONDS, exceeds_scan_duration,
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
 from hyphy_engine.opening_playback import OpeningHandoffHeld, confirm_started, timed_opening_window
 from hyphy_engine.bass_swap import loop_swap_for_cues, swap_for_cues
-from hyphy_engine import cue_planner
+from hyphy_engine import cue_planner, curated_opening
 from hyphy_engine import ai_mix
 from hyphy_engine import tempo_planner
 from hyphy_engine import copilot_commands
@@ -2411,9 +2411,12 @@ class DJSession:
     def discover_more(self, query, artist='', genre='', bpm_min=40, bpm_max=300, recheck_missing=False,
                       external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
                       opening_ready=None, search_services=False, opening_match=False, opening_pick=None,
-                      opening_shortlist=()):
+                      opening_shortlist=(), opening_recovery=None):
         # Curator may suggest exact search leads but never supplies a recording
         # handle. Keep these ordered separately from ordinary catalog requests.
+        if opening_recovery is not None and (not opening_shortlist
+                or not isinstance(opening_recovery,curated_opening.NativeGenreRecovery)):
+            raise ValueError('Genre recovery requires a guarded curated shortlist.')
         if opening_shortlist:
             if (query is not None or not isinstance(opening_shortlist, tuple)
                     or not 1 <= len(opening_shortlist) <= 3 or not search_services or required_folder is not None
@@ -2445,7 +2448,8 @@ class DJSession:
                               search_services=(search_services and required_folder is None
                                                and not self.state['active'] and not self.state['order']),
                               opening_match=opening_match,opening_pick=opening_pick,
-                              opening_picks=tuple(pick for _, pick in opening_shortlist))
+                              opening_picks=tuple(pick for _, pick in opening_shortlist),
+                              **({'opening_recovery':opening_recovery} if opening_recovery else {}))
             if self.state['active']:
                 if self.state['phase'] not in ('playing','mixing','loading'):
                     raise ValueError('Wait for current preparation to finish.')
@@ -2663,7 +2667,11 @@ class DJSession:
                 message = str(error)
             with self.lock:
                 if self.catalog_job is job and not job.done:
-                    job.finish(message)
+                    if job.timed_opening_genre_page() is True and isinstance(error, (
+                            BridgeDeadlineReached, CatalogTemporarilyUnavailable, PlaybackReadTimeout)):
+                        job.finish_unavailable_genre_page(timed_out=not isinstance(error,CatalogTemporarilyUnavailable))
+                    else:
+                        job.finish(message)
         finally:
             with self.lock:
                 job.related_prefetch_running=False
@@ -4925,6 +4933,12 @@ class DJSession:
         from hyphy_engine.native_sources import exact_native_catalog_reference
         from hyphy_engine.vdj_catalog import VirtualDJCatalog
 
+        cadence_setting = setting('ROLLING_ENTRY_CADENCE', '').strip()
+        try:
+            entry_cadence = validate_entry_cadence([int(item) for item in cadence_setting.split(',')]) if cadence_setting else None
+        except ValueError as error:
+            raise ValueError('Set ROLLING_ENTRY_CADENCE to one to eight comma-separated intervals between 30 and 180 seconds.') from error
+
         with self.lock:
             state=self.state
             if (not self.native_analysis or not is_digest(expected_folder)
@@ -4949,6 +4963,7 @@ class DJSession:
             try:
                 return self.start(immediate=True,initialize_mixer=True,rolling_queue=True,startup_id=startup_id,
                                   _single_rolling_opener=True,
+                                  **({'entry_cadence':entry_cadence} if entry_cadence else {}),
                                   **({'_replaces_rejected':replaces_rejected} if replaces_rejected else {}))
             except (BridgeError,ValueError,OSError):
                 self.state.clear()
@@ -4996,7 +5011,7 @@ class DJSession:
             raise ValueError('The opening preparation changed before Start. No control was sent.')
         if immediate and not self.native_analysis:
             raise ValueError('This backend needs a prepared set before starting playback.')
-        single = (_single_rolling_opener and immediate and rolling is not None and startup_id and not entry_cadence
+        single = (_single_rolling_opener and immediate and rolling is not None and startup_id
                   and trajectory is None and loop_strategy=='none' and not snapshot.get('tempoTargets')
                   and snapshot['mixStyle']=='phrase' and len(snapshot['order'])==1)
         if _replaces_rejected is not None and (not single or not is_digest(_replaces_rejected)):
@@ -5158,7 +5173,7 @@ class DJSession:
             if immediate:
                 from hyphy_engine.opening_playback import start_and_prepare
                 order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id,
-                    opening_variety=opening_variety,**({'single':True} if single else {}),
+                    opening_variety=opening_variety,**({'single':True,'rolling':rolling} if single else {}),
                     **({'replaces_rejected':_replaces_rejected} if _replaces_rejected else {}))
                 target=planned['targetBpm'];active,index=1,0
             elif resume:

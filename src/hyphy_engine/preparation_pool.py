@@ -28,13 +28,23 @@ class PreparationPool:
         self.timed = bool(state.get('entryCadence'))
         draft = state.get('queuedUpdate') or {}
         self.automatic_ids = frozenset()
-        loader = getattr(session,'loader',None)
-        if (getattr(loader,'supports_exact_automatic_preparation',False) is True
-                and state.get('rollingQueue') and draft.get('id')==revision):
-            selected = draft.get('rollingTrackIds') or [draft.get('rollingTrackId')]
-            sources = draft.get('sourceById') or {}
-            self.automatic_ids = frozenset(tid for tid in selected if sources.get(tid)=='planner')
         self.exact_handles = None
+        loader = getattr(session,'loader',None)
+        if getattr(loader,'supports_exact_automatic_preparation',False) is True and state.get('rollingQueue'):
+            if draft.get('id')==revision:
+                selected = draft.get('rollingTrackIds') or [draft.get('rollingTrackId')]
+                sources = draft.get('sourceById') or {}
+                self.automatic_ids = frozenset(tid for tid in selected if sources.get(tid)=='planner')
+            elif not draft and len(self.tracks)==1 and state['active'] and state['phase']=='playing':
+                opener = self.tracks[0]
+                startup = state.get('startup') or {}
+                if (startup.get('id')==revision and startup.get('status')=='analyzing'
+                        and state.get('startedAt') is not None and startup.get('playingAt')==state['startedAt']
+                        and startup.get('openingId')==opener['id'] and startup.get('requestedIds')==[opener['id']]):
+                    # The guarded opener already confirmed this exact recording
+                    # on air. Skip the XML/browser lookup for its muted copy.
+                    if handle := loader.automatic_preparation_handle(opener):
+                        self.exact_handles = {opener['id']:handle}
         for track in self.tracks:
             try:session.availability.require_track(track)
             except BridgeError as exc:

@@ -5234,6 +5234,7 @@ class DJSession:
                     queued = pending.get('queuedUpdate') or {}
                     if queued.get('status') != 'ready' or not self.queue_revision_authorized(queued):
                         return None
+                    cadence_scope = timed_reserve_scope(self.state, self.folder)
                 tracks = queued.get('partialTracks') or queued['tracks']
                 prepared = queued.get('partialPrepared') or queued['prepared']
                 protected = max(index+1, len(queued['protectedIds']))
@@ -5263,6 +5264,10 @@ class DJSession:
                     current = self.state.get('queuedUpdate') or {}
                     return (current.get('id') == queued['id'] and self.queue_revision_authorized(current)
                             and not control['held'] and (control.get('command') or {}).get('status') != 'pending')
+
+                def recovery_is_current(grid_change):
+                    return revision_is_current() and (
+                        not grid_change or timed_reserve_scope(self.state, self.folder) == cadence_scope)
 
                 def prepare_current(operation,*args,**kwargs):
                     scoped = (queued.get('timedScope') or
@@ -5367,18 +5372,23 @@ class DJSession:
                                 self.availability.record(next_track['id'], 'native-stream-rejected', str(exc))
                                 live.update(status='blocked', catalogMissId=next_track['id'], error=str(exc))
                     return None
-                except TrackMetadataChanged as exc:
+                except (TrackMetadataChanged, CueGridOriginChanged) as exc:
+                    grid_change = isinstance(exc, CueGridOriginChanged)
                     with self.lock:
-                        if not revision_is_current():
+                        if not recovery_is_current(grid_change):
                             return None
+                        if grid_change and not queued.get('timedScope'):
+                            self.state['queuedUpdate'].update(status='blocked', error=str(exc))
+                            raise RollingContinuationHeld(str(exc)) from exc
                     observed = self.telemetry(client, clock_only=True)
-                    try:
-                        outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': observed})
-                    except ValueError as error:
-                        raise MixerControlChanged('The playing or incoming deck changed during metadata verification.') from error
                     with self.lock:
-                        if not revision_is_current():
+                        if not recovery_is_current(grid_change):
                             return None
+                        try:
+                            outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': observed})
+                        except ValueError as error:
+                            phase = 'cue grid' if grid_change else 'metadata'
+                            raise MixerControlChanged(f'The playing or incoming deck changed during {phase} verification.') from error
                         live = self.state['queuedUpdate']
                         failed = {**live, 'status':'blocked', 'metadataMissId':next_track['id'], 'error':str(exc)}
                         checked = exc.track
@@ -5397,23 +5407,29 @@ class DJSession:
                         disjoint = rates[0]*(1+limit) < rates[1]*(1-limit)
                         if disjoint or live.get('metadataRecheckId') == next_track['id']:
                             reason = ('no longer fits the verified tempo range' if disjoint else
+                                      'has a cue grid that changed again after remeasurement' if grid_change else
                                       'changed again after remeasurement')
                             message = f"{next_track['title']} {reason}. Looking for another verified handoff."
                             live.update(status='blocked', metadataMissId=next_track['id'], error=message)
                         else:
                             self.availability.require_track(checked)
                             self.analysis_cache.pop(next_track['id'],None)
-                            message = f"{next_track['title']} changed on the paused incoming deck. Verifying its cues again."
+                            subject = f"{next_track['title']}'s cue grid" if grid_change else next_track['title']
+                            message = f"{subject} changed on the paused incoming deck. Verifying its cues again."
                             live.update(id=uuid.uuid4().hex, status='needs-analysis', prepared=None,
                                         metadataRecheckId=next_track['id'],
                                         tracks=[checked if row['id']==next_track['id'] else row for row in live['tracks']])
                             for key in ('partialTracks','partialPrepared','error','failure'):
                                 live.pop(key,None)
-                        self.event(message,'analysis',trackId=next_track['id'],basis='native-metadata-changed',
-                                   previousBpm=next_track['bpm'],checkedBpm=checked['bpm'],
-                                   previousKey=next_track.get('camelot'),checkedKey=checked.get('camelot'))
+                        if grid_change:
+                            self.event(message,'analysis',trackId=next_track['id'],basis='native-cue-grid-changed',
+                                       gridOffsetBeats=exc.offset)
+                        else:
+                            self.event(message,'analysis',trackId=next_track['id'],basis='native-metadata-changed',
+                                       previousBpm=next_track['bpm'],checkedBpm=checked['bpm'],
+                                       previousKey=next_track.get('camelot'),checkedKey=checked.get('camelot'))
                     return None
-                except (copilot_commands.NoVerifiedHandoff, CueGridOriginChanged) as exc:
+                except copilot_commands.NoVerifiedHandoff as exc:
                     with self.lock:
                         if not revision_is_current():
                             return None

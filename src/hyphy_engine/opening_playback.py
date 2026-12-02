@@ -302,6 +302,8 @@ def start_manual_and_prepare(session, client, order, startup, snapshot, outgoing
     current = reading['decks'][deck-1]
     with session.lock:
         authorize()
+        if rolling is not None:
+            rolling.remember_manual_program(reading['decks'][outgoing['deck']-1])
         # The new program begins at the confirmed routing change. Earlier
         # muted proof and fading should not shorten the first on-air interval.
         startup.update(status='analyzing',deck=deck,entryBeat=current['beatPosition'],

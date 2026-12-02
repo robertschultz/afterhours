@@ -174,6 +174,7 @@ class NativeHandoff(PlaybackAutomation):
         self.play_receipt = None
         self.play_confirmed_at = None
         self.short_fade = None
+        self.short_fade_final_attempted = False
 
     def prepare_transport(self, client, outgoing, incoming, beats, decks=deck_rotation.TWO, *, keep_master=False):
         """Prepare the sync reference, or only verify it after a missed Play window."""
@@ -346,6 +347,7 @@ class NativeHandoff(PlaybackAutomation):
         if not stage or stage['phase'] != 'overlap':
             raise BridgeError('This short crossfade has no pending final leg.')
         with guard(stage['hold'], SHORT_EQ_FINAL_BEATS, 'final') as beat:
+            self.short_fade_final_attempted = True
             self.execute(client, Action('ramp', self.ramps['crossfade'], ('hyphy_engine_crossfade', 'crossfader',
                          None, stage['hold'], stage['end'], SHORT_EQ_FINAL_BEATS)))
             stage.update(phase='finishing', finalDispatchedAt=time.time(), finalStartBeat=beat)

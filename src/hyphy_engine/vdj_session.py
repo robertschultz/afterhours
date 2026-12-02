@@ -1748,6 +1748,94 @@ class DJSession:
                     return True
         raise BridgeError('The replacement deck did not advance. Play was not repeated.')
 
+    def recover_short_overlap(self, client, pair, tracks, scope):
+        """Restore the still-playing source after a confirmed paused incoming error."""
+        handoff, mixer = self.handoff, self.mixer
+        stage = handoff.short_fade
+        restore_overlap = getattr(client,'guarded_overlap_restore',None)
+        if (not callable(restore_overlap) or not stage or stage['phase'] != 'overlap'
+                or handoff.short_fade_final_attempted or handoff.play_confirmed_at is None
+                or handoff.loop or mixer.lead_mode != 'frequency-eq'
+                or (mixer.outgoing,mixer.incoming) != pair):
+            return False
+        outgoing, incoming = pair
+        failed = tracks[1]
+        bands = {'eq_low_freq':('out_low',0), 'eq_mid_freq':('out_mid',0), 'eq_high_freq':('out_high',.2)}
+        original = mixer.armed[outgoing]
+        dispatched = False
+
+        def authorize():
+            self.check()
+            state = self.state
+            control = state['copilot']
+            if (not state['active'] or state['phase'] != 'mixing' or state.get('resumeBlocked')
+                    or not state.get('rollingQueue') or control['mode'] != 'leading' or control['held']
+                    or not state['setlist']['allowReorder'] or (control.get('command') or {}).get('status') == 'pending'
+                    or (self.timed_play_retry_scope(),self._transport_generation) != scope
+                    or self.pair_decks != pair or self.handoff is not handoff or self.mixer is not mixer):
+                raise MixerControlChanged('Overlap recovery lost playback ownership.')
+
+        def dispatch(script):
+            nonlocal dispatched
+            with self.lock:
+                authorize()
+                dispatched = True
+                self.send(client,script)
+
+        def healthy_pair(count):
+            return (self.matches_recording(client,tracks[0],outgoing)
+                    and self.matches_recording(client,failed,incoming)
+                    and as_bool(self.read(client,'playing',outgoing))
+                    and not as_bool(self.read(client,'load_error',outgoing))
+                    and as_bool(self.read(client,'load_error',incoming))
+                    and not any(as_bool(self.read(client,'playing',deck))
+                                for deck in range(1,count+1) if deck != outgoing))
+
+        bound = getattr(client,'native_deadline',None)
+        try:
+            with self.lock:
+                authorize()
+            cutoff = time.monotonic()+1.2
+            with bound(cutoff) if callable(bound) else nullcontext():
+                count = self.read(client,'deck_count')
+                if (not isinstance(count,(int,float)) or count not in (2,4) or max(pair) > count
+                        or not healthy_pair(int(count))
+                        or abs(number(self.read(client,'crossfader'),0,1)-stage['hold'])>.001):
+                    return False
+                actual = mixer.read(client,outgoing)
+                if (actual['level'] < .1 or any(
+                        abs(value-original[name])>.001 and (name not in bands or bands[name][0] not in mixer.ramps
+                            or abs(value-bands[name][1])>.001) for name,value in actual.items())):
+                    return False
+                observed = {name:actual[name] for name in (*bands,'level')}
+                changes = {name:original[name] for name in bands if abs(actual[name]-original[name])>.001}
+                beat = number(self.read(client,'beat_position',outgoing),-10000,100000)
+                if time.monotonic() >= cutoff:
+                    return False
+                restore_overlap(pair,tuple(track['id'] for track in tracks),int(count),hold=stage['hold'],
+                    observed=observed,restore=changes,ramps=tuple((*handoff.ramps.items(),*mixer.ramps.items())),
+                    dispatch=dispatch)
+                if (not healthy_pair(int(count))
+                        or abs(number(self.read(client,'crossfader'),0,1)-deck_rotation.crossfader_end(outgoing))>.001
+                        or any(abs(value-original[name])>.001 for name,value in mixer.read(client,outgoing).items())
+                        or number(self.read(client,'beat_position',outgoing),-10000,100000) <= beat
+                        or number(self.read(client,'signal_level',outgoing),0,1)<.01):
+                    raise MixerControlChanged('The outgoing overlap audio could not be confirmed after recovery.')
+        except (BridgeError,OSError,ValueError):
+            if dispatched:
+                raise
+            return False
+        with self.lock:
+            authorize()
+            handoff.ramps.clear()
+            mixer.ramps.clear()
+            mixer.resume_controls[outgoing] = original
+            self.update(phase='playing',activeHandoff=None,transitionControl=None,copilotTargets=None)
+            self.availability.record(failed['id'],'native-stream-rejected','Incoming stream rejected during a short overlap.')
+            self.event(f"{failed['title']} lost its stream. Continuing {tracks[0]['title']}.",
+                       'stream-recovered',trackId=tracks[0]['id'],failedTrackId=failed['id'],basis='short-overlap-rollback')
+        return True
+
     def observe_expired_mixer_arm(self, client, expired):
         """Read the exact missed handoff's silent channel without changing it."""
         mixer = self.mixer
@@ -5987,6 +6075,7 @@ class DJSession:
 
                     with self.lock:
                         owned_mix = mix_scope()
+                        overlap_scope = self.timed_play_retry_scope(),self._transport_generation
 
                     def require_short_mix():
                         self.check()
@@ -6185,6 +6274,7 @@ class DJSession:
                                         'startMs': self.handoff.loop['startMs'], 'wraps': 0}
                 last_outgoing_beat = None
                 short_eq_progress = 0
+                overlap_recovered = False
                 if tempo_row:evidence.update(tempoPlan=copy.deepcopy(tempo_row),tempoSamples=copy.deepcopy(self.tempo_ramp.samples))
                 self.update(activeHandoff={k:evidence[k] for k in ('from','to','observedStartBeat','incomingCueBeat','timing')})
                 while time.monotonic() < deadline:
@@ -6282,6 +6372,9 @@ class DJSession:
                                     raise BridgeError('The short EQ and incoming signal were not confirmed in time. No final fade was sent.')
                     except (BridgeError,OSError,ValueError) as exc:
                         if staged_eq:
+                            if self.recover_short_overlap(client,(active,incoming),(track,expected),overlap_scope):
+                                overlap_recovered = True
+                                break
                             record_short_hold(exc, evidence['mixerSamples'])
                         raise
                     # The pair in deck order, so A/B samples read as before.
@@ -6312,6 +6405,52 @@ class DJSession:
                     if staged_eq:
                         record_short_hold(exc,evidence['mixerSamples'])
                     raise exc
+                if overlap_recovered:
+                    try:
+                        with self.lock:
+                            if (self.timed_play_retry_scope(),self._transport_generation) != overlap_scope:
+                                raise MixerControlChanged('Control changed after restoring the outgoing deck.')
+                            order,planned = self.substitute_rejected_preload(index+1)
+                            recovery_scope = self.timed_play_retry_scope(),self._transport_generation
+
+                        def authorize_replacement():
+                            self.check()
+                            if (not self.owns_timed_play_window(recovery_scope[0][0],(active,incoming))
+                                    or (self.timed_play_retry_scope(),self._transport_generation) != recovery_scope
+                                    or self.state['copilot']['mode'] != 'leading' or not self.state.get('rollingQueue')
+                                    or self.state.get('resumeBlocked') or not self.state['setlist']['allowReorder']):
+                                raise MixerControlChanged('The replacement lost playback ownership.')
+
+                        def next_exit(reading, fade, *, final=False):
+                            return copilot_commands.retime(self.snapshot(),reading,fade,final,
+                                entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor),
+                                actual_entry=window,elapsed_loop_seconds=elapsed_loop_seconds,continuation=True)
+
+                        t = self.telemetry(client,clock_only=True)
+                        current = t['decks'][active-1]
+                        row = planned['tempoSchedule'][index]
+                        if (not current.get('playing') or current['id'] != track['id'] or row['durationBeats']
+                                or abs(current['bpm']-row['toBpm']) > .15):
+                            raise BridgeError('The restored track could not keep the replacement tempo.')
+                        if self.tempo_ramp:
+                            self.tempo_ramp.reserved_exit = self.tempo_ramp.reserved_owner = None
+                        if index+1 < len(order):
+                            next_track = order[index+1]
+                            next_recipe = copy.deepcopy(planned['transitions'][index])
+                            next_exit(current,next_recipe['fadeBeats'])
+                            with self.preparation_authority(authorize_replacement):
+                                ready(client,next_track,incoming,current['bpm'],index+1,measured_rearm=True)
+                                self.mixer.arm(client,active,incoming,next_recipe)
+                            t = self.telemetry(client,clock_only=True)
+                            current,cued = copilot_commands.playing_pair({**self.snapshot(),'telemetry':t})
+                            entries[incoming] = round(cued['beatPosition'])
+                            rolling_continuation = next_recipe,next_exit(current,next_recipe['fadeBeats'])
+                        else:
+                            resume_window = next_exit(current,0,final=True)
+                        self.handoff = None
+                    except (BridgeError,OSError,ValueError) as exc:
+                        raise RollingContinuationHeld(f'The outgoing stream is restored. Replacement held: {exc}') from exc
+                    continue
                 try:
                     if staged_eq:
                         signal_proof, cutoff = await_short_endpoint()

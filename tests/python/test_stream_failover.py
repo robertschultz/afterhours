@@ -3,12 +3,13 @@
 from contextlib import contextmanager
 from threading import Lock
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from hyphy_engine import ai_mix, cue_planner, deck_rotation
 from hyphy_engine.playback import Action, PlaybackError, PlaybackReadTimeout
 from hyphy_engine.vdj_catalog import identity
-from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.vdj_mixing import NativeHandoff, TransitionMixer
+from hyphy_engine.vdj_session import Cancelled, DJSession
 from hyphy_engine.virtualdj_playback import VirtualDJConnection
 from test_cue_planner import fixture
 
@@ -339,8 +340,112 @@ class NativeGuardPeer:
 
     def dispatch(self, script):
         self.scripts.append(script)
-        name = "'$hyphy_stream'"
+        name = "'$hyphy_overlap'" if '$hyphy_overlap' in script else "'$hyphy_stream'"
         self.variables[name] += self.receipt_offset
+
+
+class ShortOverlapRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.peer = PlaybackPeer()
+        self.session = DJSession(Lock(),playback=self.peer)
+        self.addCleanup(self.session.crate.close)
+        self.tracks = [{'id':record_id(index),'title':str(index)} for index in range(2)]
+        for index, track in enumerate(self.tracks,1):
+            self.peer.decks[index].update(id=track['id'],playing=index==1,error=index==2,beat=85)
+        self.peer.crossfader = .4
+        self.session.pair_decks = (1,2)
+        self.session.update(order=self.tracks,index=0,phase='mixing',active=True,startedAt=1,
+                            rollingQueue={'status':'ready'},entryCadence=[30,60],
+                            executionPlan={'id':'applied','applied':True})
+        handoff = NativeHandoff(self.session.q,self.session.send,self.session.sleep)
+        handoff.short_fade = {'phase':'overlap','hold':.4,'end':1}
+        handoff.dispatched = True
+        handoff.play_confirmed_at = 1
+        handoff.ramps = {'crossfade':1}
+        mixer = TransitionMixer(self.session.q,self.session.send)
+        mixer.outgoing,mixer.incoming,mixer.lead_mode = 1,2,'frequency-eq'
+        mixer.armed = {1:mixer.read(self.peer,1)}
+        mixer.ramps = {'out_low':1,'out_mid':1,'in_level':2}
+        self.peer.controls[1].update(eq_low_freq=0,eq_mid_freq=0)
+        self.session.handoff,self.session.mixer = handoff,mixer
+        self.scope = self.session.timed_play_retry_scope(),self.session._transport_generation
+        self.peer.guarded_overlap_restore = Mock(side_effect=self.apply)
+
+    def apply(self, pair, ids, count, *, hold, observed, restore, ramps, dispatch):
+        self.assertEqual((pair,ids,count,hold),((1,2),(record_id(0),record_id(1)),4,.4))
+        self.assertEqual((observed['eq_low_freq'],observed['eq_mid_freq']),(0,0))
+        dispatch(tuple([*(Action('cancel_ramp',deck,(f'hyphy_engine_{name}',)) for name,deck in ramps),
+                        *(Action('set_control',1,(name,value)) for name,value in restore.items()),
+                        Action('set_crossfader',args=(0,))]))
+        self.peer.decks[1]['beat'] += .2
+
+    def recover(self):
+        return self.session.recover_short_overlap(self.peer,(1,2),self.tracks,self.scope)
+
+    def test_failed_paused_incoming_restores_only_the_advancing_outgoing_deck(self):
+        self.assertTrue(self.recover())
+        self.assertEqual(self.peer.crossfader,0)
+        self.assertTrue(self.peer.decks[1]['playing'])
+        self.assertFalse(self.peer.decks[2]['playing'])
+        self.assertEqual([self.peer.controls[1][name] for name in ('eq_low_freq','eq_mid_freq','eq_high_freq')],[.5]*3)
+        self.assertEqual(self.session.state['transitions'],[])
+        self.assertEqual(self.session.state['phase'],'playing')
+        self.assertEqual(self.session.availability.snapshot()[0]['trackId'],record_id(1))
+        self.assertEqual([action.kind for action in self.peer.actions].count('set_crossfader'),1)
+        self.assertFalse(any(action.kind in ('pause','start','start_synced') for action in self.peer.actions))
+
+    def test_hold_stop_uncertain_final_dispatch_and_manual_changes_prevent_writes(self):
+        for condition in ('held','wrong fader','foreign playing deck','incoming still playing','incoming no error',
+                          'final attempted','operator eq','different outgoing','outgoing lost stream'):
+            with self.subTest(condition=condition):
+                session, peer = self.session,self.peer
+                try:
+                    if condition == 'held': session.state['copilot']['held'] = True
+                    if condition == 'wrong fader': peer.crossfader = .3
+                    if condition == 'foreign playing deck': peer.decks[3]['playing'] = True
+                    if condition == 'incoming still playing': peer.decks[2]['playing'] = True
+                    if condition == 'incoming no error': peer.decks[2]['error'] = False
+                    if condition == 'final attempted': session.handoff.short_fade_final_attempted = True
+                    if condition == 'operator eq': peer.controls[1]['eq_low_freq'] = .72
+                    if condition == 'different outgoing': peer.decks[1]['id'] = record_id(2)
+                    if condition == 'outgoing lost stream': peer.decks[1]['error'] = True
+                    self.assertFalse(self.recover())
+                    self.peer.guarded_overlap_restore.assert_not_called()
+                    self.assertEqual(self.peer.actions,[])
+                finally:
+                    session.state['copilot']['held'] = False
+                    peer.crossfader = .4
+                    peer.decks[3]['playing'] = peer.decks[2]['playing'] = False
+                    peer.decks[2]['error'] = True
+                    session.handoff.short_fade_final_attempted = False
+                    peer.controls[1]['eq_low_freq'] = 0
+                    peer.decks[1]['id'] = record_id(0)
+                    peer.decks[1]['error'] = False
+        self.session.cancel.set()
+        with self.assertRaises(Cancelled):
+            self.recover()
+        self.assertEqual(self.peer.actions,[])
+
+    def test_hold_after_receipt_preparation_revokes_the_mixer_dispatch(self):
+        def request_hold(*args,**kwargs):
+            self.session.state['copilot']['held'] = True
+            self.apply(*args,**kwargs)
+
+        self.peer.guarded_overlap_restore.side_effect = request_hold
+        self.assertFalse(self.recover())
+        self.assertEqual(self.peer.actions,[])
+
+    def test_lost_recovery_receipt_never_replays_the_mixer_or_skips_the_recording(self):
+        def lose_receipt(*args,**kwargs):
+            self.apply(*args,**kwargs)
+            raise PlaybackReadTimeout('Recovery receipt missing.')
+
+        self.peer.guarded_overlap_restore.side_effect = lose_receipt
+        with self.assertRaises(PlaybackReadTimeout):
+            self.recover()
+        self.assertEqual(self.peer.guarded_overlap_restore.call_count,1)
+        self.assertEqual(self.session.availability.snapshot(),[])
+        self.assertEqual(self.session.state['transitions'],[])
 
 
 class VirtualDJStreamGuardTests(unittest.TestCase):
@@ -372,6 +477,26 @@ class VirtualDJStreamGuardTests(unittest.TestCase):
             connection.guarded_stream_switch((1, 2), (record_id(0), record_id(1)), 4,
                                              dispatch=peer.dispatch)
         self.assertEqual(len(peer.scripts), 1)
+
+    def test_native_overlap_guard_restores_outgoing_without_any_transport_command(self):
+        peer = NativeGuardPeer()
+        connection = VirtualDJConnection(peer)
+        connection.guarded_overlap_restore((1,2),(record_id(0),record_id(1)),4,hold=.4,
+            observed={'eq_low_freq':0,'eq_mid_freq':0,'eq_high_freq':.5,'level':1},
+            restore={'eq_low_freq':.5,'eq_mid_freq':.5},
+            ramps=(('crossfade',1),('out_low',1),('out_mid',1),('in_level',2)),dispatch=peer.dispatch)
+        script, = peer.scripts
+        self.assertIn('param_equal `crossfader` 40%',script)
+        self.assertIn('deck 2 deck_has_error ?',script)
+        self.assertIn('deck 1 deck_has_error ?',script)
+        for deck in (2,3,4):
+            self.assertIn(f'deck {deck} play ?',script)
+        self.assertIn("deck 1 repeat_stop 'hyphy_engine_crossfade'",script)
+        self.assertIn('deck 1 eq_low_freq 50.0000% & deck 1 eq_mid_freq 50.0000% & crossfader 0%',script)
+        self.assertNotIn(' play &',script)
+        self.assertNotIn(' pause &',script)
+        self.assertNotIn('netsearch://',script)
+        self.assertTrue(all(not isinstance(value,str) for value in peer.variables.values()))
 
 
 if __name__ == '__main__':

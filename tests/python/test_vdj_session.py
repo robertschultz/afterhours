@@ -1091,6 +1091,9 @@ class SessionTests(unittest.TestCase):
     def test_short_eq_fade_waits_for_confirmed_frequency_controls(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq')
 
+    def test_short_overlap_stream_rejection_skips_only_the_failed_recording(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-stream-rejected')
+
     def test_short_eq_handoff_preserves_outgoing_side_after_recorded_read_gap(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-gap')
 
@@ -1181,6 +1184,9 @@ class SessionTests(unittest.TestCase):
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
+        overlap_failure = control=='short-eq-stream-rejected'
+        overlap_failed = []
+        overlap_restored = []
         pre_fader = short_eq and control.startswith('short-eq-prefader-')
         final_runway = short_eq and control.startswith('short-eq-final-runway-')
         late_index = 1 if control=='short-eq-final-runway-b' else 0
@@ -1246,6 +1252,10 @@ class SessionTests(unittest.TestCase):
                 span = 8 if control=='short-eq-final-runway-unverified-outgoing' else 32
                 cue.update(entrySeconds=32, introEndSeconds=48, exitBeat=exit_beat,
                            exitSeconds=exit_beat/2, endBeat=exit_beat+span, endSeconds=(exit_beat+span)/2)
+            if overlap_failure:
+                opener = report['tracks'][0]
+                opener['cueCandidates'].append({**opener['cueCandidates'][0],
+                    'id':'verified-overlap-recovery','exitBeat':164,'exitSeconds':82,'endBeat':196,'endSeconds':98})
             if timed_retry=='legacy-window':
                 opener = report['tracks'][0]
                 opener['cueCandidates'].append({**opener['cueCandidates'][0],
@@ -1264,6 +1274,9 @@ class SessionTests(unittest.TestCase):
         review=ai_mix.validate_plan(response,report,seconds)
         plan=cue_planner.compile_plan(review,report,pool,seconds);plan['applied']=True
         s.update(analysis=report,aiReview=review,executionPlan=plan)
+        if overlap_failure:
+            s.update(order=pool,candidates=pool)
+            s.state['setlist']['sourceById'] = {track['id']:'planner' for track in pool}
         full_report=copy.deepcopy(report)
         changed_preload = rolling_rescue == 'changed-preload'
         if background:
@@ -1322,6 +1335,12 @@ class SessionTests(unittest.TestCase):
 
             catalog_step_budget = (lambda self,seconds:nullcontext()) if ready_priority or tail=='missing' else None
 
+            if overlap_failure:
+                def guarded_overlap_restore(self,pair,ids,count,*,hold,observed,restore,ramps,dispatch):
+                    assert (pair,ids,count) == ((1,2),('0','1'),2)
+                    overlap_restored.append(tuple(restore.items()))
+                    dispatch('restore rejected overlap')
+
         def sleep(seconds):
             if tail:
                 s.check()
@@ -1345,6 +1364,13 @@ class SessionTests(unittest.TestCase):
                 if key=='pitch':
                     d=decks[deck-1];d['bpm']=pool[int(d['id'])]['bpm']*(1+(controls[deck][key]-.5)*.16)
         def telemetry(c,**kwargs):
+            if overlap_failure and s.state['index'] >= 2:
+                s.update(rollingQueue=None)
+            if (overlap_failure and not overlap_failed and s.state['phase']=='mixing' and s.state['index']==0
+                    and abs(cross[0]-.4)<.001 and all(controls[1][band]<.001
+                                                       for band in ('eq_low_freq','eq_mid_freq'))):
+                decks[1].update(playing=False, error=True)
+                overlap_failed.append(now[0])
             if flat_drift=='matched-background' and s.state['index']==3:
                 s.update(rollingQueue=None)  # End the finite witness after the staged queue adopts.
             if flat_drift and s.state['phase']=='playing' and s.state['index']==0 and s.state.get('timing'):
@@ -1480,7 +1506,7 @@ class SessionTests(unittest.TestCase):
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
-        def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False):
+        def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False,measured_rearm=False):
             if flat_drift and target==120.4:self.assertTrue(guarded_pitch)
             if quick_insert and track['id']=='3' and checked is None:
                 from hyphy_engine.vdj_session import TrackMetadataChanged
@@ -1503,6 +1529,8 @@ class SessionTests(unittest.TestCase):
             if cue:self.assertEqual(cue['trackId'],track['id'])
             else:self.assertTrue(quick_insert)
             decks[deck-1].update(id=track['id'],bpm=target,playing=False,beatPosition=cue['entryBeat'] if cue else 64)
+            if overlap_failure:
+                decks[deck-1]['error'] = False
             if metadata_recheck and rescue_load and len(metadata_updates)<(2 if rolling_rescue=='metadata-repeat' else 1):
                 from hyphy_engine.vdj_session import TrackMetadataChanged
                 checked_bpm = 77.1 if rolling_rescue=='metadata-halftime' else 146 if metadata_updates else 150
@@ -1533,6 +1561,14 @@ class SessionTests(unittest.TestCase):
         def send(c,script):
             sent.append((script,now[0],copy.deepcopy(decks)))
             if script=='crossfader 0%':cross[0]=0
+            elif script=='restore rejected overlap':
+                self.assertTrue(decks[0]['playing'])
+                self.assertTrue(decks[1]['error'])
+                self.assertFalse(decks[1]['playing'])
+                cross[0] = 0; fade[0] = None
+                ramps.clear()
+                controls[1].update(eq_low_freq=.5,eq_mid_freq=.5,eq_high_freq=.5)
+                sleep(.02)
             elif script=='deck 1 play':decks[0]['playing']=True
             elif script.startswith('mix_now'):
                 # Reproduce the native failure: a global mix selected C/D.
@@ -1631,6 +1667,7 @@ class SessionTests(unittest.TestCase):
                 elif control=='short-eq-endpoint-pause-receipt-expired' and len(endpoint_attempts)==3:
                     sleep(.35)
             if key=='get_bpm':return decks[deck-1]['bpm']
+            if key=='deck_has_error':return decks[deck-1].get('error',False)
             if key=='get_bpm absolute':
                 return 111.3 if flat_drift=='pitch-limit' and flat_observations else pool[int(decks[deck-1]['id'])]['bpm']
             if key=='get_filepath':return decks[deck-1]['id']
@@ -2156,6 +2193,19 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(legacy_reads,[124])
                     self.assertTrue(any(row['text']=='Mixer readback arrived late. Waiting for a nearby verified bar.'
                                         for row in s.state['events']))
+                return
+            elif overlap_failure:
+                s.start(rolling_queue=True,**timed_options)
+                result = s.snapshot()
+                self.assertEqual(result['phase'],'completed',result['message'])
+                self.assertEqual([track['id'] for track in result['order']],['0','2','3'])
+                self.assertEqual([(row['from'],row['to']) for row in result['transitions'] if row['verified']],
+                                 [('0','2'),('2','3')])
+                self.assertEqual(len(overlap_failed),1)
+                self.assertEqual(len(overlap_restored),1)
+                self.assertEqual(loads,[('0',1),('1',2),('2',2),('3',1)])
+                self.assertEqual([decks[int(command.split()[1])-1]['id'] for command,_,decks in sent
+                                  if command.endswith(' play_sync')],['1','2','3'])
                 return
             elif short_eq and control not in ('short-eq','short-eq-endpoint-timeout-once','short-eq-prefader-intro',
                                                'short-eq-final-runway-a','short-eq-final-runway-b'):

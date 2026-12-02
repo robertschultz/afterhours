@@ -265,6 +265,79 @@ class VirtualDJConnection:
             for slot in staged:
                 client.send(f"set_var '{slot}' 0")
 
+    def guarded_overlap_restore(self, pair, ids, deck_count, *, hold, observed, restore, ramps, dispatch):
+        """Restore an owned eight-beat frequency-EQ overlap to its outgoing deck."""
+        from hyphy_engine import deck_rotation
+
+        outgoing, incoming = pair
+        start = deck_rotation.crossfader_end(outgoing)
+        bands = {'eq_low_freq', 'eq_mid_freq', 'eq_high_freq'}
+        expected_hold = start + .4 * (1 - 2 * start)
+        owned_names = {'crossfade', 'in_level', 'out_low', 'out_mid', 'in_low', 'in_mid', 'out_high'}
+        if (type(deck_count) is not int or deck_count not in (2, 4) or max(pair) > deck_count
+                or not any(deck_rotation.pair(outgoing,incoming,rotation)
+                           for rotation in (deck_rotation.TWO,deck_rotation.FOUR) if len(rotation) <= deck_count)
+                or type(hold) not in (int,float) or not math.isfinite(hold) or abs(hold-expected_hold) > 1e-6
+                or set(observed) != bands | {'level'} or not restore.keys() <= bands
+                or not all(type(value) in (int,float) and 0 <= value <= 1
+                           for value in (*observed.values(), *restore.values()))
+                or ('crossfade',outgoing) not in ramps or any(name not in owned_names or clock not in pair
+                                                              for name,clock in ramps)):
+            raise PlaybackError('The native overlap controls are outside the supported recovery scope.')
+        client = self.client
+        locators = [client.query(f'deck {deck} get_filepath','text') for deck in pair]
+        if any(not isinstance(locator,str) or not catalog_reference(locator)[0]
+               or recording_id('virtualdj',locator_digest(locator)) != expected
+               for locator,expected in zip(locators,ids,strict=True)):
+            raise PlaybackError('The overlap recording identities changed before recovery.')
+
+        marker = '$hyphy_overlap'
+        ready = 3 * (secrets.randbelow(999_999) + 1)
+        accepted, rejected = ready + 1, ready + 2
+        reject = f"set_var '{marker}' {rejected}"
+        client.send(f"set_var '{marker}' {ready}")
+        if str(client.query(f"get_var '{marker}'",'text')) not in (str(ready),f'{ready}.0'):
+            raise PlaybackError('The native overlap recovery receipt could not be initialized.')
+        # Cancel only this handoff's owned automation. Restore the outgoing
+        # bands before routing that deck alone, without touching transport.
+        actions = [Action('cancel_ramp',clock,(f'hyphy_engine_{name}',)) for name,clock in ramps]
+        actions.extend(Action('set_control',outgoing,(name,value)) for name,value in restore.items())
+        actions.append(Action('set_crossfader',args=(start,)))
+        command = ' & '.join([*(native_action(action) for action in actions), f"set_var '{marker}' {accepted}"])
+        command = f'( {command} )'
+        forbidden = ['automix', 'fake_eq', 'fake_mixer', f'deck {outgoing} deck_has_error']
+        forbidden.extend(f'deck {deck} play' for deck in range(1,deck_count+1) if deck != outgoing)
+        forbidden.extend(f'deck {deck} loop' for deck in pair)
+        for condition in reversed(forbidden):
+            command = f'{condition} ? {reject} : ( {command} )'
+        required = [f"param_equal `get_var '{marker}'` {ready}", f'param_equal `get_decks` {deck_count}',
+                    'mixermode', f'deck {outgoing} play', f'deck {outgoing} masterdeck',
+                    f'deck {incoming} deck_has_error', f'param_equal `crossfader` {hold*100:.8g}%']
+        slots = '$hyphy_oro', '$hyphy_ori'
+        for deck, slot in zip(pair,slots,strict=True):
+            required.extend((f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`",
+                             f"deck {deck} cross_assign '{deck_rotation.side(deck)}'"))
+        required.extend(f'param_equal `deck {outgoing} {control}` {value*100:.8g}%'
+                        for control,value in observed.items())
+        for condition in reversed(required):
+            command = f'{condition} ? ( {command} ) : {reject}'
+        staged = []
+        try:
+            for slot, locator in zip(slots,locators,strict=True):
+                staged.append(slot)
+                client.send_text(f"set_var '{slot}'",locator)
+                if client.query(f"get_var '{slot}'",'text') != locator:
+                    raise PlaybackError('The native overlap recording identities could not be staged.')
+            dispatch(f'( {command} )')
+            result = str(client.query(f"get_var '{marker}'",'text'))
+            if result in (str(rejected),f'{rejected}.0'):
+                raise PlaybackError('The native overlap controls changed. No recovery was sent.')
+            if result not in (str(accepted),f'{accepted}.0'):
+                raise PlaybackError('Native overlap recovery dispatch could not be confirmed.')
+        finally:
+            for slot in staged:
+                client.send(f"set_var '{slot}' 0")
+
     def guarded_service_opening(self, *, selection_id, folder_id, deck_count, level, dispatch,
                                 actions=None, expected_fader=0):
         """Issue one guarded cue preparation or Play for a numeric streaming record."""

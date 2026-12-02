@@ -7,7 +7,7 @@ from hyphy_engine.paths import setting
 from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.dj_bridge import VirtualDJ
 from hyphy_engine.native_sources import catalog_reference
-from hyphy_engine.playback import Action, PlaybackError
+from hyphy_engine.playback import Action, PlaybackError, Reading
 
 LOOP_BACK_SETTING = "setting 'loopBackMode'"
 
@@ -57,6 +57,7 @@ READ_FIELDS = {
     'stems_ready': ('has_stems "ready"', 'bool'),
 }
 CONTROLS = frozenset(('eq_low_freq', 'eq_mid_freq', 'eq_high_freq', 'level', 'stem Vocal', 'stem Instru', 'filter'))
+ARMED_MIXER_CONTROLS = CONTROLS - {'filter'}
 ACTION_TEMPLATES = {
     'start': 'play',
     'start_synced': 'play_sync',
@@ -204,6 +205,93 @@ class VirtualDJConnection:
 
     def status(self):
         return self.client.status()
+
+    def guarded_mixer_disarm(self, pair, ids, deck_count, *, controls, dispatch):
+        """Restore only a never-started arm while the exact incoming deck is silent."""
+        from hyphy_engine import deck_rotation
+        from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+
+        outgoing, incoming = pair
+        if (type(deck_count) is not int or deck_count not in (2,4)
+                or not any(deck_rotation.pair(outgoing,incoming,rotation)
+                           for rotation in (deck_rotation.TWO,deck_rotation.FOUR) if len(rotation)<=deck_count)
+                or not controls or not controls.keys() <= ARMED_MIXER_CONTROLS
+                or any(not all(type(position) in (int,float) and 0<=position<=1 for position in readings.values())
+                       or readings.keys() != {'before','observed'} for readings in controls.values())):
+            return False
+        client = self.client
+        locators = [client.query(f'deck {deck} get_filepath','text') for deck in pair]
+        # VDJScript compares text case-insensitively. The allowed locator is
+        # constrained to a fixed provider token and a numeric recording ID.
+        if any(not isinstance(locator,str) or not catalog_reference(locator)[0]
+               or recording_id('virtualdj',locator_digest(locator)) != expected
+               for locator,expected in zip(locators,ids,strict=True)):
+            return False
+
+        marker = '$hma'
+        slots = '$hmo', '$hmi'
+        ready = 3*(secrets.randbelow(999_999)+1)
+        accepted,rejected = ready+1,ready+2
+        command = ' & '.join([*(native_action(Action('set_control',incoming,(name,row['before'])))
+                                for name,row in controls.items()), f"set_var '{marker}' {accepted}"])
+        forbid = ['automix','fake_mixer','crossfader_disable','crossfader_hamster',f'deck {incoming} pfl']
+        forbid.extend(f'deck {deck} play' for deck in range(1,deck_count+1) if deck!=outgoing)
+        require = [f'get_decks {deck_count}','mixermode',f'deck {outgoing} play',
+                   f'param_equal `crossfader` {deck_rotation.crossfader_end(outgoing):.0%}']
+        for deck,slot in zip(pair,slots,strict=True):
+            require.extend((f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`",
+                            f"deck {deck} cross_assign '{deck_rotation.side(deck)}'"))
+        require.extend(f"param_equal `deck {incoming} {name}` {row['observed']*100:.8g}%"
+                       for name,row in controls.items())
+        for condition in reversed(forbid):
+            command = f'{condition} ? nothing : ( {command} )'
+        for condition in reversed(require):
+            command = f'{condition} ? ( {command} ) : nothing'
+        command = (f"( param_equal `get_var '{marker}'` {ready} ? "
+                   f"( set_var '{marker}' {rejected} & ( {command} ) ) : nothing )")
+        if len(command.encode('ascii'))+len('/vdj/') > NATIVE_SCRIPT_LIMIT:
+            return False
+
+        def receipt():
+            return str(client.query(f"get_var '{marker}'",'text')).removesuffix('.0')
+
+        staged = []
+        try:
+            for slot,locator in zip(slots,locators,strict=True):
+                staged.append(slot)
+                client.send_text(f"set_var '{slot}'",locator)
+                if client.query(f"get_var '{slot}'",'text')!=locator:
+                    return False
+            client.send(f"set_var '{marker}' {ready}")
+            if receipt()!=str(ready):
+                return False
+            if any(client.query(f'deck {deck} get_filepath','text')!=locator
+                   for deck,locator in zip(pair,locators,strict=True)):
+                return False
+            dispatch(command)
+            outcome = receipt()
+            if outcome==str(rejected):
+                return False
+            if outcome!=str(accepted):
+                raise PlaybackError('Paused mixer restore is unconfirmed. No command was repeated.')
+            if any(self.read(Reading('recording_id',deck))!=expected for deck,expected in zip(pair,ids,strict=True)):
+                raise PlaybackError('Paused mixer restore identity readback is unconfirmed.')
+            for name,row in controls.items():
+                actual = self.read(Reading('control',incoming,name))
+                if type(actual) not in (int,float) or not math.isfinite(actual) or abs(actual-row['before'])>.001:
+                    raise PlaybackError('Paused mixer restore readback is unconfirmed. No command was repeated.')
+            return True
+        finally:
+            cleanup_unconfirmed = False
+            for slot in staged:
+                try:
+                    client.send(f"set_var '{slot}' 0")
+                    if client.query(f"get_var '{slot}'",'text') not in (0,0.0,'0','0.0'):
+                        cleanup_unconfirmed = True
+                except (PlaybackError,OSError):
+                    cleanup_unconfirmed = True
+            if cleanup_unconfirmed:
+                raise PlaybackError('Paused mixer guard cleanup is unconfirmed. No command was repeated.')
 
     def guarded_stream_switch(self, pair, ids, deck_count, *, promote=False, dispatch):
         """Start a paused successor, or route it after its clock is confirmed."""

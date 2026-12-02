@@ -1073,6 +1073,9 @@ class SessionTests(unittest.TestCase):
     def test_ordinary_rolling_handoff_still_refuses_changed_mixer_controls(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-takeover',ordinary_mixer=True)
 
+    def test_ordinary_rolling_preplay_miss_offers_owned_mixer_cleanup_to_worker(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='ordinary-arm-expiry')
+
     def test_slow_serial_mixer_readback_finishes_inside_the_alternating_handoff_windows(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer')
 
@@ -1301,6 +1304,7 @@ class SessionTests(unittest.TestCase):
         earlier_tail_runway = []
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
+        ordinary_arm_miss = control=='ordinary-arm-expiry'
         timed_retry = control.removeprefix('slow-mixer-retry-') if control and control.startswith('slow-mixer-retry-') else None
         second_arm_change = timed_retry.removeprefix('second-arm-') if timed_retry and timed_retry.startswith('second-arm-') else None
         if second_arm_change:
@@ -1896,7 +1900,8 @@ class SessionTests(unittest.TestCase):
         from hyphy_engine.background_analysis import BackgroundAnalysis
         def launch(fn,phase):
             s.update(active=True)
-            if second_arm_change or arm_expiry or uncertain_play or tail or rolling_rescue not in (None,'exhausted','revoked-scope'):
+            if (second_arm_change or arm_expiry or uncertain_play or ordinary_arm_miss or tail
+                    or rolling_rescue not in (None,'exhausted','revoked-scope')):
                 s.control_lock.acquire()
                 with patch.object(s,'connect',return_value=nullcontext(Peer())):
                     s._work(fn)
@@ -1979,6 +1984,16 @@ class SessionTests(unittest.TestCase):
             self.enterContext(patch.object(s,'timed_ramp_solo_beat',side_effect=solo_clock))
         mixer_validations = []
         timed_options = {'entry_cadence':[30,60]}
+        if ordinary_arm_miss:
+            from hyphy_engine.vdj_mixing import TransitionMixer
+            validate = TransitionMixer.validate_armed
+
+            def delay_final_check(mixer, client):
+                validate(mixer,client)
+                sleep(.85)
+
+            self.enterContext(patch.object(TransitionMixer,'validate_armed',delay_final_check))
+            restore_missed_arm = self.enterContext(patch.object(s,'restore_unstarted_mixer_arm',return_value=False))
         if loop_fallback:
             from hyphy_engine.incoming_loop import ShortIntro, schedule_loop
             from hyphy_engine.vdj_mixing import NativeHandoff
@@ -2245,6 +2260,18 @@ class SessionTests(unittest.TestCase):
                 self.assertFalse(any('71.0000%' in command for command,_,_ in sent))
                 self.assertEqual(sync_sources,[(2,1)])
                 self.assertTrue(decks[1]['playing'])
+                return
+            elif ordinary_arm_miss:
+                s.start(rolling_queue=True,loop_strategy='incoming')
+                self.assertIn('Mixer checks missed the transition window',s.snapshot()['lastError'])
+                restore_missed_arm.assert_called_once()
+                _,scope,pair,recipe = restore_missed_arm.call_args.args
+                self.assertEqual(pair,(1,2))
+                self.assertEqual(scope[0][0][3],('0','1'))
+                self.assertIn('entryLevel',recipe)
+                self.assertEqual(sync_sources,[])
+                self.assertTrue(decks[0]['playing'])
+                self.assertFalse(decks[1]['playing'])
                 return
             elif ordinary_mixer:
                 from hyphy_engine.vdj_mixing import MixerControlChanged

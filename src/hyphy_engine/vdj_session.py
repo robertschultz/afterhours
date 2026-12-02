@@ -119,11 +119,20 @@ class RollingContinuationHeld(BridgeError):
     """The playing record has no verified continuation after a late refill."""
 
 
+class UnstartedMixerWindowExpired(BridgeError):
+    """Only raised at a terminal mixer-clock check before native Play."""
+    def __init__(self, message, scope, pair, recipe):
+        self.scope, self.pair, self.recipe = scope, pair, recipe
+        self.observed_at = time.monotonic()
+        super().__init__(message)
+
+
 class TimedHandoffWindowExpired(RollingContinuationHeld):
     """The measured handoff deadline passed before Play was dispatched."""
-    def __init__(self, scope, handoff, recipe, tracks, decks):
+    def __init__(self, scope, handoff, recipe, tracks, decks, disarm_scope=None):
         self.scope, self.handoff, self.recipe = scope, handoff, recipe
         self.tracks, self.decks = tracks, decks
+        self.disarm_scope = disarm_scope
         self.mixer_arm = None
         super().__init__('The verified Play window ended. The current track keeps playing.')
 
@@ -2001,6 +2010,68 @@ class DJSession:
             if self.owns_timed_play_window(expired.scope,pair):
                 return sampled_mono,pair,{'deck':incoming,'controls':controls,'sampledAt':sampled_at}
 
+    def mixer_disarm_scope(self):
+        return self.timed_play_retry_scope(), self._transport_generation, self.state['phase']
+
+    def restore_unstarted_mixer_arm(self, client, scope, pair, recipe, *, handoff=None):
+        """Undo one positively owned silent arm after the worker rejects Play."""
+        mixer = self.mixer
+        guard = getattr(client,'guarded_mixer_disarm',None)
+        deadline = getattr(client,'native_deadline',None)
+        if (not callable(guard) or not callable(deadline) or mixer is None or scope is None
+                or handoff is not None and handoff.dispatched):
+            return False
+        cutoff = time.monotonic()+MIXER_ARM_DIAGNOSTIC_MAX_AGE
+        attempted = False
+
+        def owned():
+            state = self.state
+            control = state['copilot']
+            return (not self.cancel.is_set() and not state.get('resumeBlocked') and state['active']
+                    and state['phase'] in ('playing','mixing') and self.mixer_disarm_scope()==scope
+                    and pair==self.pair_decks==(mixer.outgoing,mixer.incoming) and self.mixer is mixer
+                    and control['mode']!='off' and not control['held']
+                    and (control.get('command') or {}).get('status')!='pending'
+                    and mixer.recipe is recipe and not mixer.ramps and not mixer.done
+                    and (handoff is None or not handoff.dispatched))
+
+        with self.lock:
+            if not owned():
+                return False
+            ids = self.timed_play_scope()[3]
+        if len(ids)!=2 or not all(recording_digest(tid,namespace='virtualdj') for tid in ids):
+            return False
+
+        def dispatch(command):
+            nonlocal attempted
+            with self.lock:
+                if not owned() or time.monotonic()>=cutoff or attempted:
+                    raise BridgeError('The mixer arm no longer has a verified owner.')
+                attempted = True
+                return self.send(client,command)
+
+        try:
+            with deadline(cutoff):
+                count = self.read(client,'deck_count')
+                if count not in (2,4) or max(pair)>count:
+                    return False
+                controls = mixer.unstarted_arm_readback(client,recipe,exact=True)
+                if not controls:
+                    return False
+                if not guard(pair,ids,int(count),controls=controls,dispatch=dispatch):
+                    self.event(f'Paused Deck {deck_rotation.letter(pair[1])} mixer restoration was withheld.',
+                               'mixer-cleanup',deck=pair[1],status='withheld',controls=list(controls))
+                    return False
+        except (BridgeError,OSError,ValueError):
+            if attempted:
+                self.event('The paused mixer restore could not be confirmed. No command was repeated.',
+                           'mixer-cleanup',deck=pair[1],status='unconfirmed')
+            return False
+        mixer.arm_readback = None
+        self.event(f'Restored the unused mixer settings on paused Deck {deck_rotation.letter(pair[1])}.',
+                   'mixer-cleanup',deck=pair[1],status='restored',controls=list(controls))
+        return True
+
     def _voice_stop_scope(self):
         state = self.state
         started = state.get('startedAt')
@@ -2053,13 +2124,16 @@ class DJSession:
     def _work(self, fn):
         client = None
         cleanup_failed = False
-        expired_window = None
+        expired_window = expired_arm = None
         try:
             with self.connect(timeout=.45) as client:
                 try:
                     fn(client)
                 except TimedHandoffWindowExpired as exc:
                     expired_window = exc
+                    raise
+                except UnstartedMixerWindowExpired as exc:
+                    expired_arm = exc
                     raise
                 finally:
                     if self.tempo_ramp:
@@ -2099,6 +2173,15 @@ class DJSession:
                             self.event('Analysis deck cleanup unconfirmed: '+str(exc),'analysis')
                         self.update(backgroundAnalysis={**self.background_job.snapshot(),'status':'paused'})
                         self.background_job=None
+                    if expired_window is not None and expired_window.mixer_arm and not cleanup_failed:
+                        sampled_at,pair,_ = expired_window.mixer_arm
+                        if (time.monotonic()-sampled_at <= MIXER_ARM_DIAGNOSTIC_MAX_AGE
+                                and self.restore_unstarted_mixer_arm(client,expired_window.disarm_scope,pair,
+                                    expired_window.recipe,handoff=expired_window.handoff)):
+                            expired_window.mixer_arm = None
+                    if (expired_arm is not None and not cleanup_failed
+                            and time.monotonic()-expired_arm.observed_at <= MIXER_ARM_DIAGNOSTIC_MAX_AGE):
+                        self.restore_unstarted_mixer_arm(client,expired_arm.scope,expired_arm.pair,expired_arm.recipe)
         except Cancelled:
             self.update(phase='stopped' if self.stop_audio else 'takeover',
                         message='Stopping the set.' if self.stop_audio else
@@ -2191,7 +2274,7 @@ class DJSession:
                                 except (BridgeError,OSError):pass
                         # Pausing after a terminal pre-Play miss does not
                         # establish ownership of the current mixer controls.
-                        if paused and self.mixer and expired_window is None:
+                        if paused and self.mixer and expired_window is None and expired_arm is None:
                             for deck,controls in self.mixer.baselines.items():
                                 execute_playback(stop, *(Action('set_control', deck, (name, v)) for name, v in controls.items()))
                         if paused:
@@ -5978,6 +6061,7 @@ class DJSession:
                 play_scope = None
                 play_deadline = None
                 launch_authority = None
+                disarm_scope = None
                 retry_timed_play = False
                 physical_decks = self.decks
                 loop_window = None
@@ -5999,7 +6083,8 @@ class DJSession:
                                  if loop_plan is not None else None)
 
                 def expired_window():
-                    return TimedHandoffWindowExpired(play_scope,prepared_handoff,recipe,(track,expected),physical_decks)
+                    return TimedHandoffWindowExpired(play_scope,prepared_handoff,recipe,(track,expected),physical_decks,
+                                                    disarm_scope=disarm_scope)
 
                 def reserve_timed_retry(expired):
                     nonlocal t, rolling_continuation, retimed_play_index, retimed_play_authority, retry_timed_play
@@ -6247,6 +6332,7 @@ class DJSession:
                             with self.lock:
                                 play_scope = self.timed_play_scope()
                                 launch_authority = self.timed_play_retry_scope()
+                                disarm_scope = self.mixer_disarm_scope()
                             play_deadline = observed_at+(goal+1-current['beatPosition'])*60/max(40,current['bpm'])
                             if self.native_analysis:
                                 count = number(self.read(client,'deck_count'),2,4)
@@ -6271,6 +6357,8 @@ class DJSession:
                                 if not reserve_timed_retry(missed):
                                     raise missed from exc
                             break
+                        with self.lock:
+                            disarm_scope = self.mixer_disarm_scope()
                         checked = self.observe_timed_mixer_exit(client,active,incoming,current,expected['id'],goal)
                         if checked is None or checked[0] < goal:
                             self.sleep(.04)
@@ -6281,7 +6369,9 @@ class DJSession:
                             raise MixerControlChanged('Deck tempos moved after alignment. No transition was sent.')
                         if observed-goal>1:
                             if retried_mixer_window:
-                                raise BridgeError('Mixer checks missed the transition window. No late transition was started.')
+                                raise UnstartedMixerWindowExpired(
+                                    'Mixer checks missed the transition window. No late transition was started.',
+                                    disarm_scope,(active,incoming),recipe)
                             missed_goal = goal
                             try:
                                 window=copilot_commands.retime(self.snapshot(),current,recipe['fadeBeats'],
@@ -6289,7 +6379,8 @@ class DJSession:
                                     latest_beat=goal+min(16,current['bpm']*8/60),
                                     elapsed_loop_seconds=elapsed_loop_seconds)
                             except ValueError as exc:
-                                raise BridgeError('Mixer checks missed the transition window. '+str(exc)) from exc
+                                raise UnstartedMixerWindowExpired('Mixer checks missed the transition window. '+str(exc),
+                                                                  disarm_scope,(active,incoming),recipe) from exc
                             retried_mixer_window=True
                             start_beat,goal=window['entryBeat'],window['mixAtBeat']
                             self.update(targetBeat=goal,timing=dict(window),segmentBeats=window['segmentBeats'])
@@ -6450,10 +6541,14 @@ class DJSession:
                 self.verify_preparation_quarantine(client)
                 fade_beats = window['fadeBeats']
                 if self.mixer and not entry_cadence and prepared_handoff is None:
+                    with self.lock:
+                        disarm_scope = self.mixer_disarm_scope()
                     self.mixer.validate_armed(client)
                     observed=number(self.read(client,'beat_position', active),-10000,100000)
                     if observed-goal>1:
-                        raise BridgeError('Mixer checks missed the transition window. No late transition was started.')
+                        raise UnstartedMixerWindowExpired(
+                            'Mixer checks missed the transition window. No late transition was started.',
+                            disarm_scope,(active,incoming),recipe)
                     current={**current,'beatPosition':observed}
                 self.availability.require_track(expected)
                 dispatch_at = time.time()

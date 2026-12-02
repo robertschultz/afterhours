@@ -159,7 +159,8 @@ class PoolTests(unittest.TestCase):
 
     def test_first_successor_decode_is_reused_once_without_reusing_cue_proof(self):
         for mode in ('verified','changed-digest','changed-sound-end','changed-duration','native-folder','folder-timeout',
-                     'expired','different-recording','cadence-revoked','foreign-spare'):
+                     'identity-timeout','isolation-timeout','expired','different-recording','cadence-revoked',
+                     'foreign-spare','nonisolated','unknown-error','cancelled'):
             with self.subTest(mode=mode):
                 session = DJSession(threading.Lock())
                 self.addCleanup(session.crate.close)
@@ -211,11 +212,27 @@ class PoolTests(unittest.TestCase):
                 current_folder = locator_digest('beatport:') if mode=='native-folder' else folder
                 folder_read = {'side_effect':PlaybackReadTimeout('Unconfirmed folder')} if mode=='folder-timeout' else {
                     'return_value':{'id':current_folder}}
+
+                def match_recording(*_):
+                    if mode=='identity-timeout':
+                        raise PlaybackReadTimeout('Unconfirmed optional identity')
+                    if mode=='unknown-error':
+                        raise BridgeError('Unexpected native read failure')
+                    if mode=='cancelled':
+                        child.cancelled.set()
+                    return mode!='foreign-spare'
+
+                def isolate(*_):
+                    if mode=='isolation-timeout':
+                        raise PlaybackReadTimeout('Unconfirmed optional isolation')
+                    if mode=='nonisolated':
+                        raise BridgeError('The spare has started playing')
+
                 with (patch.object(DJSession,'analyze_deck',return_value=checked),
                       patch.object(DJSession,'read',return_value=30000 if mode=='changed-duration' else 240000),
-                      patch.object(DJSession,'matches_recording',return_value=mode!='foreign-spare'),
+                      patch.object(DJSession,'matches_recording',side_effect=match_recording),
                       patch.object(session.catalog,'folder',**folder_read),
-                      patch('hyphy_engine.background_analysis.guard_isolation') as isolation,
+                      patch('hyphy_engine.background_analysis.guard_isolation',side_effect=isolate) as isolation,
                       patch('hyphy_engine.background_analysis.track_analysis',
                             side_effect=[{'tracks':[evidence]},{'tracks':[fresh]}]) as reports,
                       patch('hyphy_engine.background_analysis.scan_track',return_value={'reportDigest':'6'*64}) as scan,
@@ -223,10 +240,10 @@ class PoolTests(unittest.TestCase):
                     child.run()
                 if mode!='cadence-revoked':
                     self.assertIsNone(child.opening_decode_reuse)
-                if mode in ('cadence-revoked','foreign-spare'):
+                if mode in ('cadence-revoked','foreign-spare','nonisolated','unknown-error','cancelled'):
                     scan.assert_not_called()
                     cues.assert_not_called()
-                    self.assertTrue(child.error)
+                    self.assertEqual(child.status,'cancelled' if mode=='cancelled' else 'blocked')
                     continue
                 if mode=='verified':
                     scan.assert_not_called()

@@ -726,17 +726,17 @@ class BackgroundAnalysis:
         if (reuse is None or self.loaded!=reuse.proof.selection_id or not reuse.proof.matches(evidence)
                 or not reuse.authorized(self.session,self.revision,track)):
             return False
-        guard_isolation(client,self.deck)
         try:
+            guard_isolation(client,self.deck)
             duration = finite_number(helper.read(client,'duration_ms',self.deck),1,MAX_SCAN_SECONDS*1000)
             if duration is None or abs(duration/1000-reuse.proof.duration)>DECODE_DURATION_TOLERANCE:
                 return False
-            folder = helper.catalog.folder(client).get('id')
+            if helper.catalog.folder(client).get('id')!=reuse.folder_id:
+                return False
+            matches = helper.matches_recording(client,track,self.deck)
         except PlaybackReadTimeout:
             return False
-        if folder!=reuse.folder_id:
-            return False
-        if not helper.matches_recording(client,track,self.deck):
+        if not matches:
             raise BridgeError('The exact recording changed before the verified decode could be reused.')
         with self.session.lock:
             self.check()

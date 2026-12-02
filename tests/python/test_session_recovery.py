@@ -84,6 +84,22 @@ class RecoveryTests(unittest.TestCase):
             restore_explicit_set(target, saved)
         self.assertEqual(target.snapshot(), before)
 
+    def test_explicit_restore_keeps_exact_order_when_saved_cues_are_stale(self):
+        source, target = session(), session()
+        self.addCleanup(source.crate.close)
+        self.addCleanup(target.crate.close)
+        source.update(order=list(reversed(source.state['order'])), analysis={'cueVersion':'old'})
+        saved = source.snapshot()
+
+        result = restore_explicit_set(target, {'final':saved})
+
+        self.assertEqual(result['order'], saved['order'])
+        self.assertEqual(result['phase'], 'stopped')
+        self.assertIsNone(result['analysis'])
+        self.assertIsNone(result['executionPlan'])
+        self.assertIn('analysis needs refreshing', result['message'])
+        self.assertEqual(saved['analysis'], {'cueVersion':'old'})
+
     def long_session(self, index=24, size=28, extras=4):
         source = session()
         tracks = [{'id':'virtualdj:'+identity('long-'+str(i)), 'title':f'House record {i}',

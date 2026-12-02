@@ -229,14 +229,29 @@ def restore_explicit_set(session, saved):
     """Recover a manually supplied snapshot or an archive's final set without playback."""
     state = saved.get('final', saved) if isinstance(saved, dict) else None
     order = state.get('order') if isinstance(state, dict) else None
-    if not isinstance(order, list) or len(order) != 1:
+    if not isinstance(order, list):
         return session.restore(saved)
+    if len(order) != 1:
+        if not _restore_paused_order(session, state):
+            session.update(message='The saved queue is restored. Its previous mix analysis needs refreshing.')
+        return session.snapshot()
     projected, history, remainder, _ = _restore_window(state, VERSION, session)
     session.restore(projected)
     session.update(recoveryHistory=history, recoveryRemainder=remainder,
                    recoveryHistoryTruncated=projected.get('recoveryHistoryTruncated', False),
                    message=SINGLE_RECOVERY_MESSAGE)
     return session.snapshot()
+
+
+def _restore_paused_order(session, state):
+    try:
+        session.restore(state)
+    except (ValueError, OSError, BridgeError):
+        if not state.get('analysis') and not state.get('aiReview'):
+            raise
+        session.restore({**state, 'analysis':None, 'aiReview':None})
+        return False
+    return True
 
 
 def _project_window_preferences(saved, ids, kept):
@@ -331,8 +346,7 @@ class SessionRecovery:
         state,history,remainder,windowed=_restore_window(state, record['version'], session)
         # The existing restore transaction validates exact recording identity,
         # catalog scope, ordering, cue digests and policy before committing.
-        try:
-            session.restore(state)
+        if _restore_paused_order(session, state):
             truncated = state.get('recoveryHistoryTruncated', False)
             session.update(recoveryHistory=history, recoveryRemainder=remainder, recoveryHistoryTruncated=truncated)
             if windowed or remainder:
@@ -344,15 +358,11 @@ class SessionRecovery:
                     'remainingInCatalog':len(remainder),'analysisPreserved':False,'autoplay':False}
             return {'status':'restored','restored':True,'tracks':len(state['order']),
                     'analysisPreserved':bool(state.get('analysis')),'autoplay':False}
-        except (ValueError,OSError,BridgeError):
-            if not state.get('analysis') and not state.get('aiReview'):raise
-            crate=copy.deepcopy(state);crate.update(analysis=None,aiReview=None)
-            session.restore(crate)
-            session.update(recoveryHistory=history, recoveryRemainder=remainder,
-                           recoveryHistoryTruncated=state.get('recoveryHistoryTruncated', False))
-            session.update(message='The saved queue is restored. Its previous mix analysis needs refreshing.')
-            return {'status':'needs-analysis','restored':True,'tracks':len(crate['order']),
-                    'analysisPreserved':False,'autoplay':False}
+        session.update(recoveryHistory=history, recoveryRemainder=remainder,
+                       recoveryHistoryTruncated=state.get('recoveryHistoryTruncated', False))
+        session.update(message='The saved queue is restored. Its previous mix analysis needs refreshing.')
+        return {'status':'needs-analysis','restored':True,'tracks':len(state['order']),
+                'analysisPreserved':False,'autoplay':False}
 
     def retain_invalid(self):
         if self.path.is_file() and not self.path.is_symlink():

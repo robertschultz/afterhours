@@ -4666,7 +4666,7 @@ class DJSession:
             raise
 
     def start_rolling_opening(self, recording_id, *, startup_id, expected_session_id, expected_folder,
-                              first_release=None):
+                              first_release=None, replaces_rejected=None):
         """Admit one exact recording for a fresh already-authorized rolling start."""
         from hyphy_engine.native_sources import exact_native_catalog_reference
         from hyphy_engine.vdj_catalog import VirtualDJCatalog
@@ -4674,6 +4674,7 @@ class DJSession:
         with self.lock:
             state=self.state
             if (not self.native_analysis or not is_digest(expected_folder)
+                    or (replaces_rejected is not None and not is_digest(replaces_rejected))
                     or (self.folder or {}).get('id')!=expected_folder or state['id']!=expected_session_id
                     or not isinstance(startup_id,str) or not re.fullmatch(r'[0-9a-f]{32}',startup_id)
                     or state['active'] or state['order'] or state.get('queuedUpdate') or state.get('resumeBlocked')
@@ -4693,7 +4694,8 @@ class DJSession:
                 state['order'][0]['firstRelease'] = copy.deepcopy(first_release)
             try:
                 return self.start(immediate=True,initialize_mixer=True,rolling_queue=True,startup_id=startup_id,
-                                  _single_rolling_opener=True)
+                                  _single_rolling_opener=True,
+                                  **({'_replaces_rejected':replaces_rejected} if replaces_rejected else {}))
             except (BridgeError,ValueError,OSError):
                 self.state.clear()
                 self.state.update(before)
@@ -4702,7 +4704,7 @@ class DJSession:
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
               held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
               request_id=None, expected=None, *, startup_id=None, trajectory=None, opening_variety=True,
-              _single_rolling_opener=False):
+              _single_rolling_opener=False, _replaces_rejected=None):
         from hyphy_engine.rolling_queue import RollingQueue
 
         if ((request_id is not None or expected is not None)
@@ -4743,6 +4745,8 @@ class DJSession:
         single = (_single_rolling_opener and immediate and rolling is not None and startup_id and not entry_cadence
                   and trajectory is None and loop_strategy=='none' and not snapshot.get('tempoTargets')
                   and snapshot['mixStyle']=='phrase' and len(snapshot['order'])==1)
+        if _replaces_rejected is not None and (not single or not is_digest(_replaces_rejected)):
+            raise ValueError('A replacement needs one conclusively rejected opening load.')
         if ((snapshot['phase'] not in (('ready', 'completed', 'stopped', 'takeover', 'error') if immediate else ('ready', 'completed', 'stopped', 'takeover'))
              and not (resume and copilot_commands.resumable(snapshot))) or not single and len(snapshot['order']) < 2):
             raise ValueError('Build a set before starting playback.')
@@ -4885,7 +4889,8 @@ class DJSession:
             if immediate:
                 from hyphy_engine.opening_playback import start_and_prepare
                 order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id,
-                    opening_variety=opening_variety,**({'single':True} if single else {}))
+                    opening_variety=opening_variety,**({'single':True} if single else {}),
+                    **({'replaces_rejected':_replaces_rejected} if _replaces_rejected else {}))
                 target=planned['targetBpm'];active,index=1,0
             elif resume:
                 if not planned or not copilot_commands.resumable(snapshot):

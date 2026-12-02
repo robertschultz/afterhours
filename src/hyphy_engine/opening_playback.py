@@ -273,8 +273,9 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe):
         raise OpeningHandoffHeld(str(exc)) from exc
 
 
-def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True,single=False):
-    from hyphy_engine.vdj_session import RecordingUnavailable,TrackMetadataChanged,number,validate_order
+def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True,single=False,
+                      replaces_rejected=None):
+    from hyphy_engine.vdj_session import NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged,number,validate_order
     s=session;snapshot=s.snapshot();order=copy.deepcopy(requested);skipped=[]
     startup={'id':startup_id or uuid.uuid4().hex,'status':'loading','requestedIds':[t['id'] for t in order],
              'requestedAt':time.time(),'skipped':skipped}
@@ -316,6 +317,27 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                 or any(as_bool(s.read(client,'playing',deck)) for deck in single_roster)):
             raise BridgeError('A deck started manually or Automix is active. The opening start was cancelled.')
 
+    def authorize_solo_opening():
+        s.check()
+        state=s.state
+        control=state['copilot']
+        original=snapshot['copilot']
+        if (state['id']!=snapshot['id'] or not state['active'] or state['phase']!='loading'
+                or (state.get('startup') or {}).get('id')!=startup['id']
+                or (s.folder or {}).get('id')!=folder_id
+                or [row['id'] for row in state['order']]!=[first['id']]
+                or state.get('resumeBlocked') or control.get('mode')!='leading' or control.get('held')
+                or control.get('selectionEpoch')!=original.get('selectionEpoch')
+                or control.get('command')!=original.get('command')):
+            raise BridgeError('The authority for the opening recording changed.')
+
+    def authorize_replacement_load():
+        authorize_solo_opening()
+        require_paused_opening()
+        if (as_bool(s.read(client,'loaded',1))
+                and s.read(client,'selection_id',1)!=replaces_rejected):
+            raise BridgeError('The paused deck changed after the rejected opening. No replacement was loaded.')
+
     if single:require_paused_opening()
     policy=snapshot.get('setlist') or {}
     can_omit=policy.get('allowReorder',True) and not policy.get('lockedIds')
@@ -339,29 +361,32 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             s.availability.require_track(first)
             same=(as_bool(s.read(client, 'loaded', 1)) and
                   s.read(client, 'selection_id', 1)==first['engine']['selection_id'])
-            if not same:s.load(client,first,1,reuse_selected=True)
+            if replaces_rejected:
+                with s.lock:
+                    authorize_replacement_load()
+                with s.preparation_authority(authorize_replacement_load):
+                    s.load(client,first,1,reuse_selected=True)
+            elif not same:
+                s.load(client,first,1,reuse_selected=True)
             if as_bool(s.read(client, 'load_error', 1)):raise BridgeError('The opening recording could not be loaded.')
             break
+        except NativeStreamRejected as exc:
+            if single:
+                with s.lock:
+                    authorize_solo_opening()
+                    require_paused_opening()
+                    startup.update(status='blocked',rejectedLoad={
+                        'trackId':first['id'],'selectionId':first['engine']['selection_id'], 'folderId':folder_id,
+                    })
+                    s.availability.record(first['id'],'native-stream-rejected',str(exc))
+                    s.update(startup=copy.deepcopy(startup))
+            raise
         except RecordingUnavailable as exc:
             s.availability.record(first['id'],'recording-unavailable',str(exc))
             if not can_omit or mixing_only or first['id'] in pinned or len(order)<3:raise
             skipped.append({'trackId':first['id'],'code':'recording-unavailable','reason':str(exc)})
             order.pop(0)
     first=order[0]
-    def authorize_solo_opening():
-        s.check()
-        state=s.state
-        control=state['copilot']
-        original=snapshot['copilot']
-        if (state['id']!=snapshot['id'] or not state['active'] or state['phase']!='loading'
-                or (state.get('startup') or {}).get('id')!=startup['id']
-                or (s.folder or {}).get('id')!=folder_id
-                or [row['id'] for row in state['order']]!=[first['id']]
-                or state.get('resumeBlocked') or control.get('mode')!='leading' or control.get('held')
-                or control.get('selectionEpoch')!=original.get('selectionEpoch')
-                or control.get('command')!=original.get('command')):
-            raise BridgeError('The authority for the opening recording changed.')
-
     def guarded_opening(**options):
         require_paused_opening()
         with s.preparation_authority(authorize_solo_opening):

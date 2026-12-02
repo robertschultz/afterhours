@@ -2212,6 +2212,11 @@ class DJAgent:
                 self.save();s=reconciliation()
             if self.settings.state['lead']!=dj_settings.lead(s) or self.settings.state['allowReorder']!=(s.get('setlist') or {}).get('allowReorder',True):
                 self.save()
+            request = self.playback_request
+            startup = s.get('startup') or {}
+            if (request and request.get('status')=='starting' and s.get('active') is False
+                    and startup.get('rejectedLoad') and self.retry_rejected_curated_opening(request,startup)):
+                return
             self.settle_interrupted_start(s)
             if (s.get('copilot') or {}).get('mode')=='off':
                 if self.remaining or self.pipeline or self.state['status'] in ('pending','evaluating'):
@@ -3012,6 +3017,7 @@ class DJAgent:
                 'expiresAt':self.clock()+900,
             }
         self.awaiting_catalog=False
+        self.curated_opening_match=None
         self.playback_request.update(status='failed', message=message)
         self.state.update(status='error',message=message)
         self.save()
@@ -3106,7 +3112,8 @@ class DJAgent:
             with self.session.lock:
                 self.session.start_rolling_opening(identifier,startup_id=startup_id,
                     expected_session_id=snapshot['id'],expected_folder=folder,
-                    **({'first_release':proof} if proof else {}))
+                    **({'first_release':proof} if proof else {}),
+                    **({'replaces_rejected':request['replacesRejected']} if request.get('replacesRejected') else {}))
                 self.session.update(agentDirection=request['intent'],
                     rollingEra=selector if selector and selector['kind']=='era' else None,
                     curatorOpeningGenres=list(brief.genres) if brief and not selector else [])
@@ -3114,7 +3121,6 @@ class DJAgent:
             self.fail_planning(str(exc))
             return True
         self.awaiting_catalog=False
-        self.curated_opening_match=None
         request.update(status='starting',scope='ongoing',orderIds=[identifier],startupId=startup_id,
                        message='Waiting for VirtualDJ to confirm the opening record.')
         self.state.update(status='starting',message=request['message'],direction=request['intent'])
@@ -3992,11 +3998,85 @@ class DJAgent:
                         pending.update(status='blocked',error=str(exc),failure=copy.deepcopy(exc.failure))
             self.playback_request.update(status='failed',message=str(exc));raise
 
+    def retry_rejected_curated_opening(self, request, startup):
+        """Reuse this Talk shortlist after one owned and conclusively rejected Load."""
+        match = self.curated_opening_match
+        rejection = startup.get('rejectedLoad') or {}
+        rejected = tuple(request.get('rejectedOpeners') or ())
+        track_id = rejection.get('trackId')
+        selection = rejection.get('selectionId')
+        latest = next((row for row in reversed(self.state['messages']) if row.get('role')=='user'), {})
+        cutoff = min(self.deadline, request.get('firstRecordDeadline', 0), request['expiresAt'])
+        if (not request.get('curatedOpening') or request.get('source')!='voice' or not request.get('freshQueue')
+                or not match or match[0]!=request.get('firstRecordSearch') or not track_id or not selection
+                or startup.get('status')!='blocked' or startup.get('id')!=request.get('startupId')
+                or startup.get('playingAt') is not None or startup.get('requestedIds')!=[track_id] or request['orderIds']!=[track_id]
+                or latest.get('id')!=request['id'] or len(rejected)>=2 or track_id in rejected
+                or not self.settings.state['discover'] or self.clock()>=cutoff):
+            return False
+        excluded = {*rejected, track_id}
+        searches = tuple((term, lambda row, check=check: row['id'] not in excluded and check(row))
+                         for term, check in curated_opening.shortlist(match[2],self.session.catalog.keywords))
+        if not searches:
+            return False
+
+        with self.session.lock:
+            snapshot = self.session.snapshot()
+            control = snapshot['copilot']
+            order = snapshot['order']
+            if (self.playback_request is not request or request['revision']!=self.state['revision']
+                    or snapshot['id']!=request['sessionId'] or snapshot.get('startup')!=startup
+                    or [row['id'] for row in order]!=[track_id]
+                    or (order[0].get('engine') or {}).get('selection_id')!=selection
+                    or (snapshot.get('catalogFolder') or {}).get('id')!=rejection.get('folderId')
+                    or snapshot['phase']!='error' or not playback_requests.idle_decks(snapshot)
+                    or snapshot.get('startedAt') is not None or snapshot.get('transitions') or snapshot.get('queuedUpdate')
+                    or snapshot.get('setPins') or snapshot['setlist'].get('lockedIds')
+                    or not snapshot['setlist'].get('allowReorder')
+                    or snapshot.get('resumeBlocked') or dj_settings.lead(snapshot)!='all'
+                    or control.get('held') or (control.get('command') or {}).get('status')=='pending'
+                    or dj_settings.selection_epoch(snapshot)!=request.get('firstRecordEpoch')):
+                return False
+            if self.session.worker and self.session.worker.is_alive():
+                return True  # The old worker still owns the native connection.
+            try:
+                fresh = self.session.new_set()
+            except (OSError,ValueError,BridgeError):
+                return False
+            authorize = self.general_catalog_authority(fresh)
+
+            def authorize_retry():
+                authorize()
+                if self.playback_request is not request or self.clock()>=cutoff:
+                    raise BridgeError('The replacement opening lookup no longer owns its Talk request.')
+
+            nonce = uuid.uuid4().hex
+            request.update(sessionId=fresh['id'],status='choosing',orderIds=None,firstRecordSearch=nonce,
+                           firstRecordEpoch=dj_settings.selection_epoch(fresh),firstRecordDeadline=cutoff,
+                           rejectedOpeners=[*rejected,track_id],replacesRejected=selection,
+                           message='The opening stream was rejected. Checking the next verified option.')
+            request.pop('startupId',None)
+            self.curated_opening_match=(nonce,tuple(check for _,check in searches),match[2])
+            self.session.event('Opening stream rejected before Play. Checking another provider or recording.',
+                               'queue-skipped',trackId=track_id,code='native-stream-rejected')
+            try:
+                self.session.discover_more(None,opening_shortlist=searches,opening_nonce=nonce,
+                                           search_services=True,authorize=authorize_retry)
+            except (OSError,ValueError,BridgeError) as exc:
+                self.curated_opening_match=None
+                self.fail_curated_opening(request['id'],str(exc))
+                return True
+        self.awaiting_catalog=True
+        self.state.update(status='searching',message=request['message'])
+        self.save()
+        return True
+
     def advance_playback(self):
         request=self.playback_request
         if not request or request['status'] not in ('preparing','starting'):return False
         s=self.session.snapshot()
         def fail(message):
+            self.curated_opening_match=None
             request.update(status='failed',message=message)
             self.state.update(status='error',message=message);self.save();return True
         try:self._external_for(request)
@@ -4009,6 +4089,8 @@ class DJAgent:
         if (request['status']=='starting' and request.get('startupId') and startup.get('id')==request['startupId']
                 and startup.get('requestedIds')==request['orderIds'] and s.get('active') is False
                 and (error:=execution_error(s))):
+            if self.retry_rejected_curated_opening(request,startup):
+                return True
             return fail(error)
         if request['orderIds']!=actual and not _start_confirmed_after_queue_growth(request,s,actual):
             skipped={r['trackId'] for r in startup.get('skipped',[])
@@ -4045,6 +4127,7 @@ class DJAgent:
                     return fail('The pending start did not match the confirmed opening.')
                 if request.get('startupId') and not _current_recording_playing(s,actual):
                     return True
+                self.curated_opening_match=None
                 request.update(status='playing',message=s.get('message','Music is playing.'))
                 self.curation.reconcile(s,request,dj_settings.lead(s))
                 self.state.update(status='playing',message=request['message']);self.save()

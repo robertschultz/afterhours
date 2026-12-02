@@ -9,10 +9,13 @@ from unittest.mock import Mock, patch
 
 from hyphy_engine import curated_opening
 from hyphy_engine.dj_agent import DJAgent, context_key
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.playback import Reading
+from hyphy_engine.opening_playback import start_and_prepare
 from hyphy_engine.virtualdj_playback import VirtualDJConnection
 from hyphy_engine.vdj_discovery import CatalogSearch
-from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.vdj_session import DJSession, NativeStreamRejected
 from test_service_root_discovery import BrowserPeer
 
 
@@ -98,6 +101,120 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual(self.agent.playback_request['status'],'starting')
         self.assertEqual(self.session.state['rollingEra']['endYear'],1999)
         self.planner.assert_not_called()
+
+    @staticmethod
+    def native_opening(title='Exact opener', locator='netsearch://bp11'):
+        digest = identity(locator)
+        return {'id':'virtualdj:'+digest,'title':title,'artist':'The Fixture','bpm':124,
+                'year':1998,'duration':300,'remix':'Club Mix',
+                'catalog':{'provider':'beatport','track_id':locator.removeprefix('netsearch://bp')},
+                'engine':{'selection_id':digest,'folder_id':identity('beatport:')}}
+
+    def rejected_curated_session(self, *, attempts=(), witnessed=True):
+        track=self.native_opening()
+        identifier=track['id']
+        request_id='stream-opening'
+        nonce='a'*32
+        startup_id='b'*32
+        self.session.folder={'id':identity('beatport:'),'name':'Beatport'}
+        receipt={'id':startup_id,'status':'blocked','requestedIds':[identifier]}
+        if witnessed:
+            receipt['rejectedLoad']={'trackId':identifier,'selectionId':track['engine']['selection_id'],
+                                     'folderId':self.session.folder['id']}
+        self.session.update(active=False,phase='error',order=[track],candidates=[track],startup=receipt,
+                            lastError='Native stream rejected before Play.',startedAt=None)
+        self.agent.state['messages']=[{'role':'user','id':request_id,'source':'voice','text':'Play a house set.'}]
+        self.agent.curated_opening_match=(nonce,(),opening())
+        self.agent.playback_request={'id':request_id,'sessionId':self.session.state['id'],
+            'revision':self.agent.state['revision'],'status':'starting','source':'voice','freshQueue':True,
+            'curatedOpening':True,'firstRecordSearch':nonce,'firstRecordEpoch':0,
+            'orderIds':[identifier],'startupId':startup_id,'expiresAt':20,'firstRecordDeadline':19,
+            'rejectedOpeners':list(attempts),'intent':'Play a house set.'}
+        return track
+
+    def test_rejected_curated_opening_reuses_original_shortlist_and_request(self):
+        failed=self.rejected_curated_session()
+        request=self.agent.playback_request
+        original_session=request['sessionId']
+        with patch.object(self.session,'discover_more') as discover:
+            self.agent.tick(force=True)
+        discover.assert_called_once()
+        options=discover.call_args.kwargs
+        searches=options['opening_shortlist']
+        self.assertEqual([term for term,_ in searches],['Exact opener','An alternate'])
+        self.assertFalse(searches[0][1](failed))
+        self.assertTrue(searches[0][1](self.native_opening(locator='netsearch://bp12')))
+        self.assertTrue(options['search_services'])
+        self.assertIs(self.agent.playback_request,request)
+        self.assertEqual(request['status'],'choosing')
+        self.assertNotEqual(request['sessionId'],original_session)
+        self.assertEqual(request['firstRecordDeadline'],19)
+        self.assertEqual(request['rejectedOpeners'],[failed['id']])
+        self.assertEqual(request['replacesRejected'],failed['engine']['selection_id'])
+        self.assertNotIn('startupId',request)
+        self.assertEqual(self.session.state['order'],[])
+        self.planner.assert_not_called()
+        self.resolver.assert_not_called()
+        options['authorize']()
+        self.now=19
+        with self.assertRaisesRegex(BridgeError,'no longer owns'):
+            options['authorize']()
+
+    def test_rejected_start_fails_closed_after_play_or_changed_control_and_budget(self):
+        for failure in ('unconfirmed','post-play','epoch','expired','exhausted','new-operator'):
+            with self.subTest(failure=failure):
+                self.now=10
+                self.session.state['copilot']['selectionEpoch']=0
+                options={'witnessed':failure!='unconfirmed',
+                         'attempts':('earlier-1','earlier-2') if failure=='exhausted' else ()}
+                self.rejected_curated_session(**options)
+                if failure=='post-play':
+                    self.session.state['startup']['playingAt']=11
+                if failure=='epoch':
+                    self.session.state['copilot']['selectionEpoch']=1
+                if failure=='expired':
+                    self.now=19
+                if failure=='new-operator':
+                    self.agent.state['messages'].append({'role':'user','id':'newer-request'})
+                with patch.object(self.session,'discover_more') as discover:
+                    self.agent.tick(force=True)
+                discover.assert_not_called()
+                self.assertEqual(self.agent.playback_request['status'],'failed')
+
+    def test_single_worker_publishes_rejection_only_for_conclusive_load_errors(self):
+        failures = (NativeStreamRejected('Native stream rejected.'),BridgeError('Native readback unconfirmed.'))
+        for index, failure in enumerate(failures, start=11):
+            with self.subTest(failure=type(failure).__name__):
+                track=self.native_opening(locator=f'netsearch://bp{index}')
+                self.session.folder={'id':track['engine']['folder_id'],'name':'Beatport'}
+                self.session.update(active=True,phase='loading',order=[track],candidates=[track])
+                readings={'deck_count':2,'automix':False,'playing':False,'loaded':False}
+                with (patch.object(self.session,'read',side_effect=lambda _,field,deck=None:
+                                   deck if field=='deck_number' else readings[field]),
+                      patch.object(self.session.catalog,'folder',return_value=self.session.folder),
+                      patch.object(self.session,'load',side_effect=failure) as load,
+                      self.assertRaises(type(failure))):
+                    start_and_prepare(self.session,Mock(),[track],single=True)
+                load.assert_called_once()
+                receipt=(self.session.state['startup'] or {}).get('rejectedLoad')
+                self.assertEqual(bool(receipt),isinstance(failure,NativeStreamRejected))
+                if receipt:
+                    self.assertEqual(receipt['trackId'],track['id'])
+                    self.assertEqual(self.session.availability.blocked(track['id'])['code'],'native-stream-rejected')
+
+    def test_worker_will_not_replace_a_foreign_paused_recording(self):
+        track=self.native_opening()
+        self.session.folder={'id':track['engine']['folder_id'],'name':'Beatport'}
+        self.session.update(active=True,phase='loading',order=[track],candidates=[track])
+        readings={'deck_count':2,'automix':False,'playing':False,'loaded':True,
+                  'selection_id':identity('netsearch://bp98')}
+        with (patch.object(self.session,'read',side_effect=lambda _,field,deck=None:
+                           deck if field=='deck_number' else readings[field]),
+              patch.object(self.session.catalog,'folder',return_value=self.session.folder),
+              patch.object(self.session,'load') as load, self.assertRaisesRegex(BridgeError,'paused deck changed')):
+            start_and_prepare(self.session,Mock(),[track],single=True,
+                              replaces_rejected=identity('netsearch://bp99'))
+        load.assert_not_called()
 
     def test_background_model_cannot_add_a_track_on_its_native_era_tag(self):
         current={'id':'playing','title':'Current','artist':'Fixture','bpm':124,'year':1996}

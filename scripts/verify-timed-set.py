@@ -31,10 +31,10 @@ def handoff_checks(row, previous, requested_interval, loop_strategy="outgoing", 
     phase = max((s['phaseDifference'] for s in samples), default=None)
     bpm = max((abs(s['bpmA'] - s['bpmB']) for s in samples), default=None)
     interval = row['at'] - previous
-    band_readback = bool(controls and
+    bass_readback = bool(controls and
                          min(s['outgoing']['eq_low_freq'] for s in controls) <= .03 and
-                         max(s['incoming']['eq_low_freq'] for s in controls) >= .45 and
-                         min(s['outgoing']['eq_high_freq'] for s in controls) <= .30)
+                         max(s['incoming']['eq_low_freq'] for s in controls) >= .45)
+    treble_readback = bool(controls and min(s['outgoing']['eq_high_freq'] for s in controls) <= .30)
     lead_readback = bool(controls and (
         any(s['leadControl'] == 'stems' and s['outgoing']['stem Vocal'] <= .03
             and s['incoming']['stem Vocal'] >= .45 for s in controls)
@@ -48,13 +48,14 @@ def handoff_checks(row, previous, requested_interval, loop_strategy="outgoing", 
         'timing': abs(interval - requested_interval) <= tolerance,
         'beatmatch': len(samples) >= 4 and phase <= .125 and bpm <= .15,
         'loop': loop_strategy == 'none' or loop_verified,
-        'eq': band_readback and lead_readback,
+        'eq': bass_readback and lead_readback and treble_readback,
     }
     return {'interval': round(interval, 3), 'targetInterval': requested_interval,
             'phaseDifferenceBeats': phase, 'tempoDifferenceBpm': bpm,
             'loopBeats': loop.get('beats'), 'loopWraps': loop.get('wraps'),
             'loopStrategy': loop_strategy, 'landingErrorBeats': loop.get('landingErrorBeats'),
-            'fadeBeats': row['timing']['fadeBeats'], 'checks': checks}
+            'fadeBeats': row['timing']['fadeBeats'], 'checks': checks,
+            'eqReadbacks': {'bass': bass_readback, 'lead': lead_readback, 'treble': treble_readback}}
 
 
 def emit(kind, **payload):

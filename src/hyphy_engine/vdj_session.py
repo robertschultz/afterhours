@@ -2496,8 +2496,9 @@ class DJSession:
             except BridgeError as error:
                 job.finish(str(error));return
             genre_search = isinstance(getattr(job,'genre_redirect',None),str)
-            trajectory_search = (getattr(job,'trajectory_probe',False) is True
-                                 or isinstance(getattr(job,'genre_page',None),tuple))
+            early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
+            trajectory_search = (not early_native and (getattr(job,'trajectory_probe',False) is True
+                                 or isinstance(getattr(job,'genre_page',None),tuple)))
             exact_peer = (getattr(job,'ordinary_curator_peer',False) is True
                           or getattr(job,'ordinary_tail_retry',False) is True)
             reserve = (TIMED_CATALOG_RESERVE_SECONDS if trajectory_search or exact_peer else
@@ -2506,7 +2507,6 @@ class DJSession:
             remaining = job.deadline - job.clock()
             if (not callable(limit) or not math.isfinite(margin) or margin <= 0
                     or (self.background_job is not None and not self.background_job.navigation_idle()) or remaining <= 0):
-                early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
                 purpose = ('Genre trajectory' if trajectory_search else 'Genre' if genre_search else 'Early catalog' if early_native else
                            'Exact peer' if exact_peer else 'Related-artist')
                 job.finish(f'{purpose} search yielded to the next measured handoff.')

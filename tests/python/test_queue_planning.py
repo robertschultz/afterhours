@@ -2116,6 +2116,29 @@ class QueuePlanningTests(unittest.TestCase):
         roller.tick(session,27)
         self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['d']['id'])
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_genre_early_page_yields_at_the_prepared_handoff_reserve(self):
+        native = self.timed_set(['a','b'],seen=[])
+        session = self.session
+        ids = [native[key]['id'] for key in 'ab']
+        session.state['executionPlan']['orderIds'] = ids
+        session.update(curatorOpeningGenres=['house'],entryCadence=[30]*2,telemetry={
+            'sampledAt':time.time(),'crossfader':0,'decks':[
+                {'deck':1,'id':ids[0],'playing':True},
+                {'deck':2,'id':ids[1],'playing':False}]})
+        curator = Mock(enabled=True)
+        curator.hints.return_value = ()
+        roller = RollingQueue(curator)
+        roller.tick(session,28,lookahead_seconds=28)
+        job = session.catalog_job
+        self.assertIsInstance(job.genre_page,tuple)
+        self.assertIsInstance(job.early_native_authority,tuple)
+        client = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
+        with patch.object(job,'step') as step:
+            session.service_catalog(client,28,lookahead_seconds=19.9)
+        step.assert_not_called()
+        self.assertTrue(job.done)
+
     def test_timed_tail_searches_native_performer_after_two_exact_misses_and_stages_only_exact_credit(self):
         rows = [{**track('a'),'artist':'Opening Artist'}, {**track('b'),'artist':'Tail Artist'},
                 {**track('c'),'artist':'Catalog Artist Tribute'}, {**track('d'),'artist':'Catalog Artist','genre':'Gospel'},

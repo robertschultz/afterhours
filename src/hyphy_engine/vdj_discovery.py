@@ -7,7 +7,7 @@ from sqlite3 import Error as CrateError
 import time
 from hyphy_engine import dj_settings
 from hyphy_engine.audio_analysis import exceeds_scan_duration
-from hyphy_engine.catalog import CatalogTemporarilyUnavailable, recording_digest
+from hyphy_engine.catalog import CatalogSelectionNotObserved, CatalogTemporarilyUnavailable, recording_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.native_sources import SOURCES, exact_native_catalog_reference
@@ -15,7 +15,6 @@ from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.playback_requests import named_recording
 from hyphy_engine.track_metadata import portable_recording_edition, work_credits
-from hyphy_engine.vdj_catalog import CatalogSelectionNotObserved
 
 
 TIMED_CATALOG_RESERVE_SECONDS = 18

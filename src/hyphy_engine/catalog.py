@@ -9,10 +9,14 @@ import hashlib
 import re
 from typing import Iterable, Protocol
 
-from hyphy_engine.playback import PlaybackError
+from hyphy_engine.playback import PlaybackError, PlaybackReadTimeout
 
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _NAMESPACE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+
+
+class CatalogSelectionNotObserved(PlaybackReadTimeout):
+    """The first catalog locator read timed out before a row was identified."""
 
 
 def locator_digest(value: str) -> str:

@@ -10,7 +10,7 @@ import time
 from decimal import Decimal
 
 from hyphy_engine.catalog import LoadCleanupUnconfirmed as ExactRestoreCleanupUnconfirmed
-from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest
+from hyphy_engine.catalog import CatalogSelectionNotObserved, is_digest, locator_digest as identity, recording_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.track_metadata import vdj_track
 from hyphy_engine.native_recording import ExactRecording, RECORDINGS
@@ -23,10 +23,6 @@ _SEARCH_ROOTS = (
     ('applemusic:', APPLE_MUSIC.id, 'Apple Music'),
 )
 STALLED_LOAD_SCRATCH = ('$hlg', '$hlo', '$hlr')
-
-
-class CatalogSelectionNotObserved(PlaybackReadTimeout):
-    """The first browser locator read timed out before a row was identified."""
 
 
 def _search_root_descriptor(locator, provider, name):

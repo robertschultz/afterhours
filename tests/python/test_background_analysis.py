@@ -468,6 +468,29 @@ class BackgroundTests(unittest.TestCase):
         self.assertEqual(sequence,['features','waveform','cues'])
         self.assertEqual(job.result[0]['energyMap']['reportDigest'],'fresh')
 
+    def test_report_store_failure_does_not_blacklist_the_owned_recording(self):
+        from hyphy_engine.audio_analysis import AudioAnalysisStoreError
+
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        selection = 'a'*64
+        track = {'id':'virtualdj:'+selection,'title':'Test','bpm':125,'engine':{'selection_id':selection}}
+        job = BackgroundAnalysis(session,'revision',[track])
+        job.owned = True
+        job.loaded = selection
+        evidence = {'duration':10,'points':[{'label':'realEnd','seconds':9.8}]}
+        failure = AudioAnalysisStoreError('capacity','The local analysis report store ran out of space.')
+        with (patch.object(DJSession,'analyze_deck',return_value=track),
+              patch('hyphy_engine.background_analysis.track_analysis',return_value={'tracks':[evidence]}),
+              patch('hyphy_engine.background_analysis.scan_track',side_effect=failure),
+              patch.object(session.availability,'record') as penalize):
+            job.run()
+        penalize.assert_not_called()
+        self.assertEqual((job.status,job.error),('blocked',str(failure)))
+        self.assertIsNone(job.analysis_miss)
+        self.assertIsNone(job.exact_track_failure)
+        self.assertEqual(job.result,[])
+
     def test_timed_refill_still_verifies_audio_and_cues_without_display_waveform(self):
         track = {'id':'virtualdj:'+'a'*64,'title':'Test','bpm':125,'engine':{'selection_id':'a'*64}}
         cold = {'duration':10,'points':[{'label':'realEnd','seconds':9.8}]}

@@ -26,6 +26,17 @@ RETRY_INTERVAL = 20
 PENDING_LOOKUP_SECONDS = 30
 CATALOG_CACHE_LIMIT = 512
 KNOWN_UNAVAILABLE_CODES = frozenset(LIFETIMES) | {PREVIEW_ONLY}
+PUBLIC_LOOKUP_SOURCES = frozenset(('itunes-store', 'listenbrainz-tags', 'musicbrainz', 'apple-music', 'beatport'))
+PUBLIC_LOOKUP_STATUSES = frozenset(('searched', 'unsupported', 'unavailable', 'provider-error'))
+LOOKUP_NO_MATCH_TEXT = {
+    'catalog-duplicates': 'The catalog returned recordings already seen for this set.',
+    'leads-already-searched': 'The catalog returned leads the queue already checked.',
+    'no-catalog-results': 'The public catalog returned no recordings for these searches.',
+    'no-eligible-leads': 'None of the available catalog recordings fit this set’s current filters.',
+    'no-new-lookup': 'There are no new public catalog searches available yet.',
+    'providers-unavailable': 'The public catalog sources could not complete this lookup.',
+    'query-unsupported': 'The connected catalog sources do not support this kind of search.',
+}
 
 
 CatalogRef = tuple[str, str]
@@ -172,7 +183,79 @@ class SearchMemory:
         )
 
 
-def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints(), phase_genres=()):
+def public_lookup_receipt(attempts, order, relations, memory, before, excluded):
+    """Project public search evidence without retaining locators or provider payloads."""
+    from hyphy_curator.curation import GENRE_FAMILIES
+    from hyphy_curator.opening import DANCE_STYLES, ERA_OPEN_STYLES
+
+    artists = {normalized(row.name) for row in relations}
+    genres = {normalized(name) for name in (*DANCE_STYLES, *ERA_OPEN_STYLES)}
+    genres.update(normalized(name) for group in GENRE_FAMILIES.values() for name in group)
+    for row in order:
+        if exact_native_catalog_reference(row['id'], row.get('catalog')):
+            artists.update(credited_names(row.get('artist')))
+            artists.add(normalized(row.get('artist') or ''))
+            genres.add(normalized(row.get('genre') or ''))
+    for track in memory.catalog.values():
+        if track.source in PUBLIC_LOOKUP_SOURCES:
+            artists.update(normalized(name) for name in track.artists)
+            genres.update(normalized(name) for name in track.genres)
+
+    searches = []
+    for attempt in attempts[:2]:
+        status = attempt.get('status')
+        candidates = attempt.get('candidates',0)
+        if status not in PUBLIC_LOOKUP_STATUSES or type(candidates) is not int or not 0 <= candidates <= 30:
+            continue
+        kind = 'genre' if 'genre' in attempt else 'artist'
+        term = attempt.get(kind)
+        query = {'kind':kind}
+        if (isinstance(term, str) and 0 < len(term) <= 120
+                and all(char.isalnum() or char in " .,'’&()-+!" for char in term)
+                and normalized(term) in (genres if kind == 'genre' else artists)):
+            query['term'] = term
+        if kind == 'genre' and type(attempt.get('page')) is int:
+            query['page'] = attempt['page']
+        providers = [{'source':row['provider'], 'status':row['status'], 'candidates':row['candidates']}
+                     for row in attempt.get('providers', ())[:4]
+                     if row.get('provider') in PUBLIC_LOOKUP_SOURCES and row.get('status') in PUBLIC_LOOKUP_STATUSES
+                     and type(row.get('candidates')) is int and 0 <= row['candidates'] <= 30]
+        searches.append({'query':query, 'status':status, 'candidates':candidates, 'providers':providers})
+
+    return {'source':'public-catalog', 'attempts':searches,
+            'returnedCandidates':sum(row['candidates'] for row in searches),
+            'newCatalogCandidates':len(memory.catalog.keys()-before),
+            'cachedCatalogCandidates':len(before),
+            'excludedCatalogCandidates':sum(normalized(' '.join((*row.artists,row.title))) in excluded
+                                            for row in memory.catalog.values())}
+
+
+def lookup_activity_facts(receipt, proposed=0, fresh=0):
+    if not receipt:
+        return {}
+    attempts = receipt['attempts']
+    returned = receipt['returnedCandidates']
+    status = {row['status'] for row in attempts}
+    if fresh:
+        outcome = 'eligible-leads'
+    elif proposed:
+        outcome = 'leads-already-searched'
+    elif 'provider-error' in status and 'searched' not in status:
+        outcome = 'providers-unavailable'
+    elif returned and not receipt['newCatalogCandidates']:
+        outcome = 'catalog-duplicates'
+    elif returned or receipt['cachedCatalogCandidates']:
+        outcome = 'no-eligible-leads'
+    elif status == {'unsupported'}:
+        outcome = 'query-unsupported'
+    else:
+        outcome = 'no-catalog-results' if attempts else 'no-new-lookup'
+    return {'lookupReceipt':{**receipt, 'outcome':outcome, 'eligibleLeads':fresh,
+                             'leadsAlreadySearched':proposed-fresh}}
+
+
+def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints(), phase_genres=(),
+            receipt=None):
     """Translate the full existing queue into a Hyphy Curator continuation brief."""
     from hyphy_curator.catalog import ArtistRadio, Recording
     from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
@@ -212,6 +295,7 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
         radio = ArtistRadio('', seed, now, '', (), tuple((name,name) for name in neighbors if isinstance(name,str)))
     if memory.search is None:
         memory.search = public_catalog_search()
+    before = frozenset(memory.catalog) if receipt is not None else None
     plan, attempts = RollingCurator(brief, radio, memory.search, catalog=memory.catalog,
                                     searched_artists=memory.searched_artists, genre_pages=memory.genre_pages,
                                     genre_refresh_after=memory.genre_refresh_after,
@@ -219,6 +303,11 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
         now, prefix=prefix, max_new_tracks=4, search_budget=2, excluded_queries=excluded,
         playback_feedback=PlaybackFeedback(unavailable_recordings=constraints.unavailable_recordings),
     )
+    if receipt is not None:
+        try:
+            receipt.update(public_lookup_receipt(attempts,order,verified,memory,before,excluded))
+        except (AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
+            LOG.debug('Public lookup receipt unavailable: %s',type(exc).__name__)
     overflow = max(0, len(memory.catalog) - CATALOG_CACHE_LIMIT)
     for key in tuple(memory.catalog)[:overflow]:
         del memory.catalog[key]
@@ -318,6 +407,7 @@ class HyphyCuratorRefill:
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
         self.key = None
         self.future = None
+        self.lookup_receipt = {}
         self.pending_key = None
         self.reported = False
         self.scope = None
@@ -531,12 +621,15 @@ class HyphyCuratorRefill:
             if not (renewing_native or self.requested_native_only) and (self.key == (key,neighbors) or phase_append):
                 self.pending_key = None
                 lookup_due = self.memory.scheduled_lookup_due(self.wall_clock())
+                receipt = self.lookup_receipt if self.requested_command == command else {}
                 try:
                     rows = self.future.result()
                 except Exception:
                     if activity and not self.reported:
-                        activity('Background catalog lookup is unavailable. Hyphy Engine can continue searching its crate.',
-                                 'hyphy-curator-discovery', stage='unavailable')
+                        facts = lookup_activity_facts(receipt)
+                        message = LOOKUP_NO_MATCH_TEXT.get(facts.get('lookupReceipt',{}).get('outcome'),
+                            'Background catalog lookup is unavailable. Hyphy Engine can continue searching its crate.')
+                        activity(message,'hyphy-curator-discovery',stage='unavailable',**facts)
                         self.reported = True
                     if (now - self.requested_at < RETRY_INTERVAL
                             or (self.memory.lookup_retry_after and not lookup_due)):
@@ -550,11 +643,13 @@ class HyphyCuratorRefill:
                     fresh = tuple(row for row in rows if normalized(f"{row['artist']} {row['title']}") not in excluded)
                     if activity and not self.reported:
                         count = len(fresh)
+                        facts = lookup_activity_facts(receipt,len(rows),count)
                         message = (
                             f'Found {count} catalog {"lead" if count == 1 else "leads"} for Hyphy Engine to verify.'
-                            if count else 'No new matches from the background lookup. Hyphy Engine can check other sources.'
+                            if count else LOOKUP_NO_MATCH_TEXT.get(facts.get('lookupReceipt',{}).get('outcome'),
+                                'No new matches from the background lookup. Hyphy Engine can check other sources.')
                         )
-                        activity(message, 'hyphy-curator-discovery', stage='leads' if count else 'no-match')
+                        activity(message,'hyphy-curator-discovery',stage='leads' if count else 'no-match',**facts)
                         self.reported = True
                     searched_more = self.memory.position() != self.search_position
                     hold = (not rows and not searched_more and not lookup_due) or now - self.requested_at < RETRY_INTERVAL
@@ -572,11 +667,14 @@ class HyphyCuratorRefill:
         self.search_position = self.memory.position()
         self.reported = False
         self.future = future = Future()
+        self.lookup_receipt = receipt = {}
         snapshot = tuple({**row, 'catalog':dict(row.get('catalog') or {})} for row in order)
         neighbor_snapshot = tuple(neighbors)
         memory = self.memory
         phase_genres = (state.get('curatorGenrePhase') or {}).get('genres')
         phase_options = {'phase_genres':phase_genres or genres} if phase_genres or genres else {}
+        if self.lookup is propose:
+            phase_options['receipt'] = receipt
         if era or genres:
             candidates = tuple(state.get('candidates', ()) if not renewing_native else _native_candidates)
             unavailable = frozenset(row['trackId'] for row in state.get('recordingAvailability', ())

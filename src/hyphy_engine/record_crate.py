@@ -5,6 +5,7 @@ stable slots back the Catalog shelves; a separate, bounded session pool backs
 planning. Exact engine identities remain mandatory when a record is loaded.
 """
 import copy
+from contextlib import closing, contextmanager
 import json
 import math
 from pathlib import Path
@@ -12,6 +13,9 @@ import re
 import sqlite3
 import threading
 import time
+from types import MappingProxyType
+
+from hyphy_engine.catalog import is_recording_id
 
 
 FIELDS = set(('schema id engine catalog title artist album genre remix label year '
@@ -20,7 +24,12 @@ FIELDS = set(('schema id engine catalog title artist album genre remix label yea
 MAX_PAGE_SIZE = 64
 MAX_INCLUDED = 64
 WORKING_LIMIT = 48
+EXACT_RECALL_LIMIT = 3
 OPENING_ANALYSIS_AGE = 24 * 60 * 60
+RECALLED_FACTS = (
+    'schema','id','title','artist','album','genre','remix','label','year',
+    'bpm','key','camelot','duration','energy','artworkUrl',
+)
 
 
 def _known_duration(record):
@@ -48,6 +57,21 @@ def _metadata(track):
     if len(_json(result)) > 64_000:
         raise ValueError('Crate metadata is too large.')
     return result
+
+
+def recalled_metadata_body(track):
+    """Project historical facts without any native analysis or playback grants."""
+    body = {key: value for key in RECALLED_FACTS if key in track
+            and ((value := track[key]) is None or type(value) in (str,int)
+                 or type(value) is float and math.isfinite(value))}
+    for field, keys in (('engine', ('name','selection_id','folder_id')),
+                        ('catalog', ('provider','track_id'))):
+        value = track.get(field)
+        if isinstance(value, dict):
+            body[field] = {key:value[key] for key in keys if isinstance(value.get(key), str)}
+    if track.get('playback_verified') is False:
+        body['playback_verified'] = False
+    return body
 
 
 def _merge(previous, incoming, *, measured=False):
@@ -87,6 +111,7 @@ def _merge(previous, incoming, *, measured=False):
 class RecordCrate:
     def __init__(self, path=None, clock=time.time):
         self.lock = threading.RLock()
+        self._closed = False
         self.clock = clock
         self.availability = None
         self.path = Path(path) if path is not None else None
@@ -117,8 +142,9 @@ class RecordCrate:
             );
         ''')
         self.db.commit()
-        self._summary = {'count': self.db.execute('SELECT count(*) FROM records').fetchone()[0],
-                         'revision': self.db.execute("SELECT value FROM crate_meta WHERE key='revision'").fetchone()[0]}
+        summary = self.db.execute("SELECT (SELECT count(*) FROM records) AS count, value AS revision "
+                                  "FROM crate_meta WHERE key='revision'").fetchone()
+        self._summary = MappingProxyType(dict(summary))
         # One startup pass; subsequent snapshots copy only these aggregates
         # and five real covers. No archive scan on the UI/telemetry lane.
         self._library = {'knownDurationSeconds': 0, 'durationKnownCount': 0, 'sampleArt': []}
@@ -198,14 +224,31 @@ class RecordCrate:
                 (start_year, end_year)).fetchall()
         return [json.loads(row['metadata']) for row in rows]
 
-    def opening_style_evidence(self, genres, *, limit=48, measured_scope=None):
+    @contextmanager
+    def _metadata_reader(self, *, separate=False):
+        if not separate or self.path is None:
+            with self.lock:
+                yield None if self._closed else self.db
+            return
+        if self._closed:
+            yield None
+            return
+        # An archive scan must not hold the lock used by deck snapshots or writes.
+        uri = self.path.absolute().as_uri()+'?mode=ro'
+        with closing(sqlite3.connect(uri,uri=True,timeout=.25)) as reader:
+            reader.row_factory = sqlite3.Row
+            yield reader
+
+    def opening_style_evidence(self, genres, *, limit=48, measured_scope=None, native_scope=None, excluded_ids=()):
         """Retrieve style-tag matches separately from titles that contain genre words."""
         from hyphy_engine.genre_trajectory import genre_label
         wanted = frozenset(genre_label(genre) for genre in genres) - {''}
         if not wanted:
             return []
-        with self.lock:
-            labels = self.db.execute(
+        with self._metadata_reader(separate=native_scope is not None) as reader:
+            if reader is None:
+                return []
+            labels = reader.execute(
                 "SELECT DISTINCT json_extract(metadata, '$.genre') FROM records WHERE json_type(metadata, '$.genre') = 'text'"
             ).fetchall()
             matches = [label[0] for label in labels if genre_label(label[0]) in wanted]
@@ -221,7 +264,14 @@ class RecordCrate:
                              " AND json_extract(metadata, '$.catalog.provider') = ?"
                              " AND EXISTS (SELECT 1 FROM json_each(origin, '$.sources') WHERE value = 'analysis')")
                 scope_params = (now - OPENING_ANALYSIS_AGE, now, folder, provider)
-            rows = self.db.execute(
+            elif native_scope is not None:
+                scope_sql = (" AND json_extract(metadata, '$.engine.folder_id') = ?"
+                             " AND json_extract(metadata, '$.catalog.provider') = ?")
+                scope_params = native_scope
+            if excluded_ids:
+                scope_sql += ' AND id NOT IN (SELECT value FROM json_each(?))'
+                scope_params += (_json(sorted(excluded_ids)),)
+            rows = reader.execute(
                 f"SELECT metadata FROM records WHERE json_extract(metadata, '$.genre') IN ({controls}) "
                 + scope_sql + " ORDER BY analysis_status='analyzed' DESC, last_seen DESC LIMIT ?",
                 (*matches, *scope_params, limit)
@@ -256,11 +306,10 @@ class RecordCrate:
     def close(self):
         with self.lock:
             self.db.close()
+            self._closed = True
 
     def summary(self):
-        # No disk work or full-library copies on an engine/UI snapshot.
-        with self.lock:
-            return dict(self._summary)
+        return dict(self._summary)
 
     def library_summary(self):
         with self.lock:
@@ -283,6 +332,22 @@ class RecordCrate:
         with self.lock:
             return self._record(self.db.execute('SELECT * FROM records WHERE id=?', (track_id,)).fetchone())
 
+    def read_exact_metadata(self, ids):
+        """One indexed discovery-worker read, without saved navigation or playback authority."""
+        if (not isinstance(ids, (list, tuple)) or len(ids) > EXACT_RECALL_LIMIT
+                or any(not is_recording_id(track_id) for track_id in ids)):
+            raise ValueError('Recall at most three exact recording identities.')
+        ids = tuple(dict.fromkeys(ids))
+        if not ids:
+            return ()
+        controls = ','.join('?' for _ in ids)
+        with self._metadata_reader(separate=True) as reader:
+            if reader is None:
+                return ()
+            rows = reader.execute(f'SELECT id, metadata FROM records WHERE id IN ({controls})', ids).fetchall()
+        records = {row['id']: recalled_metadata_body(json.loads(row['metadata'])) for row in rows}
+        return tuple(records[track_id] for track_id in ids if track_id in records)
+
     def locator(self, track_id):
         """Only the saved search/cursor, never a raw provider/file locator."""
         with self.lock:
@@ -302,7 +367,7 @@ class RecordCrate:
             raise ValueError('A crate search must have at most 160 characters.')
         if position is not None and (type(position) is not int or not 0 <= position <= 10000):
             raise ValueError('Invalid crate search position.')
-        with self.lock, self.db:
+        with self.lock:
             old = self.db.execute('SELECT * FROM records WHERE id=?', (incoming['id'],)).fetchone()
             # engineChecked in a saved queue is not a fresh measurement. Only
             # the successful native-analysis path can replace measured facts.
@@ -332,24 +397,30 @@ class RecordCrate:
             analyzed_at = now if measured else ((old['analyzed_at'] if old else None) or (now if status == 'analyzed' else None))
             hard = ' '.join(str(meta.get(k) or '') for k in ('title', 'artist')).casefold()
             soft = ' '.join(str(meta.get(k) or '') for k in ('genre', 'tags', 'reason', 'album', 'label', 'remix')).casefold()
-            if old:
-                self.db.execute('UPDATE records SET metadata=?,origin=?,hard_text=?,soft_text=?,last_seen=?,analysis_status=?,analyzed_at=? WHERE id=?',
-                                (metadata, provenance, hard, soft, now, status, analyzed_at, incoming['id']))
-            else:
-                self.db.execute('INSERT INTO records (id,metadata,origin,hard_text,soft_text,first_seen,last_seen,analysis_status,analyzed_at) VALUES (?,?,?,?,?,?,?,?,?)',
-                                (incoming['id'], metadata, provenance, hard, soft, now, now, status, analyzed_at))
-            self.db.execute("UPDATE crate_meta SET value=value+1 WHERE key='revision'")
-            self._summary['revision'] += 1
-            self._summary['count'] += int(old is None)
             before_duration, duration = _known_duration(previous), _known_duration(meta)
+            sample = next((i for i, row in enumerate(self._library['sampleArt']) if row['id'] == incoming['id']), None)
+            sample_art = _sample_art(meta)
+            with self.db:
+                if old:
+                    self.db.execute('UPDATE records SET metadata=?,origin=?,hard_text=?,soft_text=?,last_seen=?,analysis_status=?,analyzed_at=? WHERE id=?',
+                                    (metadata, provenance, hard, soft, now, status, analyzed_at, incoming['id']))
+                else:
+                    self.db.execute('INSERT INTO records (id,metadata,origin,hard_text,soft_text,first_seen,last_seen,analysis_status,analyzed_at) VALUES (?,?,?,?,?,?,?,?,?)',
+                                    (incoming['id'], metadata, provenance, hard, soft, now, now, status, analyzed_at))
+                self.db.execute("UPDATE crate_meta SET value=value+1 WHERE key='revision'")
+                result = self._record(self.db.execute('SELECT * FROM records WHERE id=?', (incoming['id'],)).fetchone())
             self._library['knownDurationSeconds'] += duration - before_duration
             self._library['durationKnownCount'] += int(duration > 0) - int(before_duration > 0)
-            sample = next((i for i, row in enumerate(self._library['sampleArt']) if row['id'] == incoming['id']), None)
             if sample is not None:
-                self._library['sampleArt'][sample] = _sample_art(meta)
+                self._library['sampleArt'][sample] = sample_art
             elif len(self._library['sampleArt']) < 5:
-                self._library['sampleArt'].append(_sample_art(meta))
-            return self._record(self.db.execute('SELECT * FROM records WHERE id=?', (incoming['id'],)).fetchone()), old is None
+                self._library['sampleArt'].append(sample_art)
+            # Publish both values at once after commit. Playback snapshots do not wait on archive reads.
+            self._summary = MappingProxyType({
+                'count': self._summary['count'] + int(old is None),
+                'revision': self._summary['revision'] + 1,
+            })
+            return result, old is None
 
     def remember(self, records, *, source='session'):
         return [self.upsert(record, source=source)[0] for record in records]

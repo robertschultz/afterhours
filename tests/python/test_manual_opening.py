@@ -28,6 +28,7 @@ class Deck:
     volume: dict = field(default_factory=lambda: {
         'level': .72, 'eq_low_freq': .5, 'eq_mid_freq': .5, 'eq_high_freq': .5, 'filter': .5,
     })
+    duration_ms: float = 300_000
 
     @property
     def id(self):
@@ -103,6 +104,8 @@ class Peer:
             return deck_rotation.side(deck) == argument
         if field == 'position_ms':
             return row.clock
+        if field == 'duration_ms':
+            return row.duration_ms
         if field == 'beat_position':
             return row.clock/500.
         if field in ('signal_level','pre_fader_signal_level'):
@@ -178,7 +181,7 @@ def semantic_actions(guard, actions, ids, *, playing, cross, incoming_level, pre
 class ManualOpeningTests(unittest.TestCase):
     def setUp(self):
         digest = locator_digest('netsearch://bp20')
-        self.requested = {'id':token('netsearch://bp20'), 'title':'Requested song',
+        self.requested = {'id':token('netsearch://bp20'), 'title':'Requested song', 'duration':300,
                           'catalog':{'provider':'beatport','track_id':'20'},
                           'engine':{'selection_id':digest,'folder_id':FOLDER}}
 
@@ -231,6 +234,75 @@ class ManualOpeningTests(unittest.TestCase):
         self.assertEqual([row for row in peer.log if row[0] in ('start','pause')],
                          [('start',2,()),('pause',2,())])
         self.assertIsNone(peer.mixer)
+
+    def test_muted_preview_with_signal_never_fades_the_manual_deck(self):
+        peer = Peer(2,1.,True)
+        peer.decks[1].duration_ms = 30_000
+        with (patch.object(opening.NativeGuard,'actions',semantic_actions),
+              self.assertRaisesRegex(PlaybackError,'duration does not match the full recording')):
+            self.replace(peer)
+        self.assertEqual(peer.cross,1.)
+        self.assertEqual(peer.decks[2].id,token('netsearch://bp10'))
+        self.assertTrue(peer.decks[2].playing)
+        self.assertFalse(peer.decks[1].playing)
+        self.assertEqual([row for row in peer.log if row[0] in ('start','pause')],
+                         [('start',1,()),('pause',1,())])
+        self.assertFalse(any(row[0]=='set_crossfader' for row in peer.log))
+
+    def test_muted_opener_without_runway_never_fades_the_manual_deck(self):
+        for cue, late_movement, cadence, duration_reads in (
+                (296_000, False, None, 1), (260_000, False, [60,30], 1), (200, True, None, 2)):
+            with self.subTest(cue=cue, late_movement=late_movement, cadence=cadence):
+                peer = Peer(2,1.,True)
+                peer.state['entryCadence'] = cadence
+                before = peer.decks[2].id
+                duration_samples = []
+                original_read = peer.read
+
+                def read(client, field=None, deck=None, argument=None):
+                    if field=='duration_ms':
+                        duration_samples.append(deck)
+                        if late_movement and len(duration_samples)==2:
+                            peer.decks[1].clock = 296_000
+                    return original_read(client,field,deck,argument)
+
+                def load_actions(guard, actions, ids, **expected):
+                    semantic_actions(guard,actions,ids,**expected)
+                    if any(action.kind=='seek_first_beat' for action in actions):
+                        peer.decks[1].clock = cue
+
+                with (patch.object(peer,'read',side_effect=read),
+                      patch.object(opening.NativeGuard,'actions',load_actions),
+                      self.assertRaisesRegex(PlaybackError,'too close to its end')):
+                    self.replace(peer)
+                self.assertEqual(duration_samples,[1]*duration_reads)
+                self.assertEqual(peer.cross,1.)
+                self.assertEqual(peer.decks[2].id,before)
+                self.assertTrue(peer.decks[2].playing)
+                self.assertFalse(peer.decks[1].playing)
+                self.assertEqual([row for row in peer.log if row[0] in ('start','pause','set_crossfader')],
+                                 [('start',1,()),('pause',1,())])
+
+    def test_slow_fade_restores_the_manual_route_before_pausing_either_program(self):
+        peer = Peer(2,1.,True)
+        original_sleep = peer.sleep
+
+        def slow_fade(seconds):
+            original_sleep(.60 if seconds==opening.FADE_STEP_SECONDS else seconds)
+
+        def late_cue(guard, actions, ids, **expected):
+            semantic_actions(guard,actions,ids,**expected)
+            if any(action.kind=='seek_first_beat' for action in actions):
+                peer.decks[1].clock = 284_000
+
+        with (patch.object(peer,'sleep',side_effect=slow_fade),
+              patch.object(opening.NativeGuard,'actions',late_cue),
+              self.assertRaisesRegex(PlaybackError,'original manual route was restored')):
+            self.replace(peer)
+        self.assertEqual(peer.cross,1.)
+        self.assertTrue(peer.decks[2].playing)
+        self.assertFalse(peer.decks[1].playing)
+        self.assertEqual([row for row in peer.log if row[0]=='pause'],[('pause',1,())])
 
     def test_revocation_after_start_stops_before_any_fade_or_manual_pause(self):
         peer = Peer(1,.5,True)

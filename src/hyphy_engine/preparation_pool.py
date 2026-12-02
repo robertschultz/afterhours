@@ -10,6 +10,11 @@ from hyphy_engine.dj_bridge import BridgeError,as_bool
 from hyphy_engine import cue_planner
 
 
+def fresh_curator_recording_ids(draft):
+    reserve = draft.get('timedReserveScope') or {}
+    return frozenset(reserve.get('trackIds',())) if reserve.get('source')=='curator-reference' else frozenset()
+
+
 class PreparationPool:
     def __init__(self,session,revision,tracks,cache=None):
         self.session=session;self.revision=revision;self.tracks=copy.deepcopy(tracks)
@@ -27,6 +32,9 @@ class PreparationPool:
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
         draft = state.get('queuedUpdate') or {}
+        self.fresh_decode_ids = fresh_curator_recording_ids(draft) if draft.get('id')==revision else frozenset()
+        for track_id in self.fresh_decode_ids:
+            self.cache.pop(track_id,None)
         self.automatic_ids = frozenset()
         self.exact_handles = None
         loader = getattr(session,'loader',None)
@@ -63,6 +71,15 @@ class PreparationPool:
         """Catalog navigation is free once every preparation load is verified."""
         return not self.pending and all(job.done or job.loaded is not None for job in self.jobs)
 
+    def suspend(self):
+        """Stop every child's active-time budget while transport owns the worker."""
+        if self.suspended:
+            return
+        self.suspended=True
+        for job in self.jobs:
+            if not job.done:
+                job.clock(suspended=True)
+
     def release(self,client,deck):
         """The set needs this deck now. End its preparation; its record goes back to the front of the line."""
         for job in self.jobs:
@@ -96,8 +113,11 @@ class PreparationPool:
         self.done=True
 
     def step(self,client,seconds_available):
-        self.suspended=seconds_available<12
-        if self.suspended or self.done or self.closed:return
+        if seconds_available<12:
+            self.suspend()
+            return
+        self.suspended=False
+        if self.done or self.closed:return
         if self.authorize:self.authorize()
         # A deck that joined the playing pair is no longer a spare.
         pair=getattr(self.session,'pair_decks',None) or ()
@@ -154,6 +174,7 @@ class PreparationPool:
                 job=BackgroundAnalysis(self.session,self.revision,[track],self.cache,deck=deck)
                 job.authorize=self.authorize
                 job.exact_preparation=self.exact_handles.get(track['id'])
+                job.require_fresh_decode=track['id'] in self.fresh_decode_ids
                 self.jobs.append(job);active.append(job);loading=job;break
             if not active:
                 self.error='Both preparation decks are in use. Current playback keeps priority.';self.done=True;return

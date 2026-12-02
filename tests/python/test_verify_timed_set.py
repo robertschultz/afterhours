@@ -23,6 +23,25 @@ def handoff(started_at, from_id, to_id, elapsed):
 
 
 class NativeRehearsalObserverTests(unittest.TestCase):
+    def test_short_fade_treble_uses_the_exact_live_overlap_receipt(self):
+        spec = spec_from_file_location('verify_timed_set', SCRIPT)
+        script = module_from_spec(spec)
+        spec.loader.exec_module(script)
+        row = handoff(1000,'one','two',30)
+        row['completedAt'] = 1034
+        row['mixerSamples'][0]['outgoingDeck'] = 1
+        row['mixerSamples'][0]['outgoing']['eq_high_freq'] = .5
+        proven = {'status':'verified','deck':1,'value':.28,'crossfader':.85,'sampledAt':1033.75}
+        row['shortFade'] = {'finalDispatchedAt':1033}
+        for changes, expected in (({},True),({'deck':2},False),({'value':.34},False),
+                                  ({'crossfader':1},False),({'sampledAt':1034},False),
+                                  ({'status':'unverified'},False)):
+            with self.subTest(changes=changes):
+                row['shortFade']['outgoingTreble'] = {**proven,**changes}
+                checks = script.handoff_checks(row,1000,30,'none')
+                self.assertEqual(checks['eqReadbacks']['treble'],expected)
+                self.assertEqual(checks['checks']['eq'],expected)
+
     def observe(self, *arguments, count=1, seconds=105, restart=False, final_verified=True,
                 launch=False, cadence=(30, 60), second_entry=90):
         spec = spec_from_file_location('verify_timed_set', SCRIPT)

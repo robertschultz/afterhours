@@ -27,6 +27,7 @@ LOOP_LAUNCH_EARLY_BEATS = .2
 SHORT_EQ_FADE_BEATS = 8
 SHORT_EQ_FIRST_BEATS = 3
 SHORT_EQ_FINAL_BEATS = 2
+SHORT_EQ_TREBLE_MAX = .30
 
 
 class MixerControlChanged(BridgeError):
@@ -855,9 +856,10 @@ class TransitionMixer(PlaybackAutomation):
     def tick(self, client, beats, *, incoming_state=None, outgoing_state=None, step_guard=None):
         # Never compress missed steps into an uncontrolled burst.
         length=self.recipe['fadeBeats']
-        # A two-beat treble ramp on an eight-beat mix needs time to
-        # settle before the crossfade ends, including native dispatch lag.
-        high_at=length*5/8 if length==8 else length*3/4
+        # Leave the early overlap available for stream recovery. The short
+        # guarded treble ramp can settle during the two-beat final crossfade.
+        high_at = length*5/8 if length==SHORT_EQ_FADE_BEATS else length*3/4
+        high_beats = 1 if length == SHORT_EQ_FADE_BEATS and step_guard is not None else length//4
         swap = self.recipe.get('bassSwap')
         measured = valid_swap(swap, length)
         out_at, in_at, ramp_beats = ((swap['outBeat'], swap['inBeat'], swap['rampBeats'])
@@ -928,7 +930,7 @@ class TransitionMixer(PlaybackAutomation):
                 else:
                     ramp('in_mid',self.incoming,'eq_mid_freq',0,.5,length//8)
             elif name=='out_high':
-                ramp(name,self.outgoing,'eq_high_freq',self.armed[self.outgoing]['eq_high_freq'],.2,length//4)
+                ramp(name,self.outgoing,'eq_high_freq',self.armed[self.outgoing]['eq_high_freq'],.2,high_beats)
             self.done.add(name)
         phase = ('Introducing rhythm' if beats<out_at else 'Clearing outgoing bass and lead' if beats<in_at else
                  'Bringing in incoming bass' if beats<length/2 else 'Handing over the lead' if beats<length*3/4 else 'Clearing the outgoing track')

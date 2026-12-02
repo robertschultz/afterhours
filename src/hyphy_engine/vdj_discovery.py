@@ -1,4 +1,5 @@
 """Cooperative metadata-only crate discovery. Never loads, seeks or plays audio."""
+from collections import Counter
 import copy
 from contextlib import nullcontext
 import re
@@ -13,6 +14,7 @@ from hyphy_engine.native_sources import exact_native_catalog_reference
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.playback_requests import named_recording
+from hyphy_engine.track_metadata import work_credits
 
 
 TIMED_CATALOG_RESERVE_SECONDS = 18
@@ -36,12 +38,26 @@ def timed_catalog_scope(state, folder):
     return (state['id'], state.get('startedAt'), (folder or {}).get('id'),
             state.get('agentDirection'), dj_settings.selection_epoch(state))
 
+
+def timed_reserve_provider(order, folder):
+    """Use the current catalog's last corroborated native provider."""
+    if not folder:
+        return None
+    return next((reference[0] for row in reversed(order)
+                 if (row.get('engine') or {}).get('folder_id')==folder
+                 and (reference := exact_native_catalog_reference(row['id'],row.get('catalog')))), None)
+
+
 def timed_reserve_scope(state, folder):
     """Metadata from an authorized reserve page belongs to this running set."""
     command = state['copilot'].get('command') or {}
+    genres = state.get('curatorOpeningGenres') or ()
+    genres = (tuple(genre for genre in genres if isinstance(genre,str) and genre.strip())
+              if isinstance(genres,(tuple,list)) else ())
+    provider = timed_reserve_provider(state.get('order') or (), (folder or {}).get('id')) if genres else None
     return (timed_catalog_scope(state, folder), tuple(state.get('entryCadence') or ()),
             state.get('entryCadenceAnchor'), state.get('entryCadenceRevision'),
-            command.get('id'), command.get('status'))
+            command.get('id'), command.get('status'), genres, provider)
 
 
 
@@ -104,6 +120,8 @@ class CatalogSearch:
         self.opening_picks=opening_picks
         self.opening_recovery=opening_recovery
         self.cached_opening_deadline=None
+        self.manual_cached_candidate=None
+        self.manual_cached_selected=False
         self.opening_exclude_id=opening_exclude_id
         self.opening_previous_order=opening_previous_order
         self.recovery_rows=None
@@ -127,6 +145,7 @@ class CatalogSearch:
         self.rolling_identity = None
         self.timed_scope = None
         self.rolling_accepts = None
+        self.last_rolling_rejection = None
         self.genre_page = None
         self.genre_page_next = 0
         self.genre_page_exhausted = False
@@ -139,7 +158,12 @@ class CatalogSearch:
         self.related_prefetch_running = False
         self.related_witnesses = {}
         self.timed_reserve_scope = None
+        self.timed_tail_retry_scope = None
+        self.timed_tail_retry_revoked = False
+        self.explicit_timed_genre_diagnostics = False
+        self.native_rejections = Counter()
         self.timed_reserve_witnesses = {}
+        self.timed_reserve_expires = None
         self.ordinary_tail_witness = None
         self.public_reference = None
         self.resolved_references = {}
@@ -171,11 +195,16 @@ class CatalogSearch:
         artists, title, version, exact_credits, linked = self.rolling_identity
         catalog = track.get('catalog') or {}
         if linked and (catalog.get('provider'),catalog.get('track_id')) != linked:
+            if self.explicit_timed_genre_diagnostics:
+                self.last_rolling_rejection = 'provider' if catalog.get('provider') != linked[0] else 'recordingIdentity'
             return False
         actual_artists = credit(track.get('artist'))
         artist_matches = actual_artists == artists if exact_credits else bool(actual_artists & artists)
-        return (artist_matches and normalized(track.get('title')) == title
-                and (not version or normalized(track.get('remix')) == version))
+        matches = (artist_matches and normalized(track.get('title')) == title
+                   and (not version or normalized(track.get('remix')) == version))
+        if not matches and self.explicit_timed_genre_diagnostics:
+            self.last_rolling_rejection = 'exactLead'
+        return matches
 
     def timed_opening_genre_probe(self):
         return self.timed_scope is not None and getattr(self, 'opening_genre_catalog', False) is True
@@ -200,7 +229,7 @@ class CatalogSearch:
             'examined':self.examined,'added':self.added,'matched':self.matched,'latest':self.latest,
             'foundIds':list(self.opening_found) if self.opening_ready else sorted(found)[:32],
             **({'firstPlayableId':self.first_playable} if self.first_playable else {}),
-            **({'openingRecovery':'cached-native-genre'} if self.cached_opening_deadline is not None else
+            **({'openingRecovery':'cached-native-genre'} if self.cached_opening_deadline is not None or self.manual_cached_selected else
                {'openingRecovery':'native-genre'} if self.recovery_rows is not None else {}),
             **({'unavailablePagePhase':self.genre_page_unavailable[0]} if self.genre_page_unavailable else {}),
             'message':message,'updated':time.time()})
@@ -211,6 +240,9 @@ class CatalogSearch:
 
     def finish(self,message=None,**evidence):
         self.done=True
+        if self.explicit_timed_genre_diagnostics:
+            evidence.update(rowsExamined=self.examined, eligibleRows=self.matched,
+                            nativeRejections=dict(sorted(self.native_rejections.items())))
         if self.related_prefetch and message is None:
             message = f'Related-artist search verified {self.matched} exact catalog matches.'
         self.publish('complete',message or f'{self.added} new recordings added to the crate.')
@@ -295,7 +327,10 @@ class CatalogSearch:
             return False
         session = self.session
         try:
-            track = recovery.cached_pick(session.crate,root['id'],root['provider'],session.availability)
+            track = recovery.cached_pick(session.crate,root['id'],root['provider'],session.availability,
+                                         accepts_candidate=self.accepts_manual_cached_track if self.opening_exclude_id else None)
+            if self.opening_exclude_id:
+                self.manual_cached_candidate = track
             query = session.catalog.keywords(track['title'],track['artist']) if track else None
         except (CrateError, OSError, ValueError):
             return False  # A missing cache must not change normal discovery.
@@ -306,10 +341,68 @@ class CatalogSearch:
         self.cached_opening_deadline = min(self.deadline,now+CACHED_OPENING_SECONDS)
         return True
 
-    def finish_opening_recovery(self):
+    def accepts_manual_cached_track(self, track):
+        state = self.session.state
+        decks = (state.get('telemetry') or {}).get('decks',())
+        playing = next((deck for deck in decks if deck.get('id') == self.opening_exclude_id
+                        and deck.get('playing') is True),None)
+        if not playing or any(deck.get('id') == track['id'] and deck.get('loaded') for deck in decks):
+            return False
+        outgoing = next((row for row in (*state['candidates'],*state['order'])
+                         if row['id']==self.opening_exclude_id),playing)
+        adjacent = credit(outgoing.get('artist'))
+        names = credit(track.get('artist'))
+        played_titles = {title for title,_ in work_credits(outgoing)[0]}
+        titles = {title for title,_ in work_credits(track)[0]}
+        return bool(track['id'] != self.opening_exclude_id and played_titles and titles
+                    and names.isdisjoint(adjacent) and titles.isdisjoint(played_titles))
+
+    def admit_manual_cached_opening(self, client, authorize):
+        """Stage an exact lead for the existing guarded muted handoff."""
+        track = self.manual_cached_candidate
+        session = self.session
+        loader = session.loader
+        if (not track or not self.opening_exclude_id or self.opening_previous_order is None
+                or not self.opening_nonce or self.authorize is None or self.clock()>=self.deadline
+                or self.first_verified_root is None
+                or getattr(loader,'supports_exact_automatic_preparation',False) is not True):
+            return None
+        root = self.service_roots[self.first_verified_root]
+        folder = root['id']
+        if ((self.folder or {}).get('id')!=folder or (session.folder or {}).get('id')!=folder
+                or session.catalog.folder(client).get('id')!=folder):
+            return None
+        session.check()
+        authorize()
+        current = next((row for row in session.state['candidates'] if row['id']==track['id']),None)
+        candidate = current if current is not None else track
+        reference = exact_native_catalog_reference(candidate['id'],candidate.get('catalog'))
+        bpm = candidate.get('bpm')
+        if (not reference or reference[0]!=root['provider']
+                or (candidate.get('engine') or {}).get('folder_id')!=folder
+                or type(bpm) not in (int,float) or not self.bpm_min<=bpm<=self.bpm_max
+                or not self.opening_recovery.accepts(candidate,cached=True)
+                or not self.accepts_manual_cached_track(candidate)
+                or session.availability.blocked(candidate['id'])
+                or loader.automatic_preparation_handle(candidate) is None):
+            return None
+        if self.clock()>=self.deadline:
+            return None
+        metadata = {key:value for key,value in candidate.items() if key!='engineChecked'}
+        session.keep_catalog_candidate({**metadata,'playback_verified':False},None,None,replace=True)
+        if not any(row['id']==track['id'] for row in session.state['candidates']):
+            return None
+        self.seen.add(track['id'])
+        self.manual_cached_selected = True
+        return track['id']
+
+    def finish_opening_recovery(self, client, authorize):
         self.first_playable = self.opening_recovery.pick(tuple(self.recovery_rows.values()))
         if self.first_playable:
             self.finish('Curator ranked a verified recording from the requested genre. Preparing it for playback.')
+        elif track_id := self.admit_manual_cached_opening(client,authorize):
+            self.first_playable = track_id
+            self.finish('A recently measured recording in the requested genre is ready for a muted playback check.')
         else:
             self.finish('The proposed openings were unavailable and no verified recording in the requested genre was found.')
 
@@ -393,7 +486,7 @@ class CatalogSearch:
                 self.attempt_owner = self.catalog_owner(s.state)
             if self.deadline is None:self.deadline=now+self.seconds
             if now>=self.deadline:
-                if self.recovery_rows is not None:self.finish_opening_recovery()
+                if self.recovery_rows is not None:self.finish_opening_recovery(client,authorize)
                 elif self.retry_at is None:self.finish('Search window ended. Keeping the recordings already found.')
                 else:self.catalog_unavailable()
                 return
@@ -409,6 +502,8 @@ class CatalogSearch:
         current_folder=s.catalog.folder(client)
         if self.required_folder is not None and current_folder['id']!=self.required_folder:
             if self.rolling:
+                if self.timed_tail_retry_scope is not None:
+                    self.timed_tail_retry_revoked = True
                 raise RollingCatalogRevoked()
             raise BridgeError('The opening catalog source changed before the artist correction could be verified.')
         def send(client, script):
@@ -515,6 +610,8 @@ class CatalogSearch:
                 # the next row only when this exact query proved one exists.
                 self.genre_page_skipped_row=True
                 self.examined+=1
+                if self.explicit_timed_genre_diagnostics:
+                    self.native_rejections['unreadRow'] += 1
                 self.phase='skip-unreadable-row'
                 return
             if self.genre_page or exact_peer or (self.related_prefetch and isinstance(error,BridgeDeadlineReached)):
@@ -525,8 +622,10 @@ class CatalogSearch:
                 raise
             selected=None
         matches=False
+        rejection = None
         if selected:
             track=selected['metadata'];bpm=track.get('bpm')
+            self.last_rolling_rejection = None
             if self.recheck_missing:
                 with guard:
                     if scoped:authorize()
@@ -534,17 +633,26 @@ class CatalogSearch:
             matches=(not self.artist or any(a in selected['artist'].casefold() for a in self.artist))
             matches = matches and self.matches_rolling_seed(track)
             matches=matches and (not self.genre or self.genre in re.sub(r'[^a-z0-9]','',str(track.get('genre') or '').casefold()))
-            matches=matches and type(bpm) in (int,float) and self.bpm_min<=bpm<=self.bpm_max
-            matches=matches and (self.rolling_accepts is None or self.rolling_accepts(track))
-            matches=matches and not s.availability.blocked(track['id'])
+            if not matches:
+                rejection = self.last_rolling_rejection or 'searchFilter'
+            elif type(bpm) not in (int,float) or not self.bpm_min<=bpm<=self.bpm_max:
+                rejection = 'tempo'
+            elif self.rolling_accepts is not None and not self.rolling_accepts(track):
+                rejection = self.last_rolling_rejection or 'selectionPolicy'
+            if rejection is None and s.availability.blocked(track['id']):
+                rejection = 'unavailable'
+            matches = rejection is None
             if self.service_roots and matches:
                 root=self.service_roots[self.service_index]
                 matches=(not exceeds_scan_duration(track)
                          and (track.get('catalog') or {}).get('provider')==root['provider']
                          and (selected.get('folder') or {}).get('id')==root['id'])
-            if matches and self.timed_reserve_scope:
-                matches = (selected['id'] == (track.get('engine') or {}).get('selection_id')
-                           and selected.get('detail_read_complete') is not False)
+            if matches and (self.timed_reserve_scope or self.timed_tail_retry_scope):
+                if selected['id'] != (track.get('engine') or {}).get('selection_id'):
+                    rejection = 'recordingIdentity'
+                elif selected.get('detail_read_complete') is False:
+                    rejection = 'unreadDetails'
+                matches = rejection is None
             if self.opening_exclude_id and track.get('id')==self.opening_exclude_id:
                 matches=False
             if matches and (self.recovery_rows is not None or self.cached_opening_deadline is not None):
@@ -563,7 +671,9 @@ class CatalogSearch:
                            and (folder is None or folder.get('id')==self.required_folder))
             if self.genre_page:
                 names=credit(track.get('artist'))
-                matches=matches and bool(names) and self.genre_page_credits.isdisjoint(names)
+                if matches and (not names or not self.genre_page_credits.isdisjoint(names)):
+                    matches = False
+                    rejection = 'artistCredit'
         with guard:
             if scoped:authorize()
             if self.related_prefetch or exact_peer:
@@ -572,7 +682,7 @@ class CatalogSearch:
                     self.finish('The exact recording search window ended.' if exact_peer else
                                 'The related-artist search window ended.');return
             if (self.opening_ready or self.opening_picks) and self.clock()>=self.deadline:
-                if self.recovery_rows is not None:self.finish_opening_recovery()
+                if self.recovery_rows is not None:self.finish_opening_recovery(client,authorize)
                 else:self.finish('Search window ended. Keeping the recordings already found.')
                 return
             if self.cached_opening_deadline is not None and self.clock()>=self.cached_opening_deadline:
@@ -589,6 +699,13 @@ class CatalogSearch:
                 if not repeated_page_row:self.genre_page_next=self.position+1
             if selected:
                 self.repeated=self.repeated+1 if selected['id']==self.last_id else 0;self.last_id=selected['id']
+                if self.explicit_timed_genre_diagnostics and not repeated_page_row:
+                    if not matches:
+                        if rejection == 'genreMissing' and 'genre' in (selected.get('unread_fields') or ()):
+                            rejection = 'unreadGenre'
+                        self.native_rejections[rejection or 'selectionPolicy'] += 1
+                    elif track['id'] in self.seen:
+                        self.native_rejections['duplicateObservation'] += 1
                 self.latest={key:str(track.get(key) or '')[:120] for key in ('title','artist')}
                 if matches and self.opening_match and self.matches_opening_literal(track):
                     self.service_opening_found=True
@@ -597,13 +714,16 @@ class CatalogSearch:
                     if self.related_prefetch or exact_peer or getattr(self,'genre_redirect',None) or self.genre_page:
                         # The speculative window has no spare budget for
                         # SQLite contention. Normal analysis archives accepted rows.
-                        if self.timed_reserve_scope:
+                        timed_witness = self.timed_reserve_scope or self.timed_tail_retry_scope
+                        if timed_witness:
                             body = timed_reserve_catalog_witness
                         else:
                             body = ordinary_tail_catalog_witness if tail_retry else related_catalog_witness
                         witness = body(track)
                         current = next((row for row in s.state['candidates'] if row['id']==track['id']),None)
                         usable = current is None or body(current)==witness
+                        if self.explicit_timed_genre_diagnostics and not usable:
+                            self.native_rejections['metadataConflict'] += 1
                         inserted = False
                         if usable:
                             inserted=s.keep_catalog_candidate(track,term,self.position)
@@ -611,7 +731,7 @@ class CatalogSearch:
                                 self.ordinary_tail_witness = track['id'], witness
                             if self.related_prefetch:
                                 self.related_witnesses[track['id']] = witness
-                            if self.timed_reserve_scope:
+                            if timed_witness:
                                 self.timed_reserve_witnesses[track['id']] = witness
                     else:
                         # Keep the archive record even if the working pool is full.
@@ -637,7 +757,7 @@ class CatalogSearch:
             if not repeated_page_row:self.position+=1
             if self.recovery_rows is not None:
                 if empty_row or self.repeated>=2 or self.position>=OPENING_GENRE_RECOVERY_ROWS:
-                    self.finish_opening_recovery()
+                    self.finish_opening_recovery(client,authorize)
                 else:
                     s.catalog.advance(client, 1, send=browser_send)
                 return

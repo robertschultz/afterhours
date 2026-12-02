@@ -27,7 +27,7 @@ from hyphy_engine.catalog import (CatalogTemporarilyUnavailable, is_digest, loca
                                   recording_digest, search_terms as split_search_terms)
 from hyphy_engine.vdj_mixing import (
     NativeHandoff, TransitionMixer, MixerControlChanged, ShortEQInputUnverified,
-    SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, mixer_control_readback, transition_recipe,
+    SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, SHORT_EQ_TREBLE_MAX, mixer_control_readback, transition_recipe,
 )
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.audio_analysis import MAX_SCAN_SECONDS, exceeds_scan_duration, scan_track, verified_energy
@@ -43,9 +43,9 @@ from hyphy_engine import playback_requests
 from hyphy_engine import genre_redirect, genre_trajectory
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
-from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
+from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis, fresh_curator_recording_ids
 from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
-from hyphy_engine.record_crate import RecordCrate, WORKING_LIMIT
+from hyphy_engine.record_crate import EXACT_RECALL_LIMIT, RecordCrate, WORKING_LIMIT, recalled_metadata_body
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.dj_discovery import normalized
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
@@ -433,13 +433,18 @@ class DJSession:
 
     def _trim_candidates(self, preferred=()):
         """Bound planning memory while retaining all selected/loaded records."""
-        protected = {t['id'] for t in self.state.get('order', [])}
+        self.state['candidates'] = self._bounded_candidates(self.state['candidates'], preferred=preferred)
+        kept = {track['id'] for track in self.state['candidates']}
+        self.positions = {tid: value for tid, value in self.positions.items() if tid in kept}
+
+    def _bounded_candidates(self, records, *, preferred=(), preserve=()):
+        protected = set(preserve)
+        protected.update(t['id'] for t in self.state.get('order', []))
         protected.update(t['id'] for t in (self.state.get('queuedUpdate') or {}).get('tracks', []))
         protected.update((self.state.get('setlist') or {}).get('lockedIds', []))
         protected.update(self.state.get('setPins',[]))
         protected.update(t['id'] for t in self.state.get('timedContinuation', []))
         protected.update(t.get('id') for t in (self.state.get('telemetry') or {}).get('decks', []) if t.get('loaded'))
-        records = self.state['candidates']
         kept = {t['id'] for t in records if t['id'] in protected}
         listened = {t['id'] for t in self.state.get('order', [])[:max(0, self.state.get('index', -1))]}
         limit = WORKING_LIMIT + len(listened & kept) if self.state.get('rollingQueue') else WORKING_LIMIT
@@ -450,8 +455,46 @@ class DJSession:
         room = max(0, limit - len(kept))
         extras = [t['id'] for t in records if t['id'] not in kept]
         kept.update(extras[-room:] if room else [])
-        self.state['candidates'] = [t for t in records if t['id'] in kept]
-        self.positions = {tid: value for tid, value in self.positions.items() if tid in kept}
+        return [t for t in records if t['id'] in kept]
+
+    def admit_recalled_metadata(self, records, *, provider, authorize, preserve=()):
+        """Admit detached exact metadata only while the caller's discovery lease is current."""
+        from hyphy_engine.native_sources import exact_native_catalog_reference
+
+        if (not isinstance(records, (list, tuple)) or len(records) > EXACT_RECALL_LIMIT
+                or not isinstance(provider, str) or not callable(authorize)):
+            raise ValueError('Recall admission needs an exact provider, a lease check and at most three recordings.')
+        with self.lock:
+            if self.cancel.is_set() or authorize() is not True:
+                return ()
+            folder = (self.folder or {}).get('id')
+            if not folder:
+                return ()
+            working = self.state['candidates']
+            known = {row['id'] for row in working}
+            additions = {}
+            for row in records:
+                if not isinstance(row, dict) or not isinstance(engine := row.get('engine'), dict):
+                    continue
+                track_id = row.get('id')
+                digest = recording_digest(track_id, namespace=self.loader.namespace)
+                if (not digest or track_id in known or track_id in additions
+                        or engine.get('selection_id') != digest or engine.get('folder_id') != folder):
+                    continue
+                reference = exact_native_catalog_reference(track_id,row.get('catalog'))
+                if not reference or reference[0] != provider or self.availability.blocked(track_id):
+                    continue
+                body = recalled_metadata_body(row)
+                if not all(isinstance(body.get(key),str) and body[key].strip() for key in ('title','artist')):
+                    continue
+                additions[track_id] = body
+            if not additions:
+                return ()
+            bounded = self._bounded_candidates([*working,*additions.values()], preferred=additions, preserve=preserve)
+            admitted = tuple(row['id'] for row in bounded if row['id'] in additions)
+            if admitted:
+                self.state['candidates'] = bounded
+            return admitted
 
     def remember_record(self, track, *, source='discovery', query=None, position=None, analysis=None):
         """Persist first, then keep a bounded selection in the working set."""
@@ -2594,11 +2637,15 @@ class DJSession:
         """A new playing loop: the browser may show anything, so the dig searches its name again."""
         self._dig_resume=True
 
-    def service_catalog(self,client,seconds_available,*,lookahead_seconds=0):
+    def service_catalog(self,client,seconds_available,*,lookahead_seconds=0,explicit_retry_deadline=None):
         job=self.catalog_job
         # Audio timing has priority. Metadata work never loads a deck and stops
         # well before the beat-critical handoff. It resumes after that handoff.
         if not job or job.done:return
+        if isinstance(getattr(job,'timed_tail_retry_scope',None),tuple):
+            remaining = (max(0,explicit_retry_deadline-time.monotonic())
+                         if explicit_retry_deadline is not None else 0)
+            seconds_available = min(seconds_available,remaining)
         rolling=getattr(job,'rolling',False)
         if (rolling is True or isinstance(getattr(job,'timed_scope',None),tuple)) and not self.state.get('rollingQueue'):
             job.finish(str(RollingCatalogRevoked()))
@@ -2859,7 +2906,8 @@ class DJSession:
         if not ordinary_tail_draft_authorized(pending,self.state,self.folder):
             return False
         reserve = pending.get('timedReserveScope')
-        if reserve and (reserve['scope'] != timed_reserve_scope(self.state,self.folder)
+        if reserve and (self.cancel.is_set()
+                        or reserve['scope'] != timed_reserve_scope(self.state,self.folder)
                         or not timed_refill_allowed(self.state)):
             return False
         stamp = pending.get('timedScope')
@@ -3067,6 +3115,11 @@ class DJSession:
         self.event(message,'queue-skipped',skipped=[failure])
         return True
 
+    def suspend_background_preparation(self):
+        suspend = getattr(self.background_job,'suspend',None)
+        if callable(suspend):
+            suspend()
+
     def service_background(self,client,seconds_available):
         """One bounded analysis slice between clock reads, never during a mix."""
         self.retire_stale_queue_revision()
@@ -3075,6 +3128,8 @@ class DJSession:
             q = copy.deepcopy({key: value for key, value in queued.items()
                                if key not in ('prepared', 'partialPrepared')}) if queued else None
         job=self.background_job
+        if seconds_available<12:
+            self.suspend_background_preparation()
         revoked = job and getattr(job,'timed_scope_revoked',False) is True
         if job and (revoked or not q or job.revision!=q['id']):
             if seconds_available<12:return
@@ -3157,7 +3212,9 @@ class DJSession:
             self.update(backgroundAnalysis={'revision':q['id'],'status':'blocked','message':failure['reason'],
                         'failure':copy.deepcopy(failure),'completed':0,'total':0,'decks':[],'operations':0,'audioSaved':False})
             return
-        if q['status']=='ready':return
+        if q['status']=='ready':
+            self.suspend_background_preparation()
+            return
         if not self.native_analysis:
             message = 'Automatic spare-deck preparation is unavailable on this backend.'
             with self.lock:
@@ -3172,7 +3229,8 @@ class DJSession:
             with self.lock:
                 if (self.state.get('queuedUpdate') or {}).get('id') != q['id'] or not self.queue_revision_authorized(q):return
                 existing = {track['id'] for track in (self.state.get('analysis') or {}).get('tracks', [])}
-                todo = [track for track in q['tracks'] if track['id'] not in existing]
+                fresh_ids = fresh_curator_recording_ids(q)
+                todo = [track for track in q['tracks'] if track['id'] not in existing or track['id'] in fresh_ids]
                 self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
                 job.draft_failure_scope=self.draft_failure_scope()
                 if automatic_queue_revision(q):
@@ -3351,6 +3409,8 @@ class DJSession:
             if q.get('quick'):
                 if self.state['mixStyle']!='quick':
                     q['status']='needs-review';return None
+                if q.get('timedReserveScope') and not self.queue_revision_authorized(q):
+                    return None
                 sources={**self.state['setlist'].get('sourceById',{}),**q.get('sourceById',{})}
                 self.state['setlist']['sourceById']={tid:sources.get(tid,'operator') for tid in track_ids}
                 self.update(order=copy.deepcopy(order),queuedUpdate=None,
@@ -3359,6 +3419,8 @@ class DJSession:
                 self.event('Quick queue revision adopted. Playing cue preserved.','queue-applied')
                 return copy.deepcopy(order),None
             prepared=copy.deepcopy(q.get('partialPrepared') or q['prepared']);self.verify_analysis_receipts(prepared['analysis'])
+            if q.get('timedReserveScope') and not self.queue_revision_authorized(q):
+                return None
             remaining = None
             if q.get('partialTracks'):
                 committed_ids = [t['id'] for t in order]
@@ -3422,11 +3484,16 @@ class DJSession:
                 replaceable = len(quarantined) == 1 and (replaceable or queued.get('analysisMissId'))
             if not staged and not (rolling and (not queued or replaceable)):
                 return 0
+            return self.recording_preparation_runway(track['id'],current)
+
+    def recording_preparation_runway(self, track_id, current):
+        """Physical playback runway independent of the queue status."""
+        with self.lock:
             # Native console controls can temporarily omit duration during
             # background waveform work. Replay-verified analysis for this
             # exact recording remains valid when that optional read drops.
             measured=next((row.get('duration') for row in (self.state.get('analysis') or {}).get('tracks',[])
-                           if row['id']==track['id']),None)
+                           if row['id']==track_id),None)
         position=current.get('position')
         if type(position) not in (int,float) or not math.isfinite(position) or position<0:
             return 0
@@ -5795,6 +5862,7 @@ class DJSession:
                         if (current.get('id') == track['id']
                                 and callable(getattr(client,'guarded_stream_switch',None))
                                 and as_bool(self.read(client,'load_error',active))):
+                            self.suspend_background_preparation()
                             pair = active,incoming
                             if final:
                                 with self.lock:
@@ -5878,6 +5946,7 @@ class DJSession:
                     if held:
                         # Current music continues. Do not invent a loop, seek,
                         # substitute cue, or implicit handoff when Hold expires.
+                        self.suspend_background_preparation()
                         self.sleep(.12)
                         continue
                     if (self.mixer and not final and self.mixer.lead_mode=='stems'
@@ -6038,6 +6107,7 @@ class DJSession:
                     if retimed_play_index == index:
                         # This single recovery owns the next measured bar.
                         # Do not spend its short runway on spare or catalog work.
+                        self.suspend_background_preparation()
                         self.sleep(.12)
                         continue
                     lookahead_slack = 0
@@ -6086,16 +6156,28 @@ class DJSession:
                                 return_to_verified_exit=bool(planned)
                                 revised_final=True;break
                     discovery_slack = min(slack, exit_runway) if final_rolling else slack
+                    explicit_retry_deadline = None
                     if rolling:
-                        clock_elapsed = time.monotonic()-observed_at
+                        now = time.monotonic()
+                        clock_elapsed = now-observed_at
                         options = {'lookahead_seconds':lookahead_slack-clock_elapsed}
-                        if can_budget_catalog and final_rolling and has_rolling_lease and not timed_rolling:
-                            # A penultimate lookup can expire in the first few seconds of
-                            # the final record. The measured exit already bounds a retry.
+                        if (can_budget_catalog and final_rolling and has_rolling_lease
+                                and (not timed_rolling or self.state.get('curatorOpeningGenres'))):
+                            # A tail lookup is bounded by the measured exit, whether
+                            # it outlives a pending Curator request or an empty native page.
                             options['tail_runway'] = max(0,exit_runway-clock_elapsed)
-                        rolling.tick(self,discovery_slack,**options)
-                    self.service_catalog(client,discovery_slack,
-                                         lookahead_seconds=lookahead_slack-(time.monotonic()-observed_at))
+                            if timed_rolling:
+                                physical = self.recording_preparation_runway(track['id'],current)
+                                explicit_retry_deadline = observed_at + min(exit_runway,physical)
+                                options['tail_runway'] = max(0,explicit_retry_deadline-now)
+                        if explicit_retry_deadline is not None:
+                            rolling.tick_explicit_genre_tail(self,current,discovery_slack,**options)
+                        else:
+                            rolling.tick(self,discovery_slack,**options)
+                    catalog_options = {'lookahead_seconds':lookahead_slack-(time.monotonic()-observed_at)}
+                    if isinstance(getattr(self.catalog_job,'timed_tail_retry_scope',None),tuple):
+                        catalog_options['explicit_retry_deadline'] = explicit_retry_deadline
+                    self.service_catalog(client,discovery_slack,**catalog_options)
                     self.service_dig(client,discovery_slack)
                     job = self.background_job
                     if entry_cadence and job and not job.done and slack >= 14:
@@ -6124,6 +6206,9 @@ class DJSession:
                                 self.sleep(min(.012, remaining))
                     else:
                         self.sleep(.12)
+                # A verified transport boundary can bypass the normal
+                # low-slack service call. Neither spare clock runs in the blend.
+                self.suspend_background_preparation()
                 if recovered_stream:
                     elapsed_loop_seconds = 0
                     self.handoff = None
@@ -6328,13 +6413,16 @@ class DJSession:
                         settle_by = min(deadline,arrival+.20)
                         finish_by = min(deadline,settle_by+.5)
                         stage['endpointReadRetries'] = 0
+                        stage['outgoingTreble'] = {'status':'unverified'}
+                        treble_attempted = False
                         while time.monotonic()<finish_by:
                             with self.lock:
                                 require_short_mix()
                             cutoff = min(finish_by,time.monotonic()+.25)
                             try:
                                 with short_budget(cutoff):
-                                    at_endpoint = abs(number(self.read(client,'crossfader'),0,1)-endpoint)<=.001
+                                    fader = number(self.read(client,'crossfader'),0,1)
+                                    at_endpoint = abs(fader-endpoint)<=.001
                                     if at_endpoint:
                                         beat = number(self.read(client,'beat_position',active),-10000,100000)
                                         if beat<stage['finalStartBeat']+SHORT_EQ_FINAL_BEATS-.25:
@@ -6355,6 +6443,26 @@ class DJSession:
                                 continue  # Restart the complete read-only proof on fresh clocks.
                             if at_endpoint:
                                 return proof, cutoff
+                            # One read within the still-audible fade, bracketed by
+                            # actual fader readback in the intended direction.
+                            travel = (fader-stage['hold'])/(endpoint-stage['hold'])
+                            if not treble_attempted and .67<=travel<=.85 and .05<fader<.95:
+                                treble_cutoff = min(time.monotonic()+.055,arrival)
+                                if time.monotonic()<treble_cutoff:
+                                    treble_attempted = True
+                                    try:
+                                        with short_budget(treble_cutoff):
+                                            treble = number(self.read(client,'control',active,'eq_high_freq'),0,1)
+                                            after_fader = number(self.read(client,'crossfader'),0,1)
+                                    except (BridgeError,OSError,ValueError):
+                                        pass  # An optional measurement does not control either deck.
+                                    else:
+                                        after_travel = (after_fader-stage['hold'])/(endpoint-stage['hold'])
+                                        if time.monotonic()<treble_cutoff and travel<=after_travel<1 and .05<after_fader<.95:
+                                            stage['outgoingTreble'] = {
+                                                'status':'verified' if treble <= SHORT_EQ_TREBLE_MAX else 'above-target',
+                                                'deck':active,'value':treble,'crossfader':after_fader,'sampledAt':time.time(),
+                                            }
                             remaining = settle_by-time.monotonic()
                             if remaining<=0:
                                 raise MixerControlChanged('The short crossfade did not reach its verified endpoint. No outgoing Pause was sent.')
@@ -6428,6 +6536,8 @@ class DJSession:
                 last_outgoing_beat = None
                 short_eq_progress = 0
                 overlap_recovered = False
+                bass_retry = None
+                bass_cutoff = None
                 if tempo_row:evidence.update(tempoPlan=copy.deepcopy(tempo_row),tempoSamples=copy.deepcopy(self.tempo_ramp.samples))
                 self.update(activeHandoff={k:evidence[k] for k in ('from','to','observedStartBeat','incomingCueBeat','timing')})
                 while time.monotonic() < deadline:
@@ -6437,10 +6547,17 @@ class DJSession:
                     interval = .035 if incoming_loop else .16
                     if staged_eq and short_eq_progress>=4.5:
                         interval = .045
-                    self.sleep(interval)
+                    retrying_bass = bass_retry is not None and 'in_low' not in self.mixer.done
+                    self.sleep(bass_retry[0] if retrying_bass else interval)
                     read_started = time.monotonic()
                     try:
-                        t = self.telemetry(client, clock_only=True) if incoming_loop or staged_eq else self.telemetry(client)
+                        if retrying_bass:
+                            if read_started>=bass_cutoff:
+                                raise BridgeError('The short EQ step in_low missed its timing window. No late EQ was sent.')
+                            with short_budget(bass_cutoff):
+                                t = self.telemetry(client,clock_only=True)
+                        else:
+                            t = self.telemetry(client, clock_only=True) if incoming_loop or staged_eq else self.telemetry(client)
                         incoming_reading, outgoing_reading = t['decks'][incoming-1], t['decks'][active-1]
                         loop_readback = self.handoff.advance_incoming_loop(client, outgoing_reading, incoming_reading)
                         progress = incoming_reading['beatPosition'] - entries[incoming]
@@ -6455,10 +6572,31 @@ class DJSession:
                                     or (short_fade['phase']=='overlap' and
                                         (t['crossfader']-short_fade['hold'])*(short_fade['end']-short_fade['hold'])>.015)):
                                 raise MixerControlChanged('The playing pair or crossfader changed during the short EQ handoff.')
+                            if retrying_bass:
+                                with self.lock:
+                                    require_short_mix()
+                                    if ((self.timed_play_retry_scope(),self._transport_generation)!=overlap_scope
+                                            or self.pair_decks!=(active,incoming)):
+                                        raise MixerControlChanged('The bass signal recheck lost its playback authority.')
+                                with short_budget(bass_cutoff):
+                                    if any(as_bool(self.read(client,'load_error',deck)) for deck in (active,incoming)):
+                                        raise MixerControlChanged('A playing deck reported an error during the bass signal recheck.')
+                                fresh_pair = (outgoing_reading,incoming_reading)
+                                if abs(t['crossfader']-short_fade['hold'])>.005 or any(
+                                        abs(now['bpm']-bpm)>.15
+                                        or abs(now['beatPosition']-beat-(now['phaseClock']-at)*bpm/60)>.30
+                                        for now,(beat,at,bpm) in zip(fresh_pair,bass_retry[1],strict=True)):
+                                    raise MixerControlChanged('The playhead, tempo or crossfader moved during the bass signal recheck.')
 
                             @contextmanager
                             def step_guard(name, last_beat):
+                                nonlocal bass_cutoff
                                 cutoff = read_started+(last_beat-progress)*60/incoming_reading['bpm']
+                                if name=='in_low':
+                                    bass_cutoff = cutoff if bass_cutoff is None else min(bass_cutoff,cutoff)
+                                    cutoff = bass_cutoff
+                                elif retrying_bass and 'in_low' not in self.mixer.done:
+                                    raise MixerControlChanged('Outgoing bass was not confirmed down during the bass signal recheck.')
                                 if time.monotonic()>=cutoff:
                                     raise BridgeError(f'The short EQ step {name} missed its timing window. No late EQ was sent.')
                                 # Low and mid are deliberately cut during the bass
@@ -6499,8 +6637,26 @@ class DJSession:
                                            'beat':progress,'routedLevel':incoming_reading.get('level')}
                                 with self.lock,short_budget(cutoff):
                                     require_short_mix()
+                                    if retrying_bass and name=='in_low':
+                                        short_fade['incomingBassRetry']['retry'] = receipt
                                     if input_proof['status']!='verified':
                                         raise ShortEQInputUnverified(receipt)
+                                    if retrying_bass and name=='in_low':
+                                        if ((self.timed_play_retry_scope(),self._transport_generation)!=overlap_scope
+                                                or self.pair_decks!=(active,incoming)):
+                                            raise MixerControlChanged('The bass signal recheck lost its playback authority.')
+                                        prove_pair(short_fade['hold'])
+                                        if (any(number(self.read(client,'control',deck,'eq_low_freq'),0,1)>.03
+                                                for deck in (active,incoming))
+                                                or abs(in_clock['bpm']-incoming_reading['bpm'])>.15
+                                                or abs(out_clock['bpm']-outgoing_reading['bpm'])>.15):
+                                            raise MixerControlChanged('Mixer controls changed during the bass signal recheck.')
+                                        for deck,reading in zip((active,incoming),fresh_pair,strict=True):
+                                            at = time.monotonic()
+                                            beat = number(self.read(client,'beat_position',deck),-10000,100000)
+                                            projected = reading['beatPosition']+(at-reading['phaseClock'])*reading['bpm']/60
+                                            if abs(beat-projected)>.30:
+                                                raise MixerControlChanged('The playhead moved during the bass signal recheck.')
                                     if time.monotonic()>=cutoff:
                                         raise BridgeError(f'The short EQ step {name} missed its timing window. No late EQ was sent.')
                                     yield
@@ -6508,12 +6664,16 @@ class DJSession:
                                         short_fade['earlyInputProof'] = receipt
 
                         if self.mixer:
-                            if self.mixer.signal_pair and self.mixer.recipe.get('bassSwap'):
-                                incoming_reading = {**incoming_reading,
-                                                    'level': self.read(client, 'source_signal_level', incoming)}
-                            options = {'step_guard': step_guard} if staged_eq else {}
-                            controls = self.mixer.tick(client, progress, incoming_state=incoming_reading,
-                                                       outgoing_state=outgoing_reading, **options)
+                            # Tick reads the outgoing bass prerequisite before step_guard runs.
+                            with short_budget(bass_cutoff) if retrying_bass else nullcontext():
+                                if self.mixer.signal_pair and self.mixer.recipe.get('bassSwap'):
+                                    incoming_reading = {**incoming_reading,
+                                                        'level': self.read(client, 'source_signal_level', incoming)}
+                                options = {'step_guard': step_guard} if staged_eq else {}
+                                controls = self.mixer.tick(client, progress, incoming_state=incoming_reading,
+                                                           outgoing_state=outgoing_reading, **options)
+                            if retrying_bass and 'in_low' not in self.mixer.done:
+                                raise MixerControlChanged('Outgoing bass was not confirmed down during the bass signal recheck.')
                             self.update(transitionControl=controls)
                             evidence['mixerSamples'].append(controls)
                             if staged_eq and short_fade['phase']=='overlap':
@@ -6525,6 +6685,19 @@ class DJSession:
                                     raise BridgeError('The short EQ and incoming signal were not confirmed in time. No final fade was sent.')
                     except (BridgeError,OSError,ValueError) as exc:
                         if staged_eq:
+                            if (bass_retry is None and isinstance(exc,ShortEQInputUnverified)
+                                    and exc.proof['step']=='in_low' and exc.proof['status']=='signal-quiet'
+                                    and exc.proof['level']>0
+                                    and exc.proof['clockBasis']=='native-after-meter'
+                                    and short_fade['phase']=='overlap'
+                                    and abs(t['crossfader']-short_fade['hold'])<=.005):
+                                delay = min(.08,.25*60/incoming_reading['bpm'])
+                                if bass_cutoff-time.monotonic() > delay+.08:
+                                    # Re-enter the same mixer step so outgoing low readback is required again.
+                                    pair = (outgoing_reading,incoming_reading)
+                                    bass_retry = delay,tuple((row['beatPosition'],row['phaseClock'],row['bpm']) for row in pair)
+                                    short_fade['incomingBassRetry'] = {'first':exc.proof}
+                                    continue
                             if self.recover_short_overlap(client,(active,incoming),(track,expected),overlap_scope):
                                 overlap_recovered = True
                                 break

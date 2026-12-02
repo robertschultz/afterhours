@@ -413,6 +413,14 @@ class HyphyCuratorRefill:
         # A failed browser query does not invalidate a corroborated native ID.
         return tuple(row for row in rows if isinstance(row,dict) and row.get('native_reference'))[:3]
 
+    def completed_archive_native_hints(self, scope):
+        """Poll a particular read-only lookup without starting any more work."""
+        lookup = self.archive_native_lookup
+        if (lookup and lookup.scope == scope and lookup.future.done()
+                and 0 <= self.clock()-lookup.requested_at < PENDING_LOOKUP_SECONDS):
+            return lookup.future.result()
+        return ()
+
     def ready_archive_native_hints(self, state, order, *, scope, provider, crate, max_shift, excluded_ids):
         """Return ranked exact archived facts only from a completed discovery worker."""
         genres = requested_opening_genres(state)

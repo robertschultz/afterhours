@@ -3919,7 +3919,20 @@ class DJSession:
         seek_kind = 'seek_fraction_if_paused' if calibration else 'seek_fraction'
         seek_duration = calibration['duration'] if calibration else saved
 
-        def at(offset, *, grid_anchor=False):
+        class OptionalCueReadUnavailable(Exception):
+            pass
+
+        def read_cue(*, grid_anchor=False, optional=False):
+            try:
+                return (number(self.read(client,'beat_position',deck),-10000,100000),
+                        number(self.read(client,'position_ms',deck),
+                               -6000 if grid_anchor else 0,1200000)/1000)
+            except PlaybackReadTimeout as exc:
+                if not optional:
+                    raise
+                raise OptionalCueReadUnavailable() from exc
+
+        def at(offset, *, grid_anchor=False, optional=False):
             guard()
             self.execute(client, Action('seek_first_beat', deck))
             self.sleep(.12)
@@ -3931,24 +3944,22 @@ class DJSession:
             # origin for offset selection, using the same bounded allowance
             # as native first-beat analysis. Every playable cue and its replay
             # must still read within the recording; do not clamp the grid.
-            return (number(self.read(client,'beat_position', deck),-10000,100000),
-                    number(self.read(client,'position_ms', deck),
-                           -6000 if grid_anchor else 0,1200000)/1000)
-        def replays(beat, seconds, seek_seconds):
+            return read_cue(grid_anchor=grid_anchor,optional=optional)
+
+        def replays(beat, seconds, seek_seconds, *, optional=False):
             guard()
             self.execute(client,Action(seek_kind,deck,(seek_seconds/seek_duration,)))
             self.sleep(.12)
             if calibration:
                 guard()
-            replay_beat=number(self.read(client,'beat_position',deck),-10000,100000)
-            replay_time=number(self.read(client,'position_ms',deck),0,1200000)/1000
+            replay_beat,replay_time=read_cue(optional=optional)
             return abs(replay_beat-beat)<=.2 and abs(replay_time-seconds)<=.2
 
         def measure_candidate(offset, policy, *, replay_exit=False):
-            entry,entry_time=at(offset)
-            intro,intro_time=at(offset+policy['blendBeats'])
-            exit_beat,exit_time=at(offset+policy['spanBeats'])
-            end,end_time=at(offset+policy['spanBeats']+policy['blendBeats'])
+            entry,entry_time=at(offset,optional=replay_exit)
+            intro,intro_time=at(offset+policy['blendBeats'],optional=replay_exit)
+            exit_beat,exit_time=at(offset+policy['spanBeats'],optional=replay_exit)
+            end,end_time=at(offset+policy['spanBeats']+policy['blendBeats'],optional=replay_exit)
             # A fluid grid's absolute beat numbering can shift across tempo
             # regions. Validate the measured span, not a global offset guess.
             if (abs((intro-entry)-policy['blendBeats'])>.2 or
@@ -3964,8 +3975,8 @@ class DJSession:
             except ValueError:return None  # Native readback may invalidate an estimated window.
             # Confirm the absolute cue on the paused analysis deck. The
             # optional live opener window also replays its earlier exit.
-            if (not replays(entry,entry_time,cue['entrySeconds'])
-                    or replay_exit and not replays(exit_beat,exit_time,cue['exitSeconds'])):
+            if (not replays(entry,entry_time,cue['entrySeconds'],optional=replay_exit)
+                    or replay_exit and not replays(exit_beat,exit_time,cue['exitSeconds'],optional=True)):
                 self.event('Absolute cue could not be reproduced; skipped.','analysis',trackId=track['id'])
                 return None
             if replay_exit:
@@ -4003,7 +4014,15 @@ class DJSession:
                     # Keep both the measured body and the fade on whole bars.
                     short_policy = {**policy,'spanBeats':short_span,
                                     'blendBeats':min(policy['blendBeats'],short_span//8*4)}
-                    early=measure_candidate(offset,short_policy,replay_exit=True)
+                    try:
+                        early=measure_candidate(offset,short_policy,replay_exit=True)
+                    except OptionalCueReadUnavailable:
+                        # The seek already returned. Only continue if this is
+                        # still our exact paused and isolated analysis deck.
+                        guard()
+                        self.event('The earlier opening cue did not return a clock reading. Checking ordinary exits.',
+                                   'analysis',trackId=track['id'],stage='optional-opening-cue-read-missed')
+                        break
                     if early is not None:
                         break
             offsets = policy['offsets']

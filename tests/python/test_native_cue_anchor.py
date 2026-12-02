@@ -6,6 +6,7 @@ from unittest.mock import patch
 from hyphy_engine import copilot_commands, cue_planner
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.opening_successor import OpeningSuccessor
+from hyphy_engine.playback import PlaybackReadTimeout
 from test_cue_planner import fixture
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession
@@ -119,6 +120,46 @@ class NativeCueAnchorTests(unittest.TestCase):
         self.assertFalse(cue_planner.cached_cue_preparation(otherwise_eligible,30,True))
         otherwise_eligible.pop('cuePreparationScope')
         self.assertTrue(cue_planner.cached_cue_preparation(otherwise_eligible,30,True))
+
+    def test_optional_exit_read_timeout_rechecks_owner_then_uses_ordinary_outros(self):
+        class TimeoutPeer(PausedGridPeer):
+            def __init__(self, fail, *, foreign=False, playing=False, command_failure=False):
+                super().__init__(anchor=-.004,bpm=120)
+                self.fail = fail
+                self.foreign = foreign
+                self.takes_spare = playing
+                self.command_failure = command_failure
+                self.failed = False
+
+            def query(self, script, kind=None):
+                value = super().query(script,kind)
+                wanted = 'deck 3 '+self.fail
+                if (self.stage=='replay' and abs(self.position-29.996)<.01 and not self.failed
+                        and script==wanted):
+                    self.failed = True
+                    self.wrong_recording = self.foreign
+                    self.playing = self.takes_spare
+                    raise PlaybackReadTimeout('The optional native read had no reply.')
+                return value
+
+            def send(self, script):
+                super().send(script)
+                if self.command_failure and self.stage=='replay' and abs(self.position-29.996)<.01:
+                    raise PlaybackReadTimeout('The optional seek dispatch is unconfirmed.')
+
+        baseline = self.measure(PausedGridPeer(anchor=-.004,bpm=120),timed=True)
+        request = cue_planner.SoloOpeningCadence(0,30,120)
+        for getter in ('get_beatpos','get_time elapsed absolute'):
+            with self.subTest(getter=getter):
+                peer = TimeoutPeer(getter)
+                self.assertEqual(self.measure(peer,timed=True,solo_opening_cadence=request),baseline)
+                self.assertTrue(peer.failed)
+        with self.assertRaisesRegex(BridgeError,'recording changed'):
+            self.measure(TimeoutPeer('get_beatpos',foreign=True),timed=True,solo_opening_cadence=request)
+        with self.assertRaisesRegex(BridgeError,'no longer paused and isolated'):
+            self.measure(TimeoutPeer('get_beatpos',playing=True),timed=True,solo_opening_cadence=request)
+        with self.assertRaisesRegex(PlaybackReadTimeout,'seek dispatch is unconfirmed'):
+            self.measure(TimeoutPeer('get_beatpos',command_failure=True),timed=True,solo_opening_cadence=request)
 
     def test_shorter_opening_keeps_later_outro_when_earlier_fade_lacks_signal(self):
         request = cue_planner.SoloOpeningCadence(0,30,120)

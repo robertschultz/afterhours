@@ -1,7 +1,7 @@
 """Resolve a spoken direction and rank catalog-backed opening recordings."""
 
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 import json
 import re
@@ -23,6 +23,7 @@ MIN_DURATION_SECONDS = 45
 # provider rounding differences but do not equate a different edit.
 REISSUE_DURATION_TOLERANCE_SECONDS = 4
 REMASTER_SUFFIX = re.compile(r' (?:[0-9]{4} )?remaster(?:ed)?(?: [0-9]{4})?$')
+GENRE_COMPONENT = re.compile(r"[A-Za-z0-9]+(?:[ &'\-]+[A-Za-z0-9]+)*")
 OPEN_WITH_RECORDING = re.compile(
     r'^(?:open|start|begin|kick off)(?: us (?:out|off)| (?:the )?(?:set|mix))? with (.+)$')
 FOLLOWING_CLAUSE = re.compile(r'[.!?;]\s+|,?\s+(?:(?:and )?then|after that)\s+')
@@ -291,6 +292,57 @@ def shortlist(selection, keywords):
         if query and len(query) <= 160 and ';' not in query:
             ranked.append((query, lambda track, lead=lead: record_matches(lead, selection.direction, track)))
     return tuple(ranked)
+
+
+@dataclass(frozen=True)
+class NativeGenreRecovery:
+    direction: object
+    query: str
+
+    @staticmethod
+    def tags(track):
+        tag = track.get('genre') or ''
+        parts = tag.split(' / ')
+        if len(parts)==2 and all(GENRE_COMPONENT.fullmatch(part) for part in parts):
+            return (tag,*parts)
+        return (tag,)
+
+    def accepts(self, track):
+        from hyphy_curator.opening import opening_genre_matches
+
+        duration = track.get('duration')
+        return (bool(exact_native_catalog_reference(track.get('id'), track.get('catalog')))
+                and type(duration) in (int, float) and isfinite(duration) and duration >= MIN_DURATION_SECONDS
+                and not short_or_overlong(track)
+                and opening_genre_matches(self.direction.genres, self.tags(track)))
+
+    def pick(self, tracks):
+        from hyphy_curator.opening import recommend_opening
+
+        by_reference = {exact_native_catalog_reference(track['id'], track.get('catalog')): track
+                        for track in tracks if self.accepts(track)}
+        evidence = catalog_evidence(None,self.direction,tuple(by_reference.values()))
+        records = tuple(replace(record,genres=self.tags(by_reference[record.ref])) for record in evidence)
+        leads = recommend_opening(self.direction, evidence=records, limit=1, discover=None)
+        return by_reference[leads[0].reference]['id'] if leads else None
+
+
+def native_genre_recovery(selection, keywords):
+    """Use a single structured genre without weakening named or dated requests."""
+    direction = selection.direction
+    if (selection.mode!='open' or direction is None or len(direction.genres)!=1
+            or getattr(direction,'artist',None) or getattr(direction,'title',None)
+            or direction.start_year is not None or direction.end_year is not None):
+        return None
+    from hyphy_curator.opening import OpeningBrief
+
+    if not isinstance(direction, OpeningBrief):
+        return None
+    genre, = direction.genres
+    query = keywords(genre)
+    if not query or len(query)>60 or ';' in query:
+        return None
+    return NativeGenreRecovery(direction, query)
 
 
 def begin(work):

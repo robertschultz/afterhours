@@ -3,6 +3,7 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from datetime import date
+from importlib.util import find_spec
 from types import SimpleNamespace
 from concurrent.futures import Future
 from threading import Lock
@@ -17,7 +18,7 @@ from hyphy_engine.opening_playback import start_and_prepare
 from hyphy_engine.virtualdj_playback import VirtualDJConnection
 from hyphy_engine.vdj_discovery import CatalogSearch
 from hyphy_engine.vdj_session import DJSession, NativeStreamRejected
-from test_service_root_discovery import BrowserPeer
+from test_service_root_discovery import BrowserPeer, ExactSearchPeer
 
 
 def completed(value):
@@ -222,6 +223,98 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual(self.agent.playback_request['status'],'starting')
         self.assertEqual(self.session.state['rollingEra']['endYear'],1999)
         self.planner.assert_not_called()
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_genre_recovery_ranks_only_verified_rows_in_the_original_service(self):
+        from hyphy_curator.opening import OpeningBrief, recommend_opening
+
+        class GenrePeer(ExactSearchPeer):
+            def query(self, script, kind=None):
+                if script=='get_browsed_genre' and self.rows:
+                    return self.rows[self.index][5]
+                return super().query(script, kind)
+
+        self.resolver.return_value=curated_opening.OpeningSelection('open',OpeningBrief(genres=('house',)),opening().leads)
+        jobs = []
+
+        def capture_job(*args, **kwargs):
+            job = CatalogSearch(*args, clock=lambda:self.now, **kwargs)
+            jobs.append(job)
+            return job
+
+        with (patch('hyphy_engine.vdj_session.CatalogSearch',side_effect=capture_job),
+              patch.object(self.session,'_launch',side_effect=lambda work, phase:self.session.update(active=True,phase=phase)),
+              patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work()))):
+            request = self.agent.message("Let's hear some house. You pick the opener.",source='voice',
+                                        message_id='genre-recovery',approved=True)['playbackRequest']
+        root = 'beatport:'
+        peer = GenrePeer(root,{(root,'house'):(
+            ('netsearch://bp11','Off genre',300_000,'Wrong Band',None,'Techno'),
+            ('netsearch://ap12','Foreign service result',300_000,'Wrong Provider',None,'House'),
+            ('netsearch://bp13','Stream preview',30_000,'Preview',None,'House'),
+            ('netsearch://bp14','A family tag',300_000,'Earlier Artist',None,'Deep House'),
+            ('netsearch://bp15','A direct tag',300_000,'Preferred Artist',None,'Funky House / House'),
+            ('netsearch://bp16','Unknown duration',0,'Incomplete',None,'House'),
+            ('netsearch://bp17','The next rank',300_000,'Third Artist',None,'House'),
+            ('netsearch://bp18','Another match',300_000,'Fourth Artist',None,'House'),
+            ('netsearch://bp19','Beyond the row limit',300_000,'Late Artist',None,'House'),
+        ),('applemusic:','house'):(('netsearch://ap99','Other service',300_000,'Mock Artist',None,'House'),)})
+        job, = jobs
+        with patch('hyphy_curator.opening.recommend_opening',wraps=recommend_opening) as curator:
+            for _ in range(95):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .25
+        self.assertTrue(job.done)
+        curator.assert_called_once()
+        self.assertIsNone(curator.call_args.kwargs['discover'])
+        self.assertEqual([row.title for row in curator.call_args.kwargs['evidence']],
+                         ['A family tag','A direct tag','The next rank','Another match'])
+        queries = [(folder,cmd) for folder,cmd in peer.commands if cmd.startswith('search ')]
+        self.assertEqual(queries,[(root,'search "Exact opener"'),('applemusic:','search "Exact opener"'),
+                                 (root,'search "An alternate"'),('applemusic:','search "An alternate"'),
+                                 (root,'search "house"')])
+        catalog = self.session.snapshot()['catalogSearch']
+        self.assertEqual(catalog['openingNonce'],request['firstRecordSearch'])
+        self.assertEqual(catalog['openingRecovery'],'native-genre')
+        self.assertEqual(catalog['firstPlayableId'],'virtualdj:'+identity('netsearch://bp15'))
+        self.session.update(active=False,phase='catalog-ready')
+        with patch.object(self.session,'start_rolling_opening') as start:
+            self.agent.tick(force=True)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args,(catalog['firstPlayableId'],))
+        self.assertEqual(start.call_args.kwargs['expected_folder'],identity(root))
+        self.assertEqual(self.agent.playback_request['openingRecovery'],'native-genre')
+        self.planner.assert_not_called()
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_genre_recovery_does_not_relax_an_artist_track_era_or_multiple_styles(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        for brief in (OpeningBrief(artist='The Fixture',genres=('disco',)),
+                      OpeningBrief(title='Named recording',genres=('disco',)),
+                      OpeningBrief(genres=('disco',),start_year=1970,end_year=1979),
+                      OpeningBrief(genres=('disco','house')), OpeningBrief()):
+            with self.subTest(brief=brief):
+                selection = curated_opening.OpeningSelection('open',brief,opening().leads)
+                self.assertIsNone(curated_opening.native_genre_recovery(selection,self.session.catalog.keywords))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_disco_recovery_accepts_affirmative_native_tags_without_punctuation_expansion(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        recovery = curated_opening.native_genre_recovery(selection,self.session.catalog.keywords)
+        plain = {**self.native_opening(locator='netsearch://bp12'),'genre':'Disco'}
+        combined = {**self.native_opening(locator='netsearch://bp13'),'genre':'Nu Disco / Disco'}
+        self.assertTrue(recovery.accepts(plain))
+        self.assertTrue(recovery.accepts(combined))
+        self.assertEqual(recovery.pick([combined]),combined['id'])
+        for unsupported in ('Nu Disco','Nu Disco/Disco','Nu Disco /// Disco','Nu Disco / !Disco',
+                            'Nu Disco / Disco / Dance'):
+            with self.subTest(tag=unsupported):
+                self.assertFalse(recovery.accepts({**plain,'genre':unsupported}))
 
     @staticmethod
     def native_opening(title='Exact opener', locator='netsearch://bp11'):

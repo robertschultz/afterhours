@@ -34,7 +34,7 @@ from hyphy_engine.audio_analysis import MAX_SCAN_SECONDS, exceeds_scan_duration,
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
 from hyphy_engine.opening_playback import OpeningHandoffHeld, confirm_started, timed_opening_window
 from hyphy_engine.bass_swap import loop_swap_for_cues, swap_for_cues
-from hyphy_engine import cue_planner
+from hyphy_engine import cue_planner, curated_opening
 from hyphy_engine import ai_mix
 from hyphy_engine import tempo_planner
 from hyphy_engine import copilot_commands
@@ -2411,9 +2411,12 @@ class DJSession:
     def discover_more(self, query, artist='', genre='', bpm_min=40, bpm_max=300, recheck_missing=False,
                       external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
                       opening_ready=None, search_services=False, opening_match=False, opening_pick=None,
-                      opening_shortlist=()):
+                      opening_shortlist=(), opening_recovery=None):
         # Curator may suggest exact search leads but never supplies a recording
         # handle. Keep these ordered separately from ordinary catalog requests.
+        if opening_recovery is not None and (not opening_shortlist
+                or not isinstance(opening_recovery,curated_opening.NativeGenreRecovery)):
+            raise ValueError('Genre recovery requires a guarded curated shortlist.')
         if opening_shortlist:
             if (query is not None or not isinstance(opening_shortlist, tuple)
                     or not 1 <= len(opening_shortlist) <= 3 or not search_services or required_folder is not None
@@ -2445,7 +2448,8 @@ class DJSession:
                               search_services=(search_services and required_folder is None
                                                and not self.state['active'] and not self.state['order']),
                               opening_match=opening_match,opening_pick=opening_pick,
-                              opening_picks=tuple(pick for _, pick in opening_shortlist))
+                              opening_picks=tuple(pick for _, pick in opening_shortlist),
+                              **({'opening_recovery':opening_recovery} if opening_recovery else {}))
             if self.state['active']:
                 if self.state['phase'] not in ('playing','mixing','loading'):
                     raise ValueError('Wait for current preparation to finish.')

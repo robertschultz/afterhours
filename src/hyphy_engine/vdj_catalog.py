@@ -10,7 +10,7 @@ import time
 from decimal import Decimal
 
 from hyphy_engine.catalog import LoadCleanupUnconfirmed as ExactRestoreCleanupUnconfirmed
-from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest
+from hyphy_engine.catalog import CatalogSelectionNotObserved, is_digest, locator_digest as identity, recording_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.track_metadata import vdj_track
 from hyphy_engine.native_recording import ExactRecording, RECORDINGS
@@ -92,7 +92,10 @@ def folder_state(client):
 
 def selection(client, include_details=False):
     folder = folder_state(client)
-    locator = text_value(client.query("get_browsed_filepath", "text"))
+    try:
+        locator = text_value(client.query("get_browsed_filepath", "text"))
+    except PlaybackReadTimeout as error:
+        raise CatalogSelectionNotObserved(str(error)) from error
     if not locator:
         return None
     source, provider_id = catalog_reference(locator)

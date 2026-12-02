@@ -124,6 +124,7 @@ class AtomicTargetPeer(Peer):
         self.values.update({'get_browsed_folder_path':'applemusic:','get_browsed_folder':'Apple Music',
                             'deck 2 loaded':bool(occupant),'deck 2 get_filepath':occupant or ''})
         self.actual_loads = []
+        self.browser_selected = 'netsearch://ap987'
         self.before_native_gate = lambda: None
 
     def send_text(self, script, value):
@@ -153,9 +154,14 @@ class AtomicTargetPeer(Peer):
         desired = self.variables[restore_slot]
         self.sent.append((script,desired))
         if applied:
-            self.actual_loads.append(desired)
-            self.values.update({'deck 2 loaded':True,'deck 2 get_filepath':desired})
-        if not self.clear_failure and applied:
+            # The installed host used the selected browser record when the
+            # occupied guard split the private input and cleanup into groups.
+            literal = f"get_var '{restore_slot}' & param_cast 'text' & deck 2 load & set_var '{marker}' "
+            flat = literal in script and '(' not in script and f"set_var '{restore_slot}' 0" not in script
+            loaded = desired if flat else self.browser_selected
+            self.actual_loads.append(loaded)
+            self.values.update({'deck 2 loaded':True,'deck 2 get_filepath':loaded})
+        if not self.clear_failure and applied and f"set_var '{restore_slot}' 0" in script:
             self.variables[restore_slot] = '0.0'
         if not self.lost_gate_receipt:
             self.variables[marker] += 1 if applied else 2
@@ -319,6 +325,9 @@ class ExactRestoreTests(unittest.TestCase):
                 self.assertEqual(len(peer.sent),1)
                 script, _ = peer.sent[0]
                 self.assertLess(len(('/vdj/' + VirtualDJ.path(script)).encode()),512)
+                self.assertNotIn('(',script)
+                self.assertNotIn("set_var '$hyphy_engine_restore_2' 0",script)
+                self.assertIn("get_var '$hyphy_engine_restore_2' & param_cast 'text' & deck 2 load &",script)
                 self.assertNotIn(desired,script)
                 if initial:
                     self.assertNotIn(initial,script)

@@ -612,11 +612,15 @@ class CatalogSearch:
                     self.timed_tail_retry_revoked = True
                 raise RollingCatalogRevoked()
             raise BridgeError('The opening catalog source changed before the artist correction could be verified.')
+        cached_command_expired = False
+
         def send(client, script):
+            nonlocal cached_command_expired
             with s.lock:
                 authorize()
                 if (self.cached_opening_attempt_deadline is not None
                         and self.clock()>=self.cached_opening_attempt_deadline):
+                    cached_command_expired = True
                     raise BridgeDeadlineReached('The cached opening lookup window ended.')
                 return s.send(client, script)
 
@@ -627,7 +631,7 @@ class CatalogSearch:
                 return False
             with guard:
                 authorize()
-                self.next_ranked_opening_search(retry_cached=retry or self.clock()>=self.cached_opening_attempt_deadline)
+                self.next_ranked_opening_search(retry_cached=retry)
             return True
 
         def browser_step(operation, *args):
@@ -636,7 +640,7 @@ class CatalogSearch:
             except (CatalogTemporarilyUnavailable, BridgeDeadlineReached, PlaybackReadTimeout) as error:
                 if self.opening_attempt is not None:
                     self.opening_attempt['issue'] = self.opening_error_code(error)
-                if not abandon_cached_probe():
+                if not abandon_cached_probe(retry=cached_command_expired):
                     raise
                 return False
             return True
@@ -731,8 +735,11 @@ class CatalogSearch:
                 self.phase='recover-cached-selection'
                 return
             attempt = self.opening_attempt
-            if abandon_cached_probe(retry=(isinstance(error,PlaybackReadTimeout) and bool(attempt)
-                                           and attempt['rowsRead']>0 and attempt['eligibleRows']==0)):return
+            unseen_after_scroll = (isinstance(error,CatalogSelectionNotObserved) and self.position==0
+                                   and self.cached_opening_selection_advanced)
+            mismatch_before_timeout = (isinstance(error,PlaybackReadTimeout) and attempt is not None
+                                       and attempt['rowsRead']>0 and attempt['eligibleRows']==0)
+            if abandon_cached_probe(retry=unseen_after_scroll or mismatch_before_timeout):return
             visible = self.genre_page_visible_rows
             if (isinstance(error,PlaybackReadTimeout) and self.timed_opening_genre_page() and not self.genre_page_skipped_row
                     and visible is not None and self.position + 1 < visible):

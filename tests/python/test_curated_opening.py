@@ -1311,6 +1311,7 @@ class CuratedOpeningTests(unittest.TestCase):
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_cached_apple_opening_checks_two_exact_recordings_with_one_deadline(self):
         from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.catalog import CatalogTemporarilyUnavailable
         from hyphy_engine.playback import PlaybackReadTimeout
 
         root = 'applemusic:'
@@ -1334,7 +1335,8 @@ class CuratedOpeningTests(unittest.TestCase):
                                                self.session.availability, alternate=True)
         self.assertEqual([row['id'] for row in cached_records],[primary['id'],alternate['id']])
 
-        for fault in ('success','both-miss','stop','root-changed','cutoff','primary-hit','single'):
+        for fault in ('success','primary-invisible','both-invisible','both-miss','provider-outage',
+                      'stop','root-changed','cutoff','primary-hit','single'):
             with self.subTest(fault=fault):
                 session = DJSession(Lock(), client_factory=Mock(side_effect=AssertionError('No native host')))
                 self.addCleanup(session.crate.close)
@@ -1366,9 +1368,15 @@ class CuratedOpeningTests(unittest.TestCase):
                         if self.late and script=='get_browsed_folder_path':
                             self.late = False
                             test.now = 15
+                        if script=='get_browsed_filepath' and self.term==queries[0] and fault=='provider-outage':
+                            test.now = 12.4
+                            raise CatalogTemporarilyUnavailable('The current provider is unavailable.')
                         if script=='get_browsed_filepath' and self.index==-1:
                             test.now += .2
                             raise PlaybackReadTimeout('The result header has no locator.')
+                        if script=='get_browsed_filepath' and ((self.term == queries[0] and fault=='primary-invisible')
+                                                               or (self.term in queries and fault=='both-invisible')):
+                            raise PlaybackReadTimeout('The cache probe still has no locator after one scroll.')
                         if script=='get_browsed_genre' and self.rows:
                             return 'Dance' if self.term==queries[0] and fault not in ('single','primary-hit') else 'Disco'
                         return super().query(script,kind)
@@ -1405,6 +1413,12 @@ class CuratedOpeningTests(unittest.TestCase):
                     self.assertEqual([script for _,script in peer.commands if script.startswith('search ')],
                                      [f'search "{queries[0]}"'])
                     self.assertLess(self.now,job.cached_opening_attempt_deadline)
+                elif fault=='provider-outage':
+                    step_until(lambda:job.done)
+                    self.assertEqual(job.first_playable,'virtualdj:'+identity('netsearch://ap12'))
+                    self.assertEqual([script for _,script in peer.commands if script.startswith('search ')],
+                                     [f'search "{queries[0]}"','search "Public rank"'])
+                    self.assertEqual(job.opening_attempts[0]['outcome'],'unavailable')
                 else:
                     step_until(lambda:job.terms[0]==queries[1])
                     self.assertEqual((job.cached_opening_terms,job.cached_opening_deadline,
@@ -1422,12 +1436,12 @@ class CuratedOpeningTests(unittest.TestCase):
                         self.assertIsNone(job.first_playable)
                     else:
                         step_until(lambda:job.done)
-                        self.assertEqual(job.first_playable,alternate['id'] if fault=='success' else
+                        self.assertEqual(job.first_playable,alternate['id'] if fault in ('success','primary-invisible') else
                                          'virtualdj:'+identity('netsearch://ap12'))
                     expected = [queries[0]]
-                    if fault in ('success','both-miss'):
+                    if fault in ('success','primary-invisible','both-invisible','both-miss'):
                         expected.append(queries[1])
-                    if fault in ('both-miss','cutoff'):
+                    if fault in ('both-invisible','both-miss','cutoff'):
                         expected.append('Public rank')
                     self.assertEqual([(folder,script) for folder,script in peer.commands if script.startswith('search ')],
                                      [(root,f'search "{term}"') for term in expected])
@@ -1436,6 +1450,11 @@ class CuratedOpeningTests(unittest.TestCase):
                         self.assertLess(self.now,15)
                         self.assertEqual([attempt['path'] for attempt in job.opening_attempts],['cache-exact','cache-exact'])
                         self.assertGreater(job.opening_attempts[0]['rejections']['exactLead'],0)
+                    if fault in ('primary-invisible','both-invisible'):
+                        self.assertEqual(header_scrolls,list(queries))
+                        self.assertEqual((job.opening_attempts[0]['rowsRead'],job.opening_attempts[0]['outcome']),
+                                         (0,'read-timeout'))
+                        self.assertLess(job.opening_attempts[0]['elapsedSeconds'],2.35)
                 self.assertTrue(all(script.startswith(('search ','browser_')) for _,script in peer.commands))
                 self.assertFalse(any(session.availability.blocked(row['id']) for row in (primary,alternate)))
 

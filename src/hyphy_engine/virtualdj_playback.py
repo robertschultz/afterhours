@@ -7,7 +7,7 @@ from hyphy_engine.paths import setting
 from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.dj_bridge import VirtualDJ
 from hyphy_engine.native_sources import catalog_reference
-from hyphy_engine.playback import Action, PlaybackError
+from hyphy_engine.playback import Action, PlaybackError, as_bool
 
 LOOP_BACK_SETTING = "setting 'loopBackMode'"
 
@@ -337,6 +337,91 @@ class VirtualDJConnection:
         finally:
             for slot in staged:
                 client.send(f"set_var '{slot}' 0")
+
+    def guarded_paused_eq_restore(self, pair, ids, deck_count, *, hold, controls, dispatch):
+        """Restore owned EQ in one native compare-and-set after all decks pause."""
+        from hyphy_engine import deck_rotation
+        from hyphy_engine.held_eq import BANDS
+        from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+
+        if (type(deck_count) is not int or deck_count not in (2,4) or len(pair)!=2
+                or not any(deck_rotation.pair(*pair,rotation)
+                for rotation in (deck_rotation.TWO,deck_rotation.FOUR) if len(rotation)<=deck_count)
+                or type(hold) not in (float,int) or not math.isfinite(hold) or abs(hold-(.4 if pair[0]%2 else .6))>1e-6
+                or len(set(ids))!=2 or len(ids)!=2 or not 1<=len(controls)<=4
+                or len({(deck,name) for deck,name,_,_ in controls})!=len(controls)
+                or any(deck not in pair or name not in BANDS
+                       or not all(type(value) in (float,int) and 0<=value<=1 for value in (before,after))
+                       for deck,name,before,after in controls)):
+            raise PlaybackError('Held EQ is outside the supported paused mixer scope.')
+        client = self.client
+        if client.query('get_decks')!=deck_count:
+            return False
+        if (as_bool(client.query('automix','bool'))
+                or any(as_bool(client.query(f'deck {deck} play','bool')) for deck in range(1,deck_count+1))):
+            raise PlaybackError('Pause all decks and turn Automix off before restoring held EQ.')
+        locators = [client.query(f'deck {deck} get_filepath','text') for deck in pair]
+        if any(not isinstance(locator,str) or not catalog_reference(locator)[0]
+               or recording_id('virtualdj',locator_digest(locator))!=tid
+               or not as_bool(client.query(f'deck {deck} loaded','bool'))
+               for deck,locator,tid in zip(pair,locators,ids,strict=True)):
+            return False
+        if any(client.query(f'deck {deck} {name}')!=before for deck,name,before,_ in controls):
+            return False
+
+        marker, slots = '$heq', ('$he0','$he1')
+        ready = 3*(secrets.randbelow(999_999)+1)
+        accepted, skipped = ready+1, ready+2
+        actions = ' & '.join(f'deck {deck} {name} {after*100:.8g}%' for deck,name,_,after in controls)
+        command = f"( {actions} & set_var '{marker}' {accepted} )"
+        forbidden = ['automix','fake_eq','fake_mixer',*(f'deck {deck} play' for deck in range(1,deck_count+1))]
+        required = ['mixermode',f'get_decks {deck_count}',f'param_equal `crossfader` {hold*100:.8g}%']
+        for deck,slot in zip(pair,slots,strict=True):
+            required.extend((f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`",
+                             f"deck {deck} cross_assign '{deck_rotation.side(deck)}'"))
+        required.extend(f'param_equal `deck {deck} {name}` {before*100:.8g}%' for deck,name,before,_ in controls)
+        for condition in reversed(forbidden):
+            command = f'{condition} ? nothing : {command}'
+        for condition in reversed(required):
+            command = f'{condition} ? ( {command} ) : nothing'
+        command = (f"( param_equal `get_var '{marker}'` {ready} ? "
+                   f"( set_var '{marker}' {skipped} & ( {command} ) ) : nothing )")
+        if len(command.encode('ascii'))+len('/vdj/')>NATIVE_SCRIPT_LIMIT:
+            raise PlaybackError('The paused EQ guard exceeds the supported native command size.')
+
+        def receipt(expected):
+            return str(client.query(f"get_var '{marker}'",'text')) in (str(expected),f'{expected}.0')
+
+        staged = []
+        try:
+            client.send(f"set_var '{marker}' {ready}")
+            if not receipt(ready):
+                raise PlaybackError('The paused EQ guard could not be initialized.')
+            for slot,locator in zip(slots,locators,strict=True):
+                staged.append(slot)
+                client.send_text(f"set_var '{slot}'",locator)
+                if client.query(f"get_var '{slot}'",'text')!=locator:
+                    raise PlaybackError('The paused EQ recording guard could not be staged.')
+            dispatch(command)
+            if receipt(skipped):
+                return False
+            if not receipt(accepted):
+                raise PlaybackError('Paused EQ restoration is unconfirmed. No command was repeated.')
+            for deck,name,_,after in controls:
+                observed = client.query(f'deck {deck} {name}')
+                if type(observed) not in (int,float) or not math.isfinite(observed) or abs(observed-after)>.001:
+                    raise PlaybackError('Paused EQ restoration readback is unconfirmed. No command was repeated.')
+            return True
+        finally:
+            cleared = True
+            for slot in staged:
+                try:
+                    client.send(f"set_var '{slot}' 0")
+                    cleared = client.query(f"get_var '{slot}'",'text') in (0,'0','0.0') and cleared
+                except (PlaybackError,OSError):
+                    cleared = False
+            if not cleared:
+                raise PlaybackError('The paused EQ scratch values could not be cleared. No command was repeated.')
 
     def guarded_service_opening(self, *, selection_id, folder_id, deck_count, level, dispatch,
                                 actions=None, expected_fader=0):

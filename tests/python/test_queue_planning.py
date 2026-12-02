@@ -2161,29 +2161,30 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertTrue(job.done)
 
 
-    def generic_timed_reserve(self):
+    def generic_timed_reserve(self, *, committed_count=2):
         from hyphy_engine import ai_mix, cue_planner
         from test_cue_planner import fixture
 
+        committed = 'ab' + 'fghi'[:committed_count-2]
+        stock = [(key, f'Prepared Artist {key}', 'Tech House') for key in committed]
+        stock.extend((('c','Other Genre','Gospel'), ('d','Reserve Artist One','Tech House'),
+                      ('e','Reserve Artist Two','Tech House')))
         rows = [{**track(key,'2A',155),'artist':artist,'genre':genre,'duration':240,
                   'catalog':{'provider':'beatport','track_id':str(index+1)}}
-                for index,(key,artist,genre) in enumerate((
-                    ('a','Opening Artist','Tech House'),('b','Cued Artist','Tech House'),
-                    ('c','Other Genre','Gospel'),('d','Reserve Artist One','Tech House'),
-                    ('e','Reserve Artist Two','Tech House')))]
-        native = self.timed_set(['a','b'],rows=rows,seen=[])
+                for index,(key,artist,genre) in enumerate(stock)]
+        native = self.timed_set(list(committed),rows=rows,seen=[])
         session = self.session
         order = session.state['order']
         _,full,review = fixture(count=len(rows))
-        ids = [native[key]['id'] for key in 'abcde']
+        ids = [native[key]['id'] for key in committed + 'cde']
         for evidence,track_id in zip(full['tracks'],ids):
             evidence['id'] = track_id
-        prefix = {**full,'tracks':full['tracks'][:2]}
+        prefix = {**full,'tracks':full['tracks'][:committed_count]}
         prefix['fingerprint'] = cue_planner.fingerprint(prefix['tracks'])
         review['selections'] = [{**selection,'trackId':track_id}
-                                for selection,track_id in zip(review['selections'],ids[:2])]
-        review['transitions'] = [{**transition,'fromId':ids[0],'toId':ids[1],'technique':'short-handoff','blendBeats':8}
-                                 for transition in review['transitions'][:1]]
+                                for selection,track_id in zip(review['selections'],ids[:committed_count])]
+        review['transitions'] = [{**transition,'fromId':first,'toId':second,'technique':'short-handoff','blendBeats':8}
+                                 for transition,first,second in zip(review['transitions'],ids,ids[1:committed_count])]
         approved = ai_mix.validate_plan(review,prefix,30)
         plan = cue_planner.compile_plan(approved,prefix,order,30)
         session.update(analysis=prefix, aiReview=approved, executionPlan={**plan,'applied':True},
@@ -2216,11 +2217,7 @@ class QueuePlanningTests(unittest.TestCase):
         roller.hyphy_curator.hints.assert_not_called()
         self.assertIsNone(session.state['queuedUpdate'])
 
-        self.read_reserve_page(session,[native['c'],native['d']])
-        self.assertFalse(job.done)
-        roller.tick(session,22,lookahead_seconds=22)
-        self.assertIsNone(session.state['queuedUpdate'])
-        self.read_reserve_page(session,[native['e']])
+        self.read_reserve_page(session,[native['c'],native['d'],native['e']])
         self.assertEqual(job.seen,set(ids[3:]))
         self.assertTrue(job.done)
 
@@ -2241,6 +2238,49 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(pending['prepared']['executionPlan']['orderIds'][:2],ids[:2])
         self.assertCountEqual(pending['prepared']['executionPlan']['orderIds'][2:],ids[3:])
         self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+
+    def test_fixed_timed_reserve_fills_two_slots_while_three_to_five_successors_remain(self):
+        for committed_count in (4,6):
+            with self.subTest(committed_count=committed_count):
+                self.session.crate.close()
+                self.setUp()
+                session, native, ids, _, roller = self.generic_timed_reserve(committed_count=committed_count)
+                session.catalog_job.seen.add(ids[-2])
+                roller.tick(session,23,lookahead_seconds=23)
+                job = session.catalog_job
+                self.assertEqual(job.terms,['tech house'])
+                self.assertIsNotNone(job.early_native_authority)
+                self.assertIsNone(session.state['queuedUpdate'])
+                roller.hyphy_curator.hints.assert_not_called()
+
+                self.read_reserve_page(session,[native['d']])
+                self.assertFalse(job.done)
+                roller.tick(session,22,lookahead_seconds=22)
+                self.assertIsNone(session.state['queuedUpdate'])
+                self.read_reserve_page(session,[native['e']])
+                roller.tick(session,22,lookahead_seconds=22)
+                pending = session.state['queuedUpdate']
+                self.assertCountEqual(pending['rollingTrackIds'],ids[-2:])
+                self.assertEqual(pending['protectedIds'],ids[:2])
+                self.assertIs(session.catalog_job,job)
+                roller.tick(session,22,lookahead_seconds=22)
+                self.assertIs(session.state['queuedUpdate'],pending)
+
+    def test_fixed_timed_reserve_does_not_wait_for_two_when_next_track_is_needed(self):
+        for committed_count in (2,3,6):
+            with self.subTest(committed_count=committed_count):
+                self.session.crate.close()
+                self.setUp()
+                session, native, ids, _, roller = self.generic_timed_reserve(committed_count=committed_count)
+                roller.tick(session,23,lookahead_seconds=23)
+                job = self.read_reserve_page(session,[native['d']])
+                self.assertFalse(job.done)
+                cutoff = 19.9 if committed_count==6 else 22
+                roller.tick(session,22,lookahead_seconds=cutoff)
+                pending = session.state['queuedUpdate']
+                self.assertEqual(pending['rollingTrackId'],ids[-2])
+                self.assertNotIn('rollingTrackIds',pending)
+                self.assertEqual(pending['status'],'needs-analysis')
 
     def test_fixed_timed_reserve_does_not_reuse_a_stale_fingerprint_or_scope(self):
         for change in ('bpm','cadence'):

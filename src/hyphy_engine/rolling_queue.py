@@ -694,11 +694,19 @@ class RollingQueue:
             # verified tracks cover the next two handoffs. The pool pauses
             # native analysis before the mix and resumes it in the next gap.
             upcoming = len(order) - state['index'] - 1
-            page_in_progress = (catalog and not catalog.done and not pending and not operator_deferred
-                                and upcoming > 0 and getattr(catalog,'timed_reserve_scope',None) is not None
-                                and getattr(catalog,'timed_reserve_scope',None) == self.timed_reserve_scope)
-            if page_in_progress and len(candidates) < 2:
-                return  # The bounded page can still make a second spare useful.
+            reserve_allowed = (timed_set and max(state['entryCadence']) <= 30 and 1 <= upcoming <= 5
+                               and not (timed_genres or era or trajectory or redirect or direction_limit)
+                               and discovery_allowed and style in NATIVE_FALLBACK_GENRES
+                               and lookahead_seconds > RELATED_PREFETCH_YIELD_SECONDS)
+            if reserve_allowed and upcoming >= 3 and len(candidates) < 2 and not operator_deferred:
+                active_page = (catalog and not catalog.done
+                               and getattr(catalog,'timed_reserve_scope',None) == self.timed_reserve_scope
+                               and catalog.timed_reserve_scope is not None
+                               and catalog.clock() < catalog.deadline
+                               and self.early_native_authority(session, reserve_page=True) == catalog.early_native_authority)
+                if active_page or ((not catalog or catalog.done)
+                                   and self.start_timed_reserve_page(session,state,order,style)):
+                    return  # Commit a useful pair if the remaining on-air queue can afford this bounded page.
             has_catalog_supply = len(reserve_matches & {row['id'] for row in candidates}) >= 2
             batch_slack = 16 if upcoming >= 2 or has_catalog_supply else 23
             batch = 2 if timed_set and upcoming > 0 and slack >= batch_slack else 1
@@ -843,13 +851,8 @@ class RollingQueue:
                 return
             if not discovery_allowed or slack < (9 if quick else TIMED_CATALOG_RESERVE_SECONDS):
                 return
-            if (timed_set and max(state['entryCadence']) <= 30 and 1 <= upcoming <= 2
-                    and not (timed_genres or era or trajectory or redirect or direction_limit)
-                    and style in NATIVE_FALLBACK_GENRES and lookahead_seconds > RELATED_PREFETCH_YIELD_SECONDS):
-                authority = self.early_native_authority(session, single_successor=True)
-                if (authority and authority[0] != self.early_native_slot
-                        and self.search(session,state,order,style,timed_set,early_authority=authority,reserve_supply=True)):
-                    return
+            if reserve_allowed and self.start_timed_reserve_page(session,state,order,style):
+                return
             prioritize_neighbor = timed_set and upcoming <= 2 and lookahead_seconds > RELATED_PREFETCH_START_SECONDS
             early_authority = (self.early_native_authority(session, single_successor=timed_genres)
                           if (timed_genres and 1 <= upcoming <= 2
@@ -1344,7 +1347,12 @@ class RollingQueue:
         # Fresh public performer names must not monopolize fallback attempts.
         return (*genres,*anchors,*artists) if self.native_fallback_round%2 else (*artists,*genres,*anchors)
 
-    def early_native_authority(self, session, *, single_successor=False):
+    def start_timed_reserve_page(self, session, state, order, style):
+        authority = self.early_native_authority(session, reserve_page=True)
+        return bool(authority and authority[0] != self.early_native_slot
+                    and self.search(session,state,order,style,True,early_authority=authority,reserve_supply=True))
+
+    def early_native_authority(self, session, *, single_successor=False, reserve_page=False):
         """Bind an early catalog step to the fresh native pair and the prepared route."""
         state = session.state
         if (not timed_refill_allowed(state) or state['phase'] != 'playing' or state.get('resumeBlocked')
@@ -1353,7 +1361,7 @@ class RollingQueue:
         index = state['index']
         upcoming = tuple(row['id'] for row in state['order'][index:])
         plan = session.state.get('executionPlan') or {}
-        eligible_count = (2, 3) if single_successor else (3,)
+        eligible_count = range(2,7) if reserve_page else (2, 3) if single_successor else (3,)
         if len(upcoming) not in eligible_count or not plan.get('applied') or tuple(plan.get('orderIds', ())[index:]) != upcoming:
             return None
         try:
@@ -1626,7 +1634,8 @@ class RollingQueue:
                                      or tuple(row['id'] for row in current['order'])!=expected_order):
                             raise BridgeError('The native fallback lost its playback window. The playing queue was kept.')
                         if ((kind or genres) and early_authority
-                                and self.early_native_authority(session, single_successor=bool(genres)) != early_authority):
+                                and self.early_native_authority(session, single_successor=bool(genres),
+                                                               reserve_page=reserve_supply) != early_authority):
                             raise RollingCatalogRevoked()
 
                 job.authorize = authorize

@@ -255,6 +255,9 @@ class SeededSet:
             stack.enter_context(patch.object(opening, '_musicbrainz_recordings', self.catalog.historical_page))
             stack.enter_context(patch.object(opening, '_HISTORICAL_CATALOG', opening._HistoricalCatalog()))
             stack.enter_context(patch.object(vdj_session, 'track_seconds', lambda: self.entry_seconds))
+            if self.case.get('timedOpening'):
+                stack.enter_context(patch.dict(os.environ,
+                    {'HYPHY_ENGINE_ROLLING_ENTRY_CADENCE':str(self.entry_seconds)}))
             self.session.state['secondsPerTrack'] = self.entry_seconds
             return self.drive(timeout)
 
@@ -264,12 +267,18 @@ class SeededSet:
         self.agent.message(self.case['prompt'], source=self.request_source, message_id=self.case['id'],
                            approved=True, approve_preparation=True)
         deadline = perf_counter()+timeout
+        quiet_since = None
         while perf_counter() < deadline:
             self.agent.tick()
             workers = (self.session.worker, self.agent.worker)
-            if not any(worker and worker.is_alive() for worker in workers):
-                if not (self.agent.curated_job or self.agent.awaiting_catalog or self.agent.playback_pending()):
-                    break
+            work_in_progress = any(worker and worker.is_alive() for worker in workers)
+            work_in_progress |= bool(self.agent.curated_job or self.agent.awaiting_catalog or self.agent.playback_pending())
+            if work_in_progress:
+                quiet_since = None
+            elif quiet_since is None:
+                quiet_since = perf_counter()
+            elif perf_counter() - quiet_since >= .08:
+                break
             sleep(.002)
         else:
             self.stop_reason = 'worker deadline exceeded'
@@ -374,6 +383,9 @@ class SeededSet:
         return {
             'case':self.case['id'], 'request':self.case['prompt'], 'status':'pass' if all(scope_checks.values()) else 'fail',
             'source': self.request_source, 'entrySeconds': self.entry_seconds,
+            'timedOpening': self.case.get('timedOpening', False),
+            'receiptStatus': (self.agent.playback_request or {}).get('status'),
+            'receiptDetail': (self.agent.playback_request or {}).get('message'),
             'score': score, 'scoreBreakdown': scores, 'scoreScope': EVIDENCE_SCOPE,
             'targetHandoffs':self.handoffs, 'verifiedHandoffs':len(confirmed), 'fixtureStarts':len(started),
             'fixtureStartCommands':len(commands),
@@ -405,6 +417,7 @@ def main():
     parser.add_argument('--handoffs',type=int,choices=(15,30,40),default=40)
     parser.add_argument('--fixtures', type=Path, default=PROMPTS, help='A generated or authored prompt corpus.')
     parser.add_argument('--all', action='store_true', help='Run every prompt in the selected corpus.')
+    parser.add_argument('--timed-opening', action='store_true', help='Exercise supported timed rolling openers.')
     parser.add_argument('--entry-seconds', type=int, choices=(30,60),
                         help='Use the same entry interval for every selected fixture.')
     parser.add_argument('--workers', type=int, default=1, help='Process fixtures independently in parallel, up to eight.')
@@ -429,9 +442,11 @@ def main():
         for row in records
     ):
         parser.error('Prompt IDs must be distinct and playback settings valid.')
-    if options.entry_seconds is not None:
-        for row in records:
+    for row in records:
+        if options.entry_seconds is not None:
             row['entrySeconds'] = options.entry_seconds
+        if options.timed_opening:
+            row['timedOpening'] = True
     selection = options.case or (list(corpus) if options.all else DEFAULT_CASES)
     if options.seed is not None:
         rng = Random(options.seed)
@@ -461,6 +476,8 @@ def main():
                    '--fixtures', str(fixtures)]
         if options.entry_seconds is not None:
             command += ['--entry-seconds', str(options.entry_seconds)]
+        if options.timed_opening:
+            command += ['--timed-opening']
         if options.drop_after is not None:
             command += ['--drop-after', str(options.drop_after)]
         try:

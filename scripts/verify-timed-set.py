@@ -2,6 +2,7 @@
 """Observe a real Hyphy Engine set. Optionally start an approved native rehearsal."""
 import argparse
 import json
+from math import isfinite
 import sys
 import time
 from urllib.error import HTTPError
@@ -23,6 +24,21 @@ def request(path, body=None, token=None):
         raise RuntimeError(json.load(exc).get('error', exc.reason)) from None
 
 
+def verified_treble(row, controls):
+    stage = row.get('shortFade') or {}
+    if 'outgoingTreble' not in stage:
+        return any(sample['outgoing']['eq_high_freq'] <= .30 for sample in controls)
+    proof = stage['outgoingTreble']
+    if not isinstance(proof, dict) or proof.get('status') != 'verified' or not controls:
+        return False
+    value, fader, sampled = (proof.get(field) for field in ('value','crossfader','sampledAt'))
+    start, finish = stage.get('finalDispatchedAt'), row.get('completedAt')
+    outgoing = controls[-1].get('outgoingDeck')
+    return (type(outgoing) is int and type(proof.get('deck')) is int and proof['deck'] == outgoing
+            and all(type(number) in (int,float) and isfinite(number) for number in (value,fader,sampled,start,finish))
+            and 0 <= value <= .30 and .05 < fader < .95 and start < sampled < finish)
+
+
 def handoff_checks(row, previous, requested_interval, loop_strategy="outgoing", *, tolerance=10):
     samples = row.get('samples', [])
     controls = row.get('mixerSamples', [])
@@ -34,7 +50,7 @@ def handoff_checks(row, previous, requested_interval, loop_strategy="outgoing", 
     bass_readback = bool(controls and
                          min(s['outgoing']['eq_low_freq'] for s in controls) <= .03 and
                          max(s['incoming']['eq_low_freq'] for s in controls) >= .45)
-    treble_readback = bool(controls and min(s['outgoing']['eq_high_freq'] for s in controls) <= .30)
+    treble_readback = verified_treble(row, controls)
     lead_readback = bool(controls and (
         any(s['leadControl'] == 'stems' and s['outgoing']['stem Vocal'] <= .03
             and s['incoming']['stem Vocal'] >= .45 for s in controls)

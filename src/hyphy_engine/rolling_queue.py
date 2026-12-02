@@ -758,7 +758,10 @@ class RollingQueue:
                 if (not live_candidates and len(requested)==1 and not (strict_era or trajectory or redirect)
                         and discovery_allowed and len(order)-state['index'] <= 2
                         and slack >= TIMED_CATALOG_RESERVE_SECONDS):
-                    live_candidates = self.exact_genre_preparation_leads(session,state,order,style,requested,candidates)
+                    archive_runway = tail_runway if len(order)-state['index']==1 else lookahead_seconds
+                    live_candidates = self.exact_genre_preparation_leads(
+                        session,state,order,style,requested,candidates,
+                        archive_runway=min(slack,archive_runway),eligible=eligible)
                     native_curator_ids = {track['id'] for track in live_candidates}
                 candidates = live_candidates
                 candidates, facts = rank_candidates(candidates, style, order[-5:], order[-5:], lambda track: (
@@ -1054,7 +1057,8 @@ class RollingQueue:
             return  # The next deck sample budgets discovery with the new searching state.
         self.tick(session,slack,lookahead_seconds=lookahead_seconds,tail_runway=tail_runway)
 
-    def exact_genre_preparation_leads(self, session, state, order, style, genres, candidates):
+    def exact_genre_preparation_leads(self, session, state, order, style, genres, candidates, *,
+                                      archive_runway=0, eligible=None):
         """Corroborate ranked native IDs for muted preparation only."""
         ready = getattr(self.hyphy_curator,'ready_native_hints',None)
         loader = session.loader
@@ -1075,16 +1079,22 @@ class RollingQueue:
                 or (state['index']+1 < len(order) and cued.get('loaded') is not True)):
             return []
         previous = credit(order[-1].get('artist'))
+
+        def matches_preparation(track, reference):
+            names = credit(track.get('artist'))
+            return (reference and reference[0] == provider and names and previous.isdisjoint(names)
+                    and timed_catalog_recording(track,folder,style,loader.namespace,requested=genres)
+                    and loader.automatic_preparation_handle(track) is not None)
+
         by_reference = {}
         for track in candidates:
             reference = exact_native_catalog_reference(track['id'],track.get('catalog'))
-            names = credit(track.get('artist'))
-            if (reference and reference[0] == provider and names and previous.isdisjoint(names)
-                    and timed_catalog_recording(track,folder,style,loader.namespace,requested=genres)
-                    and loader.automatic_preparation_handle(track) is not None):
+            if matches_preparation(track,reference):
                 by_reference[reference] = track
         if not by_reference:
-            return []
+            if not callable(eligible) or archive_runway < EXPLICIT_TAIL_RETRY_BUDGET:
+                return []
+            return self.recall_archived_preparation_leads(session,state,order,provider,eligible,matches_preparation)
         leads = ready(state,order,style,refresh_candidates=tuple(by_reference.values()),activity=session.event)
         if not isinstance(leads,(tuple,list)):
             return []
@@ -1094,12 +1104,61 @@ class RollingQueue:
             if not isinstance(reference,tuple) or len(reference)!=2 or not all(isinstance(part,str) for part in reference):
                 continue
             track = by_reference.get(reference)
-            if (track is not None
-                    and normalized(lead.get('title')) == normalized(track.get('title'))
-                    and credit(lead.get('artist')) == credit(track.get('artist'))
-                    and normalized(lead.get('version')) == normalized(track.get('remix'))):
+            if track is not None and self.matches_native_lead(lead,track):
                 found.setdefault(track['id'],track)
         return list(found.values())
+
+    @staticmethod
+    def matches_native_lead(lead, track):
+        return (normalized(lead.get('title')) == normalized(track.get('title'))
+                and credit(lead.get('artist')) == credit(track.get('artist'))
+                and normalized(lead.get('version')) == normalized(track.get('remix')))
+
+    def recall_archived_preparation_leads(self, session, state, order, provider, eligible, matches_preparation):
+        ready = getattr(self.hyphy_curator,'ready_archive_native_hints',None)
+        if not callable(ready):
+            return []
+
+        def scope():
+            current = session.state
+            if (not timed_refill_allowed(current) or current['phase']!='playing' or current.get('resumeBlocked')
+                    or current.get('queuedUpdate') or session.background_job or session.cancel.is_set()):
+                return None
+            try:
+                current_pair = copilot_commands.playing_pair(current)
+            except ValueError:
+                return None
+            plan = current.get('executionPlan') or {}
+            order_ids = tuple(row['id'] for row in current['order'])
+            if not plan.get('applied') or tuple(plan.get('orderIds',())) != order_ids:
+                return None
+            return (timed_reserve_scope(current,session.folder),session._transport_generation,
+                    current['index'],plan.get('id'),order_ids,
+                    tuple((deck['deck'],deck.get('id'),deck.get('loaded')) for deck in current_pair))
+
+        lease = scope()
+        if lease is None:
+            return []
+        excluded = ({row['id'] for row in (*state['candidates'],*order)}
+                    | self.missed | self.measured_fit_misses | set(state.get('draftPreparationMissIds',()))
+                    | {row['trackId'] for row in state.get('recordingAvailability',())})
+        rows = ready(state,order,scope=lease,provider=provider,crate=session.crate,excluded_ids=excluded)
+        if not isinstance(rows,tuple):
+            return []
+        accepted = []
+        for lead, track in rows:
+            ref = exact_native_catalog_reference(track['id'],track.get('catalog'))
+            if (ref is not None and ref==lead.get('native_reference') and track.get('playback_verified') is not False
+                    and eligible(track)
+                    and self.matches_native_lead(lead,track) and matches_preparation(track,ref)):
+                accepted.append(track)
+        if not accepted:
+            return []
+        preserve = (*self.live_matches,*self.verified_references,*self.timed_reserve_matches,*self.related_matches)
+        admitted = session.admit_recalled_metadata(accepted,provider=provider,preserve=preserve,
+                                                  authorize=lambda: scope()==lease)
+        by_id = {row['id']:row for row in session.state['candidates']}
+        return [by_id[tid] for tid in admitted]
 
     @staticmethod
     def matches_era(era, lead, track):

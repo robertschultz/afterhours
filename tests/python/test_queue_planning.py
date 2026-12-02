@@ -3094,6 +3094,91 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_archive_lead_reaches_fresh_spare_preparation_without_browser_actions(self):
+        from hyphy_engine.background_analysis import BackgroundAnalysis
+        from test_preparation_pool import PoolPeer
+
+        session, native, ids, _, roller = self.generic_timed_reserve(explicit=True,genre='Funky House')
+        self.addCleanup(session.crate.close)
+        selected = native['d']['id']
+        for committed in (native['a'],native['b']):
+            session.crate.upsert(committed)
+        session.crate.upsert({**native['c'],'genre':'Funky House','playback_verified':False})
+        session.crate.upsert({**native['d'],'engineChecked':True,'playback_verified':True})
+        wrong_root = {**native['e'],'engine':{**native['e']['engine'],'folder_id':locator_digest('other root')}}
+        session.crate.upsert(wrong_root)
+        session.update(index=1,candidates=[native['a'],native['b']],telemetry={
+            'sampledAt':time.time(),'crossfader':0,'decks':[
+                {'deck':1,'id':ids[1],'playing':True,'loaded':True},
+                {'deck':2,'id':ids[0],'playing':False,'loaded':True}]})
+        curator = HyphyCuratorRefill(enabled=True,clock=lambda:10,artist_relations=Mock())
+        roller.hyphy_curator = curator
+        plan, playing = session.state['executionPlan'], session.state['telemetry']
+        real_read = session.crate.read_exact_metadata
+        owner = threading.current_thread()
+        read_started, finish_read = threading.Event(), threading.Event()
+
+        def worker_read(recording_ids):
+            self.assertIsNot(threading.current_thread(),owner)
+            read_started.set()
+            if not finish_read.wait(2):
+                raise AssertionError('Fixture did not release archive read')
+            return real_read(recording_ids)
+
+        with (patch.object(session.crate,'read_exact_metadata',side_effect=worker_read) as read,
+              patch.object(session,'discover_more',side_effect=BridgeError('Fixture browser closed')) as browse,
+              patch.object(session,'send') as send):
+            try:
+                roller.tick(session,45,tail_runway=25)
+                self.assertIsNone(curator.archive_native_lookup)
+                roller.tick(session,45,tail_runway=45)
+                self.assertTrue(read_started.wait(2))
+                self.assertIsNone(session.state['queuedUpdate'])
+            finally:
+                finish_read.set()
+            earlier = curator.archive_native_lookup
+            result = earlier.future.result(timeout=2)
+            read.assert_called_once_with((selected,))
+            self.assertEqual([row['id'] for _,row in result],[selected])
+            session.cancel.set()
+            try:
+                roller.tick(session,45,tail_runway=45)
+                self.assertIs(curator.archive_native_lookup,earlier)
+                self.assertIsNone(session.state['queuedUpdate'])
+            finally:
+                session.cancel.clear()
+            session.update(entryCadenceRevision=1)
+            roller.tick(session,45,tail_runway=45)
+            replacement = curator.archive_native_lookup
+            self.assertNotEqual(replacement.scope,earlier.scope)
+            self.assertIsNone(session.state['queuedUpdate'])
+            self.assertNotIn(selected,[row['id'] for row in session.state['candidates']])
+            replacement.future.result(timeout=2)
+            browse.reset_mock()
+            with patch.object(session,'hydrate_records',side_effect=AssertionError('No transport hydration')):
+                roller.tick(session,45,tail_runway=45)
+            browse.assert_not_called()
+            send.assert_not_called()
+
+        draft = session.state['queuedUpdate']
+        self.assertEqual(draft['rollingTrackId'],selected)
+        self.assertEqual(draft['timedReserveScope']['source'],'curator-reference')
+        candidate = next(row for row in session.state['candidates'] if row['id']==selected)
+        self.assertNotIn('engineChecked',candidate)
+        self.assertNotIn('playback_verified',candidate)
+        self.assertIs(session.state['executionPlan'],plan)
+        self.assertIs(session.state['telemetry'],playing)
+        self.assertIsNone(session.adopt_queue(1))
+        self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+
+        peer = PoolPeer()
+        with patch.object(BackgroundAnalysis,'step',autospec=True):
+            session.service_background(peer,45)
+        child = session.background_job.jobs[0]
+        self.assertTrue(child.require_fresh_decode)
+        self.assertEqual(child.exact_preparation.value_for(native['d']['engine']['selection_id']), 'netsearch://bp4')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_tail_renews_expired_curator_result_without_retrying_browser_queries(self):
         from concurrent.futures import Future
 

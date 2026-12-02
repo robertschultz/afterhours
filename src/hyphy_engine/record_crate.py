@@ -221,7 +221,7 @@ class RecordCrate:
                 (start_year, end_year)).fetchall()
         return [json.loads(row['metadata']) for row in rows]
 
-    def opening_style_evidence(self, genres, *, limit=48, measured_scope=None):
+    def opening_style_evidence(self, genres, *, limit=48, measured_scope=None, native_scope=None, excluded_ids=()):
         """Retrieve style-tag matches separately from titles that contain genre words."""
         from hyphy_engine.genre_trajectory import genre_label
         wanted = frozenset(genre_label(genre) for genre in genres) - {''}
@@ -244,6 +244,13 @@ class RecordCrate:
                              " AND json_extract(metadata, '$.catalog.provider') = ?"
                              " AND EXISTS (SELECT 1 FROM json_each(origin, '$.sources') WHERE value = 'analysis')")
                 scope_params = (now - OPENING_ANALYSIS_AGE, now, folder, provider)
+            elif native_scope is not None:
+                scope_sql = (" AND json_extract(metadata, '$.engine.folder_id') = ?"
+                             " AND json_extract(metadata, '$.catalog.provider') = ?")
+                scope_params = native_scope
+            if excluded_ids:
+                scope_sql += ' AND id NOT IN (SELECT value FROM json_each(?))'
+                scope_params += (_json(sorted(excluded_ids)),)
             rows = self.db.execute(
                 f"SELECT metadata FROM records WHERE json_extract(metadata, '$.genre') IN ({controls}) "
                 + scope_sql + " ORDER BY analysis_status='analyzed' DESC, last_seen DESC LIMIT ?",

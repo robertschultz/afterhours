@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import re
 from urllib.parse import parse_qs, urlsplit
 
-from hyphy_engine.catalog import locator_digest, recording_digest
+from hyphy_engine.catalog import locator_digest, recording_digest, recording_id
 
 
 @dataclass(frozen=True)
@@ -57,6 +57,19 @@ def exact_native_catalog_reference(recording_id, reference):
         if (catalog_reference(locator) == (source, track_id)
                 and recording_digest(recording_id, namespace='virtualdj') == locator_digest(locator)):
             return source.id, track_id
+    return None
+
+
+def native_recording_id(reference):
+    """Map a supported exact provider edition to its opaque native ID."""
+    if not isinstance(reference,tuple) or len(reference)!=2:
+        return None
+    provider, track_id = reference
+    source = next((item for item in SOURCES.values() if item.id==provider),None)
+    if source and isinstance(track_id,str):
+        locator = f'netsearch://{source.prefix}{track_id}'
+        if catalog_reference(locator) == (source,track_id):
+            return recording_id('virtualdj',locator_digest(locator))
     return None
 
 

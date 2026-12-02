@@ -27,6 +27,7 @@ from hyphy_engine.track_metadata import repeats_work, work_history
 LOG = logging.getLogger(__name__)
 MAX_VERIFIED_REFERENCES = 128
 NATIVE_MISSES_BEFORE_FALLBACK = 2
+EXPLICIT_GENRE_NATIVE_ANCHORS = 3
 ORDINARY_RELATED_SEARCH_SECONDS = 4
 ORDINARY_RELATED_MAX_ROWS = 4
 ORDINARY_TAIL_CATALOG_SECONDS = 8
@@ -275,7 +276,8 @@ class RollingQueue:
         self.trajectory_scope = None
         self.trajectory_probe_index = None
         self.trajectory_pages = {}
-        self.opening_genre_cursor = None, 0
+        self.opening_genre_scope = None
+        self.opening_genre_pages = {}
         self.timed_reserve_scope = None
         self.timed_reserve_matches = {}
         self.ordinary_peer_attempt = None
@@ -1382,6 +1384,34 @@ class RollingQueue:
         # Fresh public performer names must not monopolize fallback attempts.
         return (*genres,*anchors,*artists) if self.native_fallback_round%2 else (*artists,*genres,*anchors)
 
+    @staticmethod
+    def native_genre_anchors(order, folder, provider, genres):
+        from hyphy_curator.opening import opening_genre_matches
+
+        verified = []
+        for row in reversed(order[-EXPLICIT_GENRE_NATIVE_ANCHORS:]):
+            reference = exact_native_catalog_reference(row['id'], row.get('catalog'))
+            if ((row.get('engine') or {}).get('folder_id') == folder and reference
+                    and reference[0] == provider and opening_genre_matches(genres, (row.get('genre') or '',))):
+                verified.append(row)
+        return [str(row.get(field) or '').strip() for field in ('label', 'artist') for row in verified]
+
+    def update_opening_genre_pages(self, scope, job):
+        if scope != self.opening_genre_scope:
+            self.opening_genre_scope = scope
+            self.opening_genre_pages.clear()
+        if not (job and job.done and job.genre_page and job.genre_page[:-1] == scope):
+            return
+        offset = job.genre_page_next
+        backoff = None
+        if job.genre_page_exhausted:
+            offset = None
+        elif offset <= job.genre_page_start:
+            # Keep no-progress backoff even if an exact lookup replaces this job.
+            offset = job.genre_page_start
+            backoff = job.genre_page_index, job.deadline + job.seconds, job.clock
+        self.opening_genre_pages[job.genre_page] = offset, backoff
+
     def start_timed_reserve_page(self, session, state, order, style):
         authority = self.early_native_authority(session, reserve_page=True)
         return bool(authority and authority[0] != self.early_native_slot
@@ -1446,7 +1476,15 @@ class RollingQueue:
             genres = (style,)
         if genres and not (state.get('catalogFolder') or {}).get('id'):
             return False
+        genre_source = None
+        recover_genre = bool(timed_set and opening_genres and low_reserve and not exact_subject
+                             and self.exact_native_misses >= NATIVE_MISSES_BEFORE_FALLBACK)
         if genres:
+            if recover_genre:
+                folder = state['catalogFolder']['id']
+                genre_source = next((ref[0] for row in reversed(order)
+                                     if (row.get('engine') or {}).get('folder_id') == folder
+                                     and (ref := exact_native_catalog_reference(row['id'], row.get('catalog')))), None)
             if not (reserve_supply or inferred_genre_page):
                 from hyphy_curator.opening import opening_genre_matches
             if timed_set and not direction_limit:
@@ -1454,21 +1492,7 @@ class RollingQueue:
             genre_page_scope = (*playback_feedback_scope(state), dj_settings.selection_epoch(state), genres)
             if reserve_supply:
                 genre_page_scope = (*genre_page_scope, timed_reserve_scope(session.state,session.folder))
-            if self.opening_genre_cursor[0] != genre_page_scope:
-                self.opening_genre_cursor = genre_page_scope, 0
-            previous_job = session.catalog_job
-            if (previous_job and previous_job.done
-                    and previous_job.genre_page == genre_page_scope):
-                next_offset = previous_job.genre_page_next
-                if previous_job.genre_page_exhausted:
-                    next_offset = None
-                elif next_offset <= previous_job.genre_page_start:
-                    # A yielded or unavailable catalog did not establish end
-                    # of results. Retry under the next slot or after backoff.
-                    waiting = (state['index'] == previous_job.genre_page_index
-                               and previous_job.clock() < previous_job.deadline + previous_job.seconds)
-                    next_offset = None if waiting else previous_job.genre_page_start
-                self.opening_genre_cursor = genre_page_scope, next_offset
+            self.update_opening_genre_pages(genre_page_scope, session.catalog_job)
         if trajectory and (not trajectory['canDiscover'] or not (state.get('catalogFolder') or {}).get('id')
                            or not ordinary_curator_allowed(state)):
             return False
@@ -1512,7 +1536,9 @@ class RollingQueue:
             if (genres and not ordinary_reservation and only_leads is None
                     and (timed_set or (not lookahead and not self.pending_curator(
                         state,order,style,timed_set,low_reserve)))):
-                terms = list(genres[:1])
+                terms = list(genres if recover_genre else genres[:1])
+                if genre_source:
+                    terms.extend(self.native_genre_anchors(order, state['catalogFolder']['id'], genre_source, genres))
         elif timed_set and not exact_subject:
             suggestions = DISCOVERY.hints(style, order, searched=self.searched) if style in HOUSE_STYLES else []
             terms = [f"{row['artist']} {row['title']}" for row in suggestions] + terms
@@ -1539,13 +1565,22 @@ class RollingQueue:
         # bounded explicit genre fallback.
         if genre_request:
             terms = [style]
-        standard = [(term,None) for term in (*identified,*(terms if only_leads is None else ()))]
+        native_terms = terms if only_leads is None else ()
+        # Exact suggestions can keep refreshing faster than the native queue
+        # can verify them. Give a bounded same-style page the next tail window.
+        probes = (*native_terms, *identified) if recover_genre else (*identified, *native_terms)
+        standard = [(term, None) for term in probes]
         searched = genre_window['searched'] if genre_request else self.searched
         for term, kind in (*fallback,*standard):
             key = normalized(term)
             genre_page = bool(genres and term not in identified)
             if genre_page:
-                page, offset = self.opening_genre_cursor
+                page = (*genre_page_scope, key)
+                offset, backoff = self.opening_genre_pages.get(page, (0, None))
+                if backoff:
+                    retry_index, retry_at, clock = backoff
+                    if state['index'] == retry_index and clock() < retry_at:
+                        continue
             else:
                 page = ((state['catalogFolder']['id'],key) if trajectory and key in trajectory['genres']
                         and term not in identified else None)
@@ -1556,8 +1591,15 @@ class RollingQueue:
             if not genre_page:
                 searched.add(key)
             target = state.get('quickTargetBpm') or tail['bpm']
-            query = (session.catalog.keywords(identified[term]['title'])
-                     if (dated_curator or genres) and term in identified else term)
+            if (dated_curator or genres) and term in identified:
+                lead = identified[term]
+                # A generic title can occupy an entire provider result window
+                # without the proposed recording. A known native id still uses
+                # the short title lookup, with exact identity checked below.
+                precise = timed_set and opening_genres and not lead.get('native_reference')
+                query = session.catalog.keywords(term, lead['title']) if precise else session.catalog.keywords(lead['title'])
+            else:
+                query = term
             if not query:
                 continue
             try:
@@ -1572,6 +1614,10 @@ class RollingQueue:
                     job.era_recording = lead.get('recording_lead')
                 else:
                     linked = lead.get('native_reference') or session.catalog.linked_reference(lead)
+                    if linked and timed_set and opening_genres and not lead.get('native_reference'):
+                        anchor = exact_native_catalog_reference(tail['id'], tail.get('catalog'))
+                        if anchor and anchor[0] != linked[0]:
+                            linked = None
                     job.feedback_scope = playback_feedback_scope(state)
                     job.set_rolling_seed(lead['artist'], lead['title'], version=lead.get('version'),
                                          exact_credits=True, linked_provider_reference=linked,
@@ -1598,6 +1644,9 @@ class RollingQueue:
                     row['id'] not in used and not previous & credit(row.get('artist'))
                     and not repeats_work(row,used_works)
                     and timed_catalog_identity(row,folder,session.loader.namespace)
+                    and (not (recover_genre and genre_page and genre_source)
+                         or (witness := exact_native_catalog_reference(row['id'], row.get('catalog')))
+                         and witness[0] == genre_source)
                     and not curated_opening.short_or_overlong(row)
                     and (timed_catalog_recording(row,folder,style,session.loader.namespace)
                          if reserve_supply or inferred_genre_page
@@ -1708,7 +1757,7 @@ class RollingQueue:
                     job.max_rows = 12
                     job.seconds = 18
             reason = {'reason':'native-reserve'} if reserve_supply else {}
-            if inferred_genre_page:
+            if inferred_genre_page or recover_genre and genre_page:
                 reason = {'reason':'native-style-page'}
                 session.event(f'Checking the next catalog page for {style} recordings that fit this set.',
                               'hyphy-curator-discovery', stage=reason['reason'])

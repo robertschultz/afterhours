@@ -36,12 +36,26 @@ def timed_catalog_scope(state, folder):
     return (state['id'], state.get('startedAt'), (folder or {}).get('id'),
             state.get('agentDirection'), dj_settings.selection_epoch(state))
 
+
+def timed_reserve_provider(order, folder):
+    """Use the current catalog's last corroborated native provider."""
+    if not folder:
+        return None
+    return next((reference[0] for row in reversed(order)
+                 if (row.get('engine') or {}).get('folder_id')==folder
+                 and (reference := exact_native_catalog_reference(row['id'],row.get('catalog')))), None)
+
+
 def timed_reserve_scope(state, folder):
     """Metadata from an authorized reserve page belongs to this running set."""
     command = state['copilot'].get('command') or {}
+    genres = state.get('curatorOpeningGenres') or ()
+    genres = (tuple(genre for genre in genres if isinstance(genre,str) and genre.strip())
+              if isinstance(genres,(tuple,list)) else ())
+    provider = timed_reserve_provider(state.get('order') or (), (folder or {}).get('id')) if genres else None
     return (timed_catalog_scope(state, folder), tuple(state.get('entryCadence') or ()),
             state.get('entryCadenceAnchor'), state.get('entryCadenceRevision'),
-            command.get('id'), command.get('status'))
+            command.get('id'), command.get('status'), genres, provider)
 
 
 
@@ -140,6 +154,7 @@ class CatalogSearch:
         self.related_witnesses = {}
         self.timed_reserve_scope = None
         self.timed_reserve_witnesses = {}
+        self.timed_reserve_expires = None
         self.ordinary_tail_witness = None
         self.public_reference = None
         self.resolved_references = {}

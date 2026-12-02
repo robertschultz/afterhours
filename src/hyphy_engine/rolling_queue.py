@@ -18,7 +18,7 @@ from hyphy_engine.queue_planning import finite, transition_cost
 from hyphy_engine.vdj_discovery import (RELATED_PREFETCH_START_SECONDS, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         RollingCatalogRevoked, ordinary_tail_catalog_witness, related_catalog_witness,
                                         timed_catalog_identity, timed_catalog_scope, timed_refill_allowed,
-                                        timed_reserve_catalog_witness, timed_reserve_scope)
+                                        timed_reserve_catalog_witness, timed_reserve_provider, timed_reserve_scope)
 from hyphy_engine.vdj_mixing import camelot_compatible
 from hyphy_engine.vdj_session import song_identity
 from hyphy_engine.track_metadata import repeats_work, work_credits, work_history
@@ -29,6 +29,7 @@ MAX_VERIFIED_REFERENCES = 128
 NATIVE_MISSES_BEFORE_FALLBACK = 2
 EXPLICIT_GENRE_NATIVE_ANCHORS = 3
 NATIVE_GENRE_PAGE_COOLDOWN = 8
+EXPLICIT_RESERVE_WITNESS_SECONDS = 120
 ORDINARY_RELATED_SEARCH_SECONDS = 4
 ORDINARY_RELATED_MAX_ROWS = 4
 ORDINARY_TAIL_CATALOG_SECONDS = 8
@@ -502,10 +503,14 @@ class RollingQueue:
                     self.observe_exact_native_search(catalog,state)
                     relation = getattr(catalog,'related_prefetch',None)
                     early = getattr(catalog,'early_native_authority',None)
-                    if getattr(catalog,'timed_reserve_scope',None) == reserve_scope:
-                        self.timed_reserve_matches.update(catalog.timed_reserve_witnesses)
-                        while len(self.timed_reserve_matches)>MAX_VERIFIED_REFERENCES:
-                            self.timed_reserve_matches.pop(next(iter(self.timed_reserve_matches)))
+                    catalog_reserve = getattr(catalog,'timed_reserve_scope',None)
+                    if catalog_reserve is not None:
+                        if catalog_reserve == reserve_scope:
+                            self.timed_reserve_matches.update(
+                                (key,(witness,catalog.timed_reserve_expires))
+                                for key,witness in catalog.timed_reserve_witnesses.items())
+                            while len(self.timed_reserve_matches)>MAX_VERIFIED_REFERENCES:
+                                self.timed_reserve_matches.pop(next(iter(self.timed_reserve_matches)))
                     elif isinstance(early,tuple):
                         if self.early_native_authority(session, single_successor=timed_genres) == early:
                             early_matches = catalog.seen
@@ -517,15 +522,18 @@ class RollingQueue:
                     proof = self.related_matches.get(row['id'])
                     if proof and proof[1]==related_catalog_witness(row):
                         related_matches[row['id']] = proof[0]
-                if self.timed_reserve_matches and not (timed_genres or requested_era(state) or trajectory
+                if self.timed_reserve_matches and not (requested_era(state) or trajectory
                                                         or genre_redirect.active(state)):
                     try:
                         copilot_commands.playing_pair(session.state)
                     except ValueError:
                         pass  # A changed or unconfirmed physical pair lends no preparation authority.
                     else:
+                        now = monotonic()
                         reserve_matches = {row['id'] for row in state['candidates']
-                                           if self.timed_reserve_matches.get(row['id']) == timed_reserve_catalog_witness(row)}
+                                           if (proof := self.timed_reserve_matches.get(row['id']))
+                                           and (proof[1] is None or now < proof[1])
+                                           and proof[0] == timed_reserve_catalog_witness(row)}
                 live_matches = self.live_matches | related_matches.keys() | early_matches | reserve_matches
                 if ((not self.timed_limit or self.timed_limit.kind == 'unresolved')
                         and EXPLICIT_ROTATION_LIMIT.search(normalized(state.get('agentDirection')))):
@@ -748,11 +756,14 @@ class RollingQueue:
             # verified tracks cover the next two handoffs. The pool pauses
             # native analysis before the mix and resumes it in the next gap.
             upcoming = len(order) - state['index'] - 1
-            reserve_allowed = (timed_set and max(state['entryCadence']) <= 30 and 1 <= upcoming <= 5
-                               and not (timed_genres or era or trajectory or redirect or direction_limit)
+            cadence_max = max(state.get('entryCadence') or (0,))
+            explicit_reserve = timed_genres and len(genre_brief)==1 and cadence_max<=60 and 2<=upcoming<=5
+            inferred_reserve = not timed_genres and cadence_max<=30 and 1<=upcoming<=5
+            reserve_allowed = (timed_set and (explicit_reserve or inferred_reserve)
+                               and not (era or trajectory or redirect or direction_limit)
                                and discovery_allowed and style in NATIVE_FALLBACK_GENRES
                                and lookahead_seconds > RELATED_PREFETCH_YIELD_SECONDS)
-            if reserve_allowed and upcoming >= 3 and len(candidates) < 2 and not operator_deferred:
+            if reserve_allowed and upcoming >= (2 if timed_genres else 3) and len(candidates) < 2 and not operator_deferred:
                 active_page = (catalog and not catalog.done
                                and getattr(catalog,'timed_reserve_scope',None) == self.timed_reserve_scope
                                and catalog.timed_reserve_scope is not None
@@ -1465,6 +1476,9 @@ class RollingQueue:
             current, cued = copilot_commands.playing_pair(state)
         except ValueError:
             return None
+        if reserve_page and requested_opening_genres(state) and (
+                current.get('loaded') is not True or cued.get('loaded') is not True):
+            return None
         slot = timed_catalog_scope(state,session.folder),index,upcoming
         command = state['copilot'].get('command') or {}
         return (slot,plan.get('id'),current['deck'],cued['deck'],command.get('id'),command.get('status'),
@@ -1499,11 +1513,17 @@ class RollingQueue:
         if self.hyphy_curator.enabled and not (era or genre_request or exact_subject):
             genres = requested_opening_genres(state)
         opening_genres = genres
+        strict_reserve = reserve_supply and bool(opening_genres)
         if reserve_supply:
-            if (not timed_set or not early_authority or genres or era or trajectory or genre_request or direction_limit
+            if (not timed_set or not early_authority or era or trajectory or genre_request or direction_limit
                     or style not in NATIVE_FALLBACK_GENRES):
                 return False
-            genres = (style,)
+            if strict_reserve:
+                if (len(opening_genres)!=1 or max(state['entryCadence']) > 60
+                        or len(order)-state['index']-1 < 2 or requested_era(state)):
+                    return False
+            else:
+                genres = (style,)
         if inferred_genre_page:
             genres = (style,)
         if genres and not (state.get('catalogFolder') or {}).get('id'):
@@ -1512,17 +1532,17 @@ class RollingQueue:
         recover_genre = bool(timed_set and opening_genres and low_reserve and not exact_subject
                              and self.exact_native_misses >= NATIVE_MISSES_BEFORE_FALLBACK)
         if genres:
-            if recover_genre:
+            if recover_genre or strict_reserve:
                 folder = state['catalogFolder']['id']
-                genre_source = next((ref[0] for row in reversed(order)
-                                     if (row.get('engine') or {}).get('folder_id') == folder
-                                     and (ref := exact_native_catalog_reference(row['id'], row.get('catalog')))), None)
+                genre_source = timed_reserve_provider(order,folder)
+                if strict_reserve and not genre_source:
+                    return False
             if not (reserve_supply or inferred_genre_page):
                 from hyphy_curator.opening import opening_genre_matches
             if timed_set and not direction_limit:
                 style = genres[0]
             genre_page_scope = (*playback_feedback_scope(state), dj_settings.selection_epoch(state), genres)
-            if reserve_supply:
+            if reserve_supply or (timed_set and len(opening_genres)==1):
                 genre_page_scope = (*genre_page_scope, timed_reserve_scope(session.state,session.folder))
             self.update_opening_genre_pages(genre_page_scope, session.catalog_job)
         if trajectory and (not trajectory['canDiscover'] or not (state.get('catalogFolder') or {}).get('id')
@@ -1604,7 +1624,7 @@ class RollingQueue:
         native_terms = terms if only_leads is None else ()
         # Exact suggestions can keep refreshing faster than the native queue
         # can verify them. Give a bounded same-style page the next tail window.
-        native_first = recover_genre and not self.opening_genre_exact_turn
+        native_first = (reserve_supply or recover_genre) and not self.opening_genre_exact_turn
         probes = (*native_terms, *identified) if native_first else (*identified, *native_terms)
         standard = [(term, None) for term in probes]
         searched = genre_window['searched'] if genre_request else self.searched
@@ -1679,16 +1699,18 @@ class RollingQueue:
                 if reserve_supply:
                     job.timed_reserve_scope = timed_reserve_scope(session.state,session.folder)
                     job.target = job.quota = 2
+                    if strict_reserve:
+                        job.timed_reserve_expires = job.clock() + EXPLICIT_RESERVE_WITNESS_SECONDS
                 job.rolling_accepts = lambda row: (
                     row['id'] not in used and not previous & credit(row.get('artist'))
                     and not repeats_work(row,used_works)
                     and timed_catalog_identity(row,folder,session.loader.namespace)
-                    and (not (recover_genre and genre_page and genre_source)
+                    and (not ((strict_reserve or recover_genre) and genre_page and genre_source)
                          or (witness := exact_native_catalog_reference(row['id'], row.get('catalog')))
                          and witness[0] == genre_source)
                     and not curated_opening.short_or_overlong(row)
                     and (timed_catalog_recording(row,folder,style,session.loader.namespace)
-                         if reserve_supply or inferred_genre_page
+                         if (reserve_supply and not strict_reserve) or inferred_genre_page
                          else curated_opening.rolling_native_genre_matches(genres,row))
                     and (not native_reference
                          or exact_native_catalog_reference(row['id'],row.get('catalog')) == native_reference))

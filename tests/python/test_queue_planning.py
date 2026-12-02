@@ -2255,6 +2255,32 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['d']['id'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_distinct_refill_excludes_the_exact_manual_program_and_its_other_edition(self):
+        rows=[{**track(key),'title':title,'artist':artist,'genre':'Funky House','duration':300}
+              for key,title,artist in (
+                  ('a','New claimed opener','Opener'),('b','Ready follow-up','Prepared'),
+                  ('c','Manual record','Manual artist'),('d','Manual record (Extended Mix)','Manual artist'),
+                  ('e','Different work','Different artist'))]
+        for index,row in enumerate(rows,1):
+            row['catalog']={'provider':'beatport','track_id':str(index)}
+            row['engine']={'selection_id':locator_digest(f'netsearch://bp{index}')}
+        rows[3]['remix']='Extended Mix'
+        native=self.timed_set(['a','b'],rows=rows,seen=['c','d','e'],index=1)
+        self.session.update(curatorOpeningGenres=['funky house'],entryCadence=[30,60])
+        roller=RollingQueue(Mock(enabled=True,hints=Mock(return_value=()),pending_hints=Mock(return_value=False)))
+        roller.remember_manual_program(native['c'])
+        self.assertTrue(roller.repeats_manual_program({'id':'virtualdj:'+locator_digest('netsearch://ap77'),
+            'title':'Manual record','artist':'Manual artist','catalog':{'provider':'apple-music','track_id':'77'}}))
+        accepts=roller.fresh_native_supply(self.session.state,self.session.state['order'],'house',
+                                          self.session.folder['id'],self.session.loader.namespace)
+        self.assertEqual([key for key in 'cde' if accepts(native[key])],['e'])
+        order=[native[k]['id'] for k in 'ab']
+        self.session.state['executionPlan']['orderIds']=order
+        roller.tick(self.session,35,tail_runway=35)
+        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],native['e']['id'])
+        self.assertEqual([row['id'] for row in self.session.state['order']],order)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_disco_reuses_verified_composite_tags_without_artist_or_work_repeats(self):
         composite = 'Nu Disco / Disco'
         rows = []

@@ -249,6 +249,8 @@ class OrdinaryTailRetry:
 class RollingQueue:
     def __init__(self, discovery: DiscoveryHints | None = None):
         self.hyphy_curator = discovery if discovery is not None else NoDiscovery()
+        self.manual_program_id = None
+        self.manual_program_work = set()
         self.searched = set()
         self.missed = set()
         self.live_matches = set()
@@ -284,6 +286,16 @@ class RollingQueue:
         self.ordinary_peer_attempt = None
         self.ordinary_peer_window = None
         self.ordinary_tail_retry = None
+
+    def remember_manual_program(self, track):
+        """Keep the recording already heard before taking over out of automatic picks."""
+        self.manual_program_id=track['id']
+        self.manual_program_work=work_credits(track)[0]
+
+    def repeats_manual_program(self, track):
+        if self.manual_program_id is None:
+            return False
+        return track.get('id')==self.manual_program_id or bool(work_credits(track)[0] & self.manual_program_work)
 
     def prefetch_opening_hints(self, session):
         """Start read-only discovery while the isolated opener scan is running."""
@@ -331,6 +343,7 @@ class RollingQueue:
 
         def accepts(row):
             return (row['id'] not in used and song_identity(row)[0] not in titles
+                    and not self.repeats_manual_program(row)
                     and not repeats_work(row,history)
                     and (not self.measured_fit_works or not work_credits(row)[0] & self.measured_fit_works)
                     and timed_catalog_recording(row,folder,style,namespace))
@@ -549,6 +562,7 @@ class RollingQueue:
                     style = requested[0] if requested else timed_style(state, staged[-1],direction_limit)
                     available = [row for row in state['candidates'] if row['id'] in live_matches and row['id'] not in used
                                  and song_identity(row)[0] not in titles and not repeats_work(row, staged_work)
+                                 and not self.repeats_manual_program(row)
                                  and timed_catalog_recording(row,self.timed_scope[2],style,session.loader.namespace,
                                                              requested=requested)
                                  and (not direction_limit or direction_limit.matches(row))]
@@ -638,6 +652,7 @@ class RollingQueue:
                     return False
                 return (identity not in unavailable and identity not in ids and identity not in self.missed
                         and song_identity(track)[0] not in titles
+                        and (operator or not self.repeats_manual_program(track))
                         and (operator or (identity not in self.measured_fit_misses
                                          and (not self.measured_fit_works
                                               or not work_credits(track)[0] & self.measured_fit_works)))
@@ -1202,7 +1217,8 @@ class RollingQueue:
             names = credit(lead['artist'])
             term = f"{lead['artist']} {lead['title']}"
             key = normalized(term)
-            if names and names.isdisjoint(previous) and key and key not in self.searched and len(term)<=95 and ';' not in term:
+            if (names and names.isdisjoint(previous) and key and key not in self.searched
+                    and len(term)<=95 and ';' not in term and not self.repeats_manual_program(lead)):
                 break
         else:
             pending = getattr(self.hyphy_curator,'pending_hints',None)
@@ -1297,6 +1313,7 @@ class RollingQueue:
 
         def fresh(row):
             return (row['id'] not in used and song_identity(row)[0] not in used_titles
+                    and not self.repeats_manual_program(row)
                     and timed_catalog_identity(row,folder,namespace)
                     and (timed_genre(row.get('genre'))==genre or bool(families & ordinary_families(row.get('genre'))))
                     and (not self.measured_fit_works or not work_credits(row)[0] & self.measured_fit_works)
@@ -1371,6 +1388,7 @@ class RollingQueue:
 
         job.rolling_accepts = lambda row: (row['id'] not in staged_ids and artist_matches(row,relation.name)
                 and not previous & credit(row.get('artist'))
+                and not self.repeats_manual_program(row)
                 and (fresh(row) if fresh else timed_catalog_recording(row,scope[2],style,session.loader.namespace))
                 and (not direction_limit or direction_limit.matches(row)))
         self.related_attempt = attempt
@@ -1544,6 +1562,8 @@ class RollingQueue:
             leads = tuple(lead for lead in leads if opening_genre_matches(genres, lead.get('genres') or ()))
         if self.measured_fit_works:
             leads = tuple(lead for lead in leads if not work_credits(lead)[0] & self.measured_fit_works)
+        if self.manual_program_id is not None:
+            leads = tuple(lead for lead in leads if not self.repeats_manual_program(lead))
         if direct_neighbor and sourced and self.search_related(session,state,order,style,sourced,None):
             return True
         identified = {f"{lead['artist']} {lead['title']}": lead for lead in leads}
@@ -1804,6 +1824,10 @@ class RollingQueue:
                 job.reuse_matches = True
                 job.target = job.quota = 1
                 job.max_rows = 12
+            if self.manual_program_id is not None:
+                accepts = job.rolling_accepts
+                job.rolling_accepts = lambda row: (not self.repeats_manual_program(row)
+                                                    and (accepts is None or accepts(row)))
             if not lookahead:
                 session.update(rollingQueue={'status': 'searching', 'term': term, **reason})
             return True

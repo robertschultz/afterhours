@@ -160,6 +160,102 @@ class CuratedOpeningTests(unittest.TestCase):
             self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'off')
         self.resolver.assert_not_called()
 
+    def test_manual_chat_and_talk_look_up_the_opener_before_replacing_the_playing_deck(self):
+        for source in ('typed','voice'):
+            with self.subTest(source=source):
+                self.agent.disable()
+                if source=='voice':
+                    self.agent.enable(True,seconds=60,requests=5,talk=True)
+                self.session.update(telemetry=None)
+                lead='off' if source=='typed' else 'all'
+                self.session.restore_lead_mode(lead)
+                manual=self.native_opening('What I started','netsearch://bp99')
+                opener=self.native_opening()
+                self.session.update(phase='takeover',order=[manual],telemetry={'crossfader':.5,'decks':[
+                    {'deck':1,'playing':True,'id':manual['id']},{'deck':2,'playing':False}]})
+                scope={'deck':1,'id':manual['id'],'crossfader':.5}
+                witness={**scope,'incomingDeck':2,'incomingId':None,'deckCount':4}
+                with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                      patch.object(self.session,'capture_manual_opening',return_value=witness) as capture,
+                      patch.object(self.session,'discover_more') as discover,
+                      patch.object(self.session,'start_rolling_opening') as start):
+                    message_id=f'manual-active-{source}'
+                    state=self.agent.message('play a funky house set',source=source,message_id=message_id,
+                                             approved=True,approve_preparation=source=='typed')
+                    capture.assert_called_once_with(scope)
+                    request=state['playbackRequest']
+                    self.assertEqual((request['id'],request['status']),(message_id,'choosing'))
+                    self.assertEqual(self.session.snapshot()['order'],[manual])
+                    self.assertEqual(self.session.snapshot()['copilot']['leadMode'],lead)
+                    self.assertTrue(self.session.snapshot()['telemetry']['decks'][0]['playing'])
+                    self.assertEqual(discover.call_args.kwargs['manual_playing'],scope)
+                    discover.call_args.kwargs['authorize']()
+                    start.assert_not_called()
+                    folder=opener['engine']['folder_id']
+                    self.session.folder={'id':folder,'name':'Beatport'}
+                    self.session.update(candidates=[manual,opener],catalogSearch={'status':'complete','folder':folder,
+                        'openingNonce':request['firstRecordSearch'],'firstPlayableId':opener['id'],'foundIds':[opener['id']]})
+                    self.agent.tick(force=True)
+                    start.assert_called_once()
+                    self.assertEqual(start.call_args.args,(opener['id'],))
+                    self.assertEqual(start.call_args.kwargs['manual_playing'],witness)
+                    start.call_args.kwargs['authorize_request']()
+                    self.agent.generation+=1
+                    with self.assertRaisesRegex(BridgeError,'request changed'):
+                        start.call_args.kwargs['authorize_request']()
+
+    def test_manual_request_never_searches_after_the_outgoing_record_changed(self):
+        self.session.restore_lead_mode('off')
+        outgoing=self.native_opening('Operator selection','netsearch://bp101')
+        changed=self.native_opening('Operator changed selection','netsearch://bp102')
+        first={'deck':1,'id':outgoing['id'],'playing':True}
+        self.session.update(telemetry={'crossfader':0,'decks':[first]})
+        future=Future()
+        with (patch('hyphy_engine.curated_opening.begin',return_value=future),
+              patch.object(self.session,'capture_manual_opening',return_value={'id':outgoing['id']}),
+              patch.object(self.session,'discover_more') as discover,
+              patch.object(self.session,'start_rolling_opening') as start):
+            self.agent.message('play a funky house set',source='voice',message_id='manual-changing',approved=True)
+            self.session.update(telemetry={'crossfader':0,'decks':[{**first,'id':changed['id']}]})
+            future.set_result(opening())
+            self.agent.tick(force=True)
+        self.assertEqual(self.agent.snapshot()['playbackRequest']['status'],'failed')
+        self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'off')
+        discover.assert_not_called()
+        start.assert_not_called()
+
+    def test_manual_shortlist_retains_the_previous_queue_and_can_leave_a_service_subfolder(self):
+        self.session.restore_lead_mode('off')
+        child='beatport:/Top 100'
+        self.session.folder={'id':identity(child),'name':'Top 100'}
+        manual=self.native_opening('Manual record','netsearch://bp99')
+        scope={'deck':1,'id':manual['id'],'crossfader':0}
+        self.session.update(phase='takeover',order=[manual],telemetry={'crossfader':0,'decks':[
+            {'deck':1,'playing':True,'id':manual['id']},{'deck':2,'playing':False}]})
+        jobs=[]
+        def make_job(*args,**kwargs):
+            job=CatalogSearch(*args,clock=lambda:self.now,**kwargs)
+            jobs.append(job)
+            return job
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'capture_manual_opening',return_value=scope),
+              patch('hyphy_engine.vdj_session.CatalogSearch',side_effect=make_job),
+              patch.object(self.session,'_launch',side_effect=lambda _,phase:self.session.update(active=True,phase=phase))):
+            self.agent.message('play a funky house set',source='voice',message_id='browse-manual',approved=True)
+        job,=jobs
+        root='beatport:'
+        peer=BrowserPeer(child,{root:(
+            ('netsearch://bp99','Exact opener (Club Mix)',300_000,'The Fixture',1998),
+            ('netsearch://bp11','Exact opener (Club Mix)',300_000,'The Fixture',1998),
+        )})
+        for _ in range(30):
+            job.step(peer)
+            if job.done:break
+            self.now+=.25
+        self.assertEqual(job.first_playable,'virtualdj:'+identity('netsearch://bp11'))
+        self.assertEqual(self.session.snapshot()['order'],[manual])
+        self.assertEqual(peer.commands[:2],[(child,'browser_gotofolder "beatport:"'),(root,'search "Exact opener"')])
+
     def test_optional_paid_session_curation_does_not_enable_manual_booth(self):
         self.session.restore_lead_mode('off')
         state=self.agent.message('play a funky house set',source='typed',message_id='paid-manual',

@@ -14,7 +14,7 @@ from hyphy_engine.playback import Action, PlaybackError as BridgeError, as_bool
 from hyphy_engine.vdj_mixing import TransitionMixer
 from hyphy_engine.background_analysis import SpareLoadIdentityUnconfirmed
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
-from hyphy_engine import copilot_commands, cue_planner, opening_recovery, tempo_planner
+from hyphy_engine import copilot_commands, cue_planner, deck_rotation, opening_recovery, tempo_planner
 from hyphy_engine.deck_rotation import TWO
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
@@ -341,12 +341,69 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         raise OpeningHandoffHeld(str(exc)) from exc
 
 
+def start_manual_and_prepare(session, client, order, startup, snapshot, outgoing, authorize_request, rolling):
+    from hyphy_engine.manual_opening import replace
+    from hyphy_engine.vdj_session import number
+
+    first = order[0]
+    control = snapshot['copilot']
+    folder_id = (snapshot.get('catalogFolder') or {}).get('id')
+
+    def authorize():
+        authorize_request()
+        session.check()
+        state = session.state
+        live = state['copilot']
+        if (state['id']!=snapshot['id'] or not state['active'] or state['phase']!='loading'
+                or (state.get('startup') or {}).get('id')!=startup['id'] or state.get('resumeBlocked')
+                or (session.folder or {}).get('id')!=folder_id or [row['id'] for row in state['order']]!=[first['id']]
+                or live.get('mode')!=control.get('mode') or live.get('held')
+                or live.get('selectionEpoch')!=control.get('selectionEpoch') or live.get('command')!=control.get('command')):
+            raise BridgeError('The manual handoff lost authority. Check playback before trying again.')
+
+    session.update(startup=copy.deepcopy(startup),index=0,phase='loading',
+                   message='Loading the requested opener on the other deck.')
+    reading, deck, _, _ = replace(session,client,outgoing,first,folder_id,authorize)
+    current = reading['decks'][deck-1]
+    with session.lock:
+        authorize()
+        if rolling is not None:
+            rolling.remember_manual_program(reading['decks'][outgoing['deck']-1])
+        # The new program begins at the confirmed routing change. Earlier
+        # muted proof and fading should not shorten the first on-air interval.
+        startup.update(status='analyzing',deck=deck,entryBeat=current['beatPosition'],
+                       entrySeconds=current['position'],openingId=first['id'],
+                       playingAt=reading['sampledAt'],targetBpm=current['bpm'])
+        session.active_deck=deck
+        session.state['copilot'].update(mode='leading',held=False)
+        session.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,
+                       phase='playing',mixerBaselines=copy.deepcopy(session.mixer.baselines),
+                       message=f'Playing {first["title"]}. Preparing the next handoff.')
+    session.event('The requested opener replaced the manual recording.','playing',
+                  deck=deck,manualHandoff=True,secondsToPlayback=startup['playingAt']-startup['requestedAt'])
+
+    def observe():
+        session.check()
+        sampled = session.telemetry(client)
+        current = sampled['decks'][deck-1]
+        if (current.get('id')!=first['id'] or current.get('playing') is not True
+                or abs(sampled['crossfader']-deck_rotation.crossfader_end(deck))>.02
+                or any(row.get('playing') is not False for row in sampled['decks'] if row['deck']!=deck)):
+            raise BridgeError('Playback changed after the manual handoff. Background preparation yielded.')
+        duration = number(session.read(client,'duration_ms',deck),1000,86_400_000)/1000
+        return current, duration-current['position']
+
+    return prepare_rolling_opener(session,client,snapshot,startup,order,observe,rolling)
+
+
 def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True,single=False,
-                      replaces_rejected=None,rolling=None):
+                      replaces_rejected=None,rolling=None,manual_playing=None,authorize_request=None):
     from hyphy_engine.vdj_session import NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged,number,validate_order
     s=session;snapshot=s.snapshot();order=copy.deepcopy(requested);skipped=[]
     startup={'id':startup_id or uuid.uuid4().hex,'status':'loading','requestedIds':[t['id'] for t in order],
              'requestedAt':time.time(),'skipped':skipped}
+    if manual_playing:
+        return start_manual_and_prepare(s,client,order,startup,snapshot,manual_playing,authorize_request,rolling)
     try:
         omission=None if single else preview_tail(s.availability,snapshot,order,min(2,len(order)))
         if omission:

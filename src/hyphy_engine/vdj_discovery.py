@@ -85,7 +85,7 @@ class CatalogSearch:
     def __init__(self, session, terms, artist, genre, bpm_min, bpm_max, clock=time.monotonic, recheck_missing=False,
                  external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
                  opening_ready=None, search_services=False, opening_match=False, opening_pick=None,
-                 opening_picks=(), opening_recovery=None):
+                 opening_picks=(), opening_recovery=None, opening_exclude_id=None, opening_previous_order=None):
         self.session=session;self.terms=terms;self.clock=clock;self.folder=None
         self.external_request_id=external_request_id;self.authorize=authorize;self.external_finish=finish
         self.opening_nonce=opening_nonce;self.required_folder=required_folder
@@ -104,6 +104,8 @@ class CatalogSearch:
         self.opening_picks=opening_picks
         self.opening_recovery=opening_recovery
         self.cached_opening_deadline=None
+        self.opening_exclude_id=opening_exclude_id
+        self.opening_previous_order=opening_previous_order
         self.recovery_rows=None
         self.first_playable=None
         self.service_opening_found=False
@@ -322,7 +324,8 @@ class CatalogSearch:
             if self.opening_picks:
                 raise BridgeError('No supported VirtualDJ service root could be verified. Check that a music service is enabled.')
             return False
-        if self.session.state.get('order'):
+        order=tuple(track['id'] for track in self.session.state.get('order',()))
+        if order != (self.opening_previous_order or ()):
             raise BridgeError('The queue changed before the new catalog search. The prepared queue was kept.')
         root=self.service_roots[self.service_index]
         if self.service_navigation is None and current['id']!=self.service_origin:
@@ -439,7 +442,8 @@ class CatalogSearch:
             # Explicit Catalog search adopts the source the operator selected.
             # Automatic set expansion keeps its existing source binding. Every
             # later load still revalidates the exact opaque recording identity.
-            if s.folder and s.folder['id']!=self.folder['id'] and s.snapshot()['order'] and not self.recheck_missing:
+            if (s.folder and s.folder['id']!=self.folder['id'] and s.snapshot()['order']
+                    and self.opening_previous_order is None and not self.recheck_missing):
                 raise BridgeError('Catalog folder changed. The playing queue was kept.')
             with guard:
                 if scoped:authorize()
@@ -541,6 +545,8 @@ class CatalogSearch:
             if matches and self.timed_reserve_scope:
                 matches = (selected['id'] == (track.get('engine') or {}).get('selection_id')
                            and selected.get('detail_read_complete') is not False)
+            if self.opening_exclude_id and track.get('id')==self.opening_exclude_id:
+                matches=False
             if matches and (self.recovery_rows is not None or self.cached_opening_deadline is not None):
                 engine = track.get('engine') or {}
                 matches = (selected['id']==engine.get('selection_id') and engine.get('folder_id')==self.folder['id']

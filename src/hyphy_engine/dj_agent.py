@@ -3231,6 +3231,7 @@ class DJAgent:
         selector=playback_requests.opening_selector(request['intent'],candidates) if not curated else None
         proof = None
         brief = match[2].direction if match else None
+        requested_artist = getattr(brief,'artist',None)
         continuation = match[2].continuation_genres if match else None
         rolling_genres = list(brief.genres if continuation is None else continuation) if brief else []
         if brief and (brief.start_year is not None or brief.end_year is not None):
@@ -3248,6 +3249,7 @@ class DJAgent:
                         raise ValueError('The queue changed before the handoff. The manual recording keeps playing.')
                 self.session.start_rolling_opening(identifier,startup_id=startup_id,
                     expected_session_id=snapshot['id'],expected_folder=folder,
+                    **({'curator_artist':requested_artist} if requested_artist else {}),
                     **({'first_release':proof} if proof else {}),
                     **({'manual_playing':request['manualWitness'],'authorize_request':self.manual_opening_authority(request)}
                        if manual_playing else {}),
@@ -3615,7 +3617,7 @@ class DJAgent:
                         self.settings.state['revision']+=1
                     self.state.update(direction=p['direction'],deferredTracks=[])
                     self.session.update(agentDirection=p['direction'],genreRedirect=None,genreTrajectory=None,timedContinuation=[],
-                                        rollingEra=None,curatorOpeningGenres=[])
+                                        rollingEra=None,curatorOpeningGenres=[],curatorOpeningArtist=None)
                 self.state['deferredTracks']=[t for t in self.state['deferredTracks'] if t['trackId'] not in p['trackIds']]
                 starting=bool(self.playback_request and self.playback_request['status']=='choosing')
                 if paused and not starting and not (latest.get('executionPlan') or {}).get('applied'):

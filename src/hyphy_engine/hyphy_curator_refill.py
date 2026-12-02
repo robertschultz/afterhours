@@ -16,7 +16,7 @@ from hyphy_engine.catalog import recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.native_sources import exact_native_catalog_reference, native_recording_id
 from hyphy_engine.native_sources import linked_apple_recording as linked_apple_recording
-from hyphy_engine.dj_discovery import credit, credited_names, normalized
+from hyphy_engine.dj_discovery import HOUSE_STYLES, credit, credited_names, normalized, style_for
 from hyphy_engine.recording_availability import LIFETIMES, PREVIEW_ONLY
 from hyphy_engine.track_metadata import repeats_work, work_history
 from hyphy_engine.vdj_mixing import camelot_compatible
@@ -37,6 +37,13 @@ LOOKUP_NO_MATCH_TEXT = {
     'providers-unavailable': 'The public catalog sources could not complete this lookup.',
     'query-unsupported': 'The connected catalog sources do not support this kind of search.',
 }
+EXPLICIT_ROTATION_LIMIT = re.compile(r'\b(?:only|solely|exclusively|nothing but|no one else|nobody else|no other artists?|stick (?:to|with)|keep it to)\b')
+GENRE_REDIRECT = re.compile(r'(?:(?:switch|shift|change|move|transition|go)(?: the set)? '
+                            r'(?:from .{1,60}? )?(?:to|into)|genre|new direction) (.+)')
+CHRISTIAN_GENRES = frozenset(('christian','christian gospel','christian and gospel','christian contemporary',
+                              'contemporary christian','christian pop','ccm'))
+DIRECTED_GENRES = frozenset((*HOUSE_STYLES, *CHRISTIAN_GENRES, 'gospel', 'disco', 'funk', 'soul',
+                            'pop', 'hip hop', 'r and b', 'techno', 'trance', 'drum and bass', 'garage'))
 
 
 CatalogRef = tuple[str, str]
@@ -117,10 +124,34 @@ def requested_opening_genres(state):
     return tuple(genre for genre in genres if isinstance(genre, str) and genre.strip())
 
 
+def curated_artist_name(value):
+    if (isinstance(value,str) and 0<len(value.strip())<=120 and ';' not in value
+            and all(character.isprintable() for character in value) and normalized(value)):
+        return value.strip()
+    return None
+
+
+def unqualified_artist(state):
+    artist = curated_artist_name(state.get('curatorOpeningArtist'))
+    if not artist or any(state.get(key) for key in ('curatorOpeningGenres', 'rollingEra', 'curatorGenrePhase',
+                                                    'genreRedirect', 'genreTrajectory')):
+        return None
+    direction = normalized(str(state.get('agentDirection') or '').replace('&', ' and '))
+    literal_genre = re.sub(r'(?: (?:next|now|please|music))+$', '', direction)
+    requested_house_style = style_for(direction)
+    if (EXPLICIT_ROTATION_LIMIT.search(direction) or GENRE_REDIRECT.fullmatch(direction)
+            or literal_genre in DIRECTED_GENRES
+            or (requested_house_style and requested_house_style != style_for(artist))):
+        return None
+    return artist
+
+
 def hint_scope(state, style):
     phase = state.get('curatorGenrePhase') or {}
+    # The source tag and the inferred style belong to the same artist request.
+    style = None if unqualified_artist(state) else style
     return (*playback_feedback_scope(state), dj_settings.selection_epoch(state), style, requested_era(state),
-            requested_opening_genres(state),
+            requested_opening_genres(state), normalized(curated_artist_name(state.get('curatorOpeningArtist'))),
             phase.get('requestId'), phase.get('phaseIndex'), phase.get('genres'))
 
 
@@ -170,6 +201,14 @@ class SearchMemory:
     genre_refresh_after: dict = field(default_factory=dict)
     lookup_retry_after: dict = field(default_factory=dict)
     search: object = None
+    artist_direction: object = None
+
+    def curator(self, brief, radio):
+        from hyphy_curator.rolling import RollingCurator
+
+        return RollingCurator(brief, radio, self.search, catalog=self.catalog, searched_artists=self.searched_artists,
+                              genre_pages=self.genre_pages, genre_refresh_after=self.genre_refresh_after,
+                              lookup_retry_after=self.lookup_retry_after)
 
     def position(self):
         return frozenset(self.searched_artists), self.genre_pages.copy(), self.genre_refresh_after.copy()
@@ -254,23 +293,51 @@ def lookup_activity_facts(receipt, proposed=0, fresh=0):
                              'leadsAlreadySearched':proposed-fresh}}
 
 
+def infer_artist_set_direction(seed, now, memory, constraints):
+    from hyphy_curator.catalog import ArtistRadio
+    from hyphy_curator.curation import RELEASE_GROUP_TAG, SetBrief, infer_direction
+
+    if memory.artist_direction is not None:
+        return ()
+    brief = SetBrief(seed)
+    empty = ArtistRadio('', seed, now, '', (), ())
+    # Use one of the existing two source queries to establish the named
+    # artist's genre. The untrusted opener tag does not contribute a vote.
+    previous = frozenset(normalized(' '.join((*row.artists,row.title))) for row in memory.catalog.values())
+    _, attempts = memory.curator(brief, empty).refill(now, search_budget=1, max_new_tracks=1,
+                                                    excluded_queries=previous)
+    # Different editions or featured-credit spellings of one named work
+    # should not turn one genre observation into multiple artist votes.
+    exact_public_recordings = tuple(replace(track, artists=(seed,)) for track in memory.catalog.values()
+                                    if track.source == 'itunes-store'
+                                    and normalized(seed) in track.credits
+                                    and track.genre_evidence != RELEASE_GROUP_TAG
+                                    and (not track.released_on or track.released_on <= now.date())
+                                    and track.ref not in constraints.unavailable_recordings)
+    direction = infer_direction(brief, exact_public_recordings)
+    if direction.basis == 'artist-catalog':
+        memory.artist_direction = direction
+    return attempts
+
+
 def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints(), phase_genres=(),
-            receipt=None):
+            requested_artist=None, infer_artist_genre=False, receipt=None):
     """Translate the full existing queue into a Hyphy Curator continuation brief."""
     from hyphy_curator.catalog import ArtistRadio, Recording
     from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
-    from hyphy_curator.rolling import RollingCurator
     from hyphy_curator.sources import public_catalog_search
     from hyphy_curator.transition_evidence import PlaybackFeedback
 
     now = datetime.now(timezone.utc)
     seed_names = credited_names(order[0].get('artist'))
-    if not seed_names or not style:
+    requested_artist = curated_artist_name(requested_artist)
+    infer_artist_genre = bool(infer_artist_genre and requested_artist and not phase_genres)
+    if not (requested_artist or seed_names) or (not style and not infer_artist_genre):
         return ()
     verified = [row for row in neighbors if isinstance(row,RelatedArtist) and row.public_seed_id()]
-    full_credit = order[0]['artist'].strip()
-    seed = (full_credit if any(normalized(row.anchor) == normalized(full_credit) for row in verified)
-            else next(iter(seed_names.values())))
+    full_credit = str(order[0].get('artist') or '').strip()
+    seed = requested_artist or (full_credit if any(normalized(row.anchor) == normalized(full_credit) for row in verified)
+                               else next(iter(seed_names.values())))
     family = 'christian' if style in GENRE_FAMILIES['christian'] else style
     genres = phase_genres or GENRE_FAMILIES.get(family, (style,))
     handoff = constraints.handoff_tempo[0] if constraints.handoff_tempo else None
@@ -284,8 +351,6 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
                           (row['genre'],) if row.get('genre') else (), bpm,
                           version=row.get('remix'), camelot=row.get('camelot'))
         selections.append(Selection(track, index * 150, 150, ()))
-    direction = SetDirection('requested', genres, brief.target_bpm)
-    prefix = SetProposal(brief, tuple(selections), 4 * 150, direction)
     sourced = [row for row in verified if normalized(row.anchor) == normalized(seed)]
     if sourced:
         first = sourced[0]
@@ -296,13 +361,19 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
     if memory.search is None:
         memory.search = public_catalog_search()
     before = frozenset(memory.catalog) if receipt is not None else None
-    plan, attempts = RollingCurator(brief, radio, memory.search, catalog=memory.catalog,
-                                    searched_artists=memory.searched_artists, genre_pages=memory.genre_pages,
-                                    genre_refresh_after=memory.genre_refresh_after,
-                                    lookup_retry_after=memory.lookup_retry_after).refill(
-        now, prefix=prefix, max_new_tracks=4, search_budget=2, excluded_queries=excluded,
+    profile_attempts = ()
+    if infer_artist_genre:
+        profile_attempts = infer_artist_set_direction(seed, now, memory, constraints)
+        direction = memory.artist_direction or SetDirection('unresolved', (), brief.target_bpm)
+        brief = replace(brief, genres=())
+    else:
+        direction = SetDirection('requested', genres, brief.target_bpm)
+    prefix = SetProposal(brief, tuple(selections), 4 * 150, direction)
+    plan, attempts = memory.curator(brief, radio).refill(
+        now, prefix=prefix, max_new_tracks=4, search_budget=2-len(profile_attempts), excluded_queries=excluded,
         playback_feedback=PlaybackFeedback(unavailable_recordings=constraints.unavailable_recordings),
     )
+    attempts = (*profile_attempts, *attempts)
     if receipt is not None:
         try:
             receipt.update(public_lookup_receipt(attempts,order,verified,memory,before,excluded))
@@ -589,11 +660,20 @@ class HyphyCuratorRefill:
         self.hints(state, order, style, (), activity=activity, searched=searched, crate=crate)
         return self.future
 
+    def artist_genres(self, state):
+        """Expose only corroborated styles owned by the current artist request."""
+        command = ((state.get('copilot') or {}).get('command') or {}).get('id')
+        if (unqualified_artist(state) and self.scope == hint_scope(state, None)
+                and self.requested_command == command and self.memory.artist_direction):
+            return self.memory.artist_direction.genres
+        return ()
+
     def hints(self, state, order, style, neighbors, *, activity=None, searched=(), crate=None, _native_candidates=None,
               observe_opener=False):
         era = requested_era(state)
         genres = requested_opening_genres(state)
-        if not self.enabled or not order or (not style and not era):
+        artist_scope = unqualified_artist(state)
+        if not self.enabled or not order or not (style or era or artist_scope):
             return ()
         key = hint_key(state, order, style)
         scope, _, constraints = key
@@ -601,9 +681,10 @@ class HyphyCuratorRefill:
         neighbors = () if era else tuple(neighbors)
         excluded = frozenset(searched)
         now = self.clock()
+        command = ((state.get('copilot') or {}).get('command') or {}).get('id')
+        owns_artist_profile = not artist_scope or self.requested_command == command
         if self.future is not None:
             plan = state.get('executionPlan') or {}
-            command = ((state.get('copilot') or {}).get('command') or {}).get('id')
             if (self.pending_key == key and self.requested_plan is None and self.requested_command == command
                     and plan.get('applied') is True):
                 # A read-only prefetch may precede the opening cue plan. Bind
@@ -618,7 +699,8 @@ class HyphyCuratorRefill:
                 return ()  # A native-only result belongs to the muted preparation route.
             prior = self.key[0] if self.key else None
             phase_append = 0 <= now-self.requested_at < PENDING_LOOKUP_SECONDS and phase_hint_current(prior,key)
-            if not (renewing_native or self.requested_native_only) and (self.key == (key,neighbors) or phase_append):
+            if (owns_artist_profile and not (renewing_native or self.requested_native_only)
+                    and (self.key == (key,neighbors) or phase_append)):
                 self.pending_key = None
                 lookup_due = self.memory.scheduled_lookup_due(self.wall_clock())
                 receipt = self.lookup_receipt if self.requested_command == command else {}
@@ -655,12 +737,12 @@ class HyphyCuratorRefill:
                     hold = (not rows and not searched_more and not lookup_due) or now - self.requested_at < RETRY_INTERVAL
                     if fresh or (hold and not ((era or genres) and excluded != self.requested_exclusions)):
                         return fresh
-        if self.scope != scope:
+        if self.scope != scope or not owns_artist_profile:
             self.scope, self.memory = scope, SearchMemory()
         self.key = (key,neighbors)
         self.pending_key = key
         self.requested_at = now
-        self.requested_command = ((state.get('copilot') or {}).get('command') or {}).get('id')
+        self.requested_command = command
         self.requested_plan = (state.get('executionPlan') or {}).get('id')
         self.requested_exclusions = excluded
         self.requested_native_only = renewing_native
@@ -675,6 +757,10 @@ class HyphyCuratorRefill:
         phase_options = {'phase_genres':phase_genres or genres} if phase_genres or genres else {}
         if self.lookup is propose:
             phase_options['receipt'] = receipt
+        if requested_artist := curated_artist_name(state.get('curatorOpeningArtist')):
+            phase_options['requested_artist'] = requested_artist
+        if artist_scope and self.lookup is propose:
+            phase_options['infer_artist_genre'] = True
         if era or genres:
             candidates = tuple(state.get('candidates', ()) if not renewing_native else _native_candidates)
             unavailable = frozenset(row['trackId'] for row in state.get('recordingAvailability', ())

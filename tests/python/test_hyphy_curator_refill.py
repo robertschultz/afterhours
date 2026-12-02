@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.hyphy_curator_refill import (
     HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, PlaybackConstraints, RelatedArtist, SearchMemory,
-    exact_playback_constraints, hint_scope, propose, propose_era, propose_native_genre,
+    exact_playback_constraints, hint_scope, propose, propose_era, propose_native_genre, unqualified_artist,
 )
 from hyphy_engine.native_sources import linked_apple_recording, native_recording_id
 from hyphy_engine.vdj_catalog import VirtualDJCatalog
@@ -24,6 +24,95 @@ def exact_track(key, artist, provider, provider_id, folder='active'):
 
 
 class HyphyCuratorRefillTests(unittest.TestCase):
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_artist_profile_displaces_an_opener_tag_with_same_budget_and_exact_related_results(self):
+        from hyphy_curator.catalog import Recording
+
+        opener = {**exact_track('a','Go Freek, Dom Dolla','beatport','6875201'),
+                  'title':'Define (Club Mix)', 'genre':'Mainstage'}
+        now = datetime.now(timezone.utc)
+        edge = RelatedArtist('John Summit','00000000-0000-0000-0000-000000000002',
+            'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001','Dom Dolla',now)
+
+        def recording(i, title, artists, genre, bpm=124):
+            return Recording('itunes-store',str(i),title,artists,'',(genre,),bpm)
+
+        found = {
+            'Dom Dolla': (
+                recording(1,'Define',('Dom Dolla','Go Freek'),'House'),
+                recording(2,'You',('Dom Dolla',),'House'),
+                recording(3,'Rhyme Dust',('Dom Dolla','MK'),'Dance'),
+                recording(4,'Mixed Only (Mixed)',('Dom Dolla',),'Mainstage'),
+            ),
+            'John Summit': (recording(5,'Make Me Feel',('John Summit',),'Tech House'),
+                            recording(6,'Unrelated Club Track',('John Summit',),'Mainstage')),
+        }
+        catalog = Mock(spec=['search_artist','search_genre'])
+        catalog.search_artist.side_effect = lambda artist, **_: found.get(artist, ())
+        catalog.search_genre.return_value = ()
+        baseline = propose([opener],'mainstage',(edge,),memory=SearchMemory(search=catalog),
+                           excluded=(),requested_artist='Dom Dolla')
+        self.assertEqual([row['title'] for row in baseline],['Unrelated Club Track'])
+        catalog.reset_mock()
+
+        state = {'id':'run','startedAt':1,'curatorOpeningArtist':'Dom Dolla',
+                 'agentDirection':'Put on something by Dom Dolla and mix in some related tracks.'}
+        refill = HyphyCuratorRefill(enabled=True)
+        with patch('hyphy_curator.sources.public_catalog_search',return_value=catalog):
+            self.assertEqual(refill.hints(state,[opener],'mainstage',(edge,)),())
+            worker = refill.future
+            leads = worker.result(timeout=2)
+            self.assertEqual({row['title'] for row in leads},{'Make Me Feel','You'})
+            self.assertEqual(leads[0]['title'],'Make Me Feel')
+            self.assertEqual(refill.artist_genres(state),('house','deep house','tech house'))
+            self.assertEqual(hint_scope(state,'mainstage'),hint_scope(state,'house'))
+            self.assertEqual(refill.hints(state,[opener],'house',(edge,)),leads)
+            self.assertIs(refill.future,worker)
+            self.assertEqual(refill.artist_genres({**state,'startedAt':2}),())
+            self.assertEqual(refill.artist_genres({**state,'copilot':{'command':{'id':'operator'}}}),())
+        self.assertEqual([call.args[0] for call in catalog.search_artist.call_args_list],['Dom Dolla','John Summit'])
+        catalog.search_genre.assert_not_called()
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_artist_profile_keeps_corroborated_gospel_and_rejects_single_or_mixed_style_evidence(self):
+        from hyphy_curator.catalog import Recording
+
+        opener = {**exact_track('a','Forrest Frank','beatport','200'),'title':'LEMONADE','genre':'Christian & Gospel'}
+        now = datetime.now(timezone.utc)
+        edge = RelatedArtist('Related Band','00000000-0000-0000-0000-000000000002',
+            'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001','Forrest Frank',now)
+        rows = (Recording('itunes-store','1','Good Day',('Forrest Frank',),'',('Christian & Gospel',),125),
+                Recording('itunes-store','2','Child of God',('Forrest Frank',),'',('Christian Pop',),124))
+        neighbor = (Recording('itunes-store','3','Worship Recording',('Related Band',),'',('Gospel',),124),
+                    Recording('itunes-store','4','Deep House Recording',('Related Band',),'',('Deep House',),124))
+        catalog = Mock(spec=['search_artist'])
+        duplicate = Recording('itunes-store','5','Good Day (Extended Mix)',
+                              ('Forrest Frank','Guest Vocalist'),'',('Christian & Gospel',),125)
+        mixed = Recording('itunes-store','9','Mixed Recording (Mixed)',('Forrest Frank',),'',('House',),124)
+        for profile, expected in ((rows,{'Worship Recording','Good Day','Child of God'}),
+                                  ((rows[0],duplicate,mixed),set())):
+            with self.subTest(expected=expected):
+                memory = SearchMemory(search=catalog)
+                catalog.search_artist.side_effect = lambda artist, **_: profile if artist=='Forrest Frank' else neighbor
+                leads = propose([opener],'christian and gospel',(edge,),memory=memory,excluded=(),
+                                requested_artist='Forrest Frank',infer_artist_genre=True)
+                self.assertTrue({row['title'] for row in leads} <= expected)
+                self.assertEqual(bool(memory.artist_direction),bool(expected))
+                if expected:
+                    self.assertEqual(leads[0]['title'],'Worship Recording')
+                    self.assertIn('gospel',memory.artist_direction.genres)
+
+    def test_artist_genre_inference_revokes_for_explicit_genre_era_trajectory_and_exclusive_requests(self):
+        state = {'curatorOpeningArtist':'Example Artist','agentDirection':'Play Example Artist'}
+        self.assertEqual(unqualified_artist(state),'Example Artist')
+        for override in ({'curatorOpeningGenres':['tech house']}, {'rollingEra':{'kind':'era'}},
+                         {'curatorGenrePhase':{'genres':['techno']}}, {'genreTrajectory':[{'genre':'disco'}]},
+                         {'genreRedirect':{'status':'pending'}}, {'agentDirection':'Move to disco music'},
+                         {'agentDirection':'Disco music'}, {'agentDirection':'Tech house around Example Artist'},
+                         {'agentDirection':'Play Example Artist only'}):
+            with self.subTest(override=override):
+                self.assertIsNone(unqualified_artist({**state,**override}))
+
     def test_native_only_lookup_releases_browser_discovery_after_empty_or_failed_result(self):
         style = 'funky house'
         state = {'curatorOpeningGenres':[style], 'entryCadence':[30,60], 'catalogFolder':{'id':'active'}}
@@ -263,6 +352,54 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         radio = curator.call_args.args[1]
         self.assertEqual((radio.artist_id,radio.artist,radio.source_url,radio.observed_at),(seed_id,'Seed',source,now))
         self.assertEqual(radio.related_artists,((peer.artist_id,'Neighbor'),))
+
+    @unittest.skipUnless(find_spec("hyphy_curator"), "optional Hyphy Curator is not installed")
+    def test_requested_artist_owns_refill_radio_ahead_of_the_first_display_credit(self):
+        from hyphy_curator.rolling import RollingCurator
+
+        now = datetime.now(timezone.utc)
+        dom_id = '11111111-1111-1111-1111-111111111111'
+        other_id = '22222222-2222-2222-2222-222222222222'
+        source = 'https://api.listenbrainz.org/1/lb-radio/artist/'
+        dom = RelatedArtist('Requested neighbor','33333333-3333-3333-3333-333333333333',source+dom_id,'Dom Dolla',now)
+        other = RelatedArtist('Co-credit neighbor','44444444-4444-4444-4444-444444444444',source+other_id,'Go Freek',now)
+        order = [{'id':'first','artist':'Go Freek, Dom Dolla','title':'Define','bpm':122,'genre':'Mainstage'}]
+        catalog = Mock(search_artist=Mock(return_value=()),search_genre=None)
+        with patch('hyphy_curator.rolling.RollingCurator', wraps=RollingCurator) as curator:
+            propose(order,'mainstage',(dom,other),memory=SearchMemory(search=catalog),excluded=(),
+                    requested_artist='Dom Dolla',phase_genres=('tech house',))
+        brief, radio = curator.call_args.args[:2]
+        self.assertEqual((brief.artist,brief.genres),('Dom Dolla',('tech house',)))
+        self.assertEqual((radio.artist_id,radio.artist,radio.source_url),(dom_id,'Dom Dolla',source+dom_id))
+        self.assertEqual(radio.related_artists,((dom.artist_id,dom.name),))
+        self.assertEqual(catalog.search_artist.call_args_list[0].args,(dom.name,))
+        self.assertEqual(order[0]['artist'],'Go Freek, Dom Dolla')
+
+    def test_a_changed_requested_artist_cannot_reuse_an_existing_curator_result(self):
+        public = Mock(return_value=())
+        refill = HyphyCuratorRefill(lookup=public,enabled=True,artist_relations=Mock())
+        order = [{'id':'same-row','artist':'Go Freek, Dom Dolla','title':'Define','bpm':122,'genre':'Mainstage'}]
+        original = {'curatorOpeningArtist':'Dom Dolla'}
+        refill.hints(original,order,'mainstage',())
+        old = refill.future
+        old.result(timeout=2)
+        refill.hints({'curatorOpeningArtist':'Go Freek'},order,'mainstage',())
+        self.assertIsNot(refill.future,old)
+        refill.future.result(timeout=2)
+        self.assertEqual([call.kwargs['requested_artist'] for call in public.call_args_list],['Dom Dolla','Go Freek'])
+
+    def test_opening_prefetch_prioritizes_the_requested_artist_in_relation_lookup(self):
+        curator = Mock(enabled=True)
+        curator.related_artists.return_value = ()
+        roller = RollingQueue(curator)
+        state = {'order':[{'artist':'Go Freek, Dom Dolla','genre':'Mainstage'}],
+                 'setlist':{'allowReorder':True},'entryCadence':[30,60],'curatorOpeningArtist':'Dom Dolla'}
+        session = Mock(native_analysis=False)
+        session.rolling_queue_snapshot.return_value = state
+        roller.prefetch_opening_hints(session)
+        curator.related_artists.assert_called_once_with(({'artist':'Dom Dolla'},state['order'][0]))
+        curator.hints.assert_called_once()
+        self.assertEqual(curator.hints.call_args.args[2],'mainstage')
 
     def test_exact_feedback_uses_only_known_active_catalog_and_verified_aliases(self):
         opener = exact_track('a', 'Opener', 'apple-music', '100')

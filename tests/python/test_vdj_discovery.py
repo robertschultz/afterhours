@@ -17,6 +17,27 @@ from hyphy_engine import cue_planner
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_portable_exact_catalog_lead_requires_evidence_for_a_named_edition(self):
+        session = DJSession(threading.Lock())
+        job = CatalogSearch(session,['Make Me Feel'],'','',40,300)
+        base = {'title':'Make Me Feel','artist':'John Summit'}
+        job.set_rolling_seed('John Summit','Make Me Feel',exact_credits=True,strict_edition=True)
+        self.assertTrue(job.matches_rolling_seed(base))
+        self.assertTrue(job.matches_rolling_seed({**base,'remix':'Original Mix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'remix':'Extended Mix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'remix':'Unrelated VIP Remix'}))
+
+        job.set_rolling_seed('John Summit','Make Me Feel (Extended Mix)',exact_credits=True,strict_edition=True)
+        self.assertTrue(job.matches_rolling_seed({**base,'remix':'Extended Mix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'remix':'Unrelated VIP Remix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)','remix':'Original Mix'}))
+        self.assertTrue(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)','remix':'Extended Mix'}))
+        job.set_rolling_seed('John Summit','Make Me Feel',version='Extended Mix',exact_credits=True,strict_edition=True)
+        self.assertTrue(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)'}))
+        self.assertTrue(job.matches_rolling_seed({**base,'title':'Make Me Feel [Extended Mix]','remix':'Extended Mix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)','remix':'Unrelated VIP Remix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'artist':'Different Artist','remix':'Extended Mix'}))
+
     def test_ordinary_related_prefetch_continues_after_row_timeout_but_yields_at_deadline(self):
         session = DJSession(threading.Lock())
         job = CatalogSearch(session, ['Related Artist'], '', '', 110, 130)

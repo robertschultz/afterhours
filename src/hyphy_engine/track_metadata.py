@@ -28,6 +28,26 @@ KNOWN_EDITION = re.compile(r'(?:original mix|extended (?:mix|remix|edit|version)
 EDITION_TYPE = re.compile(r'\b(?:mix|remix|edit|version|dub|remaster|remastered)\b')
 
 
+def portable_recording_edition(title, annotation):
+    """Read an edition from either catalog field and reject conflicting labels."""
+    title = str(title or '').strip()
+    edition = normalized(annotation)
+    original = ('','original','original mix')
+    bracketed = BRACKETED_EDITION.search(title)
+    separated = None if bracketed else SEPARATED_EDITION.fullmatch(title)
+    if bracketed or separated:
+        if bracketed:
+            base, suffix = title[:bracketed.start()], bracketed[1] or bracketed[2]
+        else:
+            base, suffix = separated.groups()
+        label = normalized(suffix)
+        if normalized(base) and (label in original[1:] or KNOWN_EDITION.fullmatch(label) or EDITION_TYPE.search(label)):
+            if edition and edition != label and not (edition in original and label in original):
+                return None
+            title, edition = base, label
+    return normalized(title), '' if edition in original else edition
+
+
 def work_credits(track):
     """Match track editions by a recognized title suffix and overlapping credits."""
     title = str(track.get('title') or '').strip()

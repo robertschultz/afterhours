@@ -14,7 +14,7 @@ from hyphy_engine.native_sources import exact_native_catalog_reference
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.playback_requests import named_recording
-from hyphy_engine.track_metadata import work_credits
+from hyphy_engine.track_metadata import portable_recording_edition, work_credits
 
 
 TIMED_CATALOG_RESERVE_SECONDS = 18
@@ -143,6 +143,7 @@ class CatalogSearch:
         self.latest=None
         self.rolling = False
         self.rolling_identity = None
+        self.rolling_strict_edition = False
         self.timed_scope = None
         self.rolling_accepts = None
         self.last_rolling_rejection = None
@@ -184,10 +185,12 @@ class CatalogSearch:
         self.quota=max(2,self.target//len(terms))
 
     def set_rolling_seed(self, artist, title, *, version=None, exact_credits=False, linked_provider_reference=None,
-                         public_reference=None):
+                         public_reference=None, strict_edition=False):
         """Require a discovery lead to match the native recording's public metadata."""
-        self.rolling_identity = (credit(artist), normalized(title), normalized(version),
-                                 exact_credits, linked_provider_reference)
+        edition = portable_recording_edition(title,version) if strict_edition else (normalized(title),normalized(version))
+        title, version = edition or ('','')
+        self.rolling_identity = (credit(artist), title, version, exact_credits, linked_provider_reference)
+        self.rolling_strict_edition = strict_edition
         self.public_reference = tuple(public_reference) if linked_provider_reference and public_reference else None
 
     def matches_rolling_seed(self, track):
@@ -201,8 +204,15 @@ class CatalogSearch:
             return False
         actual_artists = credit(track.get('artist'))
         artist_matches = actual_artists == artists if exact_credits else bool(actual_artists & artists)
-        matches = (artist_matches and normalized(track.get('title')) == title
-                   and (not version or normalized(track.get('remix')) == version))
+        native_title, native_version = track.get('title'), track.get('remix')
+        if self.rolling_strict_edition:
+            observed = portable_recording_edition(native_title,native_version)
+            edition_matches = bool(title and (observed == (title,version)
+                or (version and not normalized(native_version) and observed == (f'{title} {version}',''))))
+        else:
+            edition_matches = (normalized(native_title) == title
+                               and (not version or normalized(native_version) == version))
+        matches = artist_matches and edition_matches
         if not matches and self.explicit_timed_genre_diagnostics:
             self.last_rolling_rejection = 'exactLead'
         return matches

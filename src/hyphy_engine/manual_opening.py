@@ -1,15 +1,17 @@
 """One addressed fade from a manually playing VirtualDJ deck to a requested opener."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from math import isfinite
 from secrets import randbelow
+from time import monotonic
 
 from hyphy_engine import deck_rotation
 from hyphy_engine.catalog import locator_digest, recording_digest
 from hyphy_engine.curated_opening import MIN_DURATION_SECONDS, REISSUE_DURATION_TOLERANCE_SECONDS
+from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.native_sources import catalog_reference, exact_native_catalog_reference
-from hyphy_engine.playback import Action, PlaybackError, Reading, as_bool, read_playback
+from hyphy_engine.playback import Action, PlaybackError, PlaybackReadTimeout, Reading, as_bool, read_playback
 from hyphy_engine.virtualdj_playback import native_action
 from hyphy_engine.vdj_mixing import CONTROLS, TransitionMixer
 
@@ -19,6 +21,10 @@ FADE_STEPS = 8
 FADE_STEP_SECONDS = .34
 MINIMUM_PREPARATION_SECONDS = 12
 MIXER_EPSILON = .003
+RELEASE_READ_SECONDS = .9
+RELEASE_READ_INTERVAL = .10
+RELEASE_READ_ATTEMPTS = 4
+RELEASE_UNCONFIRMED = 'The fade reached the requested deck. VirtualDJ did not confirm the Pause of the original deck.'
 GUARD = '$hmo'
 SLOTS = ('$hm0', '$hm1')
 NATIVE_SCRIPT_LIMIT = 950
@@ -27,6 +33,10 @@ SERVICE_ROOTS = {'beatport': 'beatport:', 'apple-music': 'applemusic:'}
 
 class OpenerAudioFailed(PlaybackError):
     """A definite loss of signal or advancement on the requested opener."""
+
+
+class ManualReleasePending(PlaybackError):
+    """The fade reached its endpoint, but the original deck's Pause is unverified."""
 
 
 def number(value, low, high, label):
@@ -202,6 +212,8 @@ class NativeGuard:
             self.client.send(f"set_var '{GUARD}' {ready}")
             if _receipt(self.client) != ready:
                 raise PlaybackError('The native manual handoff receipt could not be staged.')
+            if release and self.session.catalog.folder(self.client)['id'] != self.folder_id:
+                raise PlaybackError('The verified provider root changed before the original deck could be paused.')
             authority()
             # The same native worker still holds the transport when a planning
             # lease expires. It may undo its own output without starting music.
@@ -209,10 +221,21 @@ class NativeGuard:
                 address = self.client.send(command)
             else:
                 address = self.session.send(self.client, command)
-        receipt = _receipt(self.client)
+        try:
+            receipt = _receipt(self.client)
+        except (PlaybackError, OSError) as error:
+            if release:
+                raise ManualReleasePending(RELEASE_UNCONFIRMED) from error
+            raise
         if receipt == skipped:
+            if release:
+                raise ManualReleasePending(
+                    'The fade reached the requested deck. The native guard refused to pause the original deck.'
+                )
             raise PlaybackError('A deck, mixer control, or provider root changed before the manual handoff command.')
         if receipt != accepted:
+            if release:
+                raise ManualReleasePending(RELEASE_UNCONFIRMED)
             raise PlaybackError('The manual handoff command is unconfirmed. No repeat was sent.')
         return address
 
@@ -296,6 +319,56 @@ def _restore_manual_route(guard, ids, cross, incoming_level, *, faded):
         raise PlaybackError('Recovery was dispatched but the original route and muted deck could not be confirmed.')
     if faded and number(read('signal_level', outgoing), 0, 1, 'restored manual signal') < SIGNAL_FLOOR:
         raise PlaybackError('The restored route did not confirm audible manual signal.')
+
+
+def _wait_for_release(guard, ids, cross, incoming_level, verify_runway):
+    """Wait briefly for the native audibility predicate without sending controls."""
+    session, client = guard.session, guard.client
+    outgoing, incoming = guard.pair
+    count = guard.witness['deckCount']
+    cutoff = monotonic() + RELEASE_READ_SECONDS
+    bound = getattr(client,'native_deadline',None)
+    read = lambda field, deck=None, arg=None: session.read(client, field, deck, arg)
+    try:
+        with (bound(cutoff) if callable(bound) else nullcontext()):
+            for attempt in range(RELEASE_READ_ATTEMPTS):
+                guard.authorize()
+                if monotonic() >= cutoff:
+                    break
+                if (read('deck_count') != count
+                        or tuple(read('recording_id',deck) for deck in guard.pair) != ids
+                        or any(as_bool(read('playing',deck)) != (deck in guard.pair)
+                               for deck in range(1,count+1))):
+                    raise PlaybackError('The native deck ownership changed before release.')
+                if session.catalog.folder(client)['id'] != guard.folder_id:
+                    raise PlaybackError('The verified provider root changed before release.')
+                if (abs(number(read('crossfader'),0,1,'crossfader')-cross) > MIXER_EPSILON
+                        or abs(number(read('control',outgoing,'level'),0,1,'manual level')-
+                               guard.witness['outgoingLevel']) > MIXER_EPSILON
+                        or abs(number(read('control',incoming,'level'),0,1,'incoming level')-incoming_level)
+                               > MIXER_EPSILON
+                        or not as_bool(read('internal_mixer')) or as_bool(read('mixer_bypassed'))
+                        or as_bool(read('automix')) or as_bool(read('load_error',incoming))
+                        or any(not as_bool(read('crossfader_side',deck,deck_rotation.side(deck)))
+                               for deck in guard.pair)
+                        or any(as_bool(client.query(script,'bool')) for script in (
+                            'crossfader_disable','crossfader_hamster',f'deck {incoming} pfl'))):
+                    raise PlaybackError('The native mixer or routing changed before release.')
+                if (as_bool(client.query(f'deck {incoming} is_audible','bool'))
+                        and not as_bool(client.query(f'deck {outgoing} is_audible','bool'))
+                        and number(read('signal_level',incoming),0,1,'routed opener signal') >= SIGNAL_FLOOR):
+                    verify_runway(after_fade=True)
+                    if monotonic() < cutoff:
+                        return
+                if attempt < RELEASE_READ_ATTEMPTS - 1 and (remaining := cutoff - monotonic()) > 0:
+                    session.sleep(min(RELEASE_READ_INTERVAL,remaining))
+    except (PlaybackReadTimeout, BridgeDeadlineReached) as error:
+        raise ManualReleasePending(
+            'The fade reached the requested deck. VirtualDJ timed out while checking whether the original deck could be paused.'
+        ) from error
+    raise ManualReleasePending(
+        'The fade reached the requested deck. VirtualDJ could not verify audibility, so Pause was not sent to the original deck.'
+    )
 
 
 def replace(session, client, outgoing, first, folder_id, authorize):
@@ -431,9 +504,18 @@ def replace(session, client, outgoing, first, folder_id, authorize):
             if (number(read('position_ms', incoming), -3_600_000, 3_600_000, 'incoming playhead') <= position + 25
                     or number(read('signal_level', incoming), 0, 1, 'routed opener signal') < SIGNAL_FLOOR):
                 raise OpenerAudioFailed('The routed opener stopped advancing or supplying signal.')
-            verify_runway(after_fade=True)
-            guard.actions([Action('pause', previous)], ids, playing=guard.pair, cross=destination,
-                          incoming_level=observed_level)
+            try:
+                _wait_for_release(guard,ids,destination,observed_level,verify_runway)
+                guard.actions([Action('pause', previous)], ids, playing=guard.pair, cross=destination,
+                              incoming_level=observed_level)
+            except (ManualReleasePending, OpenerAudioFailed):
+                raise
+            except (PlaybackError, OSError, ValueError) as error:
+                raise ManualReleasePending(
+                    f'The fade reached the requested deck. The original deck release is unconfirmed. {error}'
+                ) from error
+        except ManualReleasePending:
+            raise
         except (PlaybackError, OSError, ValueError, Cancelled) as error:
             if start_confirmed and (not fade_dispatched or isinstance(error, OpenerAudioFailed)):
                 try:

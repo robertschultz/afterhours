@@ -69,6 +69,9 @@ class Peer:
             return deck.key_lock
         if command.endswith('pfl'):
             return deck.pfl
+        if command.endswith('is_audible'):
+            return deck.playing and deck.signal > 0 and (
+                self.cross != deck_rotation.crossfader_end(3-int(command.split()[1])))
         raise AssertionError(command)
 
     def send_text(self, command, value):
@@ -185,8 +188,8 @@ class ManualOpeningTests(unittest.TestCase):
                           'catalog':{'provider':'beatport','track_id':'20'},
                           'engine':{'selection_id':digest,'folder_id':FOLDER}}
 
-    def replace(self, peer, witness=None, authorize=lambda:None):
-        return opening.replace(peer,peer,witness or peer.capture(),self.requested,FOLDER,authorize)
+    def replace(self, peer, witness=None, authorize=lambda:None, *, requested=None, folder=FOLDER):
+        return opening.replace(peer,peer,witness or peer.capture(),requested or self.requested,folder,authorize)
 
     def test_center_fade_reuses_unchanged_paused_occupancy_and_routes_either_direction(self):
         for current in (1,2):
@@ -408,6 +411,131 @@ class ManualOpeningTests(unittest.TestCase):
         self.assertEqual(attempts,[False])
         self.assertTrue(peer.decks[1].playing)
         self.assertFalse(any(row[0]=='pause' for row in peer.log))
+
+    def test_exact_title_waits_for_routed_audibility_before_one_guarded_release(self):
+        folder = locator_digest('applemusic:')
+        requested = {**self.requested, 'id':token('netsearch://ap20'), 'title':'Requested disco title',
+                     'catalog':{'provider':'apple-music','track_id':'20'},
+                     'engine':{'selection_id':locator_digest('netsearch://ap20'),'folder_id':folder}}
+        peer = Peer(2,1,True)
+        peer.decks[2].locator = 'netsearch://ap10'
+        peer.decks[1].locator = 'netsearch://ap20'
+        peer.catalog.folder = lambda client:{'id':folder}
+        query = peer.query
+        checked = []
+        release = []
+
+        def settle(command, kind=None):
+            if command=='deck 1 is_audible':
+                self.assertEqual(peer.cross,0.)
+                self.assertTrue(peer.decks[2].playing)
+                checked.append(command)
+                return len(checked)>1
+            return query(command,kind)
+
+        def actions(guard, changes, ids, **expected):
+            if list(changes)==[opening.Action('pause',2)]:
+                release.append(list(checked))
+                if len(checked)<2:
+                    raise PlaybackError('The native manual release guard refused the Pause.')
+            return semantic_actions(guard,changes,ids,**expected)
+
+        with (patch.object(peer,'query',side_effect=settle),
+              patch.object(opening.NativeGuard,'actions',actions)):
+            result, incoming, _, _ = self.replace(peer,requested=requested,folder=folder)
+        self.assertEqual(incoming,1)
+        self.assertEqual(result['crossfader'],0.)
+        self.assertEqual(release,[checked])
+        self.assertEqual(len(checked),2)
+        self.assertFalse(peer.decks[2].playing)
+        self.assertTrue(peer.decks[1].playing)
+        self.assertEqual([row for row in peer.log if row[0]=='pause'],[('pause',2,())])
+
+    def test_release_readiness_never_pauses_a_changed_deck_or_extends_past_stream_end(self):
+        for outcome in ('audibility','identity','folder','owner','remaining','deadline'):
+            with self.subTest(outcome=outcome):
+                peer = Peer(2,1,True)
+                query = peer.query
+                witness = peer.capture()
+                changed = []
+                clock = [10.]
+
+                def settle(command, kind=None):
+                    if command=='deck 1 is_audible' and not changed:
+                        changed.append(outcome)
+                        if outcome=='identity':
+                            peer.decks[2].locator = 'netsearch://bp99'
+                        elif outcome=='folder':
+                            peer.catalog.folder = lambda client:{'id':'new-root'}
+                        elif outcome=='owner':
+                            peer._transport_generation += 1
+                        elif outcome=='remaining':
+                            peer.decks[1].clock = 294_000
+                        elif outcome=='deadline':
+                            clock[0] += opening.RELEASE_READ_SECONDS+.01
+                            return True
+                        return False
+                    if outcome=='audibility' and command=='deck 1 is_audible':
+                        return False
+                    return query(command,kind)
+
+                def authorize():
+                    if peer._transport_generation!=1:
+                        raise PlaybackError('Another transport owns the booth.')
+
+                with (patch.object(peer,'query',side_effect=settle),
+                      patch.object(opening,'monotonic',side_effect=lambda:clock[0]),
+                      patch.object(opening.NativeGuard,'actions',semantic_actions),
+                      self.assertRaisesRegex(PlaybackError,'fade reached|too close to its end')):
+                    self.replace(peer,witness,authorize)
+                self.assertEqual(changed,[outcome])
+                self.assertTrue(peer.decks[2].playing)
+                releases = [row for row in peer.log if row[:2]==('pause',2)]
+                self.assertEqual(releases,[])
+
+    def test_final_release_refusal_or_uncertain_receipt_does_not_repeat_or_replay_fade(self):
+        for receipt, expect in (('skipped','refused to pause'),('unknown','did not confirm the Pause'),
+                                ('read-timeout','did not confirm the Pause'),('changed-root','provider root changed')):
+            with self.subTest(receipt=receipt):
+                peer = Peer(2,1,True)
+                attempts = []
+                send = peer.send
+                query = peer.query
+
+                def native_send(*args):
+                    script = args[-1]
+                    if receipt=='changed-root' and script.startswith(f"set_var '{opening.GUARD}'") and peer.cross==0.:
+                        peer.catalog.folder = lambda client:{'id':'another-root'}
+                    if 'deck 2 pause' in script:
+                        attempts.append(script)
+                        if receipt=='skipped':
+                            marker = peer.variables[opening.GUARD]
+                            peer.variables[opening.GUARD] = str(int(marker)+2)
+                        return 'sent'
+                    return send(*args)
+
+                def native_query(command, kind=None):
+                    if receipt=='read-timeout' and attempts and command==f"get_var '{opening.GUARD}'":
+                        raise opening.PlaybackReadTimeout('The synthetic peer omitted a receipt.')
+                    return query(command,kind)
+
+                native_actions = opening.NativeGuard.actions
+
+                def actions(guard, changes, ids, **expected):
+                    if list(changes)==[opening.Action('pause',2)]:
+                        return native_actions(guard,changes,ids,**expected)
+                    return semantic_actions(guard,changes,ids,**expected)
+
+                with (patch.object(peer,'send',side_effect=native_send),
+                      patch.object(peer,'query',side_effect=native_query),
+                      patch.object(opening.NativeGuard,'actions',actions),
+                      self.assertRaisesRegex(PlaybackError,expect)):
+                    self.replace(peer)
+                self.assertEqual(len(attempts),0 if receipt=='changed-root' else 1)
+                self.assertEqual(sum(row[0]=='set_crossfader' for row in peer.log),opening.FADE_STEPS)
+                self.assertEqual(peer.cross,0.)
+                self.assertTrue(peer.decks[1].playing)
+                self.assertTrue(peer.decks[2].playing)
 
     def test_native_pause_script_fences_the_physical_roster_route_and_both_identities(self):
         peer = Peer(1,0,True)

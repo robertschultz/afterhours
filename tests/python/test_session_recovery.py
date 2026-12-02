@@ -5,7 +5,7 @@ from unittest.mock import patch
 from hyphy_engine.catalog_browser import CatalogBrowser, context
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.library_actions import library_action
-from hyphy_engine.session_recovery import AUDIT_HISTORY_ROWS, MAX_BYTES, VERSION, SessionRecovery, recovery_state
+from hyphy_engine.session_recovery import AUDIT_HISTORY_ROWS, MAX_BYTES, VERSION, SessionRecovery, recovery_state, restore_explicit_set
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession
 
@@ -19,6 +19,71 @@ def session():
 
 
 class RecoveryTests(unittest.TestCase):
+    def single_opening(self):
+        source = session()
+        self.addCleanup(source.crate.close)
+        track = source.state['order'][0]
+        source.update(candidates=[track], order=[track], index=0, phase='stopped',
+                      setlist={'allowReorder': False, 'lockedIds': [track['id']], 'sourceById': {track['id']: 'planner'}},
+                      analysis={'cueVersion': 'old'}, aiReview={'appliedToPlayback': True}, resumeBlocked=True,
+                      cleanupPending={'unknown': True}, telemetry={'decks': [{'playing': True}]})
+        source.availability.record(track['id'], 'native-stream-rejected', 'Previous provider stream failure.')
+        return source, track
+
+    def assert_catalog_only_opening(self, state, track):
+        self.assertEqual(state['recoveryRemainder'], [{key: track[key] for key in ('id', 'title', 'artist')}])
+        self.assertEqual([row['id'] for row in state['candidates']], [track['id']])
+        self.assertEqual(state['setlist'], {'allowReorder': False, 'lockedIds': [], 'sourceById': {}})
+        self.assertEqual(state['order'], [])
+        self.assertEqual(state['index'], -1)
+        self.assertFalse(state['active'])
+        self.assertTrue(state['resumeBlocked'])
+        self.assertIsNone(state['telemetry'])
+        self.assertIsNone(state['analysis'])
+        self.assertIsNone(state['aiReview'])
+        self.assertIsNone(state['executionPlan'])
+
+    def test_single_record_checkpoint_remains_catalog_only_across_two_restarts(self):
+        source, track = self.single_opening()
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionRecovery(Path(directory) / 'queue.json')
+            for current in range(2):
+                target = session()
+                self.addCleanup(target.crate.close)
+                # Automatic checkpoint start takes exactly this path.
+                store.save(source)
+                receipt = store.restore(target)
+                self.assertTrue(receipt['restored'], current)
+                self.assertEqual(receipt['status'], 'catalog-only')
+                self.assertEqual(receipt['remainingInCatalog'], 1)
+                self.assertFalse(receipt['autoplay'])
+                self.assert_catalog_only_opening(target.snapshot(), track)
+                self.assertEqual(target.availability.snapshot(), source.availability.snapshot())
+                source = target
+
+    def test_explicit_single_record_snapshot_or_archive_restores_without_transport(self):
+        source, track = self.single_opening()
+        saved = recovery_state(source)
+        # An archive includes the selected record; the catalog is authoritative for its metadata.
+        saved['order'][0]['title'] = 'Stale display name'
+        for restore in (saved, {'final': saved}):
+            with self.subTest(wrapped='final' in restore):
+                target = session()
+                self.addCleanup(target.crate.close)
+                self.assert_catalog_only_opening(restore_explicit_set(target, restore), track)
+                self.assertEqual(target.availability.snapshot(), source.availability.snapshot())
+
+    def test_explicit_single_record_missing_from_catalog_leaves_session_unchanged(self):
+        source, _ = self.single_opening()
+        saved = recovery_state(source)
+        saved['order'][0]['id'] = 'virtualdj:' + identity('different')
+        target = session()
+        self.addCleanup(target.crate.close)
+        before = target.snapshot()
+        with self.assertRaisesRegex(ValueError, 'missing from the catalog'):
+            restore_explicit_set(target, saved)
+        self.assertEqual(target.snapshot(), before)
+
     def long_session(self, index=24, size=28, extras=4):
         source = session()
         tracks = [{'id':'virtualdj:'+identity('long-'+str(i)), 'title':f'House record {i}',

@@ -24,7 +24,7 @@ from hyphy_engine.live_voice import LiveVoice
 from hyphy_engine.agent_profiles import AgentProfiles
 from hyphy_engine.library_actions import library_action
 from hyphy_engine.recording_availability import RecordingAvailability
-from hyphy_engine.session_recovery import SessionRecovery
+from hyphy_engine.session_recovery import SessionRecovery, restore_explicit_set
 from hyphy_engine.room_requests import RoomRequests
 from hyphy_engine.track_artwork import TrackArtwork
 from hyphy_engine.record_crate import RecordCrate, page_parameters
@@ -594,7 +594,7 @@ def main():
         try:
             if args.restore_set.stat().st_size > 2_000_000:
                 raise ValueError('Saved session is larger than 2 MB.')
-            DJ_SESSION.restore(json.loads(args.restore_set.read_text()))
+            restore_explicit_set(DJ_SESSION, json.loads(args.restore_set.read_text()))
         except (OSError, ValueError, BridgeError) as exc:
             parser.error(f'Cannot restore saved set: {exc}')
     elif recovery:

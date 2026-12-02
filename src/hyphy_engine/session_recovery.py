@@ -22,6 +22,8 @@ MAX_REMAINING = 12
 LEGACY_HISTORY_ROWS = 256
 # At the shortest supported 15-second cadence, three hours need 720 rows.
 AUDIT_HISTORY_ROWS = 1024
+SINGLE_RECOVERY_MESSAGE = ('The final remaining recording is retained in Catalog. '
+                           'Add another recording to prepare a new queue. Playback remains off.')
 
 
 def _operator_draft(session, state, committed):
@@ -48,7 +50,7 @@ def recovery_state(session):
     with session.lock:
         state = session.state
         catalog = state.get('candidates', [])
-        if len(catalog) < 2:
+        if not catalog:
             return None
         current_order = state.get('order', [])
         pending = _operator_draft(session, state, current_order)
@@ -141,6 +143,18 @@ def _restore_window(saved, version, session):
                               namespace=namespace if version==VERSION else None)
     window = saved.get('recoveryWindow')
     if window is None:
+        order = saved.get('order')
+        if isinstance(order, list) and len(order) == 1:
+            track = order[0]
+            candidates = saved.get('candidates')
+            if (not isinstance(track, dict) or recording_digest(track.get('id'), namespace=namespace) is None
+                    or not isinstance(candidates, list)):
+                raise ValueError('The saved single recording is invalid.')
+            selected = next((row for row in candidates if isinstance(row, dict) and row.get('id') == track['id']), None)
+            if selected is None:
+                raise ValueError('The saved single recording is missing from the catalog.')
+            saved.setdefault('setlist', {'allowReorder': True, 'lockedIds': [], 'sourceById': {}})
+            return _restore_tail(saved, [selected], history, {selected['id']})
         # A new selected queue supersedes the old final-single recovery note.
         if saved.get('order'):
             remainder = []
@@ -209,6 +223,20 @@ def _restore_tail(saved, tail, history, ids):
     saved.update(order=tail if len(tail)>=2 else [], analysis=None, aiReview=None)
     _project_window_preferences(saved, ids, {t['id'] for t in saved['order']})
     return saved,history,remainder,True
+
+
+def restore_explicit_set(session, saved):
+    """Recover a manually supplied snapshot or an archive's final set without playback."""
+    state = saved.get('final', saved) if isinstance(saved, dict) else None
+    order = state.get('order') if isinstance(state, dict) else None
+    if not isinstance(order, list) or len(order) != 1:
+        return session.restore(saved)
+    projected, history, remainder, _ = _restore_window(state, VERSION, session)
+    session.restore(projected)
+    session.update(recoveryHistory=history, recoveryRemainder=remainder,
+                   recoveryHistoryTruncated=projected.get('recoveryHistoryTruncated', False),
+                   message=SINGLE_RECOVERY_MESSAGE)
+    return session.snapshot()
 
 
 def _project_window_preferences(saved, ids, kept):
@@ -308,7 +336,7 @@ class SessionRecovery:
             truncated = state.get('recoveryHistoryTruncated', False)
             session.update(recoveryHistory=history, recoveryRemainder=remainder, recoveryHistoryTruncated=truncated)
             if windowed or remainder:
-                message=('The final remaining recording is retained in Catalog. Add another recording to prepare a new queue; playback is paused.' if remainder else
+                message=(SINGLE_RECOVERY_MESSAGE if remainder else
                     f'The remaining {len(state["order"])} records are restored, paused and awaiting fresh preparation. Earlier played records are retained in recovery history.')
                 session.update(message=message)
                 return {'status':'needs-analysis' if not remainder else 'catalog-only','restored':True,'tracks':len(state['order']),

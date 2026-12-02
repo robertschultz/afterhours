@@ -1049,8 +1049,8 @@ class DJSession:
             raise ValueError('Saved set must be a session object.')
         saved = saved.get('final', saved)
         candidates = saved.get('candidates') if isinstance(saved, dict) else None
-        if not isinstance(candidates, list) or not 2 <= len(candidates) <= 100:
-            raise ValueError('Saved set needs 2–100 catalog records.')
+        if not isinstance(candidates, list) or not 1 <= len(candidates) <= 100:
+            raise ValueError('Saved set needs 1–100 catalog records.')
         positions, folders = self._restore_catalog_bindings(candidates)
         # A crate can retain recordings found in earlier folders. Their origin
         # is provenance, not the current search scope. Recover that scope

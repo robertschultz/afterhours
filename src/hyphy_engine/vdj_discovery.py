@@ -288,7 +288,7 @@ class CatalogSearch:
             outcome = self.end_opening_attempt(opening_outcome)
             diagnostics = {'openingDiagnostics': {
                 'outcome': ('verified' if self.first_playable else outcome or
-                            ('lookup-error' if status == 'error' else 'no-match')),
+                            ('lookup-error' if status == 'error' else 'no-verified-match')),
                 'elapsedSeconds': round(self.clock() - self.opening_started, 3),
                 'firstQueryAttemptSeconds': self.opening_first_query,
                 'attempts': list(self.opening_attempts),

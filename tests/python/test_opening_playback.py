@@ -1,6 +1,7 @@
 """Real planning with simulated native I/O; never touches live decks."""
 from contextlib import contextmanager, nullcontext
 import copy
+import os
 import queue
 import threading
 import time
@@ -988,6 +989,33 @@ class OpeningTests(unittest.TestCase):
                 session.start_rolling_opening(first['id'],startup_id='a'*32,**options)
         self.assertEqual(session.snapshot()['order'],[])
         self.assertEqual(trace,[])
+
+    def test_curated_opening_binds_optional_cadence_before_start(self):
+        for value, expected in (('', None), ('30, 60', [30, 60]), ('20,60', None), ('bad', None)):
+            with self.subTest(value=value):
+                session, report, trace, *_ = self.forrest_opening()
+                selection_id = identity('netsearch://bp101')
+                first = {**report['tracks'][0], 'id':'virtualdj:'+selection_id,
+                         'catalog':{'provider':'beatport', 'track_id':'101'},
+                         'engine':{'selection_id':selection_id, 'folder_id':session.folder['id']}}
+                session.update(order=[], candidates=[first], phase='catalog-ready')
+                with (patch.dict(os.environ, HYPHY_ENGINE_ROLLING_ENTRY_CADENCE=value),
+                      patch.object(session, 'start') as start):
+                    def admit():
+                        return session.start_rolling_opening(first['id'], startup_id='a'*32,
+                            expected_session_id=session.state['id'], expected_folder=session.folder['id'])
+
+                    if value and expected is None:
+                        with self.assertRaisesRegex(ValueError, 'one to eight comma-separated intervals'):
+                            admit()
+                        start.assert_not_called()
+                        self.assertEqual(session.snapshot()['order'], [])
+                    else:
+                        admit()
+                        self.assertEqual([track['id'] for track in session.snapshot()['order']], [first['id']])
+                        start.assert_called_once_with(immediate=True, initialize_mixer=True, rolling_queue=True,
+                            startup_id='a'*32, entry_cadence=expected, _single_rolling_opener=True)
+                    self.assertFalse(trace)
 
     def test_play_precedes_analysis_and_only_opening_pair_blocks_first_handoff(self):
         self.check_opening('leading')

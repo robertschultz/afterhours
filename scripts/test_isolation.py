@@ -32,7 +32,8 @@ def test_environment():
         home.mkdir()
         env = {key: value for key, value in os.environ.items()
                if not key.upper().endswith(('_KEY', '_TOKEN', '_SECRET', '_PASSWORD', '_PROXY'))
-               and key not in {'HYPHY_ENGINE_RECAP_FIXTURE', 'HYPHY_ENGINE_TRACK_SECONDS', 'HYPHY_ENGINE_CURATION_MINUTES'}
+               and key not in {'HYPHY_ENGINE_RECAP_FIXTURE', 'HYPHY_ENGINE_TRACK_SECONDS', 'HYPHY_ENGINE_CURATION_MINUTES',
+                               'HYPHY_ENGINE_ROLLING_ENTRY_CADENCE', 'AFTERHOURS_ROLLING_ENTRY_CADENCE'}
                and not key.startswith('HYPHY_ENGINE_PLANNER_')}
         env.update(HYPHY_ENGINE_DATA_ROOT=str(root),
                    HYPHY_ENGINE_ANALYSIS_REPORTS_DIR=str(root / '.runtime/audio-analysis'),

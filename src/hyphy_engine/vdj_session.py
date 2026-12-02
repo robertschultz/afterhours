@@ -4925,6 +4925,12 @@ class DJSession:
         from hyphy_engine.native_sources import exact_native_catalog_reference
         from hyphy_engine.vdj_catalog import VirtualDJCatalog
 
+        cadence_setting = setting('ROLLING_ENTRY_CADENCE', '').strip()
+        try:
+            entry_cadence = validate_entry_cadence([int(item) for item in cadence_setting.split(',')]) if cadence_setting else None
+        except ValueError as error:
+            raise ValueError('Set ROLLING_ENTRY_CADENCE to one to eight comma-separated intervals between 30 and 180 seconds.') from error
+
         with self.lock:
             state=self.state
             if (not self.native_analysis or not is_digest(expected_folder)
@@ -4948,6 +4954,7 @@ class DJSession:
                 state['order'][0]['firstRelease'] = copy.deepcopy(first_release)
             try:
                 return self.start(immediate=True,initialize_mixer=True,rolling_queue=True,startup_id=startup_id,
+                                  entry_cadence=entry_cadence,
                                   _single_rolling_opener=True,
                                   **({'_replaces_rejected':replaces_rejected} if replaces_rejected else {}))
             except (BridgeError,ValueError,OSError):
@@ -4996,7 +5003,7 @@ class DJSession:
             raise ValueError('The opening preparation changed before Start. No control was sent.')
         if immediate and not self.native_analysis:
             raise ValueError('This backend needs a prepared set before starting playback.')
-        single = (_single_rolling_opener and immediate and rolling is not None and startup_id and not entry_cadence
+        single = (_single_rolling_opener and immediate and rolling is not None and startup_id
                   and trajectory is None and loop_strategy=='none' and not snapshot.get('tempoTargets')
                   and snapshot['mixStyle']=='phrase' and len(snapshot['order'])==1)
         if _replaces_rejected is not None and (not single or not is_digest(_replaces_rejected)):

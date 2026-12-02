@@ -15,7 +15,7 @@ from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, RelatedArtist
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.playback import PlaybackReadTimeout
-from hyphy_engine.vdj_discovery import CatalogSearch
+from hyphy_engine.vdj_discovery import CatalogSearch, RollingCatalogRevoked
 from hyphy_engine.vdj_session import DJSession, TimedRefillRevoked
 from test_dj_agent import decision, settled
 
@@ -3381,6 +3381,41 @@ class QueuePlanningTests(unittest.TestCase):
             for _ in rows:
                 session.service_catalog(client,23,lookahead_seconds=23)
         return job
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_short_timed_artist_reads_same_genre_page_at_three_upcoming(self):
+        scenarios = (
+            ('short artist set', [30], 'Named Artist', 18.8, 18.8, True),
+            ('outside budget', [30], 'Named Artist', 17.8, 18.8, False),
+            ('unverified lookahead', [30], 'Named Artist', 18.8, 17.8, False),
+            ('longer cadence', [60,30], 'Named Artist', 18.8, 18.8, False),
+            ('no artist scope', [30], None, 18.8, 18.8, False),
+        )
+        for scenario,cadence,artist,slack,lookahead,expected in scenarios:
+            with self.subTest(scenario=scenario):
+                self.setUp()
+                session,_,ids,_,roller = self.generic_timed_reserve(committed_count=4,genre='Breakbeat')
+                session.update(startup={'requestedIds':[ids[0]]},entryCadence=cadence,
+                               curatorOpeningArtist=artist,agentDirection='Choose a first record, then related artists.')
+                roller.hyphy_curator.hints.return_value = ()
+                original = session.catalog_job
+                original.timed_scope = timed_catalog_scope(session.rolling_queue_snapshot(),session.folder)
+                roller.timed_scope = original.timed_scope
+                roller.searched = {'breakbeat',*(row['artist'].casefold() for row in session.state['order'])}
+                roller.tick(session,slack,lookahead_seconds=lookahead)
+                if expected:
+                    self.assertIsNot(session.catalog_job,original)
+                    self.assertEqual(session.catalog_job.terms,['breakbeat'])
+                    self.assertEqual(session.catalog_job.genre_page_start,0)
+                    self.assertEqual(session.catalog_job.required_folder,session.folder['id'])
+                    session.catalog_job.authorize()
+                    self.assertEqual(session.state['rollingQueue']['reason'],'native-style-page')
+                    self.assertIsNone(session.state.get('queuedUpdate'))
+                    session.update(curatorOpeningGenres=['disco'])
+                    with self.assertRaises(RollingCatalogRevoked):
+                        session.catalog_job.authorize()
+                else:
+                    self.assertIs(session.catalog_job,original)
 
     @staticmethod
     def archive_fixture_record(template, catalog_id, bpm):

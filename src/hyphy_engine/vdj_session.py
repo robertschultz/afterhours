@@ -6621,12 +6621,14 @@ class DJSession:
                                         short_fade['earlyInputProof'] = receipt
 
                         if self.mixer:
-                            if self.mixer.signal_pair and self.mixer.recipe.get('bassSwap'):
-                                incoming_reading = {**incoming_reading,
-                                                    'level': self.read(client, 'source_signal_level', incoming)}
-                            options = {'step_guard': step_guard} if staged_eq else {}
-                            controls = self.mixer.tick(client, progress, incoming_state=incoming_reading,
-                                                       outgoing_state=outgoing_reading, **options)
+                            # Tick reads the outgoing bass prerequisite before step_guard runs.
+                            with short_budget(bass_cutoff) if retrying_bass else nullcontext():
+                                if self.mixer.signal_pair and self.mixer.recipe.get('bassSwap'):
+                                    incoming_reading = {**incoming_reading,
+                                                        'level': self.read(client, 'source_signal_level', incoming)}
+                                options = {'step_guard': step_guard} if staged_eq else {}
+                                controls = self.mixer.tick(client, progress, incoming_state=incoming_reading,
+                                                           outgoing_state=outgoing_reading, **options)
                             if retrying_bass and 'in_low' not in self.mixer.done:
                                 raise MixerControlChanged('Outgoing bass was not confirmed down during the bass signal recheck.')
                             self.update(transitionControl=controls)

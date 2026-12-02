@@ -1,5 +1,5 @@
 """State and guard regressions. Synthetic engine; live evidence is separate."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import copy
 import re
 import threading
@@ -1165,6 +1165,11 @@ class SessionTests(unittest.TestCase):
             with self.subTest(case=case):
                 self.simulate_run(30,8,128,bpms=[124]*4,control=f'short-eq-bass-retry-{case}')
 
+    def test_short_eq_bass_recheck_bounds_prerequisite_reads_and_late_replies(self):
+        for case in ('low-timeout','low-late'):
+            with self.subTest(case=case):
+                self.simulate_run(30,8,128,bpms=[124]*4,control=f'short-eq-bass-retry-{case}')
+
     def test_short_eq_takeover_reports_actual_unverified_input(self):
         from hyphy_engine.vdj_mixing import ShortEQInputUnverified
 
@@ -1223,6 +1228,9 @@ class SessionTests(unittest.TestCase):
                       if short_eq and control.startswith('short-eq-bass-retry-') else None)
         bass_retry_reads = []
         bass_retry_waits = []
+        bass_read_cutoffs = []
+        first_bass_cutoffs = []
+        native_deadlines = []
         pre_fader = short_eq and (control.startswith('short-eq-prefader-') or bass_retry is not None)
         final_runway = short_eq and control.startswith('short-eq-final-runway-')
         late_index = 1 if control=='short-eq-final-runway-b' else 0
@@ -1370,7 +1378,13 @@ class SessionTests(unittest.TestCase):
             def status(self):return {'automix':False,'decks':decks[:2]}
             def send(self,script):return send(self,script)
             def query(self,script,kind=None):return query(self,script,kind)
-            def native_deadline(self,cutoff):return nullcontext()
+            @contextmanager
+            def native_deadline(self,cutoff):
+                native_deadlines.append(min(cutoff,native_deadlines[-1]) if native_deadlines else cutoff)
+                try:
+                    yield
+                finally:
+                    native_deadlines.pop()
 
             catalog_step_budget = (lambda self,seconds:nullcontext()) if ready_priority or tail=='missing' else None
 
@@ -1708,6 +1722,8 @@ class SessionTests(unittest.TestCase):
                 if (bass_retry and s.state['index']==0 and deck==2
                         and {'out_low','out_lead'} <= s.mixer.done and 'in_low' not in s.mixer.done):
                     bass_retry_reads.append(now[0])
+                    if not first_bass_cutoffs:
+                        first_bass_cutoffs.append(native_deadlines[-1])
                     if bass_retry=='insufficient':
                         last = s.state['executionPlan']['selections'][1]['entryBeat'] + 5
                         sleep((last-decks[1]['beatPosition'])*60/decks[1]['bpm']-.12)
@@ -1756,6 +1772,15 @@ class SessionTests(unittest.TestCase):
             if key=='get_filepath':return decks[deck-1]['id']
             if key=='pitch_range':return .08
             if key=='pitch':return .5+(decks[deck-1]['bpm']/pool[int(decks[deck-1]['id'])]['bpm']-1)/.16
+            if (bass_retry in ('low-timeout','low-late') and bass_retry_waits and not bass_read_cutoffs
+                    and deck==1 and key=='eq_low_freq' and 'in_low' not in s.mixer.done):
+                self.assertTrue(native_deadlines,'Outgoing bass prerequisite read needs the original native deadline')
+                cutoff = native_deadlines[-1]
+                bass_read_cutoffs.append(cutoff)
+                sleep(cutoff-now[0]+(.01 if bass_retry=='low-late' else 0))
+                if bass_retry=='low-timeout':
+                    from hyphy_engine.dj_bridge import BridgeDeadlineReached
+                    raise BridgeDeadlineReached('Outgoing bass read reached its native deadline.')
             if (control=='short-eq-dependency-gap' and s.state['phase']=='mixing' and deck==1 and key=='eq_low_freq'
                     and 'out_low' in s.mixer.done and 'in_low' not in s.mixer.done and decks[1]['beatPosition']>=67):
                 sleep(4.9)
@@ -2350,6 +2375,8 @@ class SessionTests(unittest.TestCase):
                           'short-eq-bass-retry-owner':'lost its playback authority',
                           'short-eq-bass-retry-cue':'playhead, tempo or crossfader moved',
                           'short-eq-bass-retry-low-guard':'Outgoing bass was not confirmed down',
+                          'short-eq-bass-retry-low-timeout':'Outgoing bass read reached its native deadline',
+                          'short-eq-bass-retry-low-late':'in_low missed its timing window',
                           'short-eq-bass-retry-stream-error':'A playing deck reported an error'}
                 with self.assertRaisesRegex(Cancelled if control=='short-eq-stop' else PlaybackError,errors.get(control,'')):
                     s.start(entry_cadence=[30,60])
@@ -2381,6 +2408,8 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(receipt['steps'],['out_lead','out_low'])
                     self.assertFalse(any("'hyphy_engine_in_low'" in cmd for cmd,_,_ in sent))
                     record_failure.assert_not_called()
+                    if bass_retry in ('low-timeout','low-late'):
+                        self.assertEqual(bass_read_cutoffs,first_bass_cutoffs)
                     if bass_retry=='persistent':
                         proof = receipt['shortFade']['incomingBassRetry']
                         self.assertEqual([proof[turn]['level'] for turn in ('first','retry')],[.007,.007])

@@ -106,13 +106,13 @@ COMMITTED_OPENER = re.compile(
     r".{1,100} should open (?:the|this|our) (?:set|mix)\b)"
 )
 PREPARE_LATER = re.compile(r"\b(?:for (?:the )?future|without (?:(?:starting|beginning|playing) (?:the )?)?playback)\b")
+APPROVAL_NOUN = r"(?:(?:my|our|the (?:operator's|user's)|final|explicit) )?(?:approval|confirmation|permission|go-ahead)\b"
 APPROVAL_EVENT = (r"(?:(?:i|we) (?:approve|confirm|give the go-ahead)|"
                   r"(?:i've|we've|i have|we have) (?:approved|confirmed|given the go-ahead))\b")
 START_PREREQUISITE = re.compile(
-    r"\b(?:upon|after|pending|subject to) (?:(?:my|our|the (?:operator's|user's)) )?(?:approval|confirmation|go-ahead)\b|"
+    rf"\b(?:upon|after|pending|subject to) (?:(?:getting|receiving|obtaining) )?{APPROVAL_NOUN}|"
     rf"\b(?:after|until|once) {APPROVAL_EVENT}|"
-    r"\b(?:wait|hold off) (?:for|until) (?:(?:my|our|the (?:operator's|user's)) (?:approval|confirmation|go-ahead)|"
-    r"(?:me|us) to (?:approve|confirm|give the go-ahead))\b|"
+    rf"\b(?:wait|hold off) (?:for|until) (?:{APPROVAL_NOUN}|(?:me|us) to (?:approve|confirm|give the go-ahead)\b)|"
     r"\b(?:let me|i (?:need|want) to) (?:approve|confirm|review) [^.!?;]{0,150}\bfirst\b|"
     r"\b(?:i'll|i will) (?:start|play)(?: [^.!?;]{0,70})? myself\b"
 )

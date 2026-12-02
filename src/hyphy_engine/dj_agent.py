@@ -3019,13 +3019,14 @@ class DJAgent:
                 return True
             self.state.update(status='pending',message='Checking what the request needs.')
             return False
-        searches=curated_opening.shortlist(opening,self.session.catalog.keywords)
-        if not searches:
-            self.fail_curated_opening(job['id'],'No catalog-backed opening matched that direction.')
-            return True
         latest=next((row for row in reversed(self.state['messages']) if row.get('role')=='user'),{})
         if latest.get('id')!=job['id'] or latest.get('source')!=job['source']:
             return False
+        searches=curated_opening.shortlist(opening,self.session.catalog.keywords,request_text=latest['text'])
+        if not searches:
+            self.fail_curated_opening(job['id'],'No catalog-backed opening matched that direction.')
+            return True
+        native_title = opening.native_title is not None
         if manual_playing:
             try:
                 copilot_commands.check_context(snapshot,job['controlContext'])
@@ -3055,7 +3056,9 @@ class DJAgent:
             'freshQueue':True, 'intent':latest['text'], 'scope':'ongoing',
             'firstRecordSearch':nonce, 'firstRecordEpoch':dj_settings.selection_epoch(snapshot),
             'firstRecordDeadline':self.clock()+35,
-            'curatedOpening':True, 'message':'Verifying the top opening recordings in VirtualDJ.',
+            'curatedOpening':True,
+            'message':('Checking the exact requested recording in VirtualDJ.' if native_title else
+                       'Verifying the top opening recordings in VirtualDJ.'),
         }
         if manual_playing:
             self.playback_request.update(manualPlaying=manual_playing,manualContext=job['controlContext'],
@@ -3067,6 +3070,7 @@ class DJAgent:
             self.session.discover_more(None,opening_shortlist=searches,
                 opening_nonce=nonce, search_services=True,
                 authorize=self.general_catalog_authority(snapshot,manual_playing=manual_playing),
+                **({'exact_native_opening':True} if native_title else {}),
                 **({'manual_playing':manual_playing} if manual_playing else {}),
                 **({'opening_recovery':recovery} if recovery else {}))
         except (OSError,ValueError,BridgeError) as error:
@@ -3218,7 +3222,8 @@ class DJAgent:
                 matched=bool(recovery and (track.get('engine') or {}).get('folder_id')==folder
                              and recovery.accepts(track,cached=cached))
             else:
-                matched=any(predicate(track) for predicate in match[1])
+                matched=((not match[2].native_title or (track.get('engine') or {}).get('folder_id')==folder)
+                         and any(predicate(track) for predicate in match[1]))
         elif track and not curated:
             matched=self.matches_first_record(request,candidates,track)
         if not matched:
@@ -3264,6 +3269,7 @@ class DJAgent:
         request.update(status='starting',scope='ongoing',orderIds=[identifier],startupId=startup_id,
                        message='Waiting for VirtualDJ to confirm the opening record.')
         if recovered:request['openingRecovery']=catalog['openingRecovery']
+        elif match and match[2].native_title:request['openingRecovery']='native-exact-title'
         self.state.update(status='starting',message=request['message'],direction=request['intent'])
         self.save()
         return True
@@ -4177,7 +4183,8 @@ class DJAgent:
             return False
         excluded = {*rejected, track_id}
         searches = tuple((term, lambda row, check=check: row['id'] not in excluded and check(row))
-                         for term, check in curated_opening.shortlist(match[2],self.session.catalog.keywords))
+                         for term, check in curated_opening.shortlist(match[2],self.session.catalog.keywords,
+                                                                   request_text=latest['text']))
         if not searches:
             return False
 
@@ -4222,7 +4229,8 @@ class DJAgent:
                                'queue-skipped',trackId=track_id,code='native-stream-rejected')
             try:
                 self.session.discover_more(None,opening_shortlist=searches,opening_nonce=nonce,
-                                           search_services=True,authorize=authorize_retry)
+                                           search_services=True,authorize=authorize_retry,
+                                           **({'exact_native_opening':True} if match[2].native_title else {}))
             except (OSError,ValueError,BridgeError) as exc:
                 self.curated_opening_match=None
                 self.fail_curated_opening(request['id'],str(exc))

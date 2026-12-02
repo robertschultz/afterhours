@@ -106,8 +106,9 @@ class PoolTests(unittest.TestCase):
                 s.update(active=True,phase='playing',order=[opener],startedAt=10,rollingQueue={'status':'ready'},
                     startup={'id':'start','status':'analyzing','openingId':opener['id'],'playingAt':10,
                              'requestedIds':[opener['id']]})
-                pool = PreparationPool(s,revision,[opener])
-                with patch.object(BackgroundAnalysis,'step',autospec=True) as step:
+                with (patch.object(s.recordings,'observed_exact',return_value=None),
+                      patch.object(BackgroundAnalysis,'step',autospec=True) as step):
+                    pool = PreparationPool(s,revision,[opener])
                     pool.step(peer,35)
                 step.assert_called_once()
                 self.assertIsNone(pool.jobs[0].exact_preparation)

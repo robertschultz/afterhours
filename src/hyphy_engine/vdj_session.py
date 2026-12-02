@@ -2617,7 +2617,9 @@ class DJSession:
                             self.telemetry(client)
                         if not job.done:self.wait_observed(client,.1)
                 except (BridgeError,ValueError,OSError) as exc:
-                    job.done=True;job.publish('error',str(exc));self.event(str(exc),'catalog')
+                    job.done=True
+                    job.publish('error',str(exc),opening_outcome=job.opening_error_code(exc))
+                    self.event(str(exc),'catalog')
                 self.update(phase=previous_phase if manual_playing or self.snapshot()['order'] else 'catalog-ready',
                             message=self.snapshot()['catalogSearch']['message'])
             self._launch(work,'discovering')

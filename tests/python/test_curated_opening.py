@@ -872,7 +872,7 @@ class CuratedOpeningTests(unittest.TestCase):
         self.resolver.assert_not_called()
         options['authorize']()
         self.now=19
-        with self.assertRaisesRegex(BridgeError,'no longer owns'):
+        with self.assertRaisesRegex(BridgeError,'replacement opening lookup timed out'):
             options['authorize']()
 
     def test_rejected_start_fails_closed_after_play_or_changed_control_and_budget(self):
@@ -929,6 +929,48 @@ class CuratedOpeningTests(unittest.TestCase):
                         self.assertEqual(request['status'],'failed')
                 self.planner.assert_not_called()
                 self.resolver.assert_not_called()
+
+    def test_verified_stall_gets_one_bounded_replacement_window(self):
+        for case in ('recovery window', 'agent expiry', 'request expiry', 'second attempt', 'late receipt'):
+            with self.subTest(case=case):
+                self.now = 55 if case == 'late receipt' else 35.1
+                self.agent.deadline = 43 if case == 'agent expiry' else 100
+                failed = self.rejected_curated_session(
+                    attempts=('prior',) if case == 'second attempt' else (), witnessed=False)
+                request = self.agent.playback_request
+                request.update(firstRecordDeadline=35 if case != 'second attempt' else 40,
+                               expiresAt=42 if case == 'request expiry' else 100)
+                digest = failed['engine']['selection_id']
+                cue = {'beat':-.008,'positionMs':-4,'crossfader':0,'deckCount':4,
+                       'target':{'loaded':True,'selectionId':digest,'volume':.7,'pitch':.5,'pfl':False}}
+                startup = self.session.state['startup']
+                startup['stalledOpening'] = {
+                    'trackId':failed['id'],'selectionId':digest,'folderId':self.session.folder['id'],
+                    'pauseVerified':True,'pausedCue':cue,
+                }
+                self.session.update(telemetry={'crossfader':0,'decks':[
+                    {'deck':1,'id':failed['id'],'playing':False,'position':-.004,'beatPosition':-.008},
+                    {'deck':2,'id':None,'playing':False},
+                ]})
+                with patch.object(self.session,'discover_more') as discover:
+                    self.agent.tick(force=True)
+                if case == 'late receipt':
+                    discover.assert_not_called()
+                    self.assertEqual(request['status'],'failed')
+                    continue
+                discover.assert_called_once()
+                cutoff = {'agent expiry':43, 'request expiry':42, 'second attempt':40}.get(case,55)
+                self.assertAlmostEqual(request['firstRecordDeadline'],cutoff)
+                authorize = discover.call_args.kwargs['authorize']
+                self.now = cutoff - .1
+                authorize()
+                self.now = cutoff
+                with self.assertRaisesRegex(BridgeError,'replacement opening lookup timed out'):
+                    authorize()
+                self.now = cutoff - .1
+                self.agent.playback_request = {**request}
+                with self.assertRaisesRegex(BridgeError,'no longer owns'):
+                    authorize()
 
     def test_single_worker_publishes_rejection_only_for_conclusive_load_errors(self):
         failures = (NativeStreamRejected('Native stream rejected.'),BridgeError('Native readback unconfirmed.'))

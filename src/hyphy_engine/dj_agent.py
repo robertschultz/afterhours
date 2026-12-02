@@ -72,6 +72,7 @@ LOOP_TURN_CEILING = .10
 LOOP_SECONDS = 40
 # Leave enough runway for preparation after a live decision.
 HANDOFF_PREPARATION_SECONDS = 16
+STALLED_OPENING_RECOVERY_SECONDS = 20
 OVERTAKEN_LIMIT = 3           # automatic evaluations in a row the music may overtake before the work stops re-asking
 MAX_CUE_CHOICES = 8           # queued recordings the planner may pick a mix window for in one decision
 SURFACED_FLOOR = 4            # the newest lookup finds are the last lookup material to be trimmed
@@ -4174,14 +4175,21 @@ class DJAgent:
         track_id = rejection.get('trackId')
         selection = rejection.get('selectionId')
         latest = next((row for row in reversed(self.state['messages']) if row.get('role')=='user'), {})
-        cutoff = min(self.deadline, request.get('firstRecordDeadline', 0), request['expiresAt'])
+        now = self.clock()
+        lookup_deadline = request.get('firstRecordDeadline', 0)
+        if stalled and not rejected:
+            # Give the verified, paused opener one extra lookup window. Later
+            # alternates share it, and a late receipt cannot revive old authority.
+            recovery_window = STALLED_OPENING_RECOVERY_SECONDS
+            lookup_deadline = min(lookup_deadline + recovery_window, max(lookup_deadline, now + recovery_window))
+        cutoff = min(self.deadline, lookup_deadline, request['expiresAt'])
         if (not request.get('curatedOpening') or request.get('source') not in ('voice','typed') or not request.get('freshQueue')
                 or not match or match[0]!=request.get('firstRecordSearch') or not track_id or not selection
                 or startup.get('status')!='blocked' or startup.get('id')!=request.get('startupId')
                 or startup.get('playingAt') is not None or startup.get('requestedIds')!=[track_id] or request['orderIds']!=[track_id]
                 or latest.get('id')!=request['id'] or latest.get('source')!=request['source']
                 or len(rejected)>=2 or track_id in rejected
-                or not self.settings.state['discover'] or self.clock()>=cutoff):
+                or not self.settings.state['discover'] or now>=cutoff):
             return False
         excluded = {*rejected, track_id}
         searches = tuple((term, lambda row, check=check: row['id'] not in excluded and check(row))
@@ -4223,13 +4231,16 @@ class DJAgent:
             except (OSError,ValueError,BridgeError):
                 return False
             authorize = self.general_catalog_authority(fresh)
+            nonce = uuid.uuid4().hex
 
             def authorize_retry():
                 authorize()
-                if self.playback_request is not request or self.clock()>=cutoff:
+                if (self.playback_request is not request or request['status']!='choosing'
+                        or request['firstRecordSearch']!=nonce):
                     raise BridgeError('The replacement opening lookup no longer owns its playback request.')
+                if self.clock()>=cutoff:
+                    raise BridgeError('The replacement opening lookup timed out while checking VirtualDJ.')
 
-            nonce = uuid.uuid4().hex
             request.update(sessionId=fresh['id'],status='choosing',orderIds=None,firstRecordSearch=nonce,
                            firstRecordEpoch=dj_settings.selection_epoch(fresh),firstRecordDeadline=cutoff,
                            rejectedOpeners=[*rejected,track_id],replacesRejected=selection,

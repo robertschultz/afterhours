@@ -5623,6 +5623,8 @@ class QueuePlanningTests(unittest.TestCase):
                 direction = 'Ottawan only' if mode=='artist-only' else "Put on some disco. I'd like extended grooves."
                 session.update(agentDirection=direction,curatorOpeningGenres=['disco'],
                                startup={'requestedIds':[native['a']['id']],'playingAt':1})
+                if mode=='distance-two':
+                    session.update(candidates=[row for row in session.state['candidates'] if row['id']!=native['x']['id']])
                 original = session.catalog_job
                 original.timed_scope = timed_catalog_scope(session.state,session.folder)
                 if mode=='artist-only':
@@ -5683,6 +5685,9 @@ class QueuePlanningTests(unittest.TestCase):
                                 session.service_catalog(client,28)
                             archive.assert_not_called()
                             self.assertIn(found['id'],job.seen)
+                            self.assertIn(found['id'],[row['id'] for row in session.state['candidates']])
+                            self.assertEqual(session.positions[found['id']],{'position':0,'query':job.terms[0]})
+                            self.assertEqual((job.matched,job.added),(1,1))
                         else:
                             clock[0] += 4.01
                         roller.tick(session,28,lookahead_seconds=28,tail_runway=28)
@@ -5732,8 +5737,13 @@ class QueuePlanningTests(unittest.TestCase):
                 curator.related_artists.return_value = ()
                 roller = RollingQueue(curator)
                 clock = [100.]
-                original_keep = session.keep_catalog_candidate
+                original_bound = session._bounded_candidates
                 row = native['e']
+                if mode=='expired-admission':
+                    session.update(candidates=[track for track in session.state['candidates'] if track['id']!=row['id']])
+                    session.positions[native['a']['id']] = {'position':2,'query':'Existing record'}
+                candidates_before = tuple(track['id'] for track in session.state['candidates'])
+                positions_before = dict(session.positions)
 
                 def selected(*args, **kwargs):
                     if mode=='expired-read':
@@ -5743,9 +5753,10 @@ class QueuePlanningTests(unittest.TestCase):
                     return {'id':identifier,'artist':row['artist'],'metadata':metadata,
                             'detail_read_complete':mode!='unread-details'}
 
-                def keep(*args, **kwargs):
-                    result = original_keep(*args,**kwargs)
+                def bound(records, **options):
+                    result = original_bound(records,**options)
                     if mode=='expired-admission':
+                        self.assertIn(row['id'],[track['id'] for track in result])
                         clock[0] = 104.15
                     return result
 
@@ -5761,15 +5772,19 @@ class QueuePlanningTests(unittest.TestCase):
                           patch.object(session.catalog,'selected',side_effect=selected),
                           patch.object(session,'send'),
                           patch.object(session,'remember_record') as archive,
-                          patch.object(session,'keep_catalog_candidate',side_effect=keep) as memory):
+                          patch.object(session,'_bounded_candidates',side_effect=bound) as trim):
                         session.service_catalog(client,28)
                     archive.assert_not_called()
-                    self.assertEqual(memory.call_count,int(mode=='expired-admission'))
+                    self.assertEqual(trim.call_count,int(mode=='expired-admission'))
+                    self.assertEqual(tuple(track['id'] for track in session.state['candidates']),candidates_before)
+                    self.assertEqual(session.positions,positions_before)
                     self.assertNotIn(row['id'],job.seen)
-                    self.assertEqual(job.matched,0)
+                    self.assertEqual((job.matched,job.added,job.per_term),(0,0,0))
                     clock[0] = 104.15
                     roller.tick(session,28,tail_runway=28)
                     self.assertTrue(job.done)
+                    receipt = session.state['catalogSearch']
+                    self.assertEqual((receipt['matched'],receipt['added']),(0,0))
                     self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['d']['id'])
 
     def test_timed_genre_artist_search_does_not_inherit_ordinary_only_authority(self):

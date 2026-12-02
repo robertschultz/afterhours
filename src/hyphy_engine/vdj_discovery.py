@@ -746,16 +746,21 @@ class CatalogSearch:
                         inserted = False
                         if usable:
                             if artist_rotation:
-                                authorize()
-                            inserted=s.keep_catalog_candidate(track,term,self.position)
-                            if artist_rotation:
-                                authorize()
-                            if tail_retry:
-                                self.ordinary_tail_witness = track['id'], witness
-                            if self.related_prefetch:
-                                self.related_witnesses[track['id']] = witness
-                            if timed_witness:
-                                self.timed_reserve_witnesses[track['id']] = witness
+                                def authorize_artist_admission():
+                                    client.check_budget()
+                                    authorize()
+
+                                usable, inserted = s.keep_scoped_catalog_candidate(
+                                    track,term,self.position,authorize=authorize_artist_admission)
+                            else:
+                                inserted = s.keep_catalog_candidate(track,term,self.position)
+                            if usable:
+                                if tail_retry:
+                                    self.ordinary_tail_witness = track['id'], witness
+                                if self.related_prefetch:
+                                    self.related_witnesses[track['id']] = witness
+                                if timed_witness:
+                                    self.timed_reserve_witnesses[track['id']] = witness
                     else:
                         # Keep the archive record even if the working pool is full.
                         _,inserted=s.remember_record(track,source='discovery',query=term,position=self.position)
@@ -768,7 +773,8 @@ class CatalogSearch:
                         if self.opening_ready:self.opening_found.append(track['id'])
                         self.per_term+=int(inserted or self.reuse_matches)
                         self.added+=int(inserted)
-                if (matches and self.public_reference and (not tail_retry or (self.ordinary_tail_witness or (None,))[0]==track['id'])):
+                if (matches and self.public_reference and (not artist_rotation or track['id'] in self.seen)
+                        and (not tail_retry or (self.ordinary_tail_witness or (None,))[0]==track['id'])):
                     native = track.get('catalog') or {}
                     if (native.get('provider'), native.get('track_id')) == self.rolling_identity[-1]:
                         self.resolved_references[track['id']] = self.public_reference

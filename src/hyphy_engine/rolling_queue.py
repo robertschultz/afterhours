@@ -524,7 +524,9 @@ class RollingQueue:
             return
         self.unresolved_exact_results = min(NATIVE_MISSES_BEFORE_FALLBACK, self.unresolved_exact_results+1)
 
-    def tick(self, session, slack, *, lookahead_seconds=0, tail_runway=0):
+    def tick(self, session, slack, *, lookahead_seconds=0, tail_runway=None):
+        artist_tail_runway = slack if tail_runway is None else tail_runway
+        tail_runway = 0 if tail_runway is None else tail_runway
         with session.lock:
             session.retire_stale_queue_revision()
             state = session.state
@@ -1033,7 +1035,7 @@ class RollingQueue:
                     if automatic_rotation and alternates_recent_artists(prefix,credit(track.get('artist'))):
                         if picked:
                             break  # Stage the independent prefix before seeking another artist.
-                        runway = min(slack,lookahead_seconds if upcoming else tail_runway or slack)
+                        runway = min(slack,lookahead_seconds if upcoming else artist_tail_runway)
                         if self.defer_timed_artist_cycle(session,state,order,style,related_artists,runway):
                             return
                     if redirect and not operator_deferred and track['id'] not in exact_ids:
@@ -1227,6 +1229,7 @@ class RollingQueue:
         probe = self.artist_rotation_probe
         current = session.catalog_job
         recent = recent_credits(order)
+        displaced = None
         if probe and probe.scope==scope:
             if now>=probe.deadline or slack<=0:
                 if probe.owns_job and probe.job is current and not current.done:
@@ -1238,19 +1241,25 @@ class RollingQueue:
             if not finite(slack) or slack<=0:
                 return False
             probe = ArtistRotationProbe(scope,now+min(TIMED_ARTIST_SEARCH_SECONDS,slack))
-            if current and not current.done:
-                identity = current.rolling_identity
-                related = current.related_prefetch
-                requested = identity[0] if identity else credit(related.name) if isinstance(related,RelatedArtist) else set()
-                if (not current.rolling or current.timed_scope!=self.timed_scope or current.external_request_id
-                        or not requested or not requested.isdisjoint(recent)):
-                    return False
+        if current and not current.done:
+            stamped = getattr(current,'artist_rotation_anchor',None)
+            owner, anchor = stamped if isinstance(stamped,tuple) else (None,None)
+            identity = current.rolling_identity
+            related = current.related_prefetch
+            requested = identity[0] if identity else credit(related.name) if isinstance(related,RelatedArtist) else anchor
+            if (not current.rolling or current.timed_scope!=self.timed_scope or current.external_request_id is not None
+                    or not requested):
+                return False
+            if requested.isdisjoint(recent):
                 # Give an existing exact search a short chance. Its original
                 # owner still controls the job, even if this wait expires.
                 probe.job = current
-            self.artist_rotation_probe = probe
-            if probe.job is not None:
+                self.artist_rotation_probe = probe
                 return True
+            if not (owner==scope and anchor and anchor & recent):
+                return False
+            displaced = current
+        self.artist_rotation_probe = probe
 
         def independent(name):
             names = credit(name)
@@ -1262,8 +1271,9 @@ class RollingQueue:
         leads = self.hyphy_curator.hints(state,order,style,related,activity=session.event,searched=self.searched,
                                         **({'crate':session.crate} if genres else {}))
         exact = tuple(lead for lead in leads if independent(lead['artist']) and not self.repeats_manual_program(lead))
-        if not (exact and self.search(session,state,order,style,True,only_leads=exact)
-                or related and self.search_related(session,state,order,style,related,None)):
+        if not (exact and self.search(session,state,order,style,True,only_leads=exact,displaced=displaced)
+                or related and self.search_related(session,state,order,style,related,None,
+                                                   displaced=displaced if displaced and not displaced.done else None)):
             if not self.pending_curator(state,order,style,True,len(order)-state['index']<=2):
                 probe.deadline = now
                 return False
@@ -2098,7 +2108,7 @@ class RollingQueue:
                low_reserve=False, direction_limit=None, ordinary_reservation=False,
                genre_request=None, genre_window=None, early_authority=None, trajectory_only=False, only_leads=None,
                trajectory_member=None, reserve_supply=False, inferred_genre_page=False, tail_retry=None,
-               resumed_attempt=None):
+               resumed_attempt=None, displaced=None):
         tail = order[-1]
         tempo_scope = discovery_genre_tempo(state,order)
         handoff,(low,high) = tempo_scope
@@ -2260,6 +2270,8 @@ class RollingQueue:
                 query = term
             if not query:
                 continue
+            if displaced is not None and session.catalog_job is displaced and not displaced.done:
+                displaced.finish('The automatic recent-artist lookup yielded to an exact Curator lead.')
             try:
                 session.discover_more(query,bpm_min=low,bpm_max=high)
             except (ValueError, BridgeError):
@@ -2373,7 +2385,7 @@ class RollingQueue:
                     and timed_catalog_identity(row,folder,session.loader.namespace)
                     and genre_trajectory.genre_label(row.get('genre')) in allowed)
                 self.authorize_reserved_catalog(session,job,state,order,style,trajectory_roles=trajectory_roles)
-            elif (ordinary_reservation or only_leads is not None) and term in identified:
+            elif not timed_set and (ordinary_reservation or only_leads is not None) and term in identified:
                 self.authorize_reserved_catalog(session,job,state,order,style)
             if genres:
                 job.required_folder = folder
@@ -2500,6 +2512,12 @@ class RollingQueue:
                     return accepts is None or accepts(row)
 
                 job.rolling_accepts = accepts_after_manual_program
+            if timed_set and not (genres or direction_limit or era or trajectory or early_authority
+                                  or reserve_supply or inferred_genre_page or tail_retry_scope or genre_request):
+                identity = job.rolling_identity
+                anchor = identity[0] if isinstance(identity,tuple) else credit(term) if kind=='anchor-artist' else None
+                if anchor:
+                    job.artist_rotation_anchor = self.timed_artist_scope(session),anchor
             if not lookahead:
                 session.update(rollingQueue={'status': 'searching', 'term': term, **reason})
             return True

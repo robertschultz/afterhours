@@ -5149,8 +5149,8 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(proof['recentCreditOverlap'],[])
 
     def test_timed_alternating_artists_give_exact_related_supply_one_bounded_opportunity(self):
-        for outcome in ('exact','related','expired','existing-exact','no-runway','incompatible-fresh','operator','artist-only',
-                        'stop','new-cadence','new-root'):
+        for outcome in ('exact','related','expired','existing-exact','owned-recent-exact','owned-recent-unresolved','foreground-recent-exact',
+                        'zero-runway','no-runway','incompatible-fresh','operator','artist-only','stop','new-cadence','new-root'):
             with self.subTest(outcome=outcome):
                 if outcome!='exact':
                     self.session.crate.close()
@@ -5159,12 +5159,13 @@ class QueuePlanningTests(unittest.TestCase):
                 session = self.session
                 first_job = session.catalog_job
                 curator = Mock(enabled=True)
-                curator.pending_hints.return_value = False
-                curator.hints.return_value = ({'artist':'Independent Artist','title':native['e']['title']},) if outcome=='exact' else ()
+                curator.pending_hints.return_value = outcome=='owned-recent-unresolved'
+                curator.hints.return_value = (({'artist':'Independent Artist','title':native['e']['title']},)
+                                              if outcome in ('exact','owned-recent-exact','foreground-recent-exact') else ())
                 relation = RelatedArtist('Independent Artist','00000000-0000-0000-0000-000000000002',
                     'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
                     'Dom Dolla',datetime.now(timezone.utc))
-                curator.related_artists.return_value = (relation,) if outcome!='exact' else ()
+                curator.related_artists.return_value = (relation,) if outcome not in ('exact','owned-recent-unresolved') else ()
                 if outcome=='operator':
                     session.update(timedContinuation=[{**native['d'],'queueSource':'operator'}])
                     first_job.seen.add(native['e']['id'])
@@ -5174,20 +5175,33 @@ class QueuePlanningTests(unittest.TestCase):
                 if outcome=='artist-only':
                     session.update(agentDirection='Graymaxx only')
                     first_job.timed_scope = timed_catalog_scope(session.state,session.folder)
-                if outcome=='existing-exact':
+                if outcome in ('existing-exact','foreground-recent-exact'):
                     first_job.rolling = True
                     first_job.done = False
-                    first_job.set_rolling_seed('Independent Artist',native['e']['title'],exact_credits=True)
+                    if outcome=='existing-exact':
+                        first_job.set_rolling_seed('Independent Artist',native['e']['title'],exact_credits=True)
+                    else:
+                        first_job.set_rolling_seed('Graymaxx',native['d']['title'],exact_credits=True)
+                        first_job.external_request_id = 'operator-request'
                 roller = RollingQueue(curator)
+                if outcome in ('owned-recent-exact','owned-recent-unresolved'):
+                    roller.timed_scope = timed_catalog_scope(session.state,session.folder)
+                    self.assertTrue(roller.search(session,session.state,session.state['order'],'house',True,
+                        only_leads=({'artist':'Graymaxx','title':native['d']['title']},)))
+                    first_job = session.catalog_job
+                    first_job.seen.add(native['d']['id'])
                 clock = [100.]
                 seconds = 20 if outcome in ('no-runway','incompatible-fresh') else 27
                 with patch('hyphy_engine.rolling_queue.monotonic',side_effect=lambda:clock[0]):
-                    roller.tick(session,seconds,tail_runway=seconds)
-                    if outcome in ('exact','related','expired','stop','new-cadence','new-root'):
+                    roller.tick(session,seconds,tail_runway=0 if outcome=='zero-runway' else seconds)
+                    if outcome in ('exact','related','expired','stop','new-cadence','new-root','owned-recent-exact'):
                         self.assertIsNone(session.state['queuedUpdate'])
                         job = session.catalog_job
                         self.assertIsNot(job,first_job)
                         self.assertLessEqual(job.deadline-job.clock(),4)
+                        if outcome=='owned-recent-exact':
+                            self.assertTrue(first_job.done)
+                            curator.hints.assert_called_once()
                         if outcome=='expired':
                             clock[0] += 4.01
                             roller.tick(session,seconds,tail_runway=seconds)
@@ -5221,18 +5235,46 @@ class QueuePlanningTests(unittest.TestCase):
                         self.assertIs(session.catalog_job,job)
                     else:
                         self.assertIs(session.catalog_job,first_job)
+                        if outcome=='foreground-recent-exact':
+                            self.assertFalse(first_job.done)
+                            curator.hints.assert_not_called()
+                        if outcome=='zero-runway':
+                            curator.hints.assert_not_called()
+                        if outcome=='owned-recent-unresolved':
+                            self.assertIsNone(session.state['queuedUpdate'])
+                            self.assertFalse(first_job.done)
+                            clock[0] += 4.01
+                            roller.tick(session,seconds,tail_runway=seconds)
+                            self.assertFalse(first_job.done)
                         if outcome=='existing-exact':
                             self.assertIsNone(session.state['queuedUpdate'])
                             clock[0] += 4.01
                             roller.tick(session,seconds,tail_runway=seconds)
                             self.assertFalse(first_job.done)
                     draft = session.state['queuedUpdate']
-                    selected = native['e' if outcome in ('exact','related') else 'd']['id']
+                    selected = native['e' if outcome in ('exact','related','owned-recent-exact') else 'd']['id']
                     self.assertEqual(draft['tracks'][-1]['id'],selected)
                     if outcome in ('expired','existing-exact','no-runway','incompatible-fresh'):
                         proof=next(event['musicEvidence'] for event in reversed(session.state['events']) if 'musicEvidence' in event)
                         self.assertEqual(proof['artistRotation'],'continuity-fallback')
                         self.assertEqual(proof['recentCreditOverlap'],['graymaxx'])
+
+    def test_timed_genre_artist_search_does_not_inherit_ordinary_only_authority(self):
+        native = self.artist_rotation_fixture(['a','b','c'],['d'])
+        session = self.session
+        session.update(curatorOpeningGenres=['house'])
+        state = {**session.state,'catalogFolder':session.folder}
+        roller = RollingQueue(Mock(enabled=True))
+        roller.timed_scope = timed_catalog_scope(state,session.folder)
+        lead = {'artist':'Independent Artist','title':native['e']['title'],'genres':('house',)}
+        self.assertTrue(roller.search(session,state,state['order'],'house',True,only_leads=(lead,)))
+        job = session.catalog_job
+        job.authorize()
+        self.assertTrue(job.rolling_accepts(native['e']))
+        self.assertFalse(job.rolling_accepts({**native['e'],'genre':'Rock'}))
+        session.folder = {'id':locator_digest('new source root')}
+        with self.assertRaises(BridgeError):
+            job.authorize()
 
     def test_artist_only_subject_preserves_open_and_genre_only_directions(self):
         from hyphy_engine.rolling_queue import timed_direction_limit, TimedDirectionLimit

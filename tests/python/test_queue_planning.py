@@ -3105,18 +3105,34 @@ class QueuePlanningTests(unittest.TestCase):
     def test_timed_archive_lead_reaches_fresh_spare_preparation_without_browser_actions(self):
         from hyphy_engine.background_analysis import BackgroundAnalysis
         from hyphy_engine.record_crate import RecordCrate
+        from hyphy_engine.recording_availability import RecordingAvailability
+        from hyphy_engine.track_metadata import catalog_track
         from test_preparation_pool import PoolPeer
 
         session, native, ids, _, roller = self.generic_timed_reserve(explicit=True,genre='Funky House')
         session.crate.close()
         session.crate = RecordCrate()
+        session.availability = RecordingAvailability()
         session.crate.availability = session.availability
         self.addCleanup(session.crate.close)
         selected = native['d']['id']
         for committed in (native['a'],native['b']):
             session.crate.upsert(committed)
-        session.crate.upsert({**native['c'],'genre':'Funky House','playback_verified':False})
-        session.crate.upsert({**native['d'],'engineChecked':True,'playback_verified':True})
+        preview = {**native['c'],'genre':'Funky House','playback_verified':True}
+        session.crate.upsert(preview)
+        session.availability.record_preview_only(preview['id'],'beatport',30,{
+            'source':'native-dialog','reference':'preview-fixture','sha256':'a'*64})
+        scanned = catalog_track({**native['d'],'id':native['d']['engine']['selection_id'],
+                                 'folder':session.folder,'duration_ms':240_000},
+                                namespace='virtualdj',source='native-catalog')
+        self.assertIs(scanned['playback_verified'],False)
+        measured, _ = session.crate.upsert(scanned,source='analysis',analysis='analyzed')
+        self.assertIs(measured['engineChecked'],True)
+        decoded_short = self.archive_fixture_record(native['d'],11,155)
+        session.crate.upsert({**decoded_short,'playback_verified':True})
+        session.availability.record(decoded_short['id'],'limited-decoded-audio','Fixture decoder only received 30 seconds.')
+        tagged_short = self.archive_fixture_record(native['d'],12,155)
+        session.crate.upsert({**tagged_short,'duration':30,'playback_verified':True})
         tempo_decoy = self.archive_fixture_record(native['d'],6,147)
         session.crate.upsert(tempo_decoy)
         wrong_root = {**native['e'],'engine':{**native['e']['engine'],'folder_id':locator_digest('other root')}}
@@ -3182,7 +3198,7 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(draft['timedReserveScope']['source'],'curator-reference')
         candidate = next(row for row in session.state['candidates'] if row['id']==selected)
         self.assertNotIn('engineChecked',candidate)
-        self.assertNotIn('playback_verified',candidate)
+        self.assertIs(candidate['playback_verified'],False)
         self.assertIs(session.state['executionPlan'],plan)
         self.assertIs(session.state['telemetry'],playing)
         self.assertIsNone(session.adopt_queue(1))

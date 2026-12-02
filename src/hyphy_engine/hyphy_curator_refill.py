@@ -440,9 +440,10 @@ class HyphyCuratorRefill:
                 style_labels = (*genres,NATIVE_DISCO_COMPOSITE) if genres==('disco',) else genres
                 native_rows = crate.opening_style_evidence(style_labels,native_scope=(folder,provider),
                                                           excluded_ids=excluded_ids)
-                eligible_rows = tuple(row for row in native_rows if row.get('playback_verified') is not False)
+                # Catalog snapshots default to playback_verified=False. Exact
+                # availability evidence supplies exclusions for this lookup.
                 leads = propose_native_genre(order,genres,folder=folder,tempo=tempo,max_shift=max_shift,
-                                             candidates=eligible_rows,unavailable_ids=excluded_ids,constraints=constraints)
+                                             candidates=native_rows,unavailable_ids=excluded_ids,constraints=constraints)
                 wanted = {}
                 for lead in leads:
                     ref = lead['native_reference']

@@ -1158,8 +1158,7 @@ class RollingQueue:
         accepted = []
         for lead, track in rows:
             ref = exact_native_catalog_reference(track['id'],track.get('catalog'))
-            if (ref is not None and ref==lead.get('native_reference') and track.get('playback_verified') is not False
-                    and eligible(track)
+            if (ref is not None and ref==lead.get('native_reference') and eligible(track)
                     and self.matches_native_lead(lead,track) and matches_preparation(track,ref)):
                 accepted.append(track)
         if not accepted:

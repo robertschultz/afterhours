@@ -1,10 +1,15 @@
 """C/D isolation, queue priority and catalog ownership without live audio."""
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 from hyphy_engine.preparation_pool import PreparationPool
-from hyphy_engine.background_analysis import BackgroundAnalysis,allowed
+from hyphy_engine.background_analysis import BackgroundAnalysis,VerifiedOpeningDecode,allowed
 from hyphy_engine.catalog import locator_digest
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.opening_successor import OpeningDecodeReuse, OpeningSuccessor
+from hyphy_engine.playback import PlaybackReadTimeout
+from hyphy_engine.rolling_queue import RollingQueue
 from hyphy_engine.vdj_session import DJSession
 from test_background_analysis import Peer
 
@@ -151,6 +156,123 @@ class PoolTests(unittest.TestCase):
                 if case!='changed-scan-receipt':
                     self.assertTrue(child.result[0]['cueCandidates'][0]['replayVerified'])
                 self.assertEqual(peer.commands,[])
+
+    def test_first_successor_decode_is_reused_once_without_reusing_cue_proof(self):
+        for mode in ('verified','changed-digest','changed-sound-end','changed-duration','native-folder','folder-timeout',
+                     'expired','different-recording','cadence-revoked','foreign-spare'):
+            with self.subTest(mode=mode):
+                session = DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                peer = PoolPeer()
+                folder = locator_digest('applemusic:')
+                session.folder = {'id':folder}
+                opener = self.track('netsearch://ap101','Opener','apple-music','101')
+                track = self.track('netsearch://ap102','Successor','apple-music','102')
+                for row in (opener,track):
+                    row['engine']['folder_id'] = folder
+                    row.update(bpm=120,genre='Disco')
+                opened = time.time()
+                session.update(active=True,phase='playing',order=[opener],index=0,startedAt=opened,
+                    rollingQueue={'status':'ready'},entryCadence=[30,60],curatorOpeningGenres=['disco'],
+                    startup={'id':'start','status':'ready','openingId':opener['id'],'playingAt':opened,
+                             'requestedIds':[opener['id']],'deck':1,'targetBpm':120},
+                    telemetry={'sampledAt':opened,'crossfader':0,'decks':[
+                        {'id':opener['id'],'deck':1,'loaded':True,'playing':True,'bpm':120},
+                        {'id':None,'deck':2,'loaded':False,'playing':False}]})
+                scope = RollingQueue.opening_archive_scope(session)
+                proof = VerifiedOpeningDecode(track['engine']['selection_id'],'4'*64,239,240,opened,2)
+                witness_id = opener['id'] if mode=='different-recording' else track['id']
+                expires = time.monotonic() + (-1 if mode=='expired' else 20)
+                session._first_successor_decode = OpeningDecodeReuse(scope,proof,witness_id,4,expires)
+                session.update(queuedUpdate={'id':'next','status':'needs-analysis','tracks':[opener,track],
+                    'protectedIds':[opener['id']],'rollingTrackId':track['id'],'sourceById':{track['id']:'planner'},
+                    'timedScope':scope[1][0],
+                    'timedReserveScope':{'scope':scope[1],'trackIds':[track['id']],'source':'curator-reference'}},
+                    analysis={'tracks':[opener]})
+                with patch.object(BackgroundAnalysis,'step',autospec=True) as step:
+                    session.service_background(peer,35)
+                step.assert_called_once()
+                self.assertIsNone(session._first_successor_decode)
+                pool = session.background_job
+                child, = pool.jobs
+                self.assertIsNone(pool.opening_decode_reuse)
+                self.assertTrue(child.require_fresh_decode)
+                self.assertEqual(child.opening_decode_reuse is not None,mode not in ('expired','different-recording'))
+
+                if mode=='cadence-revoked':
+                    session.update(entryCadenceRevision='changed')
+                checked = {**track,'engineChecked':True}
+                evidence = {**checked,'duration':240,
+                    'points':[{'label':'realEnd','seconds':238 if mode=='changed-sound-end' else 239}],
+                    'energyMap':{'reportDigest':'5'*64 if mode=='changed-digest' else '4'*64,
+                                 'verification':'two-stable-scans-and-native-sound-end'}}
+                fresh = {**evidence,'energyMap':{'reportDigest':'6'*64}}
+                child.loaded = track['engine']['selection_id']
+                current_folder = locator_digest('beatport:') if mode=='native-folder' else folder
+                folder_read = {'side_effect':PlaybackReadTimeout('Unconfirmed folder')} if mode=='folder-timeout' else {
+                    'return_value':{'id':current_folder}}
+                with (patch.object(DJSession,'analyze_deck',return_value=checked),
+                      patch.object(DJSession,'read',return_value=30000 if mode=='changed-duration' else 240000),
+                      patch.object(DJSession,'matches_recording',return_value=mode!='foreign-spare'),
+                      patch.object(session.catalog,'folder',**folder_read),
+                      patch('hyphy_engine.background_analysis.guard_isolation') as isolation,
+                      patch('hyphy_engine.background_analysis.track_analysis',
+                            side_effect=[{'tracks':[evidence]},{'tracks':[fresh]}]) as reports,
+                      patch('hyphy_engine.background_analysis.scan_track',return_value={'reportDigest':'6'*64}) as scan,
+                      patch.object(DJSession,'measure_cues',return_value=[{'replayVerified':True}]) as cues):
+                    child.run()
+                if mode!='cadence-revoked':
+                    self.assertIsNone(child.opening_decode_reuse)
+                if mode in ('cadence-revoked','foreign-spare'):
+                    scan.assert_not_called()
+                    cues.assert_not_called()
+                    self.assertTrue(child.error)
+                    continue
+                if mode=='verified':
+                    scan.assert_not_called()
+                    isolation.assert_called_once()
+                    reports.assert_called_once()
+                else:
+                    scan.assert_called_once()
+                    self.assertEqual(reports.call_count,2)
+                cues.assert_called_once()
+                self.assertEqual(cues.call_args.args[2]['energyMap']['reportDigest'],'4'*64 if mode=='verified' else '6'*64)
+                self.assertNotIn('first_successor_cadence',cues.call_args.kwargs)
+                self.assertEqual(peer.commands,[])
+                receipt = [event for event in session.state['events'] if event.get('stage')=='first-successor-decode-reused']
+                self.assertEqual(len(receipt),int(mode=='verified'))
+
+    def test_failed_or_late_spare_cleanup_cannot_transfer_a_verified_decode(self):
+        for mode in ('failed','late','wrong-deck'):
+            with self.subTest(mode=mode):
+                session = DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                recording = self.track('netsearch://ap102','Successor','apple-music','102')
+                selection = recording['engine']['selection_id']
+                successor = OpeningSuccessor(session,Mock(),{},Mock())
+                successor.cutoff = 22
+                successor.claimed_at = 500
+                successor.track = recording
+                child = Mock(owned=True,loaded=selection,deck=3 if mode=='wrong-deck' else 4,
+                             verified_opening_decode=VerifiedOpeningDecode(selection,'4'*64,239,240,501,2))
+                successor.pool = Mock(jobs=[child],only_deck=4)
+                clock = [22.]
+
+                def close(_client):
+                    if mode=='failed':
+                        raise BridgeError('Cannot confirm cleanup')
+                    child.owned = False
+                    if mode=='late':
+                        clock[0] += 2
+
+                child.close.side_effect = close
+                with (patch('hyphy_engine.opening_successor.time.monotonic',side_effect=lambda:clock[0]),
+                      patch('hyphy_engine.opening_successor.time.time',return_value=502),
+                      patch.object(successor,'retain_cleanup') as cleanup):
+                    successor.close(Mock(native_deadline=None))
+                self.assertEqual(cleanup.call_count,int(mode=='failed'))
+                self.assertIsNone(successor.decode_reuse)
+                self.assertIsNone(session._first_successor_decode)
 
     def test_confirmed_single_opener_uses_its_exact_muted_spare_handle(self):
         for provider, locator in (('beatport','netsearch://bp101'), ('apple-music','netsearch://ap101')):

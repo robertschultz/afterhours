@@ -376,6 +376,7 @@ class DJSession:
         self._dig_ended = None
         self.dig_clock = time.monotonic
         self.background_job = None
+        self._first_successor_decode = None
         self.analysis_cache = {}
         self.tempo_ramp = None
         self.copilot_requests = {}
@@ -1986,6 +1987,7 @@ class DJSession:
             if not acquired and not (wait_for_control or self.observing):
                 raise ValueError(f"{self.backend_name} is busy. Wait for its current command to finish.")
             self._transport_generation += 1
+            self._first_successor_decode = None
             self.cancel.clear()
             self.stop_audio = False
             self._voice_stop = None
@@ -3665,7 +3667,12 @@ class DJSession:
                 existing = {track['id'] for track in (self.state.get('analysis') or {}).get('tracks', [])}
                 fresh_ids = fresh_queue_recording_ids(q)
                 todo = [track for track in q['tracks'] if track['id'] not in existing or track['id'] in fresh_ids]
+                opening_decode = self._first_successor_decode
+                self._first_successor_decode = None
                 self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
+                if (opening_decode is not None and len(todo)==1 and todo[0]['id'] in fresh_ids
+                        and opening_decode.authorized(self,q['id'],todo[0])):
+                    job.opening_decode_reuse = opening_decode
                 job.draft_failure_scope=self.draft_failure_scope()
                 if automatic_queue_revision(q):
                     def authorize():

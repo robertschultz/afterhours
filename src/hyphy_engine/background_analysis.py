@@ -5,6 +5,7 @@ mailbox serviced only with time to spare before a handoff. Provider requests
 and audio capture are absent. Cancellation releases blocked calls promptly.
 """
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 import copy
 import math
@@ -15,11 +16,15 @@ import time
 import uuid
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.catalog import locator_digest as identity
-from hyphy_engine.catalog import LoadCleanupUnconfirmed
-from hyphy_engine.audio_analysis import AudioAnalysisTimeout, AudioEndMarkerMissing, DecodedDurationMismatch, scan_track, restore_effect, PLUGIN, PLUGIN_BUNDLE
+from hyphy_engine.catalog import LoadCleanupUnconfirmed, is_digest
+from hyphy_engine.audio_analysis import (
+    AudioAnalysisTimeout, AudioEndMarkerMissing, DecodedDurationMismatch, MAX_SCAN_SECONDS,
+    scan_track, restore_effect, PLUGIN, PLUGIN_BUNDLE,
+)
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.playback import PlaybackReadTimeout
+from hyphy_engine.track_metadata import finite_number
 from hyphy_engine.vdj_catalog import AutomaticSpareOccupied, ExactRestoreFolderChanged, dispatch_empty_spare
 from hyphy_engine.vdj_mixing import loop_cleanup_descriptor
 
@@ -30,6 +35,47 @@ class SpareStreamRejected(BridgeError):pass
 
 class OptionalCueBudgetReached(Exception):
     """Extra cue work expired while the ordinary verified cues stayed usable."""
+
+
+DECODE_DURATION_TOLERANCE = .05
+DECODE_VERIFICATION = 'two-stable-scans-and-native-sound-end'
+
+
+def sound_end_marker(evidence):
+    return next((point['seconds'] for point in evidence['points'] if point['label']=='realEnd'),None)
+
+
+@dataclass(frozen=True)
+class VerifiedOpeningDecode:
+    selection_id: str
+    digest: str
+    sound_end: float
+    duration: float
+    verified_at: float
+    passes: int
+
+    @classmethod
+    def from_scan(cls, selection_id, receipt, evidence):
+        duration = finite_number(evidence.get('duration'),.001,MAX_SCAN_SECONDS)
+        end = finite_number(receipt.get('soundEndSeconds'),.001,MAX_SCAN_SECONDS)
+        at = finite_number(receipt.get('verifiedAt'),0,1e11)
+        passes = receipt.get('passes')
+        digest = receipt.get('reportDigest')
+        if (not is_digest(selection_id) or receipt.get('recordingId')!=selection_id
+                or receipt.get('method')!=DECODE_VERIFICATION or not is_digest(digest)
+                or duration is None or end is None or end>duration or at is None
+                or type(passes) is not int or passes<2):
+            return None
+        proof = cls(selection_id,digest,end,duration,at,passes)
+        return proof if proof.matches(evidence) else None
+
+    def matches(self, evidence):
+        energy = evidence.get('energyMap') or {}
+        duration = finite_number(evidence.get('duration'),.001,MAX_SCAN_SECONDS)
+        end = finite_number(sound_end_marker(evidence),.001,MAX_SCAN_SECONDS)
+        return (energy.get('reportDigest')==self.digest and energy.get('verification')==DECODE_VERIFICATION
+                and duration is not None and abs(duration-self.duration)<=DECODE_DURATION_TOLERANCE
+                and end==self.sound_end)
 
 
 class OptionalCueReadUnavailable(Exception):
@@ -344,6 +390,8 @@ class BackgroundAnalysis:
         self.exact_preparation=None
         self.require_fresh_decode=False
         self.fresh_decode_receipt=None
+        self.verified_opening_decode=None
+        self.opening_decode_reuse=None
         self.first_successor_cadence=None
         self.solo_opening_cadence=None
         self.reserve_midtrack_outros=False
@@ -672,6 +720,33 @@ class BackgroundAnalysis:
                 f'Preparation deck {self.deck} reported a load, but the exact recording did not respond.'
             )
         raise BridgeError('Background stream load was not confirmed; no repeat load was sent.')
+    def reuse_opening_decode(self, helper, client, track, evidence):
+        reuse = self.opening_decode_reuse
+        self.opening_decode_reuse = None
+        if (reuse is None or self.loaded!=reuse.proof.selection_id or not reuse.proof.matches(evidence)
+                or not reuse.authorized(self.session,self.revision,track)):
+            return False
+        guard_isolation(client,self.deck)
+        try:
+            duration = finite_number(helper.read(client,'duration_ms',self.deck),1,MAX_SCAN_SECONDS*1000)
+            if duration is None or abs(duration/1000-reuse.proof.duration)>DECODE_DURATION_TOLERANCE:
+                return False
+            folder = helper.catalog.folder(client).get('id')
+        except PlaybackReadTimeout:
+            return False
+        if folder!=reuse.folder_id:
+            return False
+        if not helper.matches_recording(client,track,self.deck):
+            raise BridgeError('The exact recording changed before the verified decode could be reused.')
+        with self.session.lock:
+            self.check()
+            if not reuse.authorized(self.session,self.revision,track):
+                return False
+            self.session.event('Reusing the verified first-successor decode. Checking this deck’s cues now.',
+                               'analysis',stage='first-successor-decode-reused',trackId=track['id'],
+                               deck=self.deck,sourceDeck=reuse.deck,decodePasses=reuse.proof.passes)
+            return True
+
     def run(self):
         from hyphy_engine.vdj_session import DJSession, RecordingLookupIncomplete, RecordingUnavailable
         from hyphy_engine.cue_planner import LimitedAudio
@@ -704,16 +779,24 @@ class BackgroundAnalysis:
                 receipt=None
                 waveform_ready = timed or bool(evidence.get('energyMap')) and verified_waveform(
                     track['engine']['selection_id'],evidence['duration'],evidence['energyMap']['reportDigest'])
-                if self.require_fresh_decode or not evidence.get('energyMap') or not waveform_ready:
+                reused = self.require_fresh_decode and self.reuse_opening_decode(helper,client,checked,evidence)
+                if not reused and (self.require_fresh_decode or not evidence.get('energyMap') or not waveform_ready):
                     # Prioritize playable cue evidence over the separate display
                     # waveform pass when preparing against a handoff deadline.
-                    end=next((p['seconds'] for p in evidence['points'] if p['label']=='realEnd'),None)
-                    receipt=scan_track(client,checked,end,check=self.check,wait=self.wait,clock=self.clock,
+                    receipt=scan_track(client,checked,sound_end_marker(evidence),check=self.check,wait=self.wait,clock=self.clock,
                                        timeout=120,deck=self.deck,isolated=True)
                     evidence=track_analysis([checked],require_duration_match=True)['tracks'][0]
                     if (self.require_fresh_decode
                             and (evidence.get('energyMap') or {}).get('reportDigest') != receipt['reportDigest']):
                         raise AudioAnalysisTimeout('The fresh decoder scan could not be verified for this recording.')
+                    if (self.first_successor_cadence is not None and self.require_fresh_decode
+                            and (proof := VerifiedOpeningDecode.from_scan(self.loaded,receipt,evidence)) is not None):
+                        with self.session.lock:
+                            self.check()
+                            self.verified_opening_decode = proof
+                            self.session.event('The first successor’s muted decode is verified.', 'analysis',
+                                               stage='first-successor-decode-verified',trackId=track['id'],
+                                               deck=self.deck,decodePasses=proof.passes)
                     if not timed and not (self.require_fresh_decode and recheck==track['id']):
                         self.message='Preparing waveform · '+track['title']
                         scan_waveform(client,checked,evidence,check=self.check,wait=self.wait,clock=self.clock,timeout=120,deck=self.deck,isolated=True)

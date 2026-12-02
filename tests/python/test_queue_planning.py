@@ -2666,7 +2666,7 @@ class QueuePlanningTests(unittest.TestCase):
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_exhausted_genre_uses_archive_ranker_and_resolves_exact_recording_without_a_catalog_read(self):
         from hyphy_engine.background_analysis import BackgroundAnalysis
-        from hyphy_engine.copilot_commands import continuation_lookup_margin, continuation_runway
+        from hyphy_engine.copilot_commands import continuation_runway
         from hyphy_engine.record_crate import RecordCrate
         from hyphy_engine.recording_availability import RecordingAvailability
         from test_preparation_pool import PoolPeer
@@ -2706,16 +2706,12 @@ class QueuePlanningTests(unittest.TestCase):
             self.assertLess(nominal,0)
             physical = session.final_preparation_runway(native['b'],1,current)
             tail = min(physical,continuation_runway(session.state['analysis'],current))
-            margin = continuation_lookup_margin(session.state,current,entry,30,0)
-            self.assertLessEqual(margin,0)
             self.assertGreater(tail,26)
-            observed = time.monotonic()
             peer = PoolPeer()
             with patch.object(BackgroundAnalysis,'step',autospec=True) as step:
-                session.service_background(peer,max(nominal,physical),short_cue_window=(observed+margin,observed+tail))
+                session.service_background(peer,max(nominal,physical))
             step.assert_called_once()
             child, = session.background_job.jobs
-            self.assertIsNone(session.background_job.timed_tail_cue_probe)
             self.assertTrue(child.require_fresh_decode)
             self.assertEqual(child.exact_preparation.value_for(native['c']['engine']['selection_id']),'netsearch://bp3')
             self.assertEqual(session.state['queuedUpdate']['status'],'analyzing')

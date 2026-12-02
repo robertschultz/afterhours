@@ -1,8 +1,10 @@
 """Persistent crate/working-pool integration with no provider or native audio."""
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -24,6 +26,62 @@ def track(i, **extra):
 
 
 class RecordCrateTests(unittest.TestCase):
+    def test_session_summary_does_not_wait_for_an_archive_query(self):
+        crate = RecordCrate()
+        self.addCleanup(crate.close)
+        crate.upsert(track(1))
+        session = DJSession(threading.Lock(), crate=crate)
+        archive_reading, release_archive = threading.Event(), threading.Event()
+
+        def hold_first_sql_step():
+            if not archive_reading.is_set():
+                archive_reading.set()
+                if not release_archive.wait(3):
+                    return 1
+            return 0
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            crate.db.set_progress_handler(hold_first_sql_step, 1)
+            archive = executor.submit(crate.opening_style_evidence, ('House',))
+            try:
+                self.assertTrue(archive_reading.wait(2))
+                state = executor.submit(session.snapshot, compact=True).result(timeout=1)
+                self.assertEqual(state['crateSummary'], {'count': 1, 'revision': 1})
+                self.assertFalse(archive.done())
+            finally:
+                release_archive.set()
+            self.assertEqual([row['id'] for row in archive.result(timeout=2)], [track(1)['id']])
+        crate.db.set_progress_handler(None, 0)
+        crate.upsert(track(2))
+        self.assertEqual(session.snapshot()['crateSummary'], {'count': 2, 'revision': 2})
+
+    def test_summary_ignores_a_write_that_cannot_commit(self):
+        crate = RecordCrate()
+        self.addCleanup(crate.close)
+        crate.upsert(track(1, duration=180))
+        before = crate.library_summary()
+        commit_attempted = threading.Event()
+
+        def deny_commit(action, operation, *_):
+            if action == sqlite3.SQLITE_TRANSACTION and operation == 'COMMIT':
+                commit_attempted.set()
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        attempted = track(2, duration=240)
+        crate.db.set_authorizer(deny_commit)
+        try:
+            with self.assertRaises(sqlite3.DatabaseError):
+                crate.upsert(attempted)
+        finally:
+            crate.db.set_authorizer(None)
+        self.assertTrue(commit_attempted.is_set())
+        self.assertEqual(crate.library_summary(), before)
+        self.assertIsNone(crate.get(attempted['id']))
+        crate.upsert(attempted)
+        self.assertEqual(crate.summary(), {'count': 2, 'revision': 2})
+        self.assertEqual(crate.library_summary()['knownDurationSeconds'], 420)
+
     def test_persistent_paging_beyond_112_and_exact_id_dedup(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'crate.sqlite3'

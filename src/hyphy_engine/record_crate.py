@@ -12,6 +12,7 @@ import re
 import sqlite3
 import threading
 import time
+from types import MappingProxyType
 
 
 FIELDS = set(('schema id engine catalog title artist album genre remix label year '
@@ -117,8 +118,9 @@ class RecordCrate:
             );
         ''')
         self.db.commit()
-        self._summary = {'count': self.db.execute('SELECT count(*) FROM records').fetchone()[0],
-                         'revision': self.db.execute("SELECT value FROM crate_meta WHERE key='revision'").fetchone()[0]}
+        summary = self.db.execute("SELECT (SELECT count(*) FROM records) AS count, value AS revision "
+                                  "FROM crate_meta WHERE key='revision'").fetchone()
+        self._summary = MappingProxyType(dict(summary))
         # One startup pass; subsequent snapshots copy only these aggregates
         # and five real covers. No archive scan on the UI/telemetry lane.
         self._library = {'knownDurationSeconds': 0, 'durationKnownCount': 0, 'sampleArt': []}
@@ -258,9 +260,7 @@ class RecordCrate:
             self.db.close()
 
     def summary(self):
-        # No disk work or full-library copies on an engine/UI snapshot.
-        with self.lock:
-            return dict(self._summary)
+        return dict(self._summary)
 
     def library_summary(self):
         with self.lock:
@@ -302,7 +302,7 @@ class RecordCrate:
             raise ValueError('A crate search must have at most 160 characters.')
         if position is not None and (type(position) is not int or not 0 <= position <= 10000):
             raise ValueError('Invalid crate search position.')
-        with self.lock, self.db:
+        with self.lock:
             old = self.db.execute('SELECT * FROM records WHERE id=?', (incoming['id'],)).fetchone()
             # engineChecked in a saved queue is not a fresh measurement. Only
             # the successful native-analysis path can replace measured facts.
@@ -332,24 +332,30 @@ class RecordCrate:
             analyzed_at = now if measured else ((old['analyzed_at'] if old else None) or (now if status == 'analyzed' else None))
             hard = ' '.join(str(meta.get(k) or '') for k in ('title', 'artist')).casefold()
             soft = ' '.join(str(meta.get(k) or '') for k in ('genre', 'tags', 'reason', 'album', 'label', 'remix')).casefold()
-            if old:
-                self.db.execute('UPDATE records SET metadata=?,origin=?,hard_text=?,soft_text=?,last_seen=?,analysis_status=?,analyzed_at=? WHERE id=?',
-                                (metadata, provenance, hard, soft, now, status, analyzed_at, incoming['id']))
-            else:
-                self.db.execute('INSERT INTO records (id,metadata,origin,hard_text,soft_text,first_seen,last_seen,analysis_status,analyzed_at) VALUES (?,?,?,?,?,?,?,?,?)',
-                                (incoming['id'], metadata, provenance, hard, soft, now, now, status, analyzed_at))
-            self.db.execute("UPDATE crate_meta SET value=value+1 WHERE key='revision'")
-            self._summary['revision'] += 1
-            self._summary['count'] += int(old is None)
             before_duration, duration = _known_duration(previous), _known_duration(meta)
+            sample = next((i for i, row in enumerate(self._library['sampleArt']) if row['id'] == incoming['id']), None)
+            sample_art = _sample_art(meta)
+            with self.db:
+                if old:
+                    self.db.execute('UPDATE records SET metadata=?,origin=?,hard_text=?,soft_text=?,last_seen=?,analysis_status=?,analyzed_at=? WHERE id=?',
+                                    (metadata, provenance, hard, soft, now, status, analyzed_at, incoming['id']))
+                else:
+                    self.db.execute('INSERT INTO records (id,metadata,origin,hard_text,soft_text,first_seen,last_seen,analysis_status,analyzed_at) VALUES (?,?,?,?,?,?,?,?,?)',
+                                    (incoming['id'], metadata, provenance, hard, soft, now, now, status, analyzed_at))
+                self.db.execute("UPDATE crate_meta SET value=value+1 WHERE key='revision'")
+                result = self._record(self.db.execute('SELECT * FROM records WHERE id=?', (incoming['id'],)).fetchone())
             self._library['knownDurationSeconds'] += duration - before_duration
             self._library['durationKnownCount'] += int(duration > 0) - int(before_duration > 0)
-            sample = next((i for i, row in enumerate(self._library['sampleArt']) if row['id'] == incoming['id']), None)
             if sample is not None:
-                self._library['sampleArt'][sample] = _sample_art(meta)
+                self._library['sampleArt'][sample] = sample_art
             elif len(self._library['sampleArt']) < 5:
-                self._library['sampleArt'].append(_sample_art(meta))
-            return self._record(self.db.execute('SELECT * FROM records WHERE id=?', (incoming['id'],)).fetchone()), old is None
+                self._library['sampleArt'].append(sample_art)
+            # Publish both values at once after commit. Playback snapshots do not wait on archive reads.
+            self._summary = MappingProxyType({
+                'count': self._summary['count'] + int(old is None),
+                'revision': self._summary['revision'] + 1,
+            })
+            return result, old is None
 
     def remember(self, records, *, source='session'):
         return [self.upsert(record, source=source)[0] for record in records]

@@ -72,6 +72,7 @@ LOOP_TURN_CEILING = .10
 LOOP_SECONDS = 40
 # Leave enough runway for preparation after a live decision.
 HANDOFF_PREPARATION_SECONDS = 16
+STALLED_OPENING_RECOVERY_SECONDS = 20
 OVERTAKEN_LIMIT = 3           # automatic evaluations in a row the music may overtake before the work stops re-asking
 MAX_CUE_CHOICES = 8           # queued recordings the planner may pick a mix window for in one decision
 SURFACED_FLOOR = 4            # the newest lookup finds are the last lookup material to be trimmed
@@ -2257,7 +2258,8 @@ class DJAgent:
             request = self.playback_request
             startup = s.get('startup') or {}
             if (request and request.get('status')=='starting' and s.get('active') is False
-                    and startup.get('rejectedLoad') and self.retry_rejected_curated_opening(request,startup)):
+                    and (startup.get('rejectedLoad') or startup.get('stalledOpening'))
+                    and self.retry_rejected_curated_opening(request,startup)):
                 return
             self.settle_interrupted_start(s)
             if (s.get('copilot') or {}).get('mode')=='off':
@@ -3258,7 +3260,8 @@ class DJAgent:
                     **({'first_release':proof} if proof else {}),
                     **({'manual_playing':request['manualWitness'],'authorize_request':self.manual_opening_authority(request)}
                        if manual_playing else {}),
-                    **({'replaces_rejected':request['replacesRejected']} if request.get('replacesRejected') else {}))
+                    **({'replaces_rejected':request['replacesRejected']} if request.get('replacesRejected') else {}),
+                    **({'replaces_stalled':request['replacesStalled']} if request.get('replacesStalled') else {}))
                 self.session.update(agentDirection=request['intent'],
                     rollingEra=selector if selector and selector['kind']=='era' else None,
                     curatorOpeningGenres=rolling_genres if not selector else [])
@@ -4165,21 +4168,34 @@ class DJAgent:
             self.playback_request.update(status='failed',message=str(exc));raise
 
     def retry_rejected_curated_opening(self, request, startup):
-        """Reuse this shortlist after an owned and conclusively rejected Load."""
+        """Reuse this shortlist after a rejected Load or verified paused stall."""
+        from hyphy_engine.vdj_catalog import valid_stalled_opening_cue
+
         match = self.curated_opening_match
-        rejection = startup.get('rejectedLoad') or {}
+        stall = startup.get('stalledOpening') or {}
+        cue = stall.get('pausedCue')
+        stalled = (stall.get('pauseVerified') is True and not startup.get('rejectedLoad')
+                   and valid_stalled_opening_cue(cue,stall.get('selectionId')))
+        rejection = stall if stalled else startup.get('rejectedLoad') or {}
         rejected = tuple(request.get('rejectedOpeners') or ())
         track_id = rejection.get('trackId')
         selection = rejection.get('selectionId')
         latest = next((row for row in reversed(self.state['messages']) if row.get('role')=='user'), {})
-        cutoff = min(self.deadline, request.get('firstRecordDeadline', 0), request['expiresAt'])
+        now = self.clock()
+        lookup_deadline = request.get('firstRecordDeadline', 0)
+        grant_recovery = stalled and not request.get('stalledRecoveryGranted')
+        if grant_recovery:
+            # Give the verified, paused opener one extra lookup window. Later
+            # alternates share it, whether or not a Load had already failed.
+            lookup_deadline += STALLED_OPENING_RECOVERY_SECONDS
+        cutoff = min(self.deadline, lookup_deadline, request['expiresAt'])
         if (not request.get('curatedOpening') or request.get('source') not in ('voice','typed') or not request.get('freshQueue')
                 or not match or match[0]!=request.get('firstRecordSearch') or not track_id or not selection
                 or startup.get('status')!='blocked' or startup.get('id')!=request.get('startupId')
                 or startup.get('playingAt') is not None or startup.get('requestedIds')!=[track_id] or request['orderIds']!=[track_id]
                 or latest.get('id')!=request['id'] or latest.get('source')!=request['source']
                 or len(rejected)>=2 or track_id in rejected
-                or not self.settings.state['discover'] or self.clock()>=cutoff):
+                or not self.settings.state['discover'] or now>=cutoff):
             return False
         excluded = {*rejected, track_id}
         searches = tuple((term, lambda row, check=check: row['id'] not in excluded and check(row))
@@ -4192,6 +4208,16 @@ class DJAgent:
             snapshot = self.session.snapshot()
             control = snapshot['copilot']
             order = snapshot['order']
+            if stalled:
+                telemetry = snapshot.get('telemetry') or {}
+                decks = telemetry.get('decks') or ()
+                paused = next((row for row in decks if row.get('deck')==1),{})
+                position = paused.get('position')
+                if (telemetry.get('crossfader')!=cue['crossfader'] or not all(row.get('playing') is False for row in decks)
+                        or paused.get('id')!=track_id or paused.get('beatPosition')!=cue['beat']
+                        or type(position) not in (float,int) or not math.isfinite(position)
+                        or abs(position*1000-cue['positionMs'])>.000001):
+                    return False
             if (self.playback_request is not request or request['revision']!=self.state['revision']
                     or snapshot['id']!=request['sessionId'] or snapshot.get('startup')!=startup
                     or [row['id'] for row in order]!=[track_id]
@@ -4212,21 +4238,30 @@ class DJAgent:
             except (OSError,ValueError,BridgeError):
                 return False
             authorize = self.general_catalog_authority(fresh)
+            nonce = uuid.uuid4().hex
 
             def authorize_retry():
                 authorize()
-                if self.playback_request is not request or self.clock()>=cutoff:
+                if (self.playback_request is not request or request['status']!='choosing'
+                        or request['firstRecordSearch']!=nonce):
                     raise BridgeError('The replacement opening lookup no longer owns its playback request.')
+                if self.clock()>=cutoff:
+                    raise BridgeError('The replacement opening lookup timed out while checking VirtualDJ.')
 
-            nonce = uuid.uuid4().hex
             request.update(sessionId=fresh['id'],status='choosing',orderIds=None,firstRecordSearch=nonce,
                            firstRecordEpoch=dj_settings.selection_epoch(fresh),firstRecordDeadline=cutoff,
                            rejectedOpeners=[*rejected,track_id],replacesRejected=selection,
-                           message='The opening stream was rejected. Checking the next verified option.')
+                           replacesStalled=copy.deepcopy(cue) if stalled else None,
+                           message=('The stalled opening is paused. Checking the next verified option.' if stalled
+                                    else 'The opening stream was rejected. Checking the next verified option.'))
+            if grant_recovery:
+                request['stalledRecoveryGranted'] = True
             request.pop('startupId',None)
             self.curated_opening_match=(nonce,tuple(check for _,check in searches),match[2])
-            self.session.event('Opening stream rejected before Play. Checking another provider or recording.',
-                               'queue-skipped',trackId=track_id,code='native-stream-rejected')
+            self.session.event(('The opening clock did not advance. Checking the next verified recording.' if stalled
+                                else 'Opening stream rejected before Play. Checking another provider or recording.'),
+                               'queue-skipped',trackId=track_id,
+                               code='native-opener-stalled' if stalled else 'native-stream-rejected')
             try:
                 self.session.discover_more(None,opening_shortlist=searches,opening_nonce=nonce,
                                            search_services=True,authorize=authorize_retry,

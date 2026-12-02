@@ -1030,7 +1030,7 @@ class CuratedOpeningTests(unittest.TestCase):
         self.resolver.assert_not_called()
         options['authorize']()
         self.now=19
-        with self.assertRaisesRegex(BridgeError,'no longer owns'):
+        with self.assertRaisesRegex(BridgeError,'replacement opening lookup timed out'):
             options['authorize']()
 
     def test_rejected_start_fails_closed_after_play_or_changed_control_and_budget(self):
@@ -1053,6 +1053,86 @@ class CuratedOpeningTests(unittest.TestCase):
                     self.agent.tick(force=True)
                 discover.assert_not_called()
                 self.assertEqual(self.agent.playback_request['status'],'failed')
+
+    def test_stalled_curated_replacement_requires_verified_pause_and_same_deck(self):
+        for case in ('voice','typed','unknown pause','foreign paused deck','another deck playing','seek','fader'):
+            with self.subTest(case=case):
+                failed = self.rejected_curated_session(witnessed=False)
+                request = self.agent.playback_request
+                if case=='typed':
+                    request['source'] = 'typed'
+                    self.agent.state['messages'][-1]['source'] = 'typed'
+                receipt = self.session.state['startup']
+                digest=failed['engine']['selection_id']
+                cue={'beat':-.008,'positionMs':-4,'crossfader':0,'deckCount':4,
+                     'target':{'loaded':True,'selectionId':digest,'volume':.7,'pitch':.5,'pfl':False}}
+                receipt['stalledOpening']={'trackId':failed['id'],'selectionId':failed['engine']['selection_id'],
+                    'folderId':self.session.folder['id'],'pauseVerified':case!='unknown pause','pausedCue':cue}
+                deck_id = 'foreign' if case=='foreign paused deck' else failed['id']
+                deck={'deck':1,'id':deck_id,'playing':False,'position':30 if case=='seek' else -.004,'beatPosition':-.008}
+                self.session.update(telemetry={'crossfader':.66 if case=='fader' else 0,'decks':[deck,
+                    {'deck':2,'id':None,'playing':case=='another deck playing'}]})
+                with patch.object(self.session,'discover_more') as discover:
+                    self.agent.tick(force=True)
+                    if case in ('voice','typed'):
+                        discover.assert_called_once()
+                        allowed = discover.call_args.kwargs['opening_shortlist'][0][1]
+                        self.assertFalse(allowed(failed))
+                        self.assertTrue(allowed(self.native_opening(locator='netsearch://bp12')))
+                        self.assertEqual(request['replacesStalled'],cue)
+                        self.assertEqual(request['replacesRejected'],failed['engine']['selection_id'])
+                        self.assertEqual(request['status'],'choosing')
+                    else:
+                        discover.assert_not_called()
+                        self.assertEqual(request['status'],'failed')
+                self.planner.assert_not_called()
+                self.resolver.assert_not_called()
+
+    def test_verified_stall_gets_one_bounded_replacement_window(self):
+        for case in ('recovery window', 'early stall', 'after rejected Load', 'agent expiry', 'request expiry',
+                     'already extended', 'late receipt'):
+            with self.subTest(case=case):
+                self.now = {'late receipt':55, 'early stall':14, 'after rejected Load':30}.get(case,35.1)
+                self.agent.deadline = 43 if case == 'agent expiry' else 100
+                failed = self.rejected_curated_session(
+                    attempts=('prior',) if case in ('after rejected Load','already extended') else (), witnessed=False)
+                request = self.agent.playback_request
+                request.update(firstRecordDeadline=40 if case == 'already extended' else 35,
+                               expiresAt=42 if case == 'request expiry' else 100)
+                if case == 'already extended':
+                    request['stalledRecoveryGranted'] = True
+                digest = failed['engine']['selection_id']
+                cue = {'beat':-.008,'positionMs':-4,'crossfader':0,'deckCount':4,
+                       'target':{'loaded':True,'selectionId':digest,'volume':.7,'pitch':.5,'pfl':False}}
+                startup = self.session.state['startup']
+                startup['stalledOpening'] = {
+                    'trackId':failed['id'],'selectionId':digest,'folderId':self.session.folder['id'],
+                    'pauseVerified':True,'pausedCue':cue,
+                }
+                self.session.update(telemetry={'crossfader':0,'decks':[
+                    {'deck':1,'id':failed['id'],'playing':False,'position':-.004,'beatPosition':-.008},
+                    {'deck':2,'id':None,'playing':False},
+                ]})
+                with patch.object(self.session,'discover_more') as discover:
+                    self.agent.tick(force=True)
+                if case == 'late receipt':
+                    discover.assert_not_called()
+                    self.assertEqual(request['status'],'failed')
+                    continue
+                discover.assert_called_once()
+                cutoff = {'agent expiry':43, 'request expiry':42, 'already extended':40}.get(case,55)
+                self.assertAlmostEqual(request['firstRecordDeadline'],cutoff)
+                self.assertTrue(request['stalledRecoveryGranted'])
+                authorize = discover.call_args.kwargs['authorize']
+                self.now = cutoff - .1
+                authorize()
+                self.now = cutoff
+                with self.assertRaisesRegex(BridgeError,'replacement opening lookup timed out'):
+                    authorize()
+                self.now = cutoff - .1
+                self.agent.playback_request = {**request}
+                with self.assertRaisesRegex(BridgeError,'no longer owns'):
+                    authorize()
 
     def test_single_worker_publishes_rejection_only_for_conclusive_load_errors(self):
         failures = (NativeStreamRejected('Native stream rejected.'),BridgeError('Native readback unconfirmed.'))

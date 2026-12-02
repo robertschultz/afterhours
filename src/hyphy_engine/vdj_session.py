@@ -49,7 +49,7 @@ from hyphy_engine.record_crate import EXACT_RECALL_LIMIT, RecordCrate, WORKING_L
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.dj_discovery import normalized
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
-from hyphy_engine.vdj_catalog import PausedTargetChanged
+from hyphy_engine.vdj_catalog import PausedTargetChanged, valid_stalled_opening_cue
 from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
                                         ordinary_tail_catalog_witness, timed_catalog_scope, timed_refill_allowed, timed_reserve_scope, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
@@ -1044,7 +1044,7 @@ class DJSession:
                     return scope
                 pending = merge_cleanup_pending(state.get('cleanupPending'))
                 reason = playback_requests.native_start_block(state)
-                if not any(pending.get(key) for key in ('analysis','loops','ramps')):
+                if not any(pending.get(key) for key in ('analysis','loops','ramps','openingPauseScratch')):
                     raise playback_requests.FreshSetBlocked(reason)
                 addressed_ramps = {int(name[0]) for name in pending.get('ramps',[])
                                    if name[:2] in ('1:','2:','3:','4:')}
@@ -1725,7 +1725,9 @@ class DJSession:
             describe=getattr(owner,'cleanup_descriptors',None)
             if callable(describe):analysis=describe()
         with self.lock:
-            sources=[{'ramps':names,'analysis':analysis,'loops':loops,'unknown':not (names or analysis or loops)}]
+            opening_pause_scratch = kind=='stalled-opener-guard'
+            sources=[{'ramps':names,'analysis':analysis,'loops':loops,'openingPauseScratch':opening_pause_scratch,
+                      'unknown':not (names or analysis or loops or opening_pause_scratch)}]
             if self.state.get('resumeBlocked'):sources.insert(0,self.state.get('cleanupPending'))
             self.state.update(resumeBlocked=True,cleanupPending=merge_cleanup_pending(*sources))
 
@@ -1749,6 +1751,16 @@ class DJSession:
             stops.append(Action('cancel_ramp', int(deck) if separator else None, (name,)))
         if stops and fresh_set_decks is None:execute_playback(client, *stops)
         remaining=[];errors=[]
+        opening_pause_scratch = pending.get('openingPauseScratch',False)
+        if opening_pause_scratch:
+            clear = getattr(client,'clear_stalled_opening_scratch',None)
+            try:
+                if not callable(clear):
+                    raise BridgeError('The stalled opening guard belongs to the original playback adapter.')
+                clear()
+                opening_pause_scratch = False
+            except (BridgeError,OSError) as exc:
+                errors.append(str(exc))
         for descriptor in pending.get('analysis',[]):
             try:
                 if fresh_set_decks is None:cleanup_analysis_deck(client,descriptor)
@@ -1771,6 +1783,7 @@ class DJSession:
         result={'ramps':names if fresh_set_decks is not None else [],'unknown':unknown}
         if remaining:result['analysis']=remaining
         if retained_loops:result['loops']=retained_loops
+        if opening_pause_scratch:result['openingPauseScratch']=True
         # A final read timeout must retain the updated restoration stage, so a
         # later explicit Stop can verify success without overwriting controls.
         self.update(resumeBlocked=True,cleanupPending=pending)
@@ -1778,7 +1791,7 @@ class DJSession:
             result['unknown']=True
             self.update(resumeBlocked=True,cleanupPending=result)
             raise BridgeError('A deck started during automation cleanup; recovery remains blocked.')
-        blocked=unknown or bool(remaining or retained_loops or result['ramps'])
+        blocked=unknown or bool(remaining or retained_loops or result['ramps'] or opening_pause_scratch)
         self.update(resumeBlocked=blocked,cleanupPending=result if blocked else None)
         if errors:raise BridgeError('Native automation cleanup remains unconfirmed: '+'; '.join(errors))
 
@@ -2639,7 +2652,7 @@ class DJSession:
             pending = self.state.get('cleanupPending') or {}
             analysis = pending.get('analysis') or []
             if (self.decks != deck_rotation.TWO or not self.state.get('resumeBlocked')
-                    or pending.get('unknown') or pending.get('ramps') or pending.get('loops')
+                    or pending.get('unknown') or pending.get('ramps') or pending.get('loops') or pending.get('openingPauseScratch')
                     or not all(row.get('deck') in (3, 4) and (row.get('identityChanged') or
                                ((row.get('identityUnconfirmed')
                                  or (row.get('isolatedPendingLoad') and row.get('loadPending')))
@@ -4191,7 +4204,8 @@ class DJSession:
             raise PausedTargetChanged('The paused incoming recording changed after cue preparation. No Load was sent.')
         return playing, paused
 
-    def load(self, client, track, deck, *, reuse_selected=False, measured_rearm=False):
+    def load(self, client, track, deck, *, reuse_selected=False, measured_rearm=False, stalled_occupant=None,
+             stalled_cue=None):
         self.availability.require_track(track)
         authorize = getattr(self._preparation_authority, 'authorize', None)
         failed_occupant = getattr(self._preparation_authority, 'failed_occupant', None)
@@ -4211,6 +4225,23 @@ class DJSession:
                 dispatch['expected_occupant'] = failed_occupant[1]
         restored = None
         folder = self.folder['id']
+        if stalled_occupant is not None or stalled_cue is not None:
+            restore_handle = getattr(self.loader,'automatic_preparation_handle',None)
+            if (deck!=1 or authorize is None or measured_rearm or failed_occupant or first_successor_target is not None
+                    or getattr(self.loader,'supports_atomic_target',False) is not True
+                    or not valid_stalled_opening_cue(stalled_cue,stalled_occupant)
+                    or stalled_occupant==track['engine']['selection_id']
+                    or not callable(restore_handle)):
+                raise PausedTargetChanged('The stalled opening cannot fence the exact paused deck. No Load was sent.')
+            target = self.loader.paused_target(client,deck)
+            if target!=stalled_cue['target']:
+                raise PausedTargetChanged('The paused stalled opening changed. No Load was sent.')
+            handle = restore_handle(track)
+            if handle is None:
+                raise PausedTargetChanged('The alternate opening has no exact recording handle. No Load was sent.')
+            dispatch['atomic_target'] = target
+            dispatch['stalled_cue'] = stalled_cue
+            restored = (handle,target)
         if first_successor_target is not None:
             if (not measured_rearm or failed_occupant or authorize is None
                     or getattr(self.loader,'supports_atomic_target',False) is not True):
@@ -5210,7 +5241,7 @@ class DJSession:
             raise
 
     def start_rolling_opening(self, recording_id, *, startup_id, expected_session_id, expected_folder,
-                              first_release=None, replaces_rejected=None, manual_playing=None, authorize_request=None,
+                              first_release=None, replaces_rejected=None, replaces_stalled=None, manual_playing=None, authorize_request=None,
                               curator_artist=None):
         """Admit one exact recording for a fresh already-authorized rolling start."""
         from hyphy_engine.hyphy_curator_refill import curated_artist_name
@@ -5235,6 +5266,7 @@ class DJSession:
                 raise ValueError('The playing manual recording cannot be replaced by this opener.')
             if (not self.native_analysis or not is_digest(expected_folder)
                     or (replaces_rejected is not None and not is_digest(replaces_rejected))
+                    or (replaces_stalled is not None and not valid_stalled_opening_cue(replaces_stalled,replaces_rejected))
                     or (self.folder or {}).get('id')!=expected_folder or state['id']!=expected_session_id
                     or not isinstance(startup_id,str) or not re.fullmatch(r'[0-9a-f]{32}',startup_id)
                     or state['active'] or (state['order'] and not manual_playing) or state.get('queuedUpdate') or state.get('resumeBlocked')
@@ -5263,7 +5295,8 @@ class DJSession:
                                   **({'entry_cadence':entry_cadence} if entry_cadence else {}),
                                   **({'_manual_playing':manual_playing,'_authorize_request':authorize_request}
                                      if manual_playing else {}),
-                                  **({'_replaces_rejected':replaces_rejected} if replaces_rejected else {}))
+                                  **({'_replaces_rejected':replaces_rejected} if replaces_rejected else {}),
+                                  **({'_replaces_stalled':replaces_stalled} if replaces_stalled is not None else {}))
             except (BridgeError,ValueError,OSError):
                 self.state.clear()
                 self.state.update(before)
@@ -5272,7 +5305,8 @@ class DJSession:
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
               held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
               request_id=None, expected=None, *, startup_id=None, trajectory=None, opening_variety=True,
-              _single_rolling_opener=False, _replaces_rejected=None, _manual_playing=None, _authorize_request=None):
+              _single_rolling_opener=False, _replaces_rejected=None, _replaces_stalled=None,
+              _manual_playing=None, _authorize_request=None):
         from hyphy_engine.rolling_queue import RollingQueue
 
         if ((request_id is not None or expected is not None)
@@ -5313,7 +5347,8 @@ class DJSession:
         single = (_single_rolling_opener and immediate and rolling is not None and startup_id
                   and trajectory is None and loop_strategy=='none' and not snapshot.get('tempoTargets')
                   and snapshot['mixStyle']=='phrase' and len(snapshot['order'])==1)
-        if _replaces_rejected is not None and (not single or not is_digest(_replaces_rejected)):
+        if (_replaces_rejected is not None and (not single or not is_digest(_replaces_rejected))
+                or _replaces_stalled is not None and not valid_stalled_opening_cue(_replaces_stalled,_replaces_rejected)):
             raise ValueError('A replacement needs one conclusively rejected opening load.')
         if _manual_playing and (not single or not callable(_authorize_request)):
             raise ValueError('A manual handoff needs one guarded opening recording.')
@@ -5479,7 +5514,8 @@ class DJSession:
                     opening_variety=opening_variety,**({'single':True,'rolling':rolling} if single else {}),
                     **({'manual_playing':_manual_playing,'authorize_request':_authorize_request}
                        if _manual_playing else {}),
-                    **({'replaces_rejected':_replaces_rejected} if _replaces_rejected else {}))
+                    **({'replaces_rejected':_replaces_rejected} if _replaces_rejected else {}),
+                    **({'replaces_stalled':_replaces_stalled} if _replaces_stalled is not None else {}))
                 target=planned['targetBpm'];active,index=(3-_manual_playing['deck'] if _manual_playing else 1),0
             elif resume:
                 if not planned or not copilot_commands.resumable(snapshot):

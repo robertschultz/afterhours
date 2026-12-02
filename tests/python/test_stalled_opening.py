@@ -306,7 +306,7 @@ class StalledOpeningTests(unittest.TestCase):
                 session.load.assert_not_called()
 
     def test_exact_native_load_fences_the_clock_and_route_after_host_checks(self):
-        for change in (None,'clock','fader'):
+        for change in (None,'clock','fader','folder','play B','play C','play D','automix','pfl','volume','pitch'):
             with self.subTest(change=change):
                 native = StalledLoadPeer(change)
                 folder=locator_digest('beatport:')
@@ -314,16 +314,31 @@ class StalledOpeningTests(unittest.TestCase):
                 target=paused_load_target(native,1)
                 cue={'beat':-.008,'positionMs':-4.0,'crossfader':0,'deckCount':4,'target':target}
                 options={'atomic_target':target,'stalled_cue':cue}
-                if change:
-                    with self.assertRaises(PausedTargetChanged):
-                        load_exact_recording(native,1,ExactRecording(new,'netsearch://bp2'),new,folder,target,
-                                             wait=lambda _:None,**options)
-                else:
-                    result=load_exact_recording(native,1,ExactRecording(new,'netsearch://bp2'),new,folder,target,
-                                                wait=lambda _:None,**options)
-                    self.assertTrue(result['verified'])
+                with patch('hyphy_engine.vdj_catalog.secrets.randbelow',return_value=999_998):
+                    if change:
+                        with self.assertRaisesRegex(PausedTargetChanged,'not confirmed'):
+                            load_exact_recording(native,1,ExactRecording(new,'netsearch://bp2'),new,folder,target,
+                                                 wait=lambda _:None,**options)
+                    else:
+                        result=load_exact_recording(native,1,ExactRecording(new,'netsearch://bp2'),new,folder,target,
+                                                    wait=lambda _:None,**options)
+                        self.assertTrue(result['verified'])
                 self.assertEqual(native.loads,0 if change else 1)
                 self.assertFalse(native.values['deck 1 play'])
+                self.assertTrue(all(value=='0.0' for value in native.variables.values()))
+
+    def test_lost_replacement_load_receipt_does_not_replay(self):
+        native = StalledLoadPeer('lost receipt')
+        folder=locator_digest('beatport:')
+        new=locator_digest('netsearch://bp2')
+        target=paused_load_target(native,1)
+        cue={'beat':-.008,'positionMs':-4.0,'crossfader':0,'deckCount':4,'target':target}
+        with self.assertRaisesRegex(PausedTargetChanged,'not confirmed'):
+            load_exact_recording(native,1,ExactRecording(new,'netsearch://bp2'),new,folder,target,
+                                 wait=lambda _:None,atomic_target=target,stalled_cue=cue)
+        self.assertEqual(native.loads,1)
+        self.assertTrue(all(value=='0.0' for value in native.variables.values()))
+        self.assertFalse(native.values['deck 1 play'])
 
 
 class StalledLoadPeer(LoadPeer):
@@ -334,25 +349,35 @@ class StalledLoadPeer(LoadPeer):
         self.loads=0
 
     def send_text(self, script, value):
-        if script=="set_var '$hyphy_engine_owner_1'":
-            self.variables['$hyphy_engine_owner_1']=value
+        if script in ("set_var '$hlo'","set_var '$hlr'"):
+            self.variables[script.split("'")[1]]=value
             return '/fixture/stage'
         return super().send_text(script,value)
 
     def send(self, script):
-        if not script.startswith('deck 1 play ?'):
+        if script.startswith("set_var '$hlg' "):
+            self.variables['$hlg']=int(script.rsplit(' ',1)[1]) if not script.endswith(' 0') else '0.0'
+            return '/fixture/marker'
+        if not script.startswith("param_equal `get_var '$hlg'`"):
             return super().send(script)
         assert 'param_equal `deck 1 get_beatpos` -0.008' in script
         assert 'param_equal `deck 1 get_time elapsed absolute` -4.0' in script
         assert 'param_equal `crossfader` 0%' in script
+        assert 'param_equal `get_browsed_folder_path` "beatport:"' in script
         assert "deck 1 cross_assign 'left'" in script
+        assert 'param_equal `deck 1 volume` 100%' in script
+        assert 'param_equal `deck 1 pitch` 100%' in script
+        assert all(f'deck {deck} play ? nothing' in script for deck in (1,2,3,4))
+        assert 'deck 1 pfl ? nothing' in script
+        assert 'automix ? nothing' in script
         assert " & param_cast 'text' & deck 1 load & set_var " in script
         assert '(' not in script
         assert len(script.encode('ascii'))+len('/vdj/') <= NATIVE_SCRIPT_LIMIT
-        if not self.change:
-            self.values['deck 1 get_filepath']=self.variables['$hyphy_engine_restore_1']
+        if self.change in (None,'lost receipt'):
+            self.values['deck 1 get_filepath']=self.variables['$hlr']
             self.loads+=1
-        self.variables['$hyphy_engine_spare_gate_1'] += 2 if self.change else 1
+        if self.change is None:
+            self.variables['$hlg'] += 1
         return '/fixture/load'
 
 

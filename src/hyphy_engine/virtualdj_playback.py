@@ -427,8 +427,10 @@ class VirtualDJConnection:
                 except (PlaybackError,OSError):
                     raise PlaybackError('The native opening guard cleanup is unconfirmed. No Play was repeated.') from None
 
-    def clear_stalled_opening_scratch(self):
-        """Revoke the private stalled Pause guard without touching a deck."""
+    def clear_stalled_opening_scratch(self, *, pause_only=False):
+        """Revoke fixed stalled opener guards without touching a deck."""
+        from hyphy_engine.vdj_catalog import clear_stalled_load_scratch
+
         client = self.client
         failed = False
         for scratch in STALLED_OPENER_SCRATCH:
@@ -437,6 +439,8 @@ class VirtualDJConnection:
             except (PlaybackError,OSError):
                 failed = True
         try:
+            if not pause_only:
+                clear_stalled_load_scratch(client)
             if failed or any(client.query(f"get_var '{scratch}'",'text') not in (0,0.0,'0','0.0')
                              for scratch in STALLED_OPENER_SCRATCH):
                 raise PlaybackError('The stalled opening guard was not cleared.')
@@ -509,7 +513,7 @@ class VirtualDJConnection:
                 return client.query('deck 1 get_filepath','text')==locator
         finally:
             if staged:
-                self.clear_stalled_opening_scratch()
+                self.clear_stalled_opening_scratch(pause_only=True)
 
     def console_controls(self, deck, loaded):
         from hyphy_engine.vdj_controls import bounded_controls

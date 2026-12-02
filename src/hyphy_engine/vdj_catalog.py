@@ -21,6 +21,7 @@ _SEARCH_ROOTS = (
     ('beatport:', BEATPORT.id, 'Beatport'),
     ('applemusic:', APPLE_MUSIC.id, 'Apple Music'),
 )
+STALLED_LOAD_SCRATCH = ('$hlg', '$hlo', '$hlr')
 
 
 def _search_root_descriptor(locator, provider, name):
@@ -286,8 +287,7 @@ def _cleared_native_text(value):
     return type(value) in (int, float) and value == 0 or value in ('0', '0.0')
 
 
-def _dispatch_paused_gate(client, deck, action, *, required=(), forbidden=(), dispatch, on_skip=None, flat=False,
-                         script_limit=None):
+def _dispatch_paused_gate(client, deck, action, *, required=(), forbidden=(), dispatch, on_skip=None, flat=False):
     """Guard one automatic mutation and prove which native branch ran."""
     marker = f'$hyphy_engine_spare_gate_{deck}'
     query = f"get_var '{marker}'"
@@ -323,8 +323,6 @@ def _dispatch_paused_gate(client, deck, action, *, required=(), forbidden=(), di
         command = f'{condition} ? {group(command)} : {group(reject)}'
     for condition in reversed((f'deck {deck} play',*forbidden)):
         command = f'{condition} ? {group(reject)} : {command}'
-    if script_limit is not None and len(command.encode('ascii'))+len('/vdj/')>script_limit:
-        raise PausedTargetChanged('The exact stalled opening guard exceeds the native limit. No Load was sent.')
     address = dispatch(command)
     try:
         observed = receipt()
@@ -340,7 +338,58 @@ def dispatch_empty_spare(client, deck, action, *, dispatch, on_skip=None):
                                  dispatch=dispatch,on_skip=on_skip)
 
 
-def _dispatch_unchanged_target(client, deck, action, target, *, dispatch, stalled_cue=None):
+def clear_stalled_load_scratch(client):
+    """Revoke the one-use guard and verify the two private operands are empty."""
+    failed = False
+    for slot in STALLED_LOAD_SCRATCH:
+        try:
+            client.send(f"set_var '{slot}' 0")
+        except (BridgeError,OSError):
+            failed = True
+    try:
+        if failed or any(not _cleared_native_text(client.query(f"get_var '{slot}'",'text')) for slot in STALLED_LOAD_SCRATCH):
+            raise BridgeError('The stalled replacement guard was not cleared.')
+    except (BridgeError,OSError) as exc:
+        raise ExactRestoreCleanupUnconfirmed('The stalled replacement guard cleanup is unconfirmed.') from exc
+
+
+def _dispatch_stalled_replacement(client, action, cue, root, dispatch):
+    """Use a flat addressed load with a single fresh default refusal receipt."""
+    from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+
+    marker,owner_slot,_ = STALLED_LOAD_SCRATCH
+    lookup = f"get_var '{marker}'"
+    ready = 2*(secrets.randbelow(999_999)+1)
+    accepted = ready+1
+    target = cue['target']
+    command = f"{action} & set_var '{marker}' {accepted}"
+    forbidden = ['automix','fake_mixer','crossfader_disable','crossfader_hamster','deck 1 loop']
+    forbidden.extend(f'deck {deck} play' for deck in range(1,cue['deckCount']+1))
+    required = [f'get_decks {cue["deckCount"]}','mixermode','deck 1 loaded',"deck 1 cross_assign 'left'",
+                f'param_equal `get_browsed_folder_path` "{root}"',
+                f"param_equal `deck 1 get_filepath` `get_var '{owner_slot}'`",'param_equal `crossfader` 0%',
+                f"param_equal `deck 1 get_beatpos` {cue['beat']!r}",
+                f"param_equal `deck 1 get_time elapsed absolute` {cue['positionMs']!r}",
+                f"param_equal `deck 1 volume` {target['volume']*100:.8g}%",
+                f"param_equal `deck 1 pitch` {target['pitch']*100:.8g}%"]
+    (required if target['pfl'] else forbidden).append('deck 1 pfl')
+    for condition in reversed(forbidden):
+        command = f'{condition} ? nothing : {command}'
+    for condition in reversed(required):
+        command = f'{condition} ? {command} : nothing'
+    command = f'param_equal `{lookup}` {ready} ? {command} : nothing'
+    if len(command.encode('ascii'))+len('/vdj/')>NATIVE_SCRIPT_LIMIT:
+        raise PausedTargetChanged('The exact stalled opening guard exceeds the native limit. No Load was sent.')
+    client.send(f"set_var '{marker}' {ready}")
+    if str(client.query(lookup,'text')).removesuffix('.0')!=str(ready):
+        raise PausedTargetChanged('The stalled opening load receipt could not be initialized.')
+    address = dispatch(command)
+    if str(client.query(lookup,'text')).removesuffix('.0')!=str(accepted):
+        raise PausedTargetChanged('The guarded stalled opening Load was not confirmed. No Load was repeated.')
+    return address,True
+
+
+def _dispatch_unchanged_target(client, deck, action, target, *, dispatch, stalled_cue=None, stalled_root=None):
     """Compare the paused recording within the same native action as Load."""
     if not target['loaded']:
         return _dispatch_paused_gate(client,deck,action,forbidden=(f'deck {deck} loaded',),
@@ -351,7 +400,7 @@ def _dispatch_unchanged_target(client, deck, action, target, *, dispatch, stalle
         ExactRecording(digest,locator).value_for(digest)
     except (BridgeError,OSError,ValueError):
         raise PausedTargetChanged('The paused incoming recording could not be confirmed. No Load was sent.') from None
-    slot = f'$hyphy_engine_owner_{deck}'
+    slot = STALLED_LOAD_SCRATCH[1] if stalled_cue is not None else f'$hyphy_engine_owner_{deck}'
     read = f"get_var '{slot}'"
     try:
         try:
@@ -360,25 +409,19 @@ def _dispatch_unchanged_target(client, deck, action, target, *, dispatch, stalle
                 raise BridgeError('Paused ownership text did not match.')
         except (BridgeError,OSError,ValueError):
             raise PausedTargetChanged('The paused incoming recording could not be fenced. No Load was sent.') from None
+        if stalled_cue is not None:
+            return _dispatch_stalled_replacement(client,action,stalled_cue,stalled_root,dispatch)
         required = (f'deck {deck} loaded', f"param_equal `deck {deck} get_filepath` `{read}`")
-        if stalled_cue is None:
-            return _dispatch_paused_gate(client,deck,action,required=required,dispatch=dispatch,flat=True)
-        from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
-
-        required += (f"get_decks {stalled_cue['deckCount']}","deck 1 cross_assign 'left'","param_equal `crossfader` 0%",
-                     f"param_equal `deck 1 get_beatpos` {stalled_cue['beat']!r}",
-                     f"param_equal `deck 1 get_time elapsed absolute` {stalled_cue['positionMs']!r}")
-        return _dispatch_paused_gate(client,deck,action,required=required,
-                                     forbidden=('crossfader_disable','crossfader_hamster'),dispatch=dispatch,flat=True,
-                                     script_limit=NATIVE_SCRIPT_LIMIT)
+        return _dispatch_paused_gate(client,deck,action,required=required,dispatch=dispatch,flat=True)
     finally:
-        try:
-            client.send(f"set_var '{slot}' 0")
-            if not _cleared_native_text(client.query(read,'text')):
-                raise BridgeError('Owner slot did not clear.')
-        except (BridgeError,OSError,ValueError):
-            raise ExactRestoreCleanupUnconfirmed(
-                'Private paused ownership cleanup remains unconfirmed. No repeat Load or Play was sent.') from None
+        if stalled_cue is None:
+            try:
+                client.send(f"set_var '{slot}' 0")
+                if not _cleared_native_text(client.query(read,'text')):
+                    raise BridgeError('Owner slot did not clear.')
+            except (BridgeError,OSError,ValueError):
+                raise ExactRestoreCleanupUnconfirmed(
+                    'Private paused ownership cleanup remains unconfirmed. No repeat Load or Play was sent.') from None
 
 
 def _dispatch_failed_occupant(client, deck, action, digest, *, dispatch, on_skip):
@@ -414,12 +457,17 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
             or not valid_stalled_opening_cue(stalled_cue,atomic_target.get('selectionId'))
             or stalled_cue['target']!=atomic_target):
         raise PausedTargetChanged('The stalled opening mixer or cue could not be fenced. No Load was sent.')
+    stalled_root = None
+    if stalled_cue is not None:
+        stalled_root = next((locator for locator,_,_ in _SEARCH_ROOTS if identity(locator)==expected_folder),None)
+        if stalled_root is None:
+            raise PausedTargetChanged('The stalled opening service root was not verified. No Load was sent.')
     value = recording.value_for(expected_id)
     # The installed host loses an implicit OSC argument inside a conditional.
     # Stage literal data with set_var instead and pass it through a text cast.
     # Load treats a backtick expression as a literal filename on this host.
     # Four fixed private slots bound native state.
-    name = f'$hyphy_engine_restore_{deck}'
+    name = STALLED_LOAD_SCRATCH[2] if stalled_cue is not None else f'$hyphy_engine_restore_{deck}'
     read = f"get_var '{name}'"
     clear = f"set_var '{name}' 0"
     cleared = False
@@ -451,7 +499,8 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
         if atomic_target is not None:
             # Keep the private input available through the branch receipt.
             # The finally block clears it after the branch has run or refused.
-            address, sent = _dispatch_unchanged_target(client,deck,load,atomic_target,dispatch=send,stalled_cue=stalled_cue)
+            address, sent = _dispatch_unchanged_target(client,deck,load,atomic_target,dispatch=send,
+                                                       stalled_cue=stalled_cue,stalled_root=stalled_root)
             if not sent:
                 raise PausedTargetChanged('The paused incoming recording changed. No Load was sent.')
             return address
@@ -473,7 +522,9 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
             raise AutomaticSpareOccupied('The automatic preparation deck became occupied; no Load was sent.')
         return address
     finally:
-        if not cleared:
+        if stalled_cue is not None:
+            clear_stalled_load_scratch(client)
+        elif not cleared:
             # This is private-data cleanup, never another Load or Play. A
             # failed readback remains explicit rather than claiming cleanup.
             try:

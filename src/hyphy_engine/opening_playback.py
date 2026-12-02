@@ -510,6 +510,7 @@ def start_manual_and_prepare(session, client, order, startup, snapshot, outgoing
 
 def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True,single=False,
                       replaces_rejected=None,replaces_stalled=None,rolling=None,manual_playing=None,authorize_request=None):
+    from hyphy_engine.catalog import LoadCleanupUnconfirmed
     from hyphy_engine.vdj_catalog import valid_stalled_opening_cue
     from hyphy_engine.vdj_session import NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged,number,validate_order
     s=session;snapshot=s.snapshot();order=copy.deepcopy(requested);skipped=[]
@@ -627,6 +628,10 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                 s.load(client,first,1,reuse_selected=True)
             if as_bool(s.read(client, 'load_error', 1)):raise BridgeError('The opening recording could not be loaded.')
             break
+        except LoadCleanupUnconfirmed:
+            if replaces_stalled is not None:
+                s.remember_cleanup_failure('stalled-opener-guard',None)
+            raise
         except NativeStreamRejected as exc:
             if single:
                 with s.lock:

@@ -411,6 +411,66 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual(self.agent.playback_request['status'],'failed')
         self.assertEqual(self.agent.playback_request['message'],'No provider root responded.')
 
+    def test_verified_opener_waits_for_the_native_search_worker_to_release_the_booth(self):
+        witness = self.native_opening()
+        folder = witness['engine']['folder_id']
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more'), patch.object(self.session,'start_rolling_opening') as start,
+              patch.object(self.session,'worker') as worker):
+            worker.is_alive.return_value = False
+            self.agent.message('Play a 90s dance set',source='voice',message_id='wait-opener',approved=True)
+            nonce = self.agent.playback_request['firstRecordSearch']
+            self.session.folder = {'id':folder,'name':'Beatport'}
+            self.session.update(active=True,phase='discovering',candidates=[witness],catalogSearch={
+                'status':'complete','folder':folder,'openingNonce':nonce,
+                'firstPlayableId':witness['id'],'foundIds':[witness['id']],
+            })
+            worker.is_alive.return_value = True
+            self.agent.tick(force=True)
+            self.assertEqual(self.agent.playback_request['status'],'choosing')
+            self.session.update(active=False,phase='catalog-ready')
+            self.agent.tick(force=True)
+            self.assertEqual(self.agent.playback_request['status'],'choosing')
+            start.assert_not_called()
+
+            worker.is_alive.return_value = False
+            self.agent.tick(force=True)
+            self.assertEqual(self.agent.playback_request['status'],'starting')
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args,(witness['id'],))
+
+    def test_finished_search_uses_only_its_own_nonce_and_keeps_the_opening_deadline(self):
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more'), patch.object(self.session,'start_rolling_opening') as start):
+            self.agent.message('Play a 90s dance set',source='voice',message_id='fresh-opener',approved=True)
+            request = self.agent.playback_request
+            catalog = {'status':'complete','openingNonce':'a'*32,'firstPlayableId':self.native_opening()['id']}
+            self.session.update(active=True,phase='discovering',catalogSearch=catalog)
+            self.agent.tick(force=True)
+            self.assertEqual(request['status'],'choosing')
+
+            self.now = request['firstRecordDeadline']
+            self.session.update(catalogSearch={**catalog,'openingNonce':request['firstRecordSearch']})
+            self.agent.tick(force=True)
+            self.assertEqual(request['status'],'failed')
+            self.assertIn('found an opening recording',request['message'])
+            self.assertIn('did not release',request['message'])
+            start.assert_not_called()
+
+    def test_old_opening_is_cancelled_without_replacing_the_newer_turn_state(self):
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more'), patch.object(self.session,'start_rolling_opening') as start):
+            self.agent.message('Play a 90s dance set',source='voice',message_id='old-opener',approved=True)
+            request = self.agent.playback_request
+            self.now = request['firstRecordDeadline']
+            self.agent.state.update(revision=request['revision']+1,status='pending',message='Newer turn')
+            self.session.update(catalogSearch={'status':'complete','openingNonce':request['firstRecordSearch']})
+            self.assertTrue(self.agent.settle_opening_search(self.session.snapshot()))
+            self.assertEqual(request['status'],'cancelled')
+            self.assertEqual(self.agent.state['message'],'Newer turn')
+            self.assertFalse(self.agent.awaiting_catalog)
+            start.assert_not_called()
+
     def test_newer_direction_revokes_unfinished_opening(self):
         future = Future()
         with patch('hyphy_engine.curated_opening.begin', return_value=future):

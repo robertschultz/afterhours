@@ -3036,18 +3036,46 @@ class DJAgent:
         return True
 
     def settle_opening_search(self, snapshot):
+        request=self.playback_request or {}
+        if not request.get('curatedOpening') or request.get('status')!='choosing':
+            return self.advance_first_record(snapshot)
+        nonce=request.get('firstRecordSearch')
+        current_revision=request.get('revision')==self.state['revision']
+        if not current_revision or request.get('sessionId')!=snapshot['id']:
+            message='The booth or music request changed before the opening could start.'
+            self.awaiting_catalog=False
+            if self.curated_opening_match and self.curated_opening_match[0]==nonce:
+                self.curated_opening_match=None
+            request.update(status='cancelled',message=message)
+            if current_revision:
+                self.state.update(status='idle',message=message)
+            self.save()
+            return True
+        catalog=snapshot.get('catalogSearch') or {}
+        same_search=bool(nonce and catalog.get('openingNonce')==nonce)
+        status=catalog.get('status') if same_search else None
+        verified=status=='complete' and bool(catalog.get('firstPlayableId'))
+        expired=self.clock()>=request.get('firstRecordDeadline',float('inf'))
+        worker=self.session.worker
+        if verified and (snapshot.get('active') or (worker and worker.is_alive())):
+            # The catalog publishes its match before the worker releases the native bridge.
+            if expired:
+                self.fail_curated_opening(request['id'],
+                    'VirtualDJ found an opening recording, but the catalog operation did not release the booth in time.')
+            return True
         if self.advance_first_record(snapshot):
             return True
-        request=self.playback_request or {}
-        catalog=snapshot.get('catalogSearch') or {}
-        if not request.get('curatedOpening') or request.get('status')!='choosing':
-            return False
-        if catalog.get('openingNonce')==request.get('firstRecordSearch') and catalog.get('status') in ('complete','error'):
-            message=catalog.get('message') if catalog.get('status')=='error' else (
-                'VirtualDJ could not verify a playable recording from the opening shortlist.')
-            self.fail_curated_opening(request['id'],message or 'VirtualDJ could not check the opening recordings.')
-        elif self.clock()>=request.get('firstRecordDeadline',float('inf')):
-            self.fail_curated_opening(request['id'],'The VirtualDJ opening lookup expired.')
+        if status=='error':
+            message=catalog.get('message') or 'VirtualDJ could not check the opening recordings.'
+        elif expired:
+            message='The VirtualDJ opening lookup expired.'
+        elif verified:
+            message='VirtualDJ found an opening recording, but the booth or catalog changed before it could start.'
+        elif status=='complete':
+            message='VirtualDJ could not verify a playable recording from the opening shortlist.'
+        else:
+            return True
+        self.fail_curated_opening(request['id'],message)
         return True
 
     def fail_curated_opening(self, message_id, message):

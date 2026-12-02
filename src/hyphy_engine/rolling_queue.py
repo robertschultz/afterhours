@@ -267,6 +267,7 @@ class RollingQueue:
         self.trajectory_scope = None
         self.trajectory_probe_index = None
         self.trajectory_pages = {}
+        self.opening_genre_cursor = None, 0
         self.ordinary_peer_attempt = None
         self.ordinary_peer_window = None
         self.ordinary_tail_retry = None
@@ -1347,6 +1348,16 @@ class RollingQueue:
             return False
         if genres:
             from hyphy_curator.opening import opening_genre_matches
+            genre_page_scope = (*playback_feedback_scope(state), dj_settings.selection_epoch(state), genres)
+            if self.opening_genre_cursor[0] != genre_page_scope:
+                self.opening_genre_cursor = genre_page_scope, 0
+            previous_job = session.catalog_job
+            if (previous_job and previous_job.done
+                    and previous_job.genre_page == genre_page_scope):
+                next_offset = previous_job.genre_page_next
+                if previous_job.genre_page_exhausted or next_offset <= previous_job.genre_page_start:
+                    next_offset = None
+                self.opening_genre_cursor = genre_page_scope, next_offset
         if trajectory and (not trajectory['canDiscover'] or not (state.get('catalogFolder') or {}).get('id')
                            or not ordinary_curator_allowed(state)):
             return False
@@ -1420,13 +1431,18 @@ class RollingQueue:
         searched = genre_window['searched'] if genre_request else self.searched
         for term, kind in (*fallback,*standard):
             key = normalized(term)
-            page = ((state['catalogFolder']['id'],key) if trajectory and key in trajectory['genres']
-                    and term not in identified else None)
-            offset = self.trajectory_pages.get(page,0) if page else 0
+            genre_page = bool(genres and term not in identified)
+            if genre_page:
+                page, offset = self.opening_genre_cursor
+            else:
+                page = ((state['catalogFolder']['id'],key) if trajectory and key in trajectory['genres']
+                        and term not in identified else None)
+                offset = self.trajectory_pages.get(page,0) if page else 0
             if (not key or (key in searched and not page) or len(term)>95 or ';' in term
                     or offset is None or offset>=TRAJECTORY_CATALOG_MAX_OFFSET):
                 continue
-            searched.add(key)
+            if not genre_page:
+                searched.add(key)
             target = state.get('quickTargetBpm') or tail['bpm']
             query = (session.catalog.keywords(identified[term]['title'])
                      if (dated_curator or genres) and term in identified else term)
@@ -1452,13 +1468,19 @@ class RollingQueue:
                 native_reference = identified.get(term, {}).get('native_reference')
                 folder = (state.get('catalogFolder') or {}).get('id')
                 used = {row['id'] for row in order}
+                used_works = work_history(order)
                 job.target = job.quota = 1
                 job.reuse_matches = True
                 job.max_rows = 8
                 job.seconds = ORDINARY_TAIL_CATALOG_SECONDS
+                if genre_page:
+                    job.genre_page = page
+                    job.genre_page_start = job.genre_page_next = job.position = offset
                 job.rolling_accepts = lambda row: (
                     row['id'] not in used and not previous & credit(row.get('artist'))
+                    and not repeats_work(row,used_works)
                     and timed_catalog_identity(row,folder,session.loader.namespace)
+                    and not curated_opening.short_or_overlong(row)
                     and opening_genre_matches(genres, (row.get('genre') or '',))
                     and (not native_reference
                          or exact_native_catalog_reference(row['id'],row.get('catalog')) == native_reference))
@@ -1490,6 +1512,24 @@ class RollingQueue:
                 self.authorize_reserved_catalog(session,job,state,order,style,trajectory_roles=trajectory_roles)
             elif (ordinary_reservation or only_leads is not None) and term in identified:
                 self.authorize_reserved_catalog(session,job,state,order,style)
+            if genres:
+                job.required_folder = folder
+                prior_authorization = job.authorize
+                selection_epoch = dj_settings.selection_epoch(state)
+                command_id = (state['copilot'].get('command') or {}).get('id')
+
+                def authorize_genre_search():
+                    if prior_authorization:
+                        prior_authorization()
+                    current = session.state
+                    if (not ordinary_curator_allowed(current) or genre_trajectory.refill_target(current)
+                            or requested_opening_genres(current) != genres
+                            or dj_settings.selection_epoch(current) != selection_epoch
+                            or (current['copilot'].get('command') or {}).get('id') != command_id
+                            or (session.folder or {}).get('id') != folder):
+                        raise RollingCatalogRevoked()
+
+                job.authorize = authorize_genre_search
             if timed_set:
                 expected_order = tuple(row['id'] for row in order) if kind else ()
 
@@ -1599,7 +1639,8 @@ class RollingQueue:
                         'curatorRecordingLinks':tuple(self.verified_references.items()),
                         'recordingAvailability':session.availability.snapshot()}
                 current_order = current['order']
-                requested_style = ordinary_requested_style(current)
+                strict_genres = requested_opening_genres(current)
+                requested_style = strict_genres[0] if strict_genres else ordinary_requested_style(current)
                 if (not current_order or hint_key(view,current_order,
                     ordinary_style(current,current_order,requested_style)) != expected):
                     raise RollingCatalogRevoked()

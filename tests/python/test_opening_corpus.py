@@ -21,7 +21,7 @@ from hyphy_engine import curated_opening
 from hyphy_engine.dj_agent import DJAgent
 from hyphy_engine.rolling_queue import RollingQueue
 from hyphy_engine.vdj_catalog import identity
-from hyphy_engine.vdj_discovery import CatalogSearch
+from hyphy_engine.vdj_discovery import CatalogSearch, RollingCatalogRevoked
 from hyphy_engine.vdj_session import DJSession
 from hyphy_engine.virtualdj_playback import VirtualDJConnection
 from test_cue_planner import fixture
@@ -90,8 +90,41 @@ class CuratorOpeningCorpusTests(unittest.TestCase):
         self.assertTrue(job.matches_rolling_seed(row) and job.rolling_accepts(row))
         self.assertFalse(job.matches_rolling_seed({**row,'artist':'Different Artist'}))
         self.assertFalse(job.rolling_accepts({**row,'genre':'Techno'}))
+        self.assertFalse(job.rolling_accepts({**row,'duration':29}))
         self.assertFalse(job.rolling_accepts({**row,'engine':{**row['engine'],'folder_id':'other'}}))
         self.assertFalse(job.rolling_accepts({**row,'catalog':{'provider':'beatport','track_id':'78'}}))
+        job.authorize()
+        session.update(curatorOpeningGenres=['tech house'])
+        with self.assertRaises(RollingCatalogRevoked):
+            job.authorize()
+
+    def test_genre_refill_pages_bounded_native_fallback_after_leads_are_exhausted(self):
+        session = DJSession(Lock(),client_factory=Mock(side_effect=AssertionError('No native host')))
+        self.addCleanup(session.crate.close)
+        opener = {'id':'opener','title':'Opener','artist':'First Artist','bpm':124}
+        session.folder = {'id':'active'}
+        session.update(order=[opener],active=True,phase='playing',curatorOpeningGenres=['funky house'])
+        curator = Mock(enabled=True)
+        curator.hints.return_value = ()
+        queue = RollingQueue(curator)
+
+        def search():
+            return queue.search(session,session.snapshot(),[opener],'funky house',False,low_reserve=True)
+
+        self.assertTrue(search())
+        first = session.catalog_job
+        self.assertEqual((first.terms,first.position,first.max_rows),(['funky house'],0,8))
+        first.genre_page_next = 8
+        first.finish()
+        self.assertTrue(search())
+        second = session.catalog_job
+        self.assertEqual((second.terms,second.position,second.max_rows),(['funky house'],8,8))
+        second.genre_page_exhausted = True
+        second.finish()
+        self.assertFalse(search())
+        session.state['copilot']['selectionEpoch'] += 1
+        self.assertTrue(search())
+        self.assertEqual(session.catalog_job.position,0)
 
     def test_dated_refill_search_binds_first_release_to_the_exact_edition(self):
         from hyphy_curator.opening import OpeningBrief, recommend_opening

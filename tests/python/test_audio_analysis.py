@@ -1,5 +1,6 @@
 """Simulated bridge boundaries, separate from the real paused scan evidence."""
 import copy
+import errno
 import json
 from unittest.mock import patch
 from pathlib import Path
@@ -50,6 +51,26 @@ class Peer:
                 for f in data['features'][10:]: f['rmsDb'] = f['lowDb'] = f['highDb'] = -120
             (self.root/(SID+'.json')).write_text(json.dumps(data))
         else: raise AssertionError(q)
+
+
+class SavingPeer(Peer):
+    def __init__(self, root, failures):
+        super().__init__(root)
+        self.failures = failures
+        self.attempts = 0
+
+    def send(self, command):
+        if command == 'deck 1 effect_button 1 1':
+            self.attempts += 1
+            if self.attempts <= self.failures:
+                self.commands.append(command)
+                return
+        super().send(command)
+
+    def query(self, query, kind=None):
+        if query == 'deck 1 get_effect_string 1 1' and self.attempts <= self.failures:
+            return 'Could not save the local feature report.'
+        return super().query(query,kind)
 
 
 class AudioAnalysisTests(unittest.TestCase):
@@ -112,6 +133,84 @@ class AudioAnalysisTests(unittest.TestCase):
             self.assertFalse(energy['vocalsDetected'])
             self.assertFalse(energy['semanticSections'])
             self.assertNotIn(LOCATOR, json.dumps(energy))
+
+    def test_native_report_write_recovers_once_without_crediting_the_failed_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); peer = SavingPeer(root,1)
+            (root/(SID+'.json')).write_text(json.dumps(report()))
+            result = scan_track(peer,TRACK,9.8,root=root,clock=peer.clock,wait=peer.wait)
+            self.assertEqual((peer.attempts,result['passes']),(3,2))
+            self.assertIsNotNone(verified_energy(SID,10,root))
+            self.assertEqual(peer.effect,'Flanger')
+
+    def test_native_report_write_failure_respects_deadline_and_exact_deck(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for timeout,attempts in ((.9,1),(40,2)):
+                with self.subTest(timeout=timeout):
+                    peer = SavingPeer(root,5)
+                    with self.assertRaisesRegex(BridgeError,'report store') as caught:
+                        scan_track(peer,TRACK,9.8,root=root,clock=peer.clock,wait=peer.wait,timeout=timeout)
+                    self.assertEqual(caught.exception.kind,'native-write')
+                    self.assertNotIsInstance(caught.exception,AudioAnalysisTimeout)
+                    self.assertEqual(peer.attempts,attempts)
+                    self.assertIsNone(verified_energy(SID,10,root))
+                    self.assertEqual(peer.effect,'Flanger')
+            peer = SavingPeer(root,5)
+
+            def wait(seconds):
+                peer.wait(seconds)
+                if seconds >= 1:
+                    peer.changed = True
+
+            with self.assertRaisesRegex(BridgeError,'recording changed'):
+                scan_track(peer,TRACK,9.8,root=root,clock=peer.clock,wait=wait)
+            self.assertEqual(peer.attempts,1)
+            self.assertIsNone(verified_energy(SID,10,root))
+
+    def test_receipt_write_retries_capacity_but_not_access_errors(self):
+        for code,recovery in ((errno.ENOSPC,True),(errno.EDQUOT,False),(errno.EACCES,False)):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as d:
+                root = Path(d); peer = Peer(root); writes = []
+                original = Path.replace
+
+                def replace(path,target):
+                    if path.name.endswith('.verified.partial'):
+                        writes.append(path)
+                        if len(writes)==1 or not recovery:
+                            raise OSError(code,'fixture storage failure',str(path))
+                    return original(path,target)
+
+                with patch.object(Path,'replace',replace):
+                    if recovery:
+                        result = scan_track(peer,TRACK,9.8,root=root,clock=peer.clock,wait=peer.wait)
+                        self.assertEqual(result['passes'],2)
+                        self.assertIsNotNone(verified_energy(SID,10,root))
+                    else:
+                        with self.assertRaisesRegex(BridgeError,'report store') as caught:
+                            scan_track(peer,TRACK,9.8,root=root,clock=peer.clock,wait=peer.wait)
+                        self.assertEqual(caught.exception.kind,'access' if code==errno.EACCES else 'capacity')
+                        self.assertIsNone(verified_energy(SID,10,root))
+                self.assertEqual(len(writes),1 if code==errno.EACCES else 2)
+                self.assertEqual(peer.scans,2)
+                self.assertEqual(peer.effect,'Flanger')
+
+    def test_receipt_retry_refuses_a_replaced_feature_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); peer = Peer(root); writes = []
+
+            def replace(path,target):
+                writes.append(path)
+                new_report = report()
+                new_report['scanStartedAtMs'] += 300
+                (root/(SID+'.json')).write_text(json.dumps(new_report))
+                raise OSError(errno.ENOSPC,'fixture storage failure')
+
+            with patch.object(Path,'replace',replace), self.assertRaisesRegex(BridgeError,'report changed'):
+                scan_track(peer,TRACK,9.8,root=root,clock=peer.clock,wait=peer.wait)
+            self.assertEqual(len(writes),1)
+            self.assertIsNone(verified_energy(SID,10,root))
+            self.assertEqual(peer.effect,'Flanger')
 
     def test_verified_energy_accepts_only_bounded_quiet_decoder_padding(self):
         def padded_report():

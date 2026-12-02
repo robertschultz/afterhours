@@ -6,6 +6,7 @@ time, signal through the native end marker, and no unexplained interior zero run
 No PCM, provider locator, transport command or network request leaves this module.
 """
 from pathlib import Path
+import errno
 import hashlib
 import json
 import math
@@ -29,10 +30,28 @@ def installed_analysis_bridge(directory):
 PLUGIN_BUNDLE = installed_analysis_bridge(Path.home() / "Library/Application Support/VirtualDJ/PluginsMacArm/SoundEffect")
 PLUGIN = PLUGIN_BUNDLE.stem
 MAX_SCAN_SECONDS = 1200
+REPORT_STORE_RETRY_SECONDS = 1.0
+NATIVE_REPORT_WRITE_MESSAGE = 'Could not save the local feature report.'
 
 
 class AudioAnalysisTimeout(BridgeError):
     pass
+
+
+class AudioAnalysisStoreError(BridgeError):
+    """The local report could not be saved; this is not recording evidence."""
+
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+    @classmethod
+    def from_write(cls, error):
+        if error.errno in (errno.ENOSPC, getattr(errno,'EDQUOT',-1)):
+            return cls('capacity','The local analysis report store ran out of space or disk quota.')
+        if error.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            return cls('access','The local analysis report store is not writable. Check folder permissions.')
+        return cls('receipt-write','The local analysis report store could not save the verification receipt.')
 
 
 class AudioEndMarkerMissing(BridgeError):
@@ -157,6 +176,16 @@ def scan_track(client, track, sound_end, check=lambda: None, wait=time.sleep,
     if not bounded(sound_end, .001, 1200):
         raise BridgeError('A native end-of-sound marker is required before scanning this recording.')
     deadline = clock()+timeout
+    retried_store = False
+
+    def retry_store():
+        nonlocal retried_store
+        if retried_store or clock()+REPORT_STORE_RETRY_SECONDS >= deadline:
+            return False
+        retried_store = True
+        wait(REPORT_STORE_RETRY_SECONDS)
+        return clock() < deadline
+
     def guard():
         check()
         if isolated:
@@ -209,6 +238,13 @@ def scan_track(client, track, sound_end, check=lambda: None, wait=time.sleep,
                 label = client.query(f'deck {deck} get_effect_string 1 1', 'text')
                 if isolated and 'pause both decks' in str(label).lower():
                     raise BridgeError('Update Hyphy Engine Analysis and restart VirtualDJ to analyze on a spare deck while others play.')
+                if label == NATIVE_REPORT_WRITE_MESSAGE:
+                    # The installed bridge reports no errno. Never credit a
+                    # previously published pass when this native save failed.
+                    if retry_store():
+                        continue
+                    raise AudioAnalysisStoreError('native-write',
+                        'VirtualDJ could not write to the local analysis report store. Check disk space and folder permissions.')
                 current = read_scan(sid, root)
                 if current and (fresh or current[0]['scanStartedAtMs'] != old_id):
                     fresh = True
@@ -241,11 +277,23 @@ def scan_track(client, track, sound_end, check=lambda: None, wait=time.sleep,
                                'audioSaved': False, **details}
                     path = root / (sid+'.verified.json')
                     tmp = root / (sid+'.verified.partial')
-                    if path.is_symlink() or tmp.is_symlink():
-                        raise BridgeError('Audio analysis report path is not a regular local file.')
-                    tmp.write_text(json.dumps(receipt, indent=2))
-                    tmp.replace(path)
-                    return receipt
+                    while True:
+                        if path.is_symlink() or tmp.is_symlink():
+                            raise BridgeError('Audio analysis report path is not a regular local file.')
+                        try:
+                            tmp.write_text(json.dumps(receipt, indent=2))
+                            tmp.replace(path)
+                        except OSError as error:
+                            failure = AudioAnalysisStoreError.from_write(error)
+                            if failure.kind!='capacity' or not retry_store():
+                                raise failure from error
+                            guard()
+                            observed = read_scan(sid,root)
+                            if not observed or observed[1]!=report_digest:
+                                raise AudioAnalysisStoreError('receipt-write',
+                                    'The local analysis report changed before its verification receipt could be saved.')
+                        else:
+                            return receipt
                 last, last_time = digest, clock()
                 last_reason = 'Waiting for two matching whole-track scans.'
             wait(1.05)

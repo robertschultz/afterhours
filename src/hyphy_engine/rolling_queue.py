@@ -33,6 +33,7 @@ EXPLICIT_RESERVE_WITNESS_SECONDS = 120
 ORDINARY_RELATED_SEARCH_SECONDS = 4
 ORDINARY_RELATED_MAX_ROWS = 4
 ORDINARY_TAIL_CATALOG_SECONDS = 8
+EXPLICIT_RESERVE_BOOTSTRAP_SECONDS = RELATED_PREFETCH_YIELD_SECONDS + ORDINARY_TAIL_CATALOG_SECONDS
 ORDINARY_TAIL_CATALOG_ROWS = 12
 GENRE_REDIRECT_SECONDS = 5
 TRAJECTORY_MEMBER_PROBE_SECONDS = 5
@@ -757,7 +758,11 @@ class RollingQueue:
             # native analysis before the mix and resumes it in the next gap.
             upcoming = len(order) - state['index'] - 1
             cadence_max = max(state.get('entryCadence') or (0,))
-            explicit_reserve = timed_genres and len(genre_brief)==1 and cadence_max<=60 and 2<=upcoming<=5
+            # A long verified interval can grow a one-record cushion. If a
+            # usable candidate already exists, stage it before browsing.
+            bootstrap = upcoming==1 and not candidates and lookahead_seconds>=EXPLICIT_RESERVE_BOOTSTRAP_SECONDS
+            explicit_reserve = (timed_genres and len(genre_brief)==1 and cadence_max<=60
+                                and (2<=upcoming<=5 or bootstrap))
             inferred_reserve = not timed_genres and cadence_max<=30 and 1<=upcoming<=5
             reserve_allowed = (timed_set and (explicit_reserve or inferred_reserve)
                                and not (era or trajectory or redirect or direction_limit)
@@ -1520,7 +1525,7 @@ class RollingQueue:
                 return False
             if strict_reserve:
                 if (len(opening_genres)!=1 or max(state['entryCadence']) > 60
-                        or len(order)-state['index']-1 < 2 or requested_era(state)):
+                        or len(order)-state['index']-1 < 1 or requested_era(state)):
                     return False
             else:
                 genres = (style,)

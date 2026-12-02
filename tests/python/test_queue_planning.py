@@ -2736,14 +2736,48 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertCountEqual(session.state['queuedUpdate']['prepared']['executionPlan']['orderIds'][-2:],ids[-2:])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
-    def test_explicit_reserve_requires_verified_runway_and_two_future_handoffs(self):
-        for committed, runway in ((2,29),(3,20)):
+    def test_explicit_reserve_requires_enough_verified_runway_for_the_remaining_queue(self):
+        for committed, runway in ((2,27.99),(3,20)):
             with self.subTest(committed=committed,runway=runway):
                 self.session.crate.close()
                 self.setUp()
                 session, _, _, _, roller = self.generic_timed_reserve(committed_count=committed,explicit=True)
                 roller.tick(session,35,lookahead_seconds=runway)
                 self.assertIsNone(session.catalog_job.timed_reserve_scope)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_explicit_one_successor_bootstrap_yields_without_delaying_picks_or_handoffs(self):
+        for scenario in ('available candidate','find candidate','timing cutoff'):
+            with self.subTest(scenario=scenario):
+                self.session.crate.close()
+                self.setUp()
+                session, native, ids, _, roller = self.generic_timed_reserve(committed_count=2,explicit=True)
+                old_catalog = session.catalog_job
+                if scenario=='available candidate':
+                    old_catalog.seen.add(native['d']['id'])
+                roller.tick(session,35,lookahead_seconds=28)
+                if scenario=='available candidate':
+                    self.assertIs(session.catalog_job,old_catalog)
+                else:
+                    bootstrap = session.catalog_job
+                    self.assertIsNotNone(bootstrap.timed_reserve_scope)
+                    self.assertEqual((bootstrap.seconds,bootstrap.target),(8,2))
+                    self.assertIsNone(session.state['queuedUpdate'])
+                    if scenario=='timing cutoff':
+                        with patch.object(bootstrap,'step') as step:
+                            client = Mock(catalog_step_budget=lambda _:nullcontext())
+                            session.service_catalog(client,28,lookahead_seconds=20)
+                        step.assert_not_called()
+                        self.assertTrue(bootstrap.done)
+                        self.assertIsNone(session.state['queuedUpdate'])
+                        continue
+                    self.read_reserve_page(session,[native['d']])
+                    self.assertFalse(bootstrap.done)
+                    roller.tick(session,28,lookahead_seconds=27)
+                pending = session.state['queuedUpdate']
+                self.assertEqual(pending['rollingTrackId'],native['d']['id'])
+                self.assertEqual(pending['protectedIds'],ids[:2])
+                self.assertEqual(pending['status'],'needs-analysis')
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_explicit_reserve_yields_to_changed_pair_and_revokes_stale_evidence(self):

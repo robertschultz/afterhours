@@ -918,8 +918,10 @@ class OpeningTests(unittest.TestCase):
                     if field=='deck_count':return 4
                     if field=='deck_number':return deck
                     if field=='crossfader':return 0
+                    if field=='crossfader_side' and deck==1:return argument=='left'
                     if field=='automix':return False
                     if field=='selection_id' and deck==1:return identity(peer.locator)
+                    if field=='recording_id' and deck==1:return 'virtualdj:'+identity(peer.locator)
                     if field=='playing' and deck==4:
                         return (outcome=='physical spare busy'
                                 or outcome=='late physical spare' and 'crossfader 0%' in trace)

@@ -33,6 +33,8 @@ class OpeningPeer:
         if case=='sub-microbeat stall':
             self.position_ms,self.beat = 31_526,SUB_MICROBEAT
         self.fader = 0
+        self.left = True
+        self.automix = False
         self.scratch = {}
         self.starts = 0
         self.pauses = 0
@@ -87,11 +89,11 @@ class OpeningPeer:
             return {'get_deck':int(deck), 'play':self.playing[int(deck)-1], 'loaded':deck=='1',
                     'get_filepath':self.locator,'deck_has_error':False,'get_time total absolute':400_000,
                     'get_time elapsed absolute':self.position_ms,'get_beatpos':self.beat,
-                    "cross_assign 'left'":True,'pfl':False,'pitch':.5,'volume':.7,
+                    "cross_assign 'left'":self.left,'pfl':False,'pitch':.5,'volume':.7,
                     'get_level':.0003 if self.starts and self.case=='residual deck signal' else 0,
                     'eq_low_freq':.5,'eq_mid_freq':.5,'eq_high_freq':.5,'level':.7}.get(command,.5)
         master_level = {'signal on master':.2,'residual master signal':.0003,'unknown meter':'0'}.get(self.case,0)
-        return {'get_decks':4,'automix':False,'crossfader':self.fader,'mixermode':True,'fake_eq':False,'fake_mixer':False,
+        return {'get_decks':4,'automix':self.automix,'crossfader':self.fader,'mixermode':True,'fake_eq':False,'fake_mixer':False,
                 'get_vu_meter':0,'get_level':master_level if self.starts else 0}[script]
 
     def send_text(self, command, value):
@@ -163,6 +165,11 @@ class StalledOpeningTests(unittest.TestCase):
                 if case in ('open clock advances','open clock advances with signal'):
                     beat += .4*sample
                     position_ms += 200*sample
+                elif case=='slow first telemetry after an early deck sample':
+                    beat += 2*peer.now
+                    position_ms += 1000*peer.now
+                    if sample==1:
+                        peer.now += .55
                 elif case=='beat jumps before clock advances':
                     beat += .08 if sample==1 else .4*(sample-1)
                     position_ms += 200*(sample-1)
@@ -174,13 +181,28 @@ class StalledOpeningTests(unittest.TestCase):
                         position_ms += 5000+200*(sample-1)
                 elif case=='recording changes while confirming' and sample==2:
                     peer.locator = 'netsearch://ap99999'
+                elif case in ('beat rate jumps','fader moves when confirming','routing moves when confirming',
+                              'another program deck starts','spare deck starts outside frame','automix starts',
+                              'opening request loses its epoch','recording changes after frame'):
+                    beat += .4*sample
+                    position_ms += 200*sample
+                    if sample==2:
+                        if case=='beat rate jumps':beat += 18
+                        if case=='fader moves when confirming':peer.fader = 1
+                        if case=='routing moves when confirming':peer.left = False
+                        if case=='another program deck starts':peer.playing[1] = True
+                        if case=='spare deck starts outside frame':peer.playing[2] = True
+                        if case=='automix starts':peer.automix = True
+                        if case=='opening request loses its epoch':session.state['copilot']['selectionEpoch'] = 1
             if peer.starts and case=='elapsed moves without beat':
                 position_ms += 125
             exact = {'deck':1,'id':recording_id('virtualdj',locator_digest(peer.locator)),
                      'bpm':121,'playing':peer.playing[0],'beatPosition':beat,'position':position_ms/1000,
                      'level':.2 if peer.starts and case in ('signal on deck','open clock advances with signal') else 0}
-            state = {'decks':[exact,{'deck':2,'playing':peer.playing[1]}],'crossfader':0}
+            state = {'decks':[exact,{'deck':2,'playing':peer.playing[1]}],'crossfader':peer.fader}
             session.update(telemetry=state)
+            if case=='recording changes after frame' and peer.opening_reads==2:
+                peer.locator = 'netsearch://ap99999'
             return state
 
         session.telemetry = telemetry
@@ -292,7 +314,8 @@ class StalledOpeningTests(unittest.TestCase):
 
     def test_advancing_opening_continues_to_rolling_without_a_recovery_guard(self):
         for case,signal in (('open clock advances',False),('open clock advances with signal',True),
-                            ('beat jumps before clock advances',False)):
+                            ('beat jumps before clock advances',False),
+                            ('slow first telemetry after an early deck sample',False)):
             with self.subTest(case=case):
                 state,peer,rolling = self.run_opening(case)
                 self.assertIsNotNone(state['startedAt'])
@@ -305,7 +328,9 @@ class StalledOpeningTests(unittest.TestCase):
 
     def test_unrelated_clock_or_recording_change_does_not_confirm_or_retry(self):
         for case in ('beat jumps without elapsed movement','cue seek after Play','cue seek before first read',
-                     'recording changes while confirming'):
+                     'recording changes while confirming','beat rate jumps','fader moves when confirming',
+                     'routing moves when confirming','another program deck starts','spare deck starts outside frame',
+                     'automix starts','opening request loses its epoch','recording changes after frame'):
             with self.subTest(case=case):
                 state,peer,rolling = self.run_opening(case)
                 self.assertEqual(state['phase'],'error')

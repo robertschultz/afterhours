@@ -140,7 +140,7 @@ class NativeGuard:
                               incoming_level=incoming_level,prepare=prepare)
 
     def _dispatch(self, script, ids, *, playing, cross, incoming_level=None, prepare=False, recovery=False,
-                  routing=False, release=False):
+                  routing=False, release=False, starting=False):
         """Use an atomic native predicate so a stale read cannot pause a changed deck."""
         first, second = self.pair
         count = self.witness['deckCount']
@@ -171,6 +171,9 @@ class NativeGuard:
                 forbid.append('pitch_lock')
             else:
                 forbid.append(f'deck {second} pfl')
+            if starting:
+                require.append(f'deck {second} key_lock')
+                forbid.extend(f'deck {deck} loop' for deck in self.pair)
             if routing or release:
                 forbid.extend(('crossfader_disable','crossfader_hamster'))
             if release:
@@ -229,7 +232,9 @@ class NativeGuard:
             commands.append(f'deck {self.pair[1]} pfl off')
         routing = any(action.kind=='set_crossfader' for action in actions)
         release = tuple(actions)==(Action('pause',self.pair[0]),)
-        return self._dispatch(' & '.join(commands),ids,prepare=prepare,routing=routing,release=release,**expected)
+        starting = tuple(actions)==(Action('start',self.pair[1]),)
+        return self._dispatch(' & '.join(commands),ids,prepare=prepare,routing=routing,release=release,
+                              starting=starting,**expected)
 
 
 def _load(session, client, guard, first):
@@ -335,7 +340,7 @@ def replace(session, client, outgoing, first, folder_id, authorize):
     mixer = TransitionMixer(session.q, session.send)
     bands = {key: .5 for key in CONTROLS[:3] + mixer.lead_controls(client)}
     read = lambda field, deck=None, arg=None: session.read(client, field, deck, arg)
-    previous_beat = number(read('beat_position', previous), -10000, 100000, 'manual beat clock')
+    previous_position = number(read('position_ms',previous),-3_600_000,3_600_000,'manual playhead')
     start_confirmed = False
     fade_dispatched = False
     observed_level = 0.
@@ -357,7 +362,16 @@ def replace(session, client, outgoing, first, folder_id, authorize):
             raise PlaybackError('The requested opener filter was not confirmed. No Play was sent.')
         entry_beat = number(read('beat_position', incoming), -10000, 100000, 'incoming beat clock')
         entry_seconds = number(read('position_ms', incoming), -3_600_000, 3_600_000, 'incoming playhead') / 1000
-        if number(read('beat_position', previous), -10000, 100000, 'manual beat clock') <= previous_beat:
+        # Native beat positions can stay on one count while preparation runs.
+        # Use the running deck's time clock and wait briefly for an actual sample.
+        for _ in range(4):
+            if read('recording_id',previous)!=witness['id'] or not as_bool(read('playing',previous)):
+                raise PlaybackError('The manual recording changed before Play. No new Play was sent.')
+            position = number(read('position_ms',previous),-3_600_000,3_600_000,'manual playhead')
+            if position > previous_position+25:
+                break
+            session.sleep(.09)
+        else:
             raise PlaybackError('The manual record is not advancing. No new Play was sent.')
         session.availability.require_track(first)
         try:

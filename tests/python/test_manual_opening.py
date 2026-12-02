@@ -352,6 +352,30 @@ class ManualOpeningTests(unittest.TestCase):
             self.assertIn(part,peer.native_script)
         self.assertLessEqual(len(peer.native_script)+len('/vdj/'), opening.NATIVE_SCRIPT_LIMIT)
 
+    def test_muted_start_validates_loops_and_lock_within_the_osc_limit(self):
+        peer=Peer(2,.5,True)
+        peer.decks[1].locator='netsearch://bp20'
+        witness=peer.capture()
+        guard=opening.NativeGuard(peer,peer,witness,FOLDER,'beatport:',lambda:None)
+        guard.actions([opening.Action('start',1)],(peer.decks[2].id,peer.decks[1].id),
+                      playing=(2,),cross=.5,incoming_level=0)
+        for part in ('deck 1 key_lock','deck 1 loop','deck 2 loop','param_equal `deck 1 level` 0%'):
+            self.assertIn(part,peer.native_script)
+        self.assertLessEqual(len(peer.native_script)+len('/vdj/'),opening.NATIVE_SCRIPT_LIMIT)
+
+    def test_manual_beat_count_stays_flat_while_native_time_advances(self):
+        class RoundedBeatPeer(Peer):
+            def read(self, client, field=None, deck=None, argument=None):
+                if field=='beat_position' and deck==1:
+                    return 18
+                return super().read(client,field,deck,argument)
+
+        peer=RoundedBeatPeer(1,.5,True)
+        with patch.object(opening.NativeGuard,'actions',semantic_actions):
+            _,new_deck,_,_=self.replace(peer)
+        self.assertEqual(new_deck,2)
+        self.assertFalse(peer.decks[1].playing)
+
     def test_capture_rejects_local_playing_or_paused_record_before_curation(self):
         for deck in (1,2):
             with self.subTest(deck=deck):

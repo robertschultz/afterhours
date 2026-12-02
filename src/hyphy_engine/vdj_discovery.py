@@ -163,6 +163,8 @@ class CatalogSearch:
         self.timed_tail_retry_revoked = False
         self.explicit_timed_genre_diagnostics = False
         self.native_rejections = Counter()
+        self.native_rows_read = 0
+        self.native_search_terms = set()
         self.timed_reserve_witnesses = {}
         self.timed_reserve_expires = None
         self.ordinary_tail_witness = None
@@ -196,14 +198,14 @@ class CatalogSearch:
         artists, title, version, exact_credits, linked = self.rolling_identity
         catalog = track.get('catalog') or {}
         if linked and (catalog.get('provider'),catalog.get('track_id')) != linked:
-            if self.explicit_timed_genre_diagnostics:
+            if self.rolling or self.explicit_timed_genre_diagnostics:
                 self.last_rolling_rejection = 'provider' if catalog.get('provider') != linked[0] else 'recordingIdentity'
             return False
         actual_artists = credit(track.get('artist'))
         artist_matches = actual_artists == artists if exact_credits else bool(actual_artists & artists)
         matches = (artist_matches and normalized(track.get('title')) == title
                    and (not version or normalized(track.get('remix')) == version))
-        if not matches and self.explicit_timed_genre_diagnostics:
+        if not matches and (self.rolling or self.explicit_timed_genre_diagnostics):
             self.last_rolling_rejection = 'exactLead'
         return matches
 
@@ -244,6 +246,25 @@ class CatalogSearch:
         if self.explicit_timed_genre_diagnostics:
             evidence.update(rowsExamined=self.examined, eligibleRows=self.matched,
                             nativeRejections=dict(sorted(self.native_rejections.items())))
+        if self.rolling and not self.explicit_timed_genre_diagnostics:
+            evidence['nativeLookup'] = {
+                'queriesRun':len(self.native_search_terms), 'rowsRead':self.native_rows_read,
+                'eligibleRows':self.matched, 'newCandidates':self.added,
+                'rejections':dict(sorted(self.native_rejections.items())),
+            }
+            if message is None:
+                rows = 'row' if self.native_rows_read == 1 else 'rows'
+                recordings = 'recording' if self.matched == 1 else 'recordings'
+                candidates = 'candidate' if self.added == 1 else 'candidates'
+                message = (f'Catalog check read {self.native_rows_read} {rows}. '
+                           f'{self.matched} eligible {recordings}, {self.added} new {candidates}.')
+                labels = {'tempo':'tempo outside the window','catalogGenre':'outside the catalog genre',
+                          'recordingIdentity':'recording ID mismatch','exactLead':'artist, title or edition mismatch',
+                          'relatedArtistCredit':'related artist credit mismatch','alreadyPlayedOrQueued':'already played or queued'}
+                reasons = [f'{count} {labels[code]}' for code,count in self.native_rejections.most_common()
+                           if code in labels]
+                if reasons:
+                    message += ' Rejected: ' + ', '.join(reasons[:3]) + '.'
         if self.related_prefetch and message is None:
             message = f'Related-artist search verified {self.matched} exact catalog matches.'
         self.publish('complete',message or f'{self.added} new recordings added to the crate.')
@@ -550,6 +571,8 @@ class CatalogSearch:
         if self.phase=='begin':
             self.latest=None
             if not browser_step(s.catalog.search,term):return
+            if self.rolling and not self.explicit_timed_genre_diagnostics:
+                self.native_search_terms.add(((self.folder or {}).get('id'),term))
             self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
             with guard:
                 if scoped:authorize()
@@ -700,7 +723,8 @@ class CatalogSearch:
                 if not repeated_page_row:self.genre_page_next=self.position+1
             if selected:
                 self.repeated=self.repeated+1 if selected['id']==self.last_id else 0;self.last_id=selected['id']
-                if self.explicit_timed_genre_diagnostics and not repeated_page_row:
+                if (self.rolling or self.explicit_timed_genre_diagnostics) and not repeated_page_row:
+                    self.native_rows_read += 1
                     if not matches:
                         if rejection == 'genreMissing' and 'genre' in (selected.get('unread_fields') or ()):
                             rejection = 'unreadGenre'
@@ -723,7 +747,7 @@ class CatalogSearch:
                         witness = body(track)
                         current = next((row for row in s.state['candidates'] if row['id']==track['id']),None)
                         usable = current is None or body(current)==witness
-                        if self.explicit_timed_genre_diagnostics and not usable:
+                        if (self.rolling or self.explicit_timed_genre_diagnostics) and not usable:
                             self.native_rejections['metadataConflict'] += 1
                         inserted = False
                         if usable:

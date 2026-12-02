@@ -38,6 +38,38 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(job.examined,1)
         self.assertFalse(job.seen)
 
+    def test_rolling_catalog_receipt_separates_existing_matches_from_rejected_rows(self):
+        session = DJSession(threading.Lock())
+        session.update(active=True,phase='playing',startedAt=1,rollingQueue={'status':'searching'})
+        job = CatalogSearch(session, ['Hayden James','Unstarted Query'], '', '', 120, 130, clock=lambda:1)
+        job.rolling = job.reuse_matches = True
+        job.target = 1
+        job.folder = {'id':'folder'}
+        job.deadline = 30
+        job.rolling_accepts = lambda row: row.get('genre') == 'House'
+        base = {'id':'row', 'title':'Example', 'artist':'Hayden James', 'bpm':126}
+        tracks = [{**base,'id':'wrong-genre','genre':'Mainstage'},
+                  {**base,'id':'wrong-tempo','bpm':139,'genre':'House'},
+                  {**base,'id':'known-match','genre':'House'}]
+        selected = [{'id':row['id'],'artist':row['artist'],'metadata':row} for row in tracks]
+        with (patch.object(session.catalog,'folder',return_value=job.folder),
+              patch.object(session.catalog,'selected',side_effect=selected),
+              patch.object(session.catalog,'search') as search,
+              patch.object(session.catalog,'reset'),
+              patch.object(session.catalog,'advance'),
+              patch.object(session,'remember_record',return_value=(None,False))):
+            job.step(None)
+            job.ready_at = 1
+            job.step(None)
+            for _ in tracks:
+                job.step(None)
+        self.assertTrue(job.done)
+        self.assertEqual([call.args[1] for call in search.call_args_list],['Hayden James'])
+        receipt = session.snapshot()['events'][-1]
+        self.assertEqual(receipt['nativeLookup'],{'queriesRun':1,'rowsRead':3,
+                         'eligibleRows':1,'newCandidates':0,'rejections':{'selectionPolicy':1,'tempo':1}})
+        self.assertIn('1 eligible recording, 0 new candidates.',receipt['text'])
+
     def test_hyphy_curator_search_only_keeps_the_matching_native_recording(self):
         session = DJSession(threading.Lock())
         now = [0.0]

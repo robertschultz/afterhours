@@ -1863,11 +1863,20 @@ class RollingQueue:
         if ordinary:
             fresh = self.ordinary_peer_supply(staged,style,scope[2],session.loader.namespace)
 
-        job.rolling_accepts = lambda row: (row['id'] not in staged_ids and artist_matches(row,relation.name)
-                and not previous & credit(row.get('artist'))
-                and not self.repeats_manual_program(row)
-                and (fresh(row) if fresh else timed_catalog_recording(row,scope[2],style,session.loader.namespace))
-                and (not direction_limit or direction_limit.matches(row)))
+        def accepts_related(row):
+            if row['id'] in staged_ids or self.repeats_manual_program(row):
+                job.last_rolling_rejection = 'alreadyPlayedOrQueued'
+                return False
+            if not artist_matches(row,relation.name) or previous & credit(row.get('artist')):
+                job.last_rolling_rejection = 'relatedArtistCredit'
+                return False
+            if not ordinary and not timed_catalog_recording(row,scope[2],style,session.loader.namespace):
+                job.last_rolling_rejection = ('catalogGenre' if timed_catalog_identity(row,scope[2],session.loader.namespace)
+                                              else 'recordingIdentity')
+                return False
+            return (not fresh or fresh(row)) and (not direction_limit or direction_limit.matches(row))
+
+        job.rolling_accepts = accepts_related
         self.related_attempt = attempt
         self.related_searched.add(normalized(relation.name))
         if relation.public_seed_id():

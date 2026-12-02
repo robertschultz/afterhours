@@ -1309,6 +1309,10 @@ class RollingQueue:
         slack = runway-RELATED_PREFETCH_YIELD_SECONDS
         probe = self.artist_rotation_probe
         current = session.catalog_job
+        identity = current.rolling_identity if current else None
+        linked = identity[-1] if identity else None
+        can_borrow = not native_provider or bool(linked and identity[3]
+                                                and linked[0]==native_provider and current.required_folder==folder)
         recent = recent_credits(order)
         displaced = None
         if probe and probe.scope==scope:
@@ -1317,7 +1321,7 @@ class RollingQueue:
                     current.finish('The artist search yielded to the next measured handoff.')
                 return False
             if probe.job is not None:
-                return current is probe.job and not current.done
+                return current is probe.job and not current.done and (probe.owns_job or can_borrow)
         else:
             if not finite(slack) or slack<=0:
                 return False
@@ -1325,14 +1329,13 @@ class RollingQueue:
         if current and not current.done:
             stamped = getattr(current,'artist_rotation_anchor',None)
             owner, anchor = stamped if isinstance(stamped,tuple) else (None,None)
-            identity = current.rolling_identity
             related = current.related_prefetch
             requested = identity[0] if identity else credit(related.name) if isinstance(related,RelatedArtist) else anchor
             if (not current.rolling or current.timed_scope!=self.timed_scope or current.external_request_id is not None
                     or not requested):
                 return False
             if requested.isdisjoint(recent):
-                if native_provider and identity and identity[-1] and identity[-1][0]!=native_provider:
+                if not can_borrow:
                     return False
                 # Give an existing exact search a short chance. Its original
                 # owner still controls the job, even if this wait expires.

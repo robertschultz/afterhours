@@ -568,7 +568,9 @@ class BackgroundAnalysis:
                 cached=self.cache.get(track['id'])
                 timed = bool(s.get('entryCadence'))
                 from hyphy_engine import cue_planner
-                if not self.require_fresh_decode and cue_planner.cached_cue_preparation(cached,s['secondsPerTrack'],timed):
+                cadence_scope = cue_planner.background_cadence_cue_scope(s,self.revision,track['id'])
+                if not self.require_fresh_decode and cue_planner.cached_cue_preparation(
+                        cached,s['secondsPerTrack'],timed,cadence_scope=cadence_scope):
                     try:
                         cue_planner.measured_rows(cached);self.result.append(cached);continue
                     except (ValueError,OSError):pass
@@ -596,6 +598,8 @@ class BackgroundAnalysis:
                 timed_option = {'timed': True} if timed else {}
                 if self.first_successor_cadence is not None:
                     timed_option['first_successor_cadence'] = self.first_successor_cadence
+                if cadence_scope:
+                    timed_option['cadence_scope'] = cadence_scope
                 evidence['cueCandidates']=helper.measure_cues(client,checked,evidence,checked['bpm'],s['secondsPerTrack'],
                                                               deck=self.deck,isolated=True,**timed_option)
                 evidence['preparationSeconds']=s['secondsPerTrack']
@@ -610,6 +614,8 @@ class BackgroundAnalysis:
                 if self.first_successor_cadence is not None:
                     evidence['cuePreparationScope']=cue_planner.FIRST_SUCCESSOR_CUE_SCOPE
                 else:
+                    if cadence_scope:
+                        evidence['cueCadenceScope'] = cadence_scope
                     self.cache[track['id']]=copy.deepcopy(evidence)
                 self.result.append(evidence)
                 self.session.availability.verified(track['id'])

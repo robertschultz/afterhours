@@ -116,10 +116,9 @@ class SessionTests(unittest.TestCase):
         self.enterContext(patch.object(session,'match_tempo'))
         return session,track,evidence,LOCATOR
 
-    def fraction_peer(self, track, locator, *, scale=137.682, deck=1, offset=0, read_duration=True):
+    def fraction_peer(self, track, locator, *, scale=137.682, deck=1, offset=0, read_duration=True, anchor=15.6):
         from types import SimpleNamespace
 
-        anchor = 15.6
         period = 60/track['bpm']
         peer = SimpleNamespace(position=anchor,commands=[],playing=False,locator=locator)
         def duration():
@@ -152,6 +151,67 @@ class SessionTests(unittest.TestCase):
                 raise AssertionError(command)
         peer.query,peer.send = query,send
         return peer
+
+    def test_long_cadence_cues_replay_near_the_actual_entry_and_applied_tempo(self):
+        from hyphy_engine import copilot_commands, cue_planner
+
+        locator = 'exact long cadence recording'
+        track = {'id':'virtualdj:'+identity(locator),'title':'Long cadence recording','bpm':120,
+                 'engine':{'selection_id':identity(locator)}}
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        self.enterContext(patch.object(session,'sleep'))
+        evidence = {'id':track['id'],'title':track['title'],'duration':420,'points':[],
+                    'energyMap':{'reportDigest':'fixture'},'variableTempo':False}
+        native_entry = {'entryBeat':84.0,'entrySeconds':6.25}
+        for interval, duration in ((210,420),(300,420),(300,178)):
+            with self.subTest(interval=interval,duration=duration):
+                rows = [{'seconds':index*.5,'duration':.5,'rmsDb':-14,'lowDb':-20,'highDb':-24,'crestDb':8}
+                        for index in range(duration*2)]
+                peer = self.fraction_peer(track,locator,scale=duration,offset=72,anchor=.25)
+                scope = cue_planner.long_cadence_cue_scope([interval],{'entryBeat':84.0,'targetBpm':124.0})
+                with patch.object(cue_planner,'measured_rows',return_value=rows):
+                    cues = session.measure_cues(peer,track,{**evidence,'duration':duration},120,30,
+                                                timed=True,cadence_scope=scope)
+                self.assertLessEqual(len([cmd for cmd in peer.commands if cmd.endswith('%')]),10)
+                self.assertTrue(cues and all(cue['replayVerified'] for cue in cues))
+                current = {'id':track['id'],'beatPosition':102.0,'bpm':124.0}
+                plan = {'applied':True,'selections':[{'id':cues[0]['id'],'trackId':track['id']}]}
+                state = {'index':0,'executionPlan':plan,
+                         'analysis':{'tracks':[{**evidence,'duration':duration,'cueCandidates':cues}]}}
+                result = copilot_commands.retime(state,current,16,entry_interval=interval,actual_entry=native_entry)
+                self.assertEqual(result['requestedEntryInterval'],interval)
+                self.assertEqual(result['fadeBeats'],16)
+                if duration == 420:
+                    self.assertAlmostEqual(result['plannedEntryInterval'],interval,delta=2)
+                else:
+                    self.assertLess(result['plannedEntryInterval'],duration)
+                    self.assertLessEqual(result['endBeat'],72+(duration-.25)*2)
+
+    def test_long_cadence_native_probe_budget_also_applies_when_replays_fail(self):
+        from hyphy_engine import cue_planner
+
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        locator = 'unreplayable recording'
+        track = {'id':'virtualdj:'+identity(locator),'title':'Unreplayable record','bpm':120,
+                 'engine':{'selection_id':identity(locator)}}
+        peer = self.fraction_peer(track,locator,scale=420,anchor=.25)
+        plain_send = peer.send
+        def displace_fraction(command):
+            plain_send(command)
+            if command.endswith('%'):
+                peer.position += 1
+        peer.send = displace_fraction
+        rows = [{'seconds':index*.5,'duration':.5,'rmsDb':-14,'lowDb':-20,'highDb':-24,'crestDb':8}
+                for index in range(840)]
+        evidence = {'id':track['id'],'title':track['title'],'duration':420,'points':[],
+                    'energyMap':{'reportDigest':'fixture'},'variableTempo':False}
+        scope = cue_planner.long_cadence_cue_scope([30,90,210,300])
+        with patch.object(session,'sleep'), patch.object(cue_planner,'measured_rows',return_value=rows):
+            with self.assertRaisesRegex(BridgeError,'No usable measured excerpt'):
+                session.measure_cues(peer,track,evidence,120,30,timed=True,cadence_scope=scope)
+        self.assertEqual(len([cmd for cmd in peer.commands if cmd.endswith('%')]),10)
 
     def test_quiet_padding_replays_later_cues_with_native_fraction_duration(self):
         from hyphy_engine import copilot_commands

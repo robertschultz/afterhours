@@ -33,6 +33,37 @@ def fixture(count=4,seconds=30):
 
 
 class CueTests(unittest.TestCase):
+    def test_long_cadence_preparation_keeps_each_requested_exit_and_scopes_cached_proof(self):
+        from hyphy_engine import copilot_commands
+
+        requested = [30,90,210,300]
+        state = {'active':True,'phase':'playing','startedAt':1,
+                 'entryCadence':requested,'executionPlan':{'targetBpm':120},'startup':{
+            'id':'startup','status':'analyzing','openingId':'first','playingAt':1,'entryBeat':7,'targetBpm':124}}
+        scope = cp.background_cadence_cue_scope(state,'draft','next')
+        self.assertEqual(scope,{'intervals':requested,'bpm':120})
+        anchored = cp.background_cadence_cue_scope(state,'startup','first')
+        self.assertEqual(anchored,{'intervals':[30],'entryBeat':7,'bpm':124})
+        self.assertEqual(cp.background_cadence_cue_scope(state,'stale','first'),scope)
+        self.assertEqual(cp.background_cadence_cue_scope({**state,'startedAt':2},'startup','first'),scope)
+        rows = [{'seconds':i*.5,'duration':.5,'rmsDb':-14,'lowDb':-20,'highDb':-24,'crestDb':8} for i in range(840)]
+        policy = cp.propose_offsets({'duration':420,'points':[]},rows,.25,120,120,30,limit=10,timed=True,
+                                    span_beats=48,cadence_targets=[seconds*2 for seconds in scope['intervals']])
+        self.assertLessEqual(len(policy['offsets']),10)
+        candidates = [{'exitBeat':offset+policy['spanBeats'],'endBeat':offset+policy['spanBeats']+policy['blendBeats'],
+                       'maxBlendBeats':policy['blendBeats'],'replayVerified':True,
+                       'exitSeconds':(offset+policy['spanBeats'])/2,
+                       'endSeconds':(offset+policy['spanBeats']+policy['blendBeats'])/2}
+                      for offset in policy['offsets']]
+        for target in requested:
+            exit = copilot_commands.verified_outro(candidates,16,target*2,16,allow_bar_shift=True)
+            self.assertAlmostEqual(exit['exitBeat']/2,target,delta=2)
+        cache = {'cueCandidates':candidates,'preparationSeconds':30,'timedPreparation':True,'cueCadenceScope':scope}
+        self.assertTrue(cp.cached_cue_preparation(cache,30,True,cadence_scope=scope))
+        self.assertFalse(cp.cached_cue_preparation(cache,30,True,cadence_scope=anchored))
+        self.assertFalse(cp.cached_cue_preparation(cache,30,True))
+        self.assertFalse(cp.cached_cue_preparation({**cache,'cueCadenceScope':None},30,True,cadence_scope=scope))
+
     def cadence_fixture(self, entries=(0, 16, 32)):
         _, report, review = fixture()
         bpm = 119.99998474121094

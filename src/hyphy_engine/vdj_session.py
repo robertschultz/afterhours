@@ -3615,6 +3615,10 @@ class DJSession:
         if self.analysis_backend is None and not self.native_analysis:
             raise ValueError('This session has no measured analysis adapter.')
         entry_cadence = validate_entry_cadence(entry_cadence)
+        cadence_scope = cue_planner.long_cadence_cue_scope(entry_cadence)
+        timing = {'timed':True} if entry_cadence else {}
+        if cadence_scope:
+            timing['cadence_scope'] = cadence_scope
         snapshot=self.snapshot()
         if snapshot['mixStyle']!='phrase':
             raise ValueError('Choose genre-aware EQ mixing to prepare measured cue candidates.')
@@ -3660,7 +3664,7 @@ class DJSession:
                 try:
                     candidates[track['id']]=self.measure_cues(client,checked_track,evidence,
                         checked[0]['bpm'] if checked else checked_track['bpm'],snapshot['secondsPerTrack'],
-                        **({'timed': True} if entry_cadence else {}))
+                        **timing)
                 except cue_planner.LimitedAudio as exc:
                     omit(track,exc,'limited-decoded-audio');continue
                 checked.append(checked_track)
@@ -3839,7 +3843,7 @@ class DJSession:
         return observed
 
     def measure_cues(self,client,track,evidence,target_bpm,seconds,deck=1,isolated=None, *, timed=False,
-                     first_successor_cadence=None):
+                     first_successor_cadence=None, cadence_scope=None):
         isolated=deck in (3,4) if isolated is None else isolated is True
         if deck not in ((1,2,3,4) if isolated else (1,)):raise ValueError('Cue analysis uses paused deck A or an isolated spare deck.')
         def guard():
@@ -3888,6 +3892,20 @@ class DJSession:
                            -6000 if grid_anchor else 0,1200000)/1000)
         anchor,anchor_time=at(0,grid_anchor=True)
         span=cue_planner.excerpt_beats(seconds,target_bpm)
+        cadence_targets = ()
+        cadence_entry = None
+        if cadence_scope:
+            if first_successor_cadence is not None:
+                interval, bpm = first_successor_cadence
+                cadence_targets = (interval * bpm / 60,)
+            else:
+                bpm = cadence_scope.get('bpm', target_bpm)
+                cadence_targets = tuple(interval * bpm / 60 for interval in cadence_scope['intervals'])
+                if 'entryBeat' in cadence_scope:
+                    cadence_entry = cadence_scope['entryBeat'] - anchor
+            # A long base excerpt must not prevent the first available
+            # bar from matching a shorter requested interval in the pattern.
+            span = min(span,max(32,16 * math.floor(min(cadence_targets) / 16)))
         if first_successor_cadence is not None:
             following_seconds, following_tempo = first_successor_cadence
             if following_seconds < seconds:
@@ -3895,7 +3913,8 @@ class DJSession:
                 # outro. Only the isolated first successor changes its span.
                 span = min(span,cue_planner.excerpt_beats(following_seconds,following_tempo))
         preferred_span=span
-        probe_budget = cue_planner.FIRST_SUCCESSOR_PROBE_LIMIT if first_successor_cadence is not None else None
+        probe_budget = (cue_planner.FIRST_SUCCESSOR_PROBE_LIMIT if first_successor_cadence is not None
+                        else 10 if cadence_targets else None)
         # Requested pacing can exceed a short recording's verified audio.
         # Work down through shorter complete phrases without lowering the
         # signal, grid, or replay requirements for any proposed transition.
@@ -3903,13 +3922,14 @@ class DJSession:
             if probe_budget == 0:
                 break
             policy=cue_planner.propose_offsets(evidence,rows,anchor_time,track['bpm'],target_bpm,seconds,
-                                              limit=10 if timed else 8,timed=timed,span_beats=span)
+                                              limit=10 if timed else 8,timed=timed,span_beats=span,
+                                              cadence_targets=cadence_targets,cadence_entry=cadence_entry)
             result=[]
             offsets = policy['offsets']
             if first_successor_cadence is not None:
                 offsets = cue_planner.first_successor_offsets(
                     offsets,span,policy['blendBeats'],*first_successor_cadence)[:probe_budget]
-            for offset in offsets:
+            for offset in offsets[:probe_budget]:
                 if probe_budget is not None:
                     probe_budget -= 1
                 entry,entry_time=at(offset)

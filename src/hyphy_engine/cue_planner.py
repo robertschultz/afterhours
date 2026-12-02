@@ -27,6 +27,38 @@ def cadence_interval(pattern, index, anchor=0):
     return pattern[(index - anchor) % len(pattern)] if pattern else None
 
 
+def long_cadence_cue_scope(cadence, startup=None):
+    """Retain the requested intervals and the confirmed opener cursor, if any."""
+    if not cadence or max(cadence) <= 180:
+        return None
+    if startup is not None:
+        entry, bpm = startup.get('entryBeat'), startup.get('targetBpm')
+        if (type(entry) in (int, float) and math.isfinite(entry)
+                and type(bpm) in (int, float) and 40 <= bpm <= 300):
+            return {'intervals': [cadence[0]], 'entryBeat': entry, 'bpm': bpm}
+    return {'intervals': list(dict.fromkeys(cadence))}
+
+
+def background_cadence_cue_scope(state, revision, track_id):
+    startup = state.get('startup') or {}
+    opener = (state.get('active') is True and state.get('phase') == 'playing'
+              and startup.get('id') == revision and startup.get('status') == 'analyzing'
+              and startup.get('openingId') == track_id and state.get('startedAt') is not None
+              and startup.get('playingAt') == state['startedAt'])
+    scope = long_cadence_cue_scope(state.get('entryCadence'), startup if opener else None)
+    if scope and not opener:
+        draft = state.get('queuedUpdate') or {}
+        targets = draft.get('tempoTargets') if draft.get('id') == revision else state.get('tempoTargets')
+        plan = state.get('executionPlan') or {}
+        requested = next((row['bpm'] for row in targets or () if row['trackId'] == track_id), None)
+        protected = next((row['toBpm'] for row in plan.get('tempoSchedule') or ()
+                          if row['trackId'] == track_id), None)
+        bpm = protected or requested or plan.get('targetBpm')
+        if type(bpm) in (int, float) and 40 <= bpm <= 300:
+            scope['bpm'] = bpm
+    return scope
+
+
 class LimitedAudio(ValueError):
     """Verified decoded sound is only a short part of the advertised recording."""
 
@@ -70,9 +102,10 @@ def padded_cue_duration(saved, energy):
     return None
 
 
-def cached_cue_preparation(cached, seconds, timed):
+def cached_cue_preparation(cached, seconds, timed, *, cadence_scope=None):
     if (not cached or not cached.get('cueCandidates') or cached.get('preparationSeconds') != seconds
             or cached.get('cuePreparationScope')==FIRST_SUCCESSOR_CUE_SCOPE
+            or cached.get('cueCadenceScope') != cadence_scope
             or bool(cached.get('timedPreparation')) != timed):
         return False
     return (not timed or not padded_cue_duration(cached.get('duration'),cached.get('energyMap'))
@@ -103,7 +136,8 @@ def excerpt_beats(seconds, target_bpm):
     return min((32,64,128,256,512,1024,2048), key=lambda n: abs(n-desired))
 
 
-def propose_offsets(evidence, rows, anchor_seconds, bpm, target_bpm, seconds, limit=8, *, timed=False, span_beats=None):
+def propose_offsets(evidence, rows, anchor_seconds, bpm, target_bpm, seconds, limit=8, *, timed=False,
+                    span_beats=None, cadence_targets=(), cadence_entry=None):
     """Rank candidate grid offsets locally; native seek/readback follows."""
     span = excerpt_beats(seconds, target_bpm) if span_beats is None else span_beats
     blend = min(32 if seconds <= 30 else 64, span//2)
@@ -114,34 +148,53 @@ def propose_offsets(evidence, rows, anchor_seconds, bpm, target_bpm, seconds, li
     if not levels:
         raise ValueError('The measured recording has no usable signal.')
     median = statistics.median(levels)
-    possibilities=[]
-    # Four-bar steps let the evidence move away from a misleading fixed offset.
-    for offset in range(0, min(4000, int((end-anchor_seconds)/period)), 16):
+    def signal_score(offset):
         entry = anchor_seconds+offset*period
         exit_at = entry+span*period
         finish = exit_at+blend*period
         if entry < .01 or finish > end-.5:
-            continue
+            return None
         a=window_stats(rows,entry,entry+blend*period)
         b=window_stats(rows,exit_at,finish)
         before=window_stats(rows,max(entry,exit_at-16*period),exit_at)
         if a['rmsDb'] < max(-40,median-7) or a['silentFraction'] > .02 or b['silentFraction'] > .05:
-            continue
+            return None
         if a['highDb']-a['rmsDb'] < -31 or a['levelVariationDb'] > 9:
-            continue
+            return None
         # A steady entrance and a measurable change near the exit outrank a
         # quiet intro. This score is a signal heuristic, never a vocal label.
         change=abs(b['rmsDb']-before['rmsDb'])+abs(b['bassDb']-before['bassDb'])*.4
-        score=change*.6-a['levelVariationDb']*.4-abs(a['rmsDb']-median)*.15
-        possibilities.append((score, offset))
+        return change*.6-a['levelVariationDb']*.4-abs(a['rmsDb']-median)*.15
+
+    # Four-bar steps let the evidence move away from a misleading fixed offset.
+    last_offset = min(4000, int((end-anchor_seconds)/period))
+    possibilities = [(score, offset) for offset in range(0,last_offset,16)
+                     if (score := signal_score(offset)) is not None]
     # Keep early eligible exits available alongside the highest-scoring
     # windows. A live opener cannot seek to a better-scoring late entrance.
     ranked=[]
     early_count, early_spacing = (7, 16) if timed else (2, 32)
+    if cadence_targets and possibilities:
+        early_count = min(2, early_count)
     for _,offset in possibilities:
         if len(ranked)>=min(early_count,limit):break
         if all(abs(offset-other)>=early_spacing for other in ranked):
             ranked.append(offset)
+    if cadence_targets and ranked:
+        # A confirmed live opener uses its captured grid cursor. Unplayed
+        # candidates begin with two ordinary early entries for the fitter.
+        origin = ranked[0] if cadence_entry is None else cadence_entry
+        for distance in cadence_targets:
+            if len(ranked) >= limit:
+                break
+            target = origin + distance
+            bar = 4 * round((target-span)/4)
+            nearby = (offset for offset in (bar-4, bar, bar+4) if 0 <= offset < last_offset)
+            eligible = possibilities + [(score, offset) for offset in nearby
+                                        if (score := signal_score(offset)) is not None]
+            _, chosen = min(eligible, key=lambda item: (abs(item[1]+span-target), -item[0], item[1]))
+            if chosen not in ranked:
+                ranked.append(chosen)
     for _,offset in sorted(possibilities,reverse=True):
         if len(ranked)>=limit:break
         if all(abs(offset-other)>=32 for other in ranked):

@@ -60,7 +60,8 @@ class PreparationPool:
             except BridgeError as exc:
                 self.error=str(exc);self.done=True;self.result=[];self.pending=[];return
             cached=self.cache.get(track['id'])
-            if cue_planner.cached_cue_preparation(cached,state['secondsPerTrack'],self.timed):
+            cadence_scope = cue_planner.background_cadence_cue_scope(state,revision,track['id'])
+            if cue_planner.cached_cue_preparation(cached,state['secondsPerTrack'],self.timed,cadence_scope=cadence_scope):
                 try:cue_planner.measured_rows(cached);self.result.append(cached);continue
                 except (ValueError,OSError):pass
             self.pending.append(track)

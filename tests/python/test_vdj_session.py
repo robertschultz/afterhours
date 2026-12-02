@@ -977,6 +977,28 @@ class SessionTests(unittest.TestCase):
     def test_rolling_set_never_commits_or_dispatches_when_preload_exhausts_the_verified_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='exhausted')
 
+    def test_rolling_tail_continues_at_a_later_verified_shorter_exit(self):
+        self.simulate_run(30,16,128,background=True,late_background=True,rolling_rescue='shorter-exit')
+
+    def test_shorter_rolling_exit_respects_stop_manual_cues_and_physical_end(self):
+        for mode in ('shorter-exit-foreign','shorter-exit-physical','shorter-exit-stop','shorter-exit-pinned',
+                     'shorter-exit-late-pin'):
+            with self.subTest(mode=mode):
+                self.doCleanups()
+                self.simulate_run(30,16,128,background=True,late_background=True,rolling_rescue=mode)
+
+    def test_shorter_rolling_exit_rechecks_operator_authority_during_native_metadata_wait(self):
+        for mode in ('shorter-exit-replaced-after-load','shorter-exit-pin-after-load'):
+            with self.subTest(mode=mode):
+                self.doCleanups()
+                self.simulate_run(30,16,128,background=True,late_background=True,rolling_rescue=mode)
+
+    def test_shorter_rolling_exit_rechecks_operator_authority_before_queue_adoption(self):
+        for mode in ('shorter-exit-replaced-before-adoption','shorter-exit-pin-before-adoption'):
+            with self.subTest(mode=mode):
+                self.doCleanups()
+                self.simulate_run(30,16,128,background=True,late_background=True,rolling_rescue=mode)
+
     def test_revoked_timed_draft_cannot_write_to_the_incoming_deck_or_commit(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='revoked-scope')
 
@@ -1284,6 +1306,9 @@ class SessionTests(unittest.TestCase):
         ordinary_metadata = bool(rolling_rescue and rolling_rescue.startswith('ordinary-metadata-'))
         if ordinary_metadata:
             rolling_rescue = rolling_rescue.removeprefix('ordinary-')
+        shorter_exit = bool(rolling_rescue and rolling_rescue.startswith('shorter-exit'))
+        short_exit_settle = rolling_rescue in ('shorter-exit-replaced-after-load','shorter-exit-pin-after-load')
+        short_exit_adoption = rolling_rescue in ('shorter-exit-replaced-before-adoption','shorter-exit-pin-before-adoption')
         changed_during_rescan = rolling_rescue == 'metadata-replacement-during-scan'
         missing_during_rescan = rolling_rescue == 'metadata-missing-read'
         rescan_interruptions = []
@@ -1316,7 +1341,7 @@ class SessionTests(unittest.TestCase):
         s=DJSession(threading.Lock());pool=[{'id':str(i),'title':str(i),'bpm':155,'genre':'Drum & Bass','camelot':'2A'} for i in range(4)]
         for track in pool:
             track['engine'] = {'selection_id':identity(track['id'])}
-        if ordinary_metadata:
+        if ordinary_metadata or shorter_exit:
             s.folder = {'id':identity('folder')}
             for track in pool:
                 track['engine']['folder_id'] = s.folder['id']
@@ -1332,13 +1357,16 @@ class SessionTests(unittest.TestCase):
                 'entrySeconds':16*60/155,'introEndSeconds':48*60/155,
                 'exitBeat':80,'exitSeconds':80*60/155,'endBeat':112,'endSeconds':112*60/155})
             report['fingerprint']=cue_planner.fingerprint(report['tracks'])
-        if control == 'hold-go' or (late_background and (metadata_recheck or
+        if control == 'hold-go' or (late_background and (metadata_recheck or shorter_exit or
                 rolling_rescue in (None, 'missing-end', 'changed-preload'))):
             extended=report['tracks'][1 if late_background else 0]
             later=copy.deepcopy(extended['cueCandidates'][0])
-            late_exit = 384 if tail or metadata_recheck else 224 if rolling_rescue == 'changed-preload' else 192
-            later.update(id='verified-later',entryBeat=128,exitBeat=late_exit,endBeat=late_exit+32,
-                         entrySeconds=128*60/155,exitSeconds=late_exit*60/155,endSeconds=(late_exit+32)*60/155)
+            late_exit = 384 if tail or metadata_recheck or shorter_exit else 224 if rolling_rescue == 'changed-preload' else 192
+            late_span = 8 if shorter_exit else 32
+            later.update(id='verified-later',entryBeat=128,exitBeat=late_exit,endBeat=late_exit+late_span,
+                         entrySeconds=128*60/155,exitSeconds=late_exit*60/155,endSeconds=(late_exit+late_span)*60/155)
+            if shorter_exit:
+                later['maxBlendBeats'] = late_span
             extended['cueCandidates'].append(later)
             if tail:
                 extended['cueCandidates'].append({**later,'id':'verified-nearer','exitBeat':256,'endBeat':288,
@@ -1544,6 +1572,13 @@ class SessionTests(unittest.TestCase):
                 before_preload.append(('deck-clock',clock_only))
                 if not clock_only:
                     sleep(.7)  # Optional console, cue and EQ reads.
+            if shorter_exit and s.state['index']==1 and (s.state.get('queuedUpdate') or {}).get('status')=='ready':
+                if rolling_rescue=='shorter-exit-foreign':
+                    decks[0]['id'] = 'operator-cue'
+                elif rolling_rescue=='shorter-exit-physical':
+                    decks[1]['controls']['durationMs'] = (decks[1]['position']+2)*1000
+                elif rolling_rescue=='shorter-exit-pinned':
+                    s.update(setPins=['2'])
             t={'decks':copy.deepcopy(decks[:4 if four else 2]),'crossfader':cross[0],'sampledAt':now[0]}
             s.update(telemetry=t);reads.append(now[0])
             if tail and s.state['index']==1 and s.state['phase']=='playing' and s.state['fadeBeats']==0:
@@ -1623,7 +1658,7 @@ class SessionTests(unittest.TestCase):
                     s.revise_queue(ids[:3], source='planner')
                     s.state['queuedUpdate']['rollingTrackId'] = '2'
                     return t
-                if metadata_recheck:
+                if shorter_exit or metadata_recheck:
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.revise_queue(ids[:3],source='planner')
                     s.state['queuedUpdate']['rollingTrackId'] = '2'
@@ -1638,6 +1673,27 @@ class SessionTests(unittest.TestCase):
                     s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
         def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False,measured_rearm=False,keep_loaded=False):
+            if shorter_exit and track['id']=='2':
+                self.assertTrue(measured_rearm)
+                self.assertEqual(s._preparation_authority.first_successor_target,[2,1,'0',True])
+                if short_exit_settle:
+                    def confirm_atomic_load(_peer, row, target_deck, *, measured_rearm):
+                        self.assertTrue(measured_rearm)
+                        self.assertEqual(decks[target_deck-1]['id'],'0')
+                        self.assertFalse(decks[target_deck-1]['playing'])
+                        loads.append((row['id'],target_deck))
+                        decks[target_deck-1]['id'] = row['id']
+
+                    def operator_edit(_peer, seconds):
+                        if rolling_rescue=='shorter-exit-pin-after-load':
+                            s.update(setPins=['2'])
+                        else:
+                            decks[deck-1]['id'] = 'operator-cue'
+                        sleep(seconds)
+
+                    with (patch.object(s,'load',side_effect=confirm_atomic_load),
+                          patch.object(s,'wait_observed',side_effect=operator_edit)):
+                        return DJSession.analyze_deck(s,c,track,deck,measured_rearm=True)
             if flat_drift and target==120.4:self.assertTrue(guarded_pitch)
             if quick_insert and track['id']=='3' and checked is None:
                 from hyphy_engine.vdj_session import TrackMetadataChanged
@@ -1703,6 +1759,9 @@ class SessionTests(unittest.TestCase):
         def send(c,script):
             sent.append((script,now[0],copy.deepcopy(decks)))
             if script=='crossfader 0%':cross[0]=0
+            elif short_exit_settle and script=='deck 1 master_tempo on':pass
+            elif short_exit_settle and script=='deck 1 goto_first_beat':
+                raise BridgeError('The fixture observed an unexpected Seek after the operator edit.')
             elif script=='restore rejected overlap':
                 self.assertTrue(decks[0]['playing'])
                 self.assertTrue(decks[1]['error'])
@@ -1831,6 +1890,7 @@ class SessionTests(unittest.TestCase):
                 elif control=='short-eq-endpoint-pause-receipt-expired' and len(endpoint_attempts)==3:
                     sleep(.35)
             if key=='get_bpm':return decks[deck-1]['bpm']
+            if key=='loaded':return decks[deck-1]['loaded']
             if key=='deck_has_error':return decks[deck-1].get('error',False)
             if key=='get_bpm absolute':
                 return 111.3 if flat_drift=='pitch-limit' and flat_observations else pool[int(decks[deck-1]['id'])]['bpm']
@@ -1855,7 +1915,7 @@ class SessionTests(unittest.TestCase):
                 self.revision=revision;self.tracks=tracks;self.cache={};self.done=False;self.error=None
                 self.result=copy.deepcopy(full_report['tracks'][3 if changed_preload else 2:])
                 scan_jobs.append(self)
-                if metadata_recheck:
+                if metadata_recheck or shorter_exit:
                     wanted = {track['id'] for track in tracks}
                     self.result = [row for row in self.result if row['id'] in wanted]
                     if metadata_updates and not cue_recheck and '2' in wanted:
@@ -1884,7 +1944,7 @@ class SessionTests(unittest.TestCase):
                         raise AssertionError('A missing read authorized remeasurement.')
                     s.update(telemetry=saved)
                     return
-                ready_beat = 121 if ready_priority else mix_at+(0 if rolling_rescue else 4)
+                ready_beat = 183 if shorter_exit else 121 if ready_priority else mix_at+(0 if rolling_rescue else 4)
                 self.done=(s.state['index']==1 and slack>=16
                            and (not late_background or decks[1]['beatPosition']>ready_beat))
                 if self.done and rolling_rescue == 'missing-end' and self.track_id == '2':
@@ -2173,7 +2233,7 @@ class SessionTests(unittest.TestCase):
             self.enterContext(patch('hyphy_engine.vdj_session.swap_for_cues',return_value=None))
         if bass_retry:
             record_failure = self.enterContext(patch.object(s.availability,'record',wraps=s.availability.record))
-        wire = (nullcontext() if rolling_rescue=='revoked-scope' or ramp_reserved or flat_drift=='late-cleanup'
+        wire = (nullcontext() if rolling_rescue=='revoked-scope' or short_exit_settle or ramp_reserved or flat_drift=='late-cleanup'
                 else patch.object(s,'send',side_effect=send))
         with patch('hyphy_engine.vdj_session.BackgroundAnalysis',MeasuredJob if background else BackgroundAnalysis),patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(s,'_launch',side_effect=launch),patch.object(s,'prepare_deck',side_effect=prepare),patch.object(s,'sleep',side_effect=sleep),patch.object(s,'telemetry',side_effect=telemetry),wire,patch.object(s,'q',side_effect=query),patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]):
             if control in ('handback','paused-handback'):
@@ -2564,6 +2624,61 @@ class SessionTests(unittest.TestCase):
                 s.start(**timed_options)
             elif ready_priority:
                 s.start(rolling_queue=True, entry_cadence=[60,30])
+            elif shorter_exit:
+                operator_edits = []
+                if short_exit_adoption:
+                    from hyphy_engine import copilot_commands
+                    retime = copilot_commands.retime
+
+                    def operator_edit_before_adoption(*args, **kwargs):
+                        chosen = retime(*args, **kwargs)
+                        if not operator_edits and s.mixer.incoming==1 and len(loads)==3:
+                            operator_edits.append(True)
+                            if rolling_rescue=='shorter-exit-pin-before-adoption':
+                                s.update(setPins=['2'])
+                            else:
+                                decks[0]['id'] = 'operator-cue'
+                        return chosen
+
+                    self.enterContext(patch.object(copilot_commands,'retime',side_effect=operator_edit_before_adoption))
+
+                def exact_handle(_track):
+                    if rolling_rescue=='shorter-exit-stop':
+                        s.stop(expected={'sessionId':s.state['id'],'startedAt':s.state['startedAt']})
+                    elif rolling_rescue=='shorter-exit-late-pin':
+                        s.update(setPins=['2'])
+                    return object()
+                with patch.object(s.loader,'automatic_preparation_handle',side_effect=exact_handle):
+                    s.start(rolling_queue=True,entry_cadence=[30,60])
+                state = s.snapshot()
+                restores = [e for e in state['events'] if e.get('stage')=='shorter-rolling-handoff']
+                if rolling_rescue=='shorter-exit':
+                    self.assertEqual(len(restores),1,state['message'])
+                    self.assertEqual(loads,[('0',1),('1',2),('2',1)])
+                    self.assertEqual([(r['from'],r['to']) for r in state['transitions']],[('0','1'),('1','2')])
+                    mix = state['transitions'][-1]
+                    self.assertTrue(mix['verified'])
+                    self.assertEqual(mix['timing']['mixAtBeat'],384)
+                    self.assertEqual(mix['timing']['fadeBeats'],8)
+                    self.assertEqual(mix['timing']['requestedEntryInterval'],60)
+                else:
+                    self.assertEqual(restores,[])
+                    self.assertEqual(loads,[('0',1),('1',2)]+([('2',1)] if short_exit_settle or short_exit_adoption else []))
+                    self.assertEqual(len(state['transitions']),1)
+                    self.assertEqual(decks[1]['playing'],rolling_rescue!='shorter-exit-stop')
+                    if short_exit_settle:
+                        self.assertEqual([script for script,_,_ in sent if script in
+                                          ('deck 1 master_tempo on','deck 1 goto_first_beat')],['deck 1 master_tempo on'])
+                    if short_exit_adoption:
+                        self.assertEqual(operator_edits,[True])
+                    self.assertEqual([row['id'] for row in state['order']],['0','1'])
+                    if rolling_rescue in ('shorter-exit-foreign','shorter-exit-replaced-after-load',
+                                          'shorter-exit-replaced-before-adoption'):
+                        self.assertEqual(decks[0]['id'],'operator-cue')
+                    if rolling_rescue=='shorter-exit-stop':
+                        self.assertEqual(state['phase'],'stopped')
+                        self.assertFalse(decks[0]['playing'])
+                return
             elif metadata_recheck:
                 s.start(rolling_queue=True,entry_cadence=None if ordinary_metadata else [30,60])
                 state=s.snapshot()

@@ -16,6 +16,10 @@ LISTENBRAINZ = 'https://api.listenbrainz.org/1/'
 HOUSE_STYLES = ('house', 'deep house', 'tech house')
 MAX_AGE = 3 * 86400
 FEED_ERRORS = (OSError, URLError, ValueError, KeyError, TypeError, AttributeError)
+ARTIST_SEPARATOR = re.compile(
+    r',(?!(?:\s*Inc\.)(?=\s*(?:[,;]|$)|\s+(?:&|feat\.?|ft\.?)\s))|;|\s+(?:&|feat\.?|ft\.?)\s+',
+    re.I,
+)
 
 
 def normalized(value):
@@ -28,8 +32,9 @@ def credit(value):
 
 def credited_names(value):
     """Map normalized credit names to their original spelling."""
+    # An incorporated name such as "Lipps, Inc." is one searchable credit.
     return {key: name.strip()
-            for name in re.split(r'[,;]|\s+(?:&|feat\.?|ft\.?)\s+', str(value or ''), flags=re.I)
+            for name in ARTIST_SEPARATOR.split(str(value or ''))
             if (key := normalized(name))}
 
 

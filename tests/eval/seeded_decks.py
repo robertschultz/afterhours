@@ -24,6 +24,7 @@ class Deck:
     ratio: float = 1.0
     playing: bool = False
     synced: bool = False
+    start_observation: dict | None = None
     loop_start: float | None = None
     loop_beats: int = 0
     controls: dict = field(default_factory=lambda: {
@@ -55,6 +56,7 @@ class FixtureTransport:
         self.seconds = 0.0
         self.playback_seconds = 0.0
         self.audit = []
+        self.advancing_starts = []
         self.dropped_recording = None
         self.first_on_air_sample = 0
         self.catalog_budget = local()
@@ -154,6 +156,16 @@ class FixtureTransport:
             }
             if field not in values:
                 raise PlaybackError(f'Fixture has no reading for {reading}.')
+            pending = deck.start_observation
+            if (field in ('beat_position', 'position_ms') and deck.playing and pending
+                    and deck.track['id'] == pending['recordingId'] and deck.clock > pending['clock'] + .001):
+                self.advancing_starts.append({
+                    'commandAt': pending['commandAt'], 'firstAdvancingReadAt': round(self.seconds, 4),
+                    'recordingId': pending['recordingId'], 'deck': number,
+                    'activePlaybackAt': round(self.playback_seconds, 4),
+                    'advanceBeats': round(deck.clock - pending['clock'], 4),
+                })
+                deck.start_observation = None
             return values[field]
 
     def _control(self, control, deck, value):
@@ -192,6 +204,8 @@ class FixtureTransport:
                         deck.position = int(deck.position) + master.position % 1
                         deck.synced = True
                     deck.playing = True
+                    deck.start_observation = {'commandAt': round(self.seconds, 4), 'clock': deck.clock,
+                                              'recordingId': deck.track['id']}
                 elif kind == 'pause':
                     deck.playing = False
                 elif kind in ('unload', 'unload_if_paused'):

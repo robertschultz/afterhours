@@ -1112,6 +1112,84 @@ class OpeningTests(unittest.TestCase):
                     client.assert_not_called()
                 self.assertTrue(session.state['telemetry']['decks'][0]['playing'])
 
+    def test_timed_solo_keeps_rolling_with_a_later_replayed_exit_after_analysis(self):
+        for outcome in ('artist','title','short-physical-runway','no-later-replay','changed-receipt'):
+            with self.subTest(outcome=outcome):
+                rows, report, _ = fixture(1)
+                measured = report['tracks'][0]
+                bpm = 126.14105224609375
+                exact = identity('netsearch://bp42')
+                measured.update(id='virtualdj:'+exact,bpm=bpm,engine={'selection_id':exact},duration=275.)
+                cue = measured['cueCandidates'][0]
+                cue.update(entryBeat=16.,entrySeconds=8.,exitBeat=80.,endBeat=112.,maxBlendBeats=32,
+                           exitSeconds=80*60/bpm,endSeconds=112*60/bpm)
+                canonical = copy.deepcopy(cue)
+                reserve = {**cue,'id':'later-replayed-exit','replayVerified':outcome!='no-later-replay'}
+                for key in ('entryBeat','exitBeat','endBeat'):
+                    reserve[key] += 80
+                for key in ('entrySeconds','introEndSeconds','exitSeconds','endSeconds'):
+                    reserve[key] += 80*60/bpm
+                measured['cueCandidates'].append(reserve)
+                order = [copy.deepcopy(measured)]
+                session = DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                startup = {'id':'opening','status':'analyzing','playingAt':10.,'entryBeat':7.,
+                           'entrySeconds':22.67,'targetBpm':bpm}
+                session.state['copilot'].update(mode='leading',held=False)
+                session.update(order=order,active=True,phase='playing',startedAt=10.,startup=startup.copy(),
+                               rollingQueue={'status':'ready'},entryCadence=[30,60],secondsPerTrack=30,
+                               agentDirection='play artist and continue' if outcome=='artist' else 'play title and continue')
+                observations = []
+
+                def observe():
+                    beat = 90. if not observations else 106. if outcome=='no-later-replay' else 91.
+                    position = startup['entrySeconds'] + (beat-startup['entryBeat'])*60/bpm
+                    current = {'deck':1,'id':measured['id'],'playing':True,'bpm':bpm,
+                               'beatPosition':beat,'position':position}
+                    observations.append(current)
+                    session.update(telemetry={'decks':[current],'crossfader':0.})
+                    return current, 10. if outcome=='short-physical-runway' else 180.
+
+                job = Mock(done=True,error=None,cache={},result=[measured],
+                           snapshot=Mock(return_value={'message':'Exact recording measured.'}))
+                client = Mock()
+                digest = 'changed' if outcome=='changed-receipt' else measured['energyMap']['reportDigest']
+                with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',return_value=job),
+                      patch.object(cue_planner,'read_scan',return_value=({'features':rows},digest)) as scan,
+                      patch.object(session,'send') as send, patch.object(session,'execute') as execute):
+                    options = (session,client,session.snapshot(),startup,order,observe,None)
+                    if outcome in ('artist','title'):
+                        _, plan, _, window = prepare_rolling_opener(*options)
+                        self.assertTrue(plan['applied'])
+                        self.assertEqual(plan['selections'][0]['exitBeat'],canonical['exitBeat'])
+                        self.assertEqual(session.state['analysis']['tracks'][0]['cueCandidates'][0],canonical)
+                        self.assertEqual(session.state['startup']['status'],'ready')
+                        self.assertEqual(session.state['startedAt'],10.)
+                        self.assertEqual(window['entryBeat'],startup['entryBeat'])
+                        self.assertEqual(window['entrySeconds'],startup['entrySeconds'])
+                        self.assertEqual(window['requestedEntryInterval'],30)
+                        self.assertGreater(window['plannedEntryInterval'],30)
+                        self.assertGreaterEqual(window['mixAtBeat'],91+copilot_commands.HANDOFF_LEAD_BEATS)
+                        self.assertLessEqual(window['mixAtBeat']+8,canonical['endBeat'])
+                        self.assertEqual(window['candidateId'],canonical['id'])
+                        self.assertIs(session.state['executionPlan'],plan)
+                        self.assertEqual(session.state['transitions'],[])
+                        self.assertGreater(copilot_commands.continuation_runway(
+                            session.state['analysis'],observations[-1]),28)
+                    else:
+                        reason = 'Verified audio changed' if outcome=='changed-receipt' else 'No verified handoff'
+                        with self.assertRaisesRegex(OpeningHandoffHeld,reason):
+                            prepare_rolling_opener(*options)
+                        self.assertEqual(session.state['startup']['status'],'handoff-held')
+                        self.assertIsNone(session.state['executionPlan'])
+                    scan.assert_called_once_with(exact)
+                    send.assert_not_called()
+                    execute.assert_not_called()
+                    client.assert_not_called()
+                self.assertTrue(session.state['active'])
+                self.assertTrue(session.state['telemetry']['decks'][0]['playing'])
+                self.assertEqual(session.state['rollingQueue'],{'status':'ready'})
+
     def test_curated_opening_binds_optional_cadence_before_start(self):
         for value, expected in (('', None), ('30, 60', [30, 60]), ('20,60', None), ('bad', None)):
             with self.subTest(value=value):

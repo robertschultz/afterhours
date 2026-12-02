@@ -246,7 +246,7 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
     def observe_settlement(previous, previous_observation_started):
         native = settled_native_bpm()
         observation_started = time.monotonic()
-        reading, _ = observe()
+        reading, remaining = observe()
         verify_settled_tempo(reading, native)
         # Bound both clocks from the earliest possible prior OSC read to the
         # latest current one. A seek can preserve the track, pitch and Play flag.
@@ -257,7 +257,7 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         if (not 0 < position_advance <= maximum_advance
                 or not .01 < beat_advance <= maximum_advance * reading['bpm'] / 60):
             raise OpeningHandoffHeld('The opening playhead did not advance continuously. The handoff is held.')
-        return reading, observation_started
+        return reading, remaining, observation_started
 
     successor = None
     try:
@@ -309,7 +309,7 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
                 raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
             verify_settled_tempo(current, settled_native_bpm())
             s.sleep(.12)
-            fresh, observation_started = observe_settlement(current, observation_started)
+            fresh, _, observation_started = observe_settlement(current, observation_started)
             if abs(fresh['bpm'] - current['bpm']) > OPENING_SETTLEMENT_AGREEMENT_BPM:
                 raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
             current = fresh
@@ -317,18 +317,37 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         prepared=measured_plan({**snapshot,'startup':startup},order,job.result,current)
         cue_planner.verify_receipts(prepared['analysis'])
         if settled:
-            current, _ = observe_settlement(current, observation_started)
+            current, remaining, _ = observe_settlement(current, observation_started)
         else:
-            current,_=observe()
+            current,remaining=observe()
         tolerance = OPENING_SETTLEMENT_AGREEMENT_BPM if settled else OPENING_TEMPO_GUARD_BPM
         if abs(current['bpm'] - fitted_bpm) > tolerance:
             raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
         t=s.state['telemetry']
         plan=prepared['executionPlan']
         plan['applied']=True
-        window=cue_planner.execution_window(plan['selections'][0],current['beatPosition'],0,final=True)
+        cue = plan['selections'][0]
+        recovery_interval = None
+        if (cadence := snapshot.get('entryCadence')) and current['beatPosition'] > cue['exitBeat']-4:
+            # The compiled candidate retains its original replay receipt.
+            # Only the provisional clock can move to a verified later bar.
+            evidence = prepared['analysis']['tracks'][0]
+            rate = current['bpm']/60
+            physical = min(number(remaining,-86_400,86_400),
+                           evidence['duration']-current['position'])
+            # Keep the same pitch/readback margin as final background preparation.
+            runway = max(0,physical/1.08-4)
+            target = startup['entryBeat']+cadence[0]*rate
+            cue = copilot_commands.verified_outro(evidence['cueCandidates'],
+                current['beatPosition']+copilot_commands.HANDOFF_LEAD_BEATS,target,8,allow_bar_shift=True,
+                latest_beat=current['beatPosition']+runway*rate-8)
+            recovery_interval = cadence[0]
+        window=cue_planner.execution_window(cue,current['beatPosition'],0,final=True)
         window.update(entryBeat=startup['entryBeat'],entrySeconds=startup['entrySeconds'],
                       segmentBeats=window['endBeat']-startup['entryBeat'])
+        if recovery_interval is not None:
+            window.update(basis='cadence-measured-exit',requestedEntryInterval=recovery_interval,
+                          plannedEntryInterval=(window['mixAtBeat']-startup['entryBeat'])*60/current['bpm'])
         isolated = successor is not None and successor.quarantine_allows_opener()
         if isolated:
             s.verify_preparation_quarantine(client)
@@ -344,6 +363,10 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         if settled:
             s.event(f'Opening recording settled at its measured native tempo of {fitted_bpm:.2f} BPM.','analysis',
                     trackId=first['id'],initialBpm=started_bpm,settledBpm=fitted_bpm)
+        if recovery_interval is not None:
+            s.event('The opening is still playing. A later verified exit is available while the next track is prepared.',
+                    'timing',stage='opening-exit-recovered',requestedEntryInterval=recovery_interval,
+                    plannedEntryInterval=window['plannedEntryInterval'])
         s.event(opening_message,'queue-ready')
         if successor is not None:
             # The opener is already ready. Let only an exact, loaded spare

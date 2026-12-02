@@ -13,6 +13,7 @@ from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.dj_discovery import credit, credited_names, normalized
 from hyphy_engine.native_sources import exact_native_catalog_reference
+from hyphy_engine.track_metadata import portable_recording_edition
 
 
 INTENT_TIMEOUT = 8
@@ -27,6 +28,10 @@ GENRE_COMPONENT = re.compile(r"[A-Za-z0-9]+(?:[ &'\-]+[A-Za-z0-9]+)*")
 NATIVE_DISCO_COMPOSITE = 'nu disco disco'
 OPEN_WITH_RECORDING = re.compile(
     r'^(?:open|start|begin|kick off)(?: us (?:out|off)| (?:the )?(?:set|mix))? with (.+)$')
+FOLLOW_OPENING = re.compile(r'(?:[.!?;]\s+|[, ]+)(?:after that|afterwards|(?:and )?then)(?:[, ]+|$)')
+CHANGE_OPENING = re.compile(
+    r"\b(?:actually|instead|rather|except|but not|don't|do not|first|opener|opening|"
+    r"(?:(?:19|20)\d{2}|\d{2})s|(?:19|20)\d{2}|eighties|nineties|noughties)\b")
 # A transport gate only. These verbs cannot select an artist, genre or query.
 PLAY_DIRECTION = re.compile(
     r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
@@ -233,14 +238,57 @@ def catalog_evidence(crate, direction, candidates, *, excluded_ids=(), style_ali
 
 
 @dataclass(frozen=True)
+class NativeTitleOpening:
+    edition: tuple[str, str]
+    credits: frozenset[str]
+    genres: tuple[str, ...]
+
+    def accepts(self, track):
+        duration = track.get('duration')
+        if (not exact_native_catalog_reference(track.get('id'),track.get('catalog'))
+                or type(duration) not in (int,float) or not isfinite(duration) or duration < MIN_DURATION_SECONDS
+                or short_or_overlong(track) or credit(track.get('artist')) != self.credits
+                or portable_recording_edition(track.get('title'),track.get('remix')) != self.edition):
+            return False
+        if self.genres:
+            from hyphy_curator.opening import opening_genre_matches
+            return opening_genre_matches(self.genres,(track.get('genre') or '',))
+        return True
+
+
+def named_native_opening(text, direction):
+    """Let a verbatim title and credit support a native search without public leads."""
+    if (not getattr(direction,'artist',None) or not getattr(direction,'title',None)
+            or direction.start_year is not None or direction.end_year is not None or not may_start(text)
+            or playback_requests.explicit_talk_limit(text)):
+        return None
+    command = playback_requests.normalized_intent(text)
+    first, *continuation = FOLLOW_OPENING.split(command,maxsplit=1)
+    if continuation and CHANGE_OPENING.search(continuation[0]):
+        return None
+    intro = OPEN_WITH_RECORDING.fullmatch(first)
+    # A bare request for a single recording cannot authorize a rolling set.
+    lead = intro[1] if intro else playback_requests.talk_music_query(first) if continuation else ''
+    title, artist = playback_requests.named_recording(lead)
+    edition = portable_recording_edition(direction.title,None)
+    names = credit(direction.artist)
+    if (not title or not artist or not names or not edition or not edition[0]
+            or credit(artist)!=names or portable_recording_edition(title.strip('"“”‘’\''),None)!=edition):
+        return None
+    return NativeTitleOpening(edition,names,tuple(direction.genres))
+
+
+@dataclass(frozen=True)
 class OpeningSelection:
     mode: str
     direction: object = None
     leads: tuple = ()
     continuation_genres: tuple[str, ...] | None = None
+    native_title: NativeTitleOpening | None = None
 
 
 def resolve(text, candidates, crate, *, interpreter, recommender=None):
+    from hyphy_curator.musicbrainz import MusicBrainzDeferred
     from hyphy_curator.opening import OpeningBrief, recommend_opening
 
     decision = local_direction(text,candidates) or interpreter(text)
@@ -256,8 +304,16 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
                          decision['start_year'], decision['end_year'])
     downstream = OpeningBrief(genres=tuple(continuation)).genres if continuation is not None else None
     choose = recommender or recommend_opening
-    leads = choose(brief, evidence=catalog_evidence(crate, brief, candidates), limit=3)
-    return OpeningSelection(mode, brief, leads, downstream)
+    evidence = catalog_evidence(crate,brief,candidates)
+    try:
+        leads = choose(brief,evidence=evidence,limit=3)
+    except MusicBrainzDeferred as error:
+        native = named_native_opening(text,brief)
+        if not native or not (error.http_status in (429,503) or error.background_conflict):
+            raise
+        return OpeningSelection(mode,brief,(),downstream,native)
+    return OpeningSelection(mode,brief,leads,downstream,
+                            named_native_opening(text,brief) if not leads else None)
 
 
 def release_receipt(lead):
@@ -318,13 +374,18 @@ def record_matches(lead, direction, track):
     return True
 
 
-def shortlist(selection, keywords):
-    """Turn ranked leads into exact, predicate-bound native catalog lookups."""
+def shortlist(selection, keywords, *, request_text=None):
+    """Build native lookups from ranked leads or the current exact request."""
     ranked = []
     for lead in selection.leads:
         query = keywords(lead.title, *lead.artists)
         if query and len(query) <= 160 and ';' not in query:
             ranked.append((query, lambda track, lead=lead: record_matches(lead, selection.direction, track)))
+    if (not selection.leads and selection.native_title
+            and selection.native_title==named_native_opening(request_text,selection.direction)):
+        query = keywords(selection.direction.title,selection.direction.artist)
+        if query and len(query)<=160 and ';' not in query:
+            ranked.append((query,selection.native_title.accepts))
     return tuple(ranked)
 
 

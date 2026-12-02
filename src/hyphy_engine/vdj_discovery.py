@@ -101,7 +101,8 @@ class CatalogSearch:
     def __init__(self, session, terms, artist, genre, bpm_min, bpm_max, clock=time.monotonic, recheck_missing=False,
                  external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
                  opening_ready=None, search_services=False, opening_match=False, opening_pick=None,
-                 opening_picks=(), opening_recovery=None, opening_exclude_id=None, opening_previous_order=None):
+                 opening_picks=(), opening_recovery=None, opening_exclude_id=None, opening_previous_order=None,
+                 exact_native_opening=False):
         self.session=session;self.terms=terms;self.clock=clock;self.folder=None
         self.external_request_id=external_request_id;self.authorize=authorize;self.external_finish=finish
         self.opening_nonce=opening_nonce;self.required_folder=required_folder
@@ -118,6 +119,7 @@ class CatalogSearch:
         self.opening_match=opening_match
         self.opening_pick=opening_pick
         self.opening_picks=opening_picks
+        self.exact_native_opening=exact_native_opening
         self.opening_recovery=opening_recovery
         self.cached_opening_deadline=None
         self.manual_cached_candidate=None
@@ -675,6 +677,11 @@ class CatalogSearch:
             elif matches and self.opening_picks:
                 matches = (exact_native_catalog_reference(track['id'], track.get('catalog'))
                            and self.opening_picks[self.term_index](track))
+                if matches and self.exact_native_opening:
+                    engine = track.get('engine') or {}
+                    matches = (selected.get('detail_read_complete') is True
+                               and selected.get('id')==engine.get('selection_id')
+                               and engine.get('folder_id')==self.folder['id'])
             if tail_retry and matches:
                 folder = selected.get('folder')
                 matches = (timed_catalog_identity(track,self.required_folder,s.loader.namespace)

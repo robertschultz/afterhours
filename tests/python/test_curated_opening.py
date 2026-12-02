@@ -60,6 +60,111 @@ class CuratedOpeningTests(unittest.TestCase):
         peer.query.assert_called_once_with('automix','bool')
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_outage_opens_only_the_exact_named_recording_from_verified_service_root(self):
+        from hyphy_curator.musicbrainz import MusicBrainzDeferred
+
+        text = ('Start the set with “One More Time” by Daft Punk. '
+                'After that, find other artists who work in the same pocket.')
+        decision = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                    'start_year':None,'end_year':None}
+        self.resolver.side_effect = lambda command,*_: curated_opening.resolve(command,(),None,
+            interpreter=Mock(return_value=decision),recommender=Mock(side_effect=MusicBrainzDeferred(1,503)))
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover):
+            self.agent.message(text,source='voice',message_id='native-exact-outage',approved=True)
+        options = discover.call_args.kwargs
+        (term, check), = options['opening_shortlist']
+        self.assertEqual(term,'One More Time')
+        self.assertTrue(options['exact_native_opening'])
+        beatport, apple, child = 'beatport:', 'applemusic:', 'beatport:/Top 100'
+        peer = ExactSearchPeer(child,{
+            (beatport,term):(('netsearch://bp10','One More Time (Club Mix)',300_000,'Daft Punk'),
+                            ('netsearch://bp11','One More Time',300_000,'Different Artist')),
+            (apple,term):(('netsearch://ap20','One More Time',30_000,'Daft Punk'),
+                         ('netsearch://ap21','One More Time',300_000,'Daft Punk'),
+                         ('netsearch://ap22','One More Time',300_000,'Daft Punk')),
+        })
+        job = CatalogSearch(self.session,[term],'','',40,300,clock=lambda:self.now,
+            authorize=options['authorize'],search_services=True,opening_nonce=options['opening_nonce'],
+            opening_picks=(check,),exact_native_opening=True)
+        selected = self.session.catalog.selected
+
+        def read_row(*args,**kwargs):
+            reading = selected(*args,**kwargs)
+            if reading and reading['id']==identity('netsearch://ap21'):
+                reading['detail_read_complete'] = False
+            return reading
+
+        with patch.object(self.session.catalog,'selected',side_effect=read_row):
+            for _ in range(100):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .15
+        self.assertTrue(job.done)
+        self.assertEqual([(folder,script) for folder,script in peer.commands if script.startswith('search ')],
+                         [(beatport,f'search "{term}"'),(apple,f'search "{term}"')])
+        self.assertTrue(all(script.startswith(('search ','browser_')) for _,script in peer.commands))
+        self.assertEqual(job.matched,1)
+        expected='virtualdj:'+identity('netsearch://ap22')
+        self.assertEqual(self.session.state['catalogSearch']['firstPlayableId'],expected)
+
+        with patch.object(self.session,'start_rolling_opening') as start:
+            self.agent.tick(force=True)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args,(expected,))
+        self.assertEqual(start.call_args.kwargs['expected_folder'],identity(apple))
+        self.assertEqual(self.agent.playback_request['openingRecovery'],'native-exact-title')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_named_native_outage_proof_rejects_unbound_or_constrained_requests(self):
+        from hyphy_curator.musicbrainz import MusicBrainzDeferred
+
+        decision = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                    'start_year':None,'end_year':None}
+        named = 'Start the set with One More Time by Daft Punk.'
+        for text, resolved in (
+                ('Play something by Daft Punk.',decision),
+                ('Play One More Time by Daft Punk.',decision),
+                (named,{**decision,'artist':'Different Artist'}),
+                (named,{**decision,'title':'Aerodynamic'}),
+                (named,{**decision,'start_year':2000,'end_year':2009}),
+                (named+' Then actually start with Aerodynamic by Daft Punk.',decision),
+                (named+' Then keep the whole set in the nineties.',decision),
+                (named+' Then play only one more track.',decision),
+                ('Tomorrow, '+named,decision)):
+            with self.subTest(text=text,resolved=resolved):
+                with self.assertRaises(MusicBrainzDeferred):
+                    curated_opening.resolve(text,(),None,interpreter=Mock(return_value=resolved),
+                                            recommender=Mock(side_effect=MusicBrainzDeferred(1,503)))
+                empty = curated_opening.resolve(text,(),None,interpreter=Mock(return_value=resolved),
+                                                 recommender=Mock(return_value=()))
+                self.assertEqual(curated_opening.shortlist(empty,self.session.catalog.keywords,request_text=text),())
+        with self.assertRaises(MusicBrainzDeferred):
+            curated_opening.resolve(named,(),None,interpreter=Mock(return_value=decision),
+                                     recommender=Mock(side_effect=MusicBrainzDeferred(1,404)))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_named_native_outage_requires_exact_edition_style_and_readable_recording(self):
+        text = 'Start with “One More Time (Club Mix)” by Daft Punk, then choose related music.'
+        decision = {'mode':'open','artist':'Daft Punk','title':'One More Time (Club Mix)','genres':['disco'],
+                    'start_year':None,'end_year':None}
+        selection = curated_opening.resolve(text,(),None,interpreter=Mock(return_value=decision),
+                                             recommender=Mock(return_value=()))
+        (_, accept), = curated_opening.shortlist(selection,self.session.catalog.keywords,request_text=text)
+        track = {**self.native_opening('One More Time'),'artist':'Daft Punk','genre':'Disco'}
+        self.assertTrue(accept(track))
+        self.assertTrue(accept({**track,'title':'One More Time (Club Mix)'}))
+        for update in ({'remix':''}, {'remix':'Different VIP Mix'}, {'remix':'Original Mix','title':'One More Time (Club Mix)'},
+                       {'genre':'Tech House'}, {'genre':None}, {'duration':None}, {'duration':30},
+                       {'catalog':None}, {'catalog':{'provider':'beatport','track_id':'9'}},
+                       {'artist':'Daft Punk & Different Artist'}):
+            with self.subTest(update=update):
+                self.assertFalse(accept({**track,**update}))
+        self.assertEqual(curated_opening.shortlist(selection,self.session.catalog.keywords,
+                         request_text=text.replace('Daft Punk','Different Artist')),())
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_structured_requested_artist_reaches_the_exact_co_credited_native_start(self):
         from hyphy_curator.opening import OpeningBrief
 
@@ -992,6 +1097,7 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual((choice.direction.artist,choice.direction.title),('Forrest Frank','Sunlit Opener'))
         self.assertEqual(choice.continuation_genres,('contemporary christian pop',))
         self.assertEqual(len(choice.leads),1)
+        self.assertIsNone(choice.native_title)
 
         strict = 'Find an opening track by Forrest Frank explicitly tagged contemporary Christian pop.'
         interpret.return_value = {**model,'genres':['contemporary Christian pop'],'continuation_genres':None}

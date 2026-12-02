@@ -27,6 +27,7 @@ OPENING_TEMPO_GUARD_BPM = .15
 OPENING_SETTLEMENT_MAX_BPM = .35
 OPENING_SETTLEMENT_MAX_RATIO = .0025
 OPENING_SETTLEMENT_AGREEMENT_BPM = .03
+OPENING_SETTLEMENT_CLOCK_SLACK_SECONDS = .5
 ROLLING_OPENER_PREPARE = (Action('reset_pitch',1),Action('key_lock',1),Action('seek_first_beat',1),
                           Action('set_crossfader',args=(0,)))
 
@@ -222,18 +223,38 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
                     or [row['id'] for row in state['order']]!=[first['id']] or state.get('queuedUpdate')):
                 raise OpeningHandoffHeld('The opening preparation lost its current playback authority.')
 
-    def verify_settled_tempo(reading):
+    def settled_native_bpm():
         authorize()
         native = number(s.read(client,'original_bpm',1),40,300)
         pitch = number(s.read(client,'pitch_slider',1),0,1)
         if (abs(native - measured['bpm']) > OPENING_SETTLEMENT_AGREEMENT_BPM
-                or abs(reading['bpm'] - native) > OPENING_SETTLEMENT_AGREEMENT_BPM
-                or abs(reading['bpm'] - started_bpm) > settlement_limit
                 or abs(pitch - .5) > .0001
                 or as_bool(s.read(client,'loop_active',1))
                 or s.read(client,'selection_id',1) != first['engine']['selection_id']
                 or not as_bool(s.read(client,'playing',1))):
             raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+        return native
+
+    def verify_settled_tempo(reading, native):
+        if (abs(reading['bpm'] - native) > OPENING_SETTLEMENT_AGREEMENT_BPM
+                or abs(reading['bpm'] - started_bpm) > settlement_limit):
+            raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+
+    def observe_settlement(previous, previous_observation_started):
+        native = settled_native_bpm()
+        observation_started = time.monotonic()
+        reading, _ = observe()
+        verify_settled_tempo(reading, native)
+        # Bound both clocks from the earliest possible prior OSC read to the
+        # latest current one. A seek can preserve the track, pitch and Play flag.
+        elapsed = time.monotonic() - previous_observation_started
+        maximum_advance = elapsed + OPENING_SETTLEMENT_CLOCK_SLACK_SECONDS
+        position_advance = reading['position'] - previous['position']
+        beat_advance = reading['beatPosition'] - previous['beatPosition']
+        if (not 0 < position_advance <= maximum_advance
+                or not .01 < beat_advance <= maximum_advance * reading['bpm'] / 60):
+            raise OpeningHandoffHeld('The opening playhead did not advance continuously. The handoff is held.')
+        return reading, observation_started
 
     try:
         with s.lock:
@@ -268,6 +289,7 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
             raise OpeningHandoffHeld(job.error or 'The opening recording has no verified cue measurement.')
         measured=job.result[0]
         first.update(bpm=measured['bpm'],camelot=measured.get('camelot'),engineChecked=True)
+        observation_started = time.monotonic()
         current,_=observe()
         started_bpm = startup['targetBpm']
         delta = abs(current['bpm'] - started_bpm)
@@ -276,21 +298,19 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         if settled:
             if delta > settlement_limit:
                 raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
-            verify_settled_tempo(current)
+            verify_settled_tempo(current, settled_native_bpm())
             s.sleep(.12)
-            fresh,_=observe()
-            verify_settled_tempo(fresh)
-            if (fresh['beatPosition'] <= current['beatPosition'] + .01
-                    or fresh['position'] <= current['position']
-                    or abs(fresh['bpm'] - current['bpm']) > OPENING_SETTLEMENT_AGREEMENT_BPM):
+            fresh, observation_started = observe_settlement(current, observation_started)
+            if abs(fresh['bpm'] - current['bpm']) > OPENING_SETTLEMENT_AGREEMENT_BPM:
                 raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
             current = fresh
         fitted_bpm = current['bpm']
         prepared=measured_plan({**snapshot,'startup':startup},order,job.result,current)
         cue_planner.verify_receipts(prepared['analysis'])
-        current,_=observe()
         if settled:
-            verify_settled_tempo(current)
+            current, _ = observe_settlement(current, observation_started)
+        else:
+            current,_=observe()
         tolerance = OPENING_SETTLEMENT_AGREEMENT_BPM if settled else OPENING_TEMPO_GUARD_BPM
         if abs(current['bpm'] - fitted_bpm) > tolerance:
             raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')

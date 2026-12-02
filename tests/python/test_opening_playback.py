@@ -1007,7 +1007,8 @@ class OpeningTests(unittest.TestCase):
         initial_bpm = 112.63887786865234
         settled_bpm = 112.41397094726562
         for outcome in ('settlement','operator pitch','late pitch','mismatched spare','changed recording',
-                        'operator loop','stalled playhead','large change'):
+                        'operator loop','stalled playhead','large change','early forward seek',
+                        'late forward seek','late backward seek'):
             with self.subTest(outcome=outcome):
                 _, report, _=fixture(1)
                 measured = report['tracks'][0]
@@ -1030,9 +1031,18 @@ class OpeningTests(unittest.TestCase):
                 observations = []
 
                 def observe():
-                    step = 0 if outcome=='stalled playhead' else .25*len(observations)
+                    sample = len(observations)
+                    beat_step = .25 * sample
+                    position_step = beat_step * 60 / live_bpm
+                    if outcome=='stalled playhead':
+                        beat_step = position_step = 0
+                    if (outcome=='early forward seek' and sample==1
+                            or outcome=='late forward seek' and sample==2):
+                        beat_step, position_step = 16, 16 * 60 / live_bpm
+                    if outcome=='late backward seek' and sample==2:
+                        beat_step, position_step = -9.25, -4.75
                     reading = {'deck':1,'id':measured['id'],'playing':True,'bpm':live_bpm,
-                               'beatPosition':60.5+step,'position':52.6+step}
+                               'beatPosition':60.5+beat_step,'position':52.6+position_step}
                     observations.append(reading)
                     session.update(telemetry={'decks':[reading],'crossfader':0.})
                     return reading, 190.
@@ -1042,7 +1052,7 @@ class OpeningTests(unittest.TestCase):
                     values = {'original_bpm':live_bpm,'playing':True,'loop_active':outcome=='operator loop',
                               'selection_id':identity('different track') if outcome=='changed recording' else exact,
                               'pitch_slider':.503 if (outcome=='operator pitch'
-                                                     or outcome=='late pitch' and len(observations)>=3) else .5}
+                                                     or outcome=='late pitch' and len(observations)>=2) else .5}
                     return values[field]
 
                 job = Mock(done=True,error=None,cache={},result=[measured],
@@ -1064,7 +1074,9 @@ class OpeningTests(unittest.TestCase):
                         self.assertEqual(session.state['startup']['targetBpm'],settled_bpm)
                         self.assertEqual(len(observations),3)
                     else:
-                        with self.assertRaisesRegex(OpeningHandoffHeld,'Opening tempo changed'):
+                        reason = ('opening playhead did not advance continuously'
+                                  if 'seek' in outcome or outcome=='stalled playhead' else 'Opening tempo changed')
+                        with self.assertRaisesRegex(OpeningHandoffHeld,reason):
                             prepare_rolling_opener(session,client,session.snapshot(),startup,order,observe,None)
                         self.assertEqual(session.state['startup']['status'],'handoff-held')
                         self.assertEqual(session.state['startup']['targetBpm'],initial_bpm)

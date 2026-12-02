@@ -1094,6 +1094,9 @@ class SessionTests(unittest.TestCase):
     def test_short_overlap_stream_rejection_skips_only_the_failed_recording(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-stream-rejected')
 
+    def test_short_overlap_stream_rejection_keeps_a_manually_loaded_incoming_recording(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-stream-rejected-foreign')
+
     def test_short_eq_handoff_preserves_outgoing_side_after_recorded_read_gap(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-gap')
 
@@ -1184,7 +1187,8 @@ class SessionTests(unittest.TestCase):
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
-        overlap_failure = control=='short-eq-stream-rejected'
+        overlap_failure = control in ('short-eq-stream-rejected','short-eq-stream-rejected-foreign')
+        overlap_foreign = control=='short-eq-stream-rejected-foreign'
         overlap_failed = []
         overlap_restored = []
         pre_fader = short_eq and control.startswith('short-eq-prefader-')
@@ -1366,6 +1370,8 @@ class SessionTests(unittest.TestCase):
         def telemetry(c,**kwargs):
             if overlap_failure and s.state['index'] >= 2:
                 s.update(rollingQueue=None)
+            if overlap_foreign and overlap_restored and s.state['phase']=='playing' and decks[1]['id']=='1':
+                decks[1].update(id='3',error=False)
             if (overlap_failure and not overlap_failed and s.state['phase']=='mixing' and s.state['index']==0
                     and abs(cross[0]-.4)<.001 and all(controls[1][band]<.001
                                                        for band in ('eq_low_freq','eq_mid_freq'))):
@@ -2195,6 +2201,17 @@ class SessionTests(unittest.TestCase):
                                         for row in s.state['events']))
                 return
             elif overlap_failure:
+                if overlap_foreign:
+                    from hyphy_engine.vdj_session import RollingContinuationHeld
+                    with self.assertRaisesRegex(RollingContinuationHeld,'failed incoming recording changed'):
+                        s.start(rolling_queue=True,**timed_options)
+                    self.assertEqual(loads,[('0',1),('1',2)])
+                    self.assertEqual(decks[1]['id'],'3')
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertEqual(cross[0],0)
+                    self.assertEqual(s.state['transitions'],[])
+                    self.assertEqual(len(overlap_restored),1)
+                    return
                 s.start(rolling_queue=True,**timed_options)
                 result = s.snapshot()
                 self.assertEqual(result['phase'],'completed',result['message'])

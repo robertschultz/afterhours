@@ -9,7 +9,7 @@ import secrets
 import time
 
 from hyphy_engine.catalog import LoadCleanupUnconfirmed as ExactRestoreCleanupUnconfirmed
-from hyphy_engine.catalog import locator_digest as identity, recording_digest
+from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.track_metadata import vdj_track
 from hyphy_engine.native_recording import ExactRecording, RECORDINGS
@@ -244,7 +244,7 @@ def _cleared_native_text(value):
     return type(value) in (int, float) and value == 0 or value in ('0', '0.0')
 
 
-def dispatch_empty_spare(client, deck, action, *, dispatch, on_skip=None):
+def _dispatch_paused_gate(client, deck, action, *, required=(), forbidden=(), dispatch, on_skip=None):
     """Guard one automatic mutation and prove which native branch ran."""
     marker = f'$hyphy_engine_spare_gate_{deck}'
     query = f"get_var '{marker}'"
@@ -270,8 +270,11 @@ def dispatch_empty_spare(client, deck, action, *, dispatch, on_skip=None):
     reject = f"set_var '{marker}' {skipped}"
     if on_skip:
         reject = f'{on_skip} & {reject}'
-    command = (f"deck {deck} play ? ( {reject} ) : deck {deck} loaded ? ( {reject} ) : "
-               f"( {action} & set_var '{marker}' {applied} )")
+    command = f"( {action} & set_var '{marker}' {applied} )"
+    for condition in reversed(required):
+        command = f"{condition} ? ( {command} ) : ( {reject} )"
+    for condition in reversed((f'deck {deck} play',*forbidden)):
+        command = f"{condition} ? ( {reject} ) : {command}"
     address = dispatch(command)
     try:
         observed = receipt()
@@ -282,13 +285,38 @@ def dispatch_empty_spare(client, deck, action, *, dispatch, on_skip=None):
     return address, observed==applied
 
 
+def dispatch_empty_spare(client, deck, action, *, dispatch, on_skip=None):
+    return _dispatch_paused_gate(client,deck,action,forbidden=(f'deck {deck} loaded',),
+                                 dispatch=dispatch,on_skip=on_skip)
+
+
+def _dispatch_failed_occupant(client, deck, action, digest, *, dispatch, on_skip):
+    """Permit replacement only while the same conclusively failed row is paused."""
+    locator = text_value(client.query(f'deck {deck} get_filepath','text'))
+    if not locator or identity(locator) != digest:
+        raise BridgeError('The failed incoming recording changed. No replacement was loaded.')
+    slot = f'$hyphy_engine_failed_occupant_{deck}'
+    try:
+        client.send_text(f"set_var '{slot}'",locator)
+        if client.query(f"get_var '{slot}'",'text') != locator:
+            raise BridgeError('The failed incoming recording could not be fenced. No replacement was loaded.')
+        required = (f'deck {deck} loaded', f'deck {deck} deck_has_error',
+                    f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`")
+        return _dispatch_paused_gate(client,deck,action,required=required,dispatch=dispatch,on_skip=on_skip)
+    finally:
+        client.send(f"set_var '{slot}' 0")
+
+
 def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, target, before_dispatch=None, *,
-                        dispatch=None, require_empty=False):
+                        dispatch=None, require_empty=False, expected_occupant=None):
     """One identity-bound load; the caller owns confirmation and deck cleanup."""
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('Choose a native deck from 1 to 4.')
     if not isinstance(recording, ExactRecording):
         raise BridgeError('Exact restoration needs a verified private recording locator.')
+    if expected_occupant is not None and (require_empty or not is_digest(expected_occupant)
+            or not isinstance(target,dict) or not target.get('loaded') or target.get('selectionId') != expected_occupant):
+        raise BridgeError('The failed incoming recording changed. No replacement was loaded.')
     value = recording.value_for(expected_id)
     # The installed host loses an implicit OSC argument inside a conditional.
     # Stage literal data with set_var instead and pass it through a text cast.
@@ -327,6 +355,9 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
         literal_load = f"( {read} & param_cast 'text' & deck {deck} load ) & {clear}"
         if require_empty:
             address, sent = dispatch_empty_spare(client,deck,literal_load,dispatch=send,on_skip=clear)
+        elif expected_occupant is not None:
+            address, sent = _dispatch_failed_occupant(client,deck,literal_load,expected_occupant,
+                                                      dispatch=send,on_skip=clear)
         else:
             address = send(f"deck {deck} play ? {clear} : {literal_load}")
             sent = True
@@ -334,6 +365,8 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
         if not cleared:
             raise BridgeError('Exact restoration dispatch remains unconfirmed. No repeat Load or Play was sent.')
         if not sent:
+            if expected_occupant is not None:
+                raise BridgeError('The failed incoming recording changed. No replacement was loaded.')
             raise AutomaticSpareOccupied('The automatic preparation deck became occupied; no Load was sent.')
         return address
     finally:
@@ -349,12 +382,14 @@ def dispatch_exact_load(client, deck, recording, expected_id, expected_folder, t
                     'Private restoration data cleanup remains unconfirmed. No repeat Load or Play was sent.') from None
 
 
-def load_exact_recording(client, deck, recording, expected_id, expected_folder, target, wait=None, before_dispatch=None, *, dispatch=None):
+def load_exact_recording(client, deck, recording, expected_id, expected_folder, target, wait=None,
+                         before_dispatch=None, *, dispatch=None, expected_occupant=None):
     # Decks 3 and 4 are loaded here only by a four-deck rotation, never while
     # track preparation holds them: the session releases the deck first.
     if type(deck) is not int or deck not in (1, 2, 3, 4):
         raise ValueError('The foreground loader owns decks 1 to 4 only.')
-    address = dispatch_exact_load(client, deck, recording, expected_id, expected_folder, target, before_dispatch, dispatch=dispatch)
+    address = dispatch_exact_load(client,deck,recording,expected_id,expected_folder,target,before_dispatch,
+                                  dispatch=dispatch,expected_occupant=expected_occupant)
     return _confirm_loaded(client, deck, expected_id, address,
                            {'id': expected_id, 'folder': {'id': expected_folder}, 'source': 'native-exact-recording'}, wait)
 
@@ -457,6 +492,7 @@ class VirtualDJRecordingLoader:
 
     namespace = "virtualdj"
     supports_scoped_load = True
+    supports_guarded_occupant = True
     supports_exact_automatic_preparation = True
 
     def __init__(self, recordings=None):
@@ -487,9 +523,10 @@ class VirtualDJRecordingLoader:
     def load_selected(self, connection, deck, digest, scope, *, wait, before_dispatch, dispatch=None):
         return load_selected(connection, deck, digest, scope, True, wait=wait, before_dispatch=before_dispatch, dispatch=dispatch)
 
-    def load_restored(self, connection, deck, handle, digest, scope, target, *, wait, before_dispatch, dispatch=None):
+    def load_restored(self, connection, deck, handle, digest, scope, target, *, wait, before_dispatch, dispatch=None,
+                      expected_occupant=None):
         return load_exact_recording(connection, deck, handle, digest, scope, target, wait=wait,
-                                    before_dispatch=before_dispatch, dispatch=dispatch)
+                                    before_dispatch=before_dispatch, dispatch=dispatch,expected_occupant=expected_occupant)
 
     def dispatch_selected(self, connection, deck, digest, scope, *, before_dispatch, dispatch=None):
         require_selection(connection, digest, scope)

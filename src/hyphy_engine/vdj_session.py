@@ -1233,16 +1233,19 @@ class DJSession:
             raise Cancelled()
 
     @contextmanager
-    def preparation_authority(self, authorize):
+    def preparation_authority(self, authorize, *, failed_occupant=None):
         """Fence provisional paused-deck writes on the current playback worker."""
         scope = self._preparation_authority
         previous = getattr(scope, 'authorize', None)
+        previous_occupant = getattr(scope, 'failed_occupant', None)
         scope.authorize = authorize
+        scope.failed_occupant = failed_occupant or previous_occupant
         try:
             authorize()
             yield
         finally:
             scope.authorize = previous
+            scope.failed_occupant = previous_occupant
 
     @contextmanager
     def observed_tempo_preparation(self, enabled):
@@ -3908,11 +3911,17 @@ class DJSession:
     def load(self, client, track, deck, *, reuse_selected=False, measured_rearm=False):
         self.availability.require_track(track)
         authorize = getattr(self._preparation_authority, 'authorize', None)
+        failed_occupant = getattr(self._preparation_authority, 'failed_occupant', None)
         dispatch = {}
         if authorize is not None or getattr(self._preparation_authority,'observed_tempo',False):
             if getattr(self.loader, 'supports_scoped_load', False) is not True:
                 raise OpeningHandoffHeld('The recording loader cannot fence that provisional handoff.')
             dispatch['dispatch'] = lambda script: self.send(client, script)
+        if failed_occupant:
+            if (not measured_rearm or failed_occupant[0] != deck
+                    or getattr(self.loader,'supports_guarded_occupant',False) is not True):
+                raise BridgeError('The failed incoming target cannot be bound. No replacement was loaded.')
+            dispatch['expected_occupant'] = failed_occupant[1]
         restored = None
         folder = self.folder['id']
         if measured_rearm:
@@ -3928,6 +3937,8 @@ class DJSession:
             if retained is not None:
                 restored = (retained,self.loader.paused_target(client,deck))
         if restored is None:
+            if failed_occupant:
+                raise BridgeError('No exact measured replacement is available. No catalog Load was sent.')
             restored = self.locate_for_load(client, track, deck, reuse_selected=reuse_selected)
         # Both paths keep their one-dispatch confirmation contract. A private
         # locator never falls back to a second Load after a lost/wrong readback.
@@ -6438,8 +6449,13 @@ class DJSession:
                             next_track = order[index+1]
                             next_recipe = copy.deepcopy(planned['transitions'][index])
                             next_exit(current,next_recipe['fadeBeats'])
-                            with self.preparation_authority(authorize_replacement):
+                            failed_cue = deck_rotation.row(t,incoming)
+                            if failed_cue.get('id') != expected['id'] or failed_cue.get('playing') is not False:
+                                raise BridgeError('The failed incoming recording changed. No replacement was loaded.')
+                            target = incoming,expected['engine']['selection_id']
+                            with self.preparation_authority(authorize_replacement,failed_occupant=target):
                                 ready(client,next_track,incoming,current['bpm'],index+1,measured_rearm=True)
+                            with self.preparation_authority(authorize_replacement):
                                 self.mixer.arm(client,active,incoming,next_recipe)
                             t = self.telemetry(client,clock_only=True)
                             current,cued = copilot_commands.playing_pair({**self.snapshot(),'telemetry':t})

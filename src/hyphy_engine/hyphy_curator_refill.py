@@ -628,6 +628,15 @@ class HyphyCuratorRefill:
         # A failed browser query does not invalidate a corroborated native ID.
         return tuple(row for row in rows if isinstance(row,dict) and row.get('native_reference'))[:3]
 
+    def archive_native_lookup_status(self, scope):
+        """Tell one caller whether the shared archive worker holds its lookup."""
+        lookup = self.archive_native_lookup
+        if lookup is None:
+            return 'available'
+        if lookup.scope == scope and 0 <= self.clock()-lookup.requested_at < PENDING_LOOKUP_SECONDS:
+            return 'complete' if lookup.future.done() else 'pending'
+        return 'available' if lookup.future.done() else 'busy'
+
     def completed_archive_native_hints(self, scope):
         """Poll a particular read-only lookup without starting any more work."""
         lookup = self.archive_native_lookup

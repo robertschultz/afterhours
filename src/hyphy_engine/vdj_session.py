@@ -505,6 +505,8 @@ class DJSession:
             bounded = self._bounded_candidates([*working,*additions.values()], preferred=additions, preserve=preserve)
             admitted = tuple(row['id'] for row in bounded if row['id'] in additions)
             if admitted:
+                if self.cancel.is_set() or authorize() is not True:
+                    return ()
                 self.state['candidates'] = bounded
             return admitted
 
@@ -2843,7 +2845,7 @@ class DJSession:
                 job.related_prefetch_running=False
 
     def revise_queue(self,ids,reason='',mix_transitions=None,tempo_targets=None,preserve_prefix=0,cue_choices=None, *,
-                     source=None, announce=True):
+                     source=None, announce=True, authorize_stage=None):
         """Stage a future revision without touching the playing/cued prefix."""
         with self.lock:
             s=self.state
@@ -2911,7 +2913,7 @@ class DJSession:
             if source == 'planner':
                 require_distinct_artist_additions(s, order, provenance['sourceById'])
             prepared=cue_planner.revise_prepared_queue(s,order,mix_transitions,reason,protected,tempo_targets,cue_choices=cue_choices) if mix_transitions and not quick else None
-            self.state['queuedUpdate']={'id':uuid.uuid4().hex,'tracks':order,'protectedIds':old[:protected],
+            pending={'id':uuid.uuid4().hex,'tracks':order,'protectedIds':old[:protected],
                 'status':'ready' if prepared or quick else 'needs-analysis','reason':reason,'prepared':prepared,
                 **({'quick':True} if quick else {}),
                 **scoped_choices,
@@ -2919,6 +2921,11 @@ class DJSession:
                 'mixTransitions':copy.deepcopy(mix_transitions),'tempoTargets':copy.deepcopy(tempo_targets),
                 'cueChoices':copy.deepcopy(cue_choices) if cue_choices else None,
                 'standingStyle':copy.deepcopy(getattr(self,'standing_style',None))}
+            if authorize_stage is not None and authorize_stage() is not True:
+                raise TimedRefillRevoked('The archive preparation window closed. The playing queue was kept.')
+            self.state['queuedUpdate']=pending
+            if authorize_stage is not None and not announce:
+                return None  # The scoped caller finishes publication under this lock.
             if not announce:
                 return self.snapshot()
             entries=len(((prepared or {}).get('cueChoices') or {}).get('applied',[]))

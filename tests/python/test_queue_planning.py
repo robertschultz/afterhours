@@ -2632,6 +2632,72 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertIsNone(session.state['queuedUpdate'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_explicit_genre_retry_reports_only_aggregate_actual_rejection_reasons(self):
+        session = self.session
+        roller,native,_ = self.exhausted_explicit_genre_tail()
+        with patch('hyphy_engine.rolling_queue.monotonic',return_value=10):
+            roller.tick(session,45,tail_runway=45)
+        with patch('hyphy_engine.rolling_queue.monotonic',return_value=19):
+            roller.tick(session,45,tail_runway=45)
+        first = session.catalog_job
+
+        def row(number, **fields):
+            selection = locator_digest(f'netsearch://bp{number}')
+            return {**native['c'],'id':'virtualdj:'+selection,'title':f'Private Test Track {number}',
+                    'artist':f'Diagnostic Artist {number}','catalog':{'provider':'beatport','track_id':str(number)},
+                    'engine':{'selection_id':selection,'folder_id':session.folder['id']},**fields}
+
+        def selected(candidate, **details):
+            return {'id':candidate['engine']['selection_id'],'artist':candidate['artist'],
+                    'metadata':candidate,**details}
+
+        def finish(job, rows):
+            job.phase = 'read'
+            client = Mock(catalog_step_budget=lambda _:nullcontext())
+            with (patch.object(session.catalog,'folder',return_value=session.folder),
+                  patch.object(session.catalog,'selected',side_effect=rows),
+                  patch.object(session,'send') as send):
+                for _ in rows:
+                    session.service_catalog(client,45,explicit_retry_deadline=time.monotonic()+45)
+                self.assertTrue(all(call.args[1].startswith('browser_') for call in send.call_args_list))
+            self.assertTrue(job.done)
+            return session.state['events'][-1]
+
+        first_event = finish(first,[
+            selected(row(31,genre=None)),
+            selected(row(32,genre='Tech House')),
+            selected(row(33,bpm=90)),
+            selected(native['x']),
+            selected(row(34),id='0'*64),
+            selected(native['a']),
+            selected(row(35,artist=native['b']['artist'])),
+            selected(row(36),detail_read_complete=False,unread_fields=['year']),
+        ])
+        self.assertEqual(first_event['nativeRejections'],{
+            'genreMissing':1,'genreMismatch':1,'tempo':1,'provider':1,'recordingIdentity':1,
+            'duplicateRecording':1,'adjacentArtist':1,'unreadDetails':1})
+        self.assertEqual((first_event['rowsExamined'],first_event['eligibleRows']),(8,0))
+        self.assertEqual(set(first_event),{'at','kind','text','nativeRejections','rowsExamined','eligibleRows'})
+        self.assertNotIn('Private Test Track',str(first_event))
+        self.assertFalse(first.timed_reserve_witnesses)
+
+        manual = row(40)
+        roller.remember_manual_program(manual)
+        roller.tick(session,45,tail_runway=45)
+        second = session.catalog_job
+        conflicted = row(37)
+        session.update(candidates=[*session.state['candidates'],{**conflicted,'title':'Conflicting Working Row'}])
+        second_event = finish(second,[selected(conflicted),selected(
+            row(38,genre=None),detail_read_complete=False,unread_fields=['genre']),
+            selected(manual),selected(row(39))])
+        self.assertEqual(second_event['nativeRejections'],{
+            'metadataConflict':1,'unreadGenre':1,'duplicateManualProgram':1})
+        self.assertEqual((second_event['rowsExamined'],second_event['eligibleRows']),(4,1))
+        self.assertNotIn(conflicted['id'],second.timed_reserve_witnesses)
+        roller.tick(session,45,tail_runway=45)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],row(39)['id'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_explicit_retry_yields_when_physical_runway_collapses_before_nominal_goal(self):
         from hyphy_engine.copilot_commands import continuation_runway
         session = self.session

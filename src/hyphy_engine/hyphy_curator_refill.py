@@ -314,6 +314,7 @@ class HyphyCuratorRefill:
         self.requested_command = None
         self.requested_plan = None
         self.requested_exclusions = frozenset()
+        self.requested_native_only = False
         self.search_position = None
         self.artist_relations = artist_relations if artist_relations is not None else artist_relation_cache() if self.enabled else None
         self.relation_worker = None
@@ -365,7 +366,8 @@ class HyphyCuratorRefill:
 
     def pending_hints(self, state, order, style):
         """Whether this set has requested hints it hasn't consumed yet."""
-        if not self.enabled or self.pending_key is None or not 0 <= self.clock() - self.requested_at < PENDING_LOOKUP_SECONDS:
+        if (not self.enabled or self.requested_native_only or self.pending_key is None
+                or not 0 <= self.clock() - self.requested_at < PENDING_LOOKUP_SECONDS):
             return False
         key = hint_key(state, order, style)
         return self.pending_key == key or phase_hint_current(self.pending_key,key)
@@ -383,13 +385,18 @@ class HyphyCuratorRefill:
         fresh = tuple(row for row in rows if normalized(f"{row['artist']} {row['title']}") not in excluded)
         return fresh, self.requested_at+PENDING_LOOKUP_SECONDS
 
-    def ready_native_hints(self, state, order, style):
-        """Read this set's exact native leads without scheduling new discovery."""
+    def ready_native_hints(self, state, order, style, *, refresh_candidates=(), activity=None):
+        """Read exact native leads or renew an expired result from eligible metadata."""
         command = ((state.get('copilot') or {}).get('command') or {}).get('id')
         if (not self.enabled or not self.key or self.key[0] != hint_key(state,order,style)
                 or self.requested_command != command
-                or not 0 <= self.clock()-self.requested_at < PENDING_LOOKUP_SECONDS
                 or self.future is None or not self.future.done()):
+            return ()
+        age = self.clock()-self.requested_at
+        if not 0 <= age < PENDING_LOOKUP_SECONDS:
+            if (refresh_candidates and PENDING_LOOKUP_SECONDS <= age < float('inf')
+                    and state.get('entryCadence') and len(requested_opening_genres(state)) == 1):
+                self.hints(state,order,style,(),activity=activity,_native_candidates=refresh_candidates)
             return ()
         try:
             rows = self.future.result()
@@ -410,7 +417,8 @@ class HyphyCuratorRefill:
         age = self.clock() - self.requested_at
         command = ((state.get('copilot') or {}).get('command') or {}).get('id')
         plan = (state.get('executionPlan') or {}).get('id')
-        if (not self.enabled or self.pending_key != key or self.requested_command != command or self.requested_plan != plan
+        if (not self.enabled or self.requested_native_only or self.pending_key != key
+                or self.requested_command != command or self.requested_plan != plan
                 or not PENDING_LOOKUP_SECONDS <= age < float('inf')):
             return None
         # An expired worker may still be mutating its private pagination cache.
@@ -421,13 +429,14 @@ class HyphyCuratorRefill:
         self.hints(state, order, style, (), activity=activity, searched=searched, crate=crate)
         return self.future
 
-    def hints(self, state, order, style, neighbors, *, activity=None, searched=(), crate=None):
+    def hints(self, state, order, style, neighbors, *, activity=None, searched=(), crate=None, _native_candidates=None):
         era = requested_era(state)
         genres = requested_opening_genres(state)
         if not self.enabled or not order or (not style and not era):
             return ()
         key = hint_key(state, order, style)
         scope, _, constraints = key
+        renewing_native = _native_candidates is not None
         neighbors = () if era else tuple(neighbors)
         excluded = frozenset(searched)
         now = self.clock()
@@ -441,9 +450,14 @@ class HyphyCuratorRefill:
                 self.requested_plan = plan.get('id')
             if not self.future.done():
                 return ()
+            same_owner = self.key and self.key[0] == key and self.requested_command == command
+            if (self.requested_native_only and same_owner
+                    and 0 <= now-self.requested_at < PENDING_LOOKUP_SECONDS
+                    and not self.future.cancelled() and self.future.exception() is None and self.future.result()):
+                return ()  # A native-only result belongs to the muted preparation route.
             prior = self.key[0] if self.key else None
             phase_append = 0 <= now-self.requested_at < PENDING_LOOKUP_SECONDS and phase_hint_current(prior,key)
-            if self.key == (key,neighbors) or phase_append:
+            if not (renewing_native or self.requested_native_only) and (self.key == (key,neighbors) or phase_append):
                 self.pending_key = None
                 lookup_due = self.memory.scheduled_lookup_due(self.wall_clock())
                 try:
@@ -483,6 +497,7 @@ class HyphyCuratorRefill:
         self.requested_command = ((state.get('copilot') or {}).get('command') or {}).get('id')
         self.requested_plan = (state.get('executionPlan') or {}).get('id')
         self.requested_exclusions = excluded
+        self.requested_native_only = renewing_native
         self.search_position = self.memory.position()
         self.reported = False
         self.future = future = Future()
@@ -492,7 +507,7 @@ class HyphyCuratorRefill:
         phase_genres = (state.get('curatorGenrePhase') or {}).get('genres')
         phase_options = {'phase_genres':phase_genres or genres} if phase_genres or genres else {}
         if era or genres:
-            candidates = tuple(state.get('candidates', ()))
+            candidates = tuple(state.get('candidates', ()) if not renewing_native else _native_candidates)
             unavailable = frozenset(row['trackId'] for row in state.get('recordingAvailability', ())
                                     if row.get('code') in KNOWN_UNAVAILABLE_CODES)
             if genres and not era:
@@ -511,7 +526,7 @@ class HyphyCuratorRefill:
                     rows = propose_native_genre(snapshot, genres, folder=folder, tempo=tempo, max_shift=max_shift,
                         candidates=candidates, crate=crate, excluded=excluded, unavailable_ids=unavailable,
                         constraints=constraints) if genres else ()
-                    if not rows:
+                    if not rows and not renewing_native:
                         rows = self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded,
                                            constraints=constraints, **phase_options)
                 future.set_result(rows)
@@ -521,6 +536,10 @@ class HyphyCuratorRefill:
 
         Thread(target=work, name='hyphy-engine-hyphy-curator-refill', daemon=True).start()
         if activity:
-            message = 'Checking same-era tracks to refill the queue.' if era else 'Checking related tracks to refill the queue.'
-            activity(message, 'hyphy-curator-discovery', stage='searching')
+            if renewing_native:
+                activity('Ranking exact catalog recordings for fresh cue preparation.',
+                         'hyphy-curator-discovery', stage='native-reference-refresh')
+            else:
+                message = 'Checking same-era tracks to refill the queue.' if era else 'Checking related tracks to refill the queue.'
+                activity(message, 'hyphy-curator-discovery', stage='searching')
         return ()

@@ -9,8 +9,8 @@ from unittest.mock import Mock, patch
 
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.hyphy_curator_refill import (
-    HyphyCuratorRefill, PlaybackConstraints, RelatedArtist, SearchMemory, exact_playback_constraints, propose, propose_era,
-    propose_native_genre,
+    HyphyCuratorRefill, PENDING_LOOKUP_SECONDS, PlaybackConstraints, RelatedArtist, SearchMemory,
+    exact_playback_constraints, propose, propose_era, propose_native_genre,
 )
 from hyphy_engine.native_sources import linked_apple_recording
 from hyphy_engine.vdj_catalog import VirtualDJCatalog
@@ -24,6 +24,66 @@ def exact_track(key, artist, provider, provider_id, folder='active'):
 
 
 class HyphyCuratorRefillTests(unittest.TestCase):
+    def test_native_only_lookup_releases_browser_discovery_after_empty_or_failed_result(self):
+        style = 'funky house'
+        state = {'curatorOpeningGenres':[style], 'entryCadence':[30,60], 'catalogFolder':{'id':'active'}}
+        order = [exact_track('a','Opening Artist','beatport','1')]
+        candidate = exact_track('b','Catalog Neighbor','beatport','2')
+        public = ({'artist':'Public Artist','title':'Public Lead'},)
+        native = ({'artist':'Catalog Neighbor','title':'Exact Lead','native_reference':('beatport','2')},)
+
+        for outcome in ('empty','failed','found'):
+            with self.subTest(outcome=outcome):
+                clock = [0]
+                lookup = Mock(return_value=public)
+                refill = HyphyCuratorRefill(lookup=lookup,enabled=True,clock=lambda:clock[0],artist_relations=Mock())
+                native_started, finish_native = Event(), Event()
+
+                def rank(*args,candidates,**options):
+                    if not candidates:
+                        return ()
+                    native_started.set()
+                    if not finish_native.wait(2):
+                        raise AssertionError('Fixture did not release the ranker')
+                    if outcome=='failed':
+                        raise RuntimeError('Fixture dropped the lookup')
+                    return native if outcome=='found' else ()
+
+                with patch('hyphy_engine.hyphy_curator_refill.propose_native_genre',side_effect=rank) as ranker:
+                    self.assertEqual(refill.hints(state,order,style,()),())
+                    self.assertEqual(refill.future.result(timeout=2),public)
+                    clock[0] = PENDING_LOOKUP_SECONDS
+                    try:
+                        self.assertEqual(refill.ready_native_hints(state,order,style,refresh_candidates=(candidate,)),())
+                        self.assertTrue(native_started.wait(1))
+                        renewal = refill.future
+                        self.assertEqual(refill.hints(state,order,style,()),())
+                        self.assertIs(refill.future,renewal)
+                        lookup.assert_called_once()
+                    finally:
+                        finish_native.set()
+
+                    if outcome=='found':
+                        self.assertEqual(renewal.result(timeout=2),native)
+                        self.assertEqual(refill.hints(state,order,style,()),())
+                        self.assertIs(refill.future,renewal)
+                        self.assertEqual(refill.ready_native_hints(state,order,style),native)
+                        lookup.assert_called_once()
+                        continue
+
+                    error = renewal.exception(timeout=2)
+                    self.assertEqual(bool(error),outcome=='failed')
+                    self.assertEqual(refill.ready_native_hints(state,order,style,refresh_candidates=(candidate,)),())
+                    self.assertEqual(refill.hints(state,order,style,()),())
+                    standard = refill.future
+                    self.assertIsNot(standard,renewal)
+                    self.assertEqual(standard.result(timeout=2),public)
+                    self.assertEqual(refill.hints(state,order,style,()),public)
+                    self.assertEqual(refill.ready_native_hints(state,order,style,refresh_candidates=(candidate,)),())
+                    self.assertIs(refill.future,standard)
+                    self.assertEqual(lookup.call_count,2)
+                    self.assertEqual(sum(bool(call.kwargs['candidates']) for call in ranker.call_args_list),1)
+
     @unittest.skipUnless(find_spec("hyphy_curator"), "optional Hyphy Curator is not installed")
     def test_explicit_genre_refill_uses_fit_ranked_native_evidence_before_public_lookup(self):
         def recording(number, artist, title, *, genre='Funky House', bpm=124, provider='beatport'):

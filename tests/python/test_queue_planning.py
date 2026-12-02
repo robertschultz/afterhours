@@ -2987,7 +2987,7 @@ class QueuePlanningTests(unittest.TestCase):
         from hyphy_engine import ai_mix, cue_planner
         from test_cue_planner import fixture
 
-        committed = 'ab' + 'fghi'[:committed_count-2]
+        committed = 'ab' + 'fghijklmn'[:committed_count-2]
         stock = [(key, f'Prepared Artist {key}', genre) for key in committed]
         stock.extend((('c','Other Genre','Gospel'), ('d','Reserve Artist One',genre),
                       ('e','Reserve Artist Two',genre)))
@@ -3092,6 +3092,82 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(session.state['queuedUpdate']['status'],'blocked')
         self.assertIs(session.state['executionPlan'],committed_plan)
         self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_tail_renews_expired_curator_result_without_retrying_browser_queries(self):
+        from concurrent.futures import Future
+
+        from hyphy_engine.hyphy_curator_refill import SearchMemory, hint_key, propose_native_genre
+
+        session, native, ids, _, roller = self.generic_timed_reserve(committed_count=11,explicit=True,genre='Funky House')
+        session.update(index=10,telemetry={'sampledAt':time.time(),'crossfader':0,'decks':[
+            {'deck':1,'id':ids[10],'playing':True,'loaded':True},
+            {'deck':2,'id':ids[9],'playing':False,'loaded':True}]})
+        state = session.rolling_queue_snapshot()
+        order = state['order']
+        style = 'funky house'
+        clock = [29.9]
+        lookup = Mock(side_effect=AssertionError('No external catalog lookup'))
+        curator = HyphyCuratorRefill(lookup=lookup,enabled=True,clock=lambda:clock[0],artist_relations=Mock())
+        key = hint_key(state,order,style)
+        curator.key = (key,())
+        curator.scope = key[0]
+        curator.memory = SearchMemory()
+        curator.search_position = curator.memory.position()
+        curator.pending_key = key
+        curator.requested_at = 0
+        curator.future = old_result = Future()
+        public_lead = {'artist':'Public Lead','title':'Unresolved Title','genres':(style,)}
+        old_result.set_result((public_lead,))
+        self.assertEqual(curator.hints(state,order,style,()),(public_lead,))
+        roller.hyphy_curator = curator
+        roller.timed_scope = timed_catalog_scope(state,session.folder)
+        excluded = dj_discovery.normalized(f"{native['d']['artist']} {native['d']['title']}")
+        roller.searched.add(excluded)
+        roller.missed.add(native['e']['id'])
+        native_ranking_started, finish_ranking = threading.Event(), threading.Event()
+
+        def rank_once(*args,**options):
+            native_ranking_started.set()
+            if not finish_ranking.wait(2):
+                raise AssertionError('Fixture did not release the ranker')
+            return propose_native_genre(*args,**options)
+
+        playing, plan = session.state['telemetry'], session.state['executionPlan']
+        with (patch('hyphy_engine.hyphy_curator_refill.propose_native_genre',side_effect=rank_once) as ranker,
+              patch.object(session,'discover_more',side_effect=BridgeError('Fixture browser closed')) as browse,
+              patch.object(session,'send') as send):
+            try:
+                roller.tick(session,60)
+                self.assertIs(curator.future,old_result)
+                self.assertIsNone(session.state['queuedUpdate'])
+                clock[0] = PENDING_LOOKUP_SECONDS
+                self.assertEqual(curator.hints(state,order,style,()),(public_lead,))
+                self.assertIs(curator.future,old_result)
+                roller.tick(session,60)
+                self.assertTrue(native_ranking_started.wait(1))
+                refresh = curator.future
+                self.assertIsNot(refresh,old_result)
+                roller.tick(session,60)
+                self.assertIs(curator.future,refresh)
+                self.assertIsNone(session.state['queuedUpdate'])
+            finally:
+                finish_ranking.set()
+            self.assertEqual(len(refresh.result(timeout=2)),1)
+            self.assertEqual(curator.hints(state,order,style,(),searched=roller.searched),())
+            browse.reset_mock()
+            roller.tick(session,60)
+            browse.assert_not_called()
+            send.assert_not_called()
+        lookup.assert_not_called()
+        ranker.assert_called_once()
+        self.assertIn(excluded,roller.searched)
+        draft = session.state['queuedUpdate']
+        self.assertIs(session.state['telemetry'],playing)
+        self.assertIs(session.state['executionPlan'],plan)
+        self.assertEqual(draft['protectedIds'],ids[:11])
+        self.assertEqual(draft['timedReserveScope']['source'],'curator-reference')
+        self.assertEqual(draft['rollingTrackId'],native['d']['id'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_exact_curator_preserves_handback_and_work_exclusions(self):

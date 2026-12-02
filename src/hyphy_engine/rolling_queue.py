@@ -1074,17 +1074,20 @@ class RollingQueue:
         if (playing.get('loaded') is not True
                 or (state['index']+1 < len(order) and cued.get('loaded') is not True)):
             return []
-        leads = ready(state,order,style)
-        if not isinstance(leads,(tuple,list)):
-            return []
         previous = credit(order[-1].get('artist'))
         by_reference = {}
         for track in candidates:
             reference = exact_native_catalog_reference(track['id'],track.get('catalog'))
             names = credit(track.get('artist'))
             if (reference and reference[0] == provider and names and previous.isdisjoint(names)
-                    and timed_catalog_recording(track,folder,style,loader.namespace,requested=genres)):
+                    and timed_catalog_recording(track,folder,style,loader.namespace,requested=genres)
+                    and loader.automatic_preparation_handle(track) is not None):
                 by_reference[reference] = track
+        if not by_reference:
+            return []
+        leads = ready(state,order,style,refresh_candidates=tuple(by_reference.values()),activity=session.event)
+        if not isinstance(leads,(tuple,list)):
+            return []
         found = {}
         for lead in leads[:3]:
             reference = lead.get('native_reference') if isinstance(lead,dict) else None
@@ -1094,8 +1097,7 @@ class RollingQueue:
             if (track is not None
                     and normalized(lead.get('title')) == normalized(track.get('title'))
                     and credit(lead.get('artist')) == credit(track.get('artist'))
-                    and normalized(lead.get('version')) == normalized(track.get('remix'))
-                    and loader.automatic_preparation_handle(track) is not None):
+                    and normalized(lead.get('version')) == normalized(track.get('remix'))):
                 found.setdefault(track['id'],track)
         return list(found.values())
 

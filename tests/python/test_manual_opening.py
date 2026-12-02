@@ -28,6 +28,7 @@ class Deck:
     volume: dict = field(default_factory=lambda: {
         'level': .72, 'eq_low_freq': .5, 'eq_mid_freq': .5, 'eq_high_freq': .5, 'filter': .5,
     })
+    duration_ms: float = 300_000
 
     @property
     def id(self):
@@ -103,6 +104,8 @@ class Peer:
             return deck_rotation.side(deck) == argument
         if field == 'position_ms':
             return row.clock
+        if field == 'duration_ms':
+            return row.duration_ms
         if field == 'beat_position':
             return row.clock/500.
         if field in ('signal_level','pre_fader_signal_level'):
@@ -178,7 +181,7 @@ def semantic_actions(guard, actions, ids, *, playing, cross, incoming_level, pre
 class ManualOpeningTests(unittest.TestCase):
     def setUp(self):
         digest = locator_digest('netsearch://bp20')
-        self.requested = {'id':token('netsearch://bp20'), 'title':'Requested song',
+        self.requested = {'id':token('netsearch://bp20'), 'title':'Requested song', 'duration':300,
                           'catalog':{'provider':'beatport','track_id':'20'},
                           'engine':{'selection_id':digest,'folder_id':FOLDER}}
 
@@ -231,6 +234,20 @@ class ManualOpeningTests(unittest.TestCase):
         self.assertEqual([row for row in peer.log if row[0] in ('start','pause')],
                          [('start',2,()),('pause',2,())])
         self.assertIsNone(peer.mixer)
+
+    def test_muted_preview_with_signal_never_fades_the_manual_deck(self):
+        peer = Peer(2,1.,True)
+        peer.decks[1].duration_ms = 30_000
+        with (patch.object(opening.NativeGuard,'actions',semantic_actions),
+              self.assertRaisesRegex(PlaybackError,'duration does not match the full recording')):
+            self.replace(peer)
+        self.assertEqual(peer.cross,1.)
+        self.assertEqual(peer.decks[2].id,token('netsearch://bp10'))
+        self.assertTrue(peer.decks[2].playing)
+        self.assertFalse(peer.decks[1].playing)
+        self.assertEqual([row for row in peer.log if row[0] in ('start','pause')],
+                         [('start',1,()),('pause',1,())])
+        self.assertFalse(any(row[0]=='set_crossfader' for row in peer.log))
 
     def test_revocation_after_start_stops_before_any_fade_or_manual_pause(self):
         peer = Peer(1,.5,True)

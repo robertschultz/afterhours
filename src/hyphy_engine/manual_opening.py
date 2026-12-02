@@ -7,6 +7,7 @@ from secrets import randbelow
 
 from hyphy_engine import deck_rotation
 from hyphy_engine.catalog import locator_digest, recording_digest
+from hyphy_engine.curated_opening import MIN_DURATION_SECONDS, REISSUE_DURATION_TOLERANCE_SECONDS
 from hyphy_engine.native_sources import catalog_reference, exact_native_catalog_reference
 from hyphy_engine.playback import Action, PlaybackError, Reading, as_bool, read_playback
 from hyphy_engine.virtualdj_playback import native_action
@@ -334,6 +335,7 @@ def replace(session, client, outgoing, first, folder_id, authorize):
     destination = deck_rotation.crossfader_end(incoming)
     cross = witness['crossfader']
     level = witness['outgoingLevel']
+    candidate_duration = first.get('duration')
     session.availability.require_track(first)
     _load(session, client, guard, first)
     ids = witness['id'], first_id
@@ -388,6 +390,11 @@ def replace(session, client, outgoing, first, folder_id, authorize):
                 position = number(read('position_ms', incoming), -3_600_000, 3_600_000, 'incoming playhead')
                 signal = number(read('pre_fader_signal_level', incoming), 0, 1, 'incoming signal')
                 if position > entry_seconds * 1000 + 25 and signal >= SIGNAL_FLOOR:
+                    if type(candidate_duration) in (int,float) and isfinite(candidate_duration) and candidate_duration>0:
+                        duration = number(read('duration_ms',incoming),1000,86_400_000,'opener duration')/1000
+                        if (duration < MIN_DURATION_SECONDS
+                                or abs(duration-candidate_duration) > REISSUE_DURATION_TOLERANCE_SECONDS):
+                            raise OpenerAudioFailed('The muted opener duration does not match the full recording. No crossfade was sent.')
                     advancing = True
                     break
             if not advancing:

@@ -224,6 +224,88 @@ class CuratedOpeningTests(unittest.TestCase):
         discover.assert_not_called()
         start.assert_not_called()
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_manual_talk_uses_exact_measured_archive_after_44_browser_misses(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.catalog import CatalogTemporarilyUnavailable
+
+        self.session.restore_lead_mode('off')
+        root, alternate = 'beatport:', 'applemusic:'
+        genre = 'Funky House'
+        outgoing = {**self.native_opening('Manual program','netsearch://bp201'),'genre':genre}
+        cached = {**self.native_opening('Recently measured','netsearch://bp202'),
+                  'genre':genre,'artist':'Other Good Artist','playback_verified':False}
+        same_work = {**outgoing,'id':self.native_opening(locator='netsearch://bp203')['id'],
+                     'catalog':{'provider':'beatport','track_id':'203'}, 'artist':'Changed Credits', 'remix':'Remaster'}
+        same_work['engine'] = {**outgoing['engine'],'selection_id':identity('netsearch://bp203')}
+        occupied = {**self.native_opening('Paused program','netsearch://bp204'),
+                    'genre':genre,'artist':'Third Artist'}
+        blocked = {**self.native_opening('Provider preview','netsearch://bp205'),
+                   'genre':genre,'artist':'Fourth Artist'}
+        for row in (outgoing,cached,same_work,occupied,blocked):
+            self.session.crate.upsert(row,source='analysis',analysis='analyzed')
+        self.session.availability.record_preview_only(blocked['id'],'Beatport',30,{
+            'source':'native-dialog','reference':'preview-fixture','sha256':'a'*64})
+        telemetry = {'crossfader':1.,'decks':[
+            {'deck':1,'id':occupied['id'],'loaded':True,'playing':False},
+            {'deck':2,'id':outgoing['id'],'loaded':True,'playing':True}]}
+        self.session.update(phase='takeover',order=[outgoing],candidates=[outgoing,occupied],telemetry=telemetry)
+        witness = {'deck':2,'id':outgoing['id'],'crossfader':1.,'incomingDeck':1,
+                   'incomingId':occupied['id'],'deckCount':4}
+        ranks = tuple(SimpleNamespace(title=f'Rank {i}',artists=(f'Named Artist {i}',),version=None,
+                                      reference=('musicbrainz',str(i))) for i in range(3))
+        self.resolver.return_value = curated_opening.OpeningSelection('open',OpeningBrief(genres=(genre.lower(),)),ranks)
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'capture_manual_opening',return_value=witness),
+              patch.object(self.session,'discover_more') as discover):
+            self.agent.message('Play funky house',source='voice',message_id='manual-style',approved=True)
+        options = discover.call_args.kwargs
+        request = self.agent.playback_request
+        terms = [term for term,_ in options['opening_shortlist']]
+        results = {(folder,term):tuple((f'netsearch://{prefix}{100+i}',f'Unrelated {i}',300_000)
+                                      for i in range(6))
+                   for folder,prefix in ((root,'bp'),(alternate,'ap')) for term in terms}
+        results[(root,genre.lower())] = tuple((f'netsearch://bp{310+i}',f'Wrong genre {i}',300_000) for i in range(8))
+        results[(root,'Recently measured Other Good Artist')] = (('netsearch://bp302','Unrelated archive search',300_000),)
+        peer = ExactSearchPeer(root,results)
+        job = CatalogSearch(self.session,terms,'','',40,300,clock=lambda:self.now,
+            authorize=options['authorize'],search_services=True,opening_nonce=options['opening_nonce'],
+            opening_picks=tuple(pick for _,pick in options['opening_shortlist']),
+            opening_recovery=options['opening_recovery'],opening_exclude_id=outgoing['id'],
+            opening_previous_order=(outgoing['id'],))
+        selected = self.session.catalog.selected
+
+        def read_row(*args,**kwargs):
+            if job.cached_opening_deadline is not None:
+                raise CatalogTemporarilyUnavailable('The archive title search returned no usable rows.')
+            return selected(*args,**kwargs)
+
+        with patch.object(self.session.catalog,'selected',side_effect=read_row):
+            for _ in range(180):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .15
+        self.assertTrue(job.done)
+        self.assertEqual((job.examined,job.matched,job.added),(44,0,0))
+        catalog = self.session.state['catalogSearch']
+        self.assertEqual(catalog['openingRecovery'],'cached-native-genre')
+        self.assertEqual(catalog['firstPlayableId'],cached['id'])
+        match = next(row for row in self.session.state['candidates'] if row['id']==cached['id'])
+        self.assertFalse(match['playback_verified'])
+        self.assertNotIn('engineChecked',match)
+        self.assertEqual(self.session.state['order'],[outgoing])
+        self.assertTrue(self.session.state['telemetry']['decks'][1]['playing'])
+        self.assertTrue(all(script.startswith(('search ','browser_')) for _,script in peer.commands))
+        with patch.object(self.session,'start_rolling_opening') as start:
+            self.agent.tick(force=True)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args,(cached['id'],))
+        self.assertEqual(start.call_args.kwargs['manual_playing'],witness)
+        self.assertEqual(start.call_args.kwargs['expected_folder'],identity(root))
+        self.assertIs(self.agent.playback_request,request)
+        self.assertEqual((request['id'],request['status']),('manual-style','starting'))
+
     def test_manual_shortlist_retains_the_previous_queue_and_can_leave_a_service_subfolder(self):
         self.session.restore_lead_mode('off')
         child='beatport:/Top 100'

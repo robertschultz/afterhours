@@ -351,13 +351,14 @@ class NativeGenreRecovery:
         leads = recommend_opening(self.direction, evidence=records, limit=1, discover=None)
         return by_reference[leads[0].reference]['id'] if leads else None
 
-    def cached_pick(self, crate, folder, provider, availability):
+    def cached_pick(self, crate, folder, provider, availability, *, accepts_candidate=None):
         genres = self.direction.genres
         aliases = (NATIVE_DISCO_COMPOSITE,) if genres == ('disco',) else ()
         rows = crate.opening_style_evidence((*genres, *aliases), limit=8, measured_scope=(folder, provider))
         eligible = tuple(row for row in rows if row.get('engineChecked') is True
                          and (row.get('engine') or {}).get('selection_id')==recording_digest(row['id'],namespace='virtualdj')
-                         and not availability.blocked(row['id']) and self.accepts(row,cached=True))
+                         and not availability.blocked(row['id']) and self.accepts(row,cached=True)
+                         and (accepts_candidate is None or accepts_candidate(row)))
         if not eligible:
             return None
         picked = self.pick(eligible)

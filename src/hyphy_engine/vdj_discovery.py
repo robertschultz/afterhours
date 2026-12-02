@@ -14,6 +14,7 @@ from hyphy_engine.native_sources import exact_native_catalog_reference
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.playback_requests import named_recording
+from hyphy_engine.track_metadata import work_credits
 
 
 TIMED_CATALOG_RESERVE_SECONDS = 18
@@ -119,6 +120,8 @@ class CatalogSearch:
         self.opening_picks=opening_picks
         self.opening_recovery=opening_recovery
         self.cached_opening_deadline=None
+        self.manual_cached_candidate=None
+        self.manual_cached_selected=False
         self.opening_exclude_id=opening_exclude_id
         self.opening_previous_order=opening_previous_order
         self.recovery_rows=None
@@ -226,7 +229,7 @@ class CatalogSearch:
             'examined':self.examined,'added':self.added,'matched':self.matched,'latest':self.latest,
             'foundIds':list(self.opening_found) if self.opening_ready else sorted(found)[:32],
             **({'firstPlayableId':self.first_playable} if self.first_playable else {}),
-            **({'openingRecovery':'cached-native-genre'} if self.cached_opening_deadline is not None else
+            **({'openingRecovery':'cached-native-genre'} if self.cached_opening_deadline is not None or self.manual_cached_selected else
                {'openingRecovery':'native-genre'} if self.recovery_rows is not None else {}),
             **({'unavailablePagePhase':self.genre_page_unavailable[0]} if self.genre_page_unavailable else {}),
             'message':message,'updated':time.time()})
@@ -324,7 +327,10 @@ class CatalogSearch:
             return False
         session = self.session
         try:
-            track = recovery.cached_pick(session.crate,root['id'],root['provider'],session.availability)
+            track = recovery.cached_pick(session.crate,root['id'],root['provider'],session.availability,
+                                         accepts_candidate=self.accepts_manual_cached_track if self.opening_exclude_id else None)
+            if self.opening_exclude_id:
+                self.manual_cached_candidate = track
             query = session.catalog.keywords(track['title'],track['artist']) if track else None
         except (CrateError, OSError, ValueError):
             return False  # A missing cache must not change normal discovery.
@@ -335,10 +341,66 @@ class CatalogSearch:
         self.cached_opening_deadline = min(self.deadline,now+CACHED_OPENING_SECONDS)
         return True
 
-    def finish_opening_recovery(self):
+    def accepts_manual_cached_track(self, track):
+        state = self.session.state
+        decks = (state.get('telemetry') or {}).get('decks',())
+        playing = next((deck for deck in decks if deck.get('id') == self.opening_exclude_id
+                        and deck.get('playing') is True),None)
+        if not playing or any(deck.get('id') == track['id'] and deck.get('loaded') for deck in decks):
+            return False
+        outgoing = next((row for row in (*state['candidates'],*state['order'])
+                         if row['id']==self.opening_exclude_id),playing)
+        adjacent = credit(outgoing.get('artist'))
+        names = credit(track.get('artist'))
+        played_titles = {title for title,_ in work_credits(outgoing)[0]}
+        titles = {title for title,_ in work_credits(track)[0]}
+        return bool(track['id'] != self.opening_exclude_id and played_titles and titles
+                    and names.isdisjoint(adjacent) and titles.isdisjoint(played_titles))
+
+    def admit_manual_cached_opening(self, client, authorize):
+        """Stage an exact lead for the existing guarded muted handoff."""
+        track = self.manual_cached_candidate
+        session = self.session
+        loader = session.loader
+        if (not track or not self.opening_exclude_id or self.opening_previous_order is None
+                or not self.opening_nonce or self.authorize is None or self.clock()>=self.deadline
+                or self.first_verified_root is None
+                or getattr(loader,'supports_exact_automatic_preparation',False) is not True):
+            return None
+        root = self.service_roots[self.first_verified_root]
+        folder = root['id']
+        if ((self.folder or {}).get('id')!=folder or (session.folder or {}).get('id')!=folder
+                or session.catalog.folder(client).get('id')!=folder):
+            return None
+        session.check()
+        authorize()
+        current = next((row for row in session.state['candidates'] if row['id']==track['id']),None)
+        candidate = current if current is not None else track
+        reference = exact_native_catalog_reference(candidate['id'],candidate.get('catalog'))
+        bpm = candidate.get('bpm')
+        if (not reference or reference[0]!=root['provider']
+                or (candidate.get('engine') or {}).get('folder_id')!=folder
+                or type(bpm) not in (int,float) or not self.bpm_min<=bpm<=self.bpm_max
+                or not self.opening_recovery.accepts(candidate,cached=True)
+                or not self.accepts_manual_cached_track(candidate)
+                or session.availability.blocked(candidate['id'])
+                or loader.automatic_preparation_handle(candidate) is None):
+            return None
+        metadata = {key:value for key,value in candidate.items() if key!='engineChecked'}
+        session.keep_catalog_candidate({**metadata,'playback_verified':False},None,None,replace=True)
+        if not any(row['id']==track['id'] for row in session.state['candidates']):
+            return None
+        self.seen.add(track['id'])
+        self.manual_cached_selected = True
+        return track['id']
+
+    def finish_opening_recovery(self, client, authorize):
         self.first_playable = self.opening_recovery.pick(tuple(self.recovery_rows.values()))
         if self.first_playable:
             self.finish('Curator ranked a verified recording from the requested genre. Preparing it for playback.')
+        elif track_id := self.admit_manual_cached_opening(client,authorize):
+            self.first_playable = track_id
+            self.finish('A recently measured recording in the requested genre is ready for a muted playback check.')
         else:
             self.finish('The proposed openings were unavailable and no verified recording in the requested genre was found.')
 
@@ -422,7 +484,7 @@ class CatalogSearch:
                 self.attempt_owner = self.catalog_owner(s.state)
             if self.deadline is None:self.deadline=now+self.seconds
             if now>=self.deadline:
-                if self.recovery_rows is not None:self.finish_opening_recovery()
+                if self.recovery_rows is not None:self.finish_opening_recovery(client,authorize)
                 elif self.retry_at is None:self.finish('Search window ended. Keeping the recordings already found.')
                 else:self.catalog_unavailable()
                 return
@@ -618,7 +680,7 @@ class CatalogSearch:
                     self.finish('The exact recording search window ended.' if exact_peer else
                                 'The related-artist search window ended.');return
             if (self.opening_ready or self.opening_picks) and self.clock()>=self.deadline:
-                if self.recovery_rows is not None:self.finish_opening_recovery()
+                if self.recovery_rows is not None:self.finish_opening_recovery(client,authorize)
                 else:self.finish('Search window ended. Keeping the recordings already found.')
                 return
             if self.cached_opening_deadline is not None and self.clock()>=self.cached_opening_deadline:
@@ -693,7 +755,7 @@ class CatalogSearch:
             if not repeated_page_row:self.position+=1
             if self.recovery_rows is not None:
                 if empty_row or self.repeated>=2 or self.position>=OPENING_GENRE_RECOVERY_ROWS:
-                    self.finish_opening_recovery()
+                    self.finish_opening_recovery(client,authorize)
                 else:
                     s.catalog.advance(client, 1, send=browser_send)
                 return

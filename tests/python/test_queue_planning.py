@@ -2157,13 +2157,16 @@ class QueuePlanningTests(unittest.TestCase):
     def read_timed_catalog_rows(self, rows, *, lookahead_seconds=0, exact=False):
         session = self.session
         client = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
+        options = {'lookahead_seconds':lookahead_seconds}
+        if session.catalog_job.timed_tail_retry_scope is not None:
+            options['explicit_retry_deadline'] = time.monotonic()+30
         with (patch.object(session.catalog,'folder',return_value=session.folder),
               patch.object(session.catalog,'selected',side_effect=[
                   {'id':row['engine']['selection_id'] if exact else row['id'],
                    'artist':row['artist'],'metadata':row} for row in rows]),
               patch.object(session,'send') as send):
             for _ in rows:
-                session.service_catalog(client,30,lookahead_seconds=lookahead_seconds)
+                session.service_catalog(client,30,**options)
             self.assertTrue(all(call.args[1].startswith('browser_') for call in send.call_args_list))
         return client
 
@@ -2574,6 +2577,46 @@ class QueuePlanningTests(unittest.TestCase):
         roller.tick(session,45,tail_runway=45)
         self.assertNotIn(native['c']['id'],roller.live_matches)
         self.assertIsNone(session.state['queuedUpdate'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_explicit_retry_yields_when_physical_runway_collapses_before_nominal_goal(self):
+        from hyphy_engine.copilot_commands import continuation_runway
+        session = self.session
+        for ongoing in (False,True):
+            with self.subTest(ongoing=ongoing):
+                session.update(active=False)
+                roller,native,page = self.exhausted_explicit_genre_tail()
+                current = {'id':native['b']['id'],'position':43,'beatPosition':89,'bpm':125,'playing':True}
+                verified = continuation_runway(session.state['analysis'],current)
+                nominal = 46
+                with patch('hyphy_engine.rolling_queue.monotonic',return_value=10):
+                    roller.tick(session,nominal,tail_runway=verified)
+                if ongoing:
+                    with patch('hyphy_engine.rolling_queue.monotonic',return_value=19):
+                        roller.tick(session,nominal,tail_runway=verified)
+                    job = session.catalog_job
+                    self.assertIsNot(job,page)
+                    self.assertFalse(job.done)
+                current['controls'] = {'durationMs':45_000}
+                physical = session.recording_preparation_runway(native['b']['id'],current)
+                self.assertEqual(physical,0)
+                self.assertGreater(verified,100)
+                remaining = min(physical,verified)
+                if ongoing:
+                    client = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
+                    with patch.object(job,'step') as step:
+                        session.service_catalog(client,nominal,lookahead_seconds=nominal,
+                                                explicit_retry_deadline=time.monotonic()+remaining)
+                    step.assert_not_called()
+                    self.assertTrue(job.done)
+                    client.catalog_step_budget.assert_not_called()
+                else:
+                    with patch('hyphy_engine.rolling_queue.monotonic',return_value=19):
+                        roller.tick(session,nominal,tail_runway=remaining)
+                    self.assertIs(session.catalog_job,page)
+                    self.assertEqual(session.state['rollingQueue'],{'status':'held'})
+                self.assertIsNone(session.state['queuedUpdate'])
+                self.assertTrue(session.state['active'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_genre_page_keeps_existing_cursor_when_count_is_unavailable(self):

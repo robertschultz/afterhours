@@ -3384,7 +3384,9 @@ class DJAgent:
                     **({'replaces_stalled':request['replacesStalled']} if request.get('replacesStalled') else {}))
                 self.session.update(agentDirection=request['intent'],
                     rollingEra=selector if selector and selector['kind']=='era' else None,
-                    curatorOpeningGenres=rolling_genres if not selector else [])
+                    curatorOpeningGenres=rolling_genres if not selector else [],
+                    curatorNamedOpener=bool(brief and getattr(brief,'title',None) and requested_artist),
+                    curatorOpeningStyleHints=list(match[2].style_hints) if match and not (selector or rolling_genres) else [])
         except (ValueError,BridgeError,OSError) as exc:
             self.fail_planning(str(exc))
             return True
@@ -3746,7 +3748,8 @@ class DJAgent:
                         self.settings.state['revision']+=1
                     self.state.update(direction=p['direction'],deferredTracks=[])
                     self.session.update(agentDirection=p['direction'],genreRedirect=None,genreTrajectory=None,timedContinuation=[],
-                                        rollingEra=None,curatorOpeningGenres=[],curatorOpeningArtist=None)
+                                        rollingEra=None,curatorOpeningGenres=[],curatorOpeningArtist=None,
+                                        curatorNamedOpener=False,curatorOpeningStyleHints=[])
                 self.state['deferredTracks']=[t for t in self.state['deferredTracks'] if t['trackId'] not in p['trackIds']]
                 starting=bool(self.playback_request and self.playback_request['status']=='choosing')
                 if paused and not starting and not (latest.get('executionPlan') or {}).get('applied'):

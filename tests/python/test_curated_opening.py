@@ -206,11 +206,12 @@ class CuratedOpeningTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_named_native_outage_requires_exact_edition_style_and_readable_recording(self):
+        from hyphy_curator.opening import OpeningBrief
+
         text = 'Start with “One More Time (Club Mix)” by Daft Punk, then choose related music.'
-        decision = {'mode':'open','artist':'Daft Punk','title':'One More Time (Club Mix)','genres':['disco'],
-                    'start_year':None,'end_year':None}
-        selection = curated_opening.resolve(text,(),None,interpreter=Mock(return_value=decision),
-                                             recommender=Mock(return_value=()))
+        explicit = OpeningBrief('Daft Punk','One More Time (Club Mix)',('disco',))
+        native = curated_opening.named_native_opening(text,explicit)
+        selection = curated_opening.OpeningSelection('open',explicit,native_title=native)
         (_, accept), = curated_opening.shortlist(selection,self.session.catalog.keywords,request_text=text)
         track = {**self.native_opening('One More Time'),'artist':'Daft Punk','genre':'Disco'}
         self.assertTrue(accept(track))
@@ -223,6 +224,158 @@ class CuratedOpeningTests(unittest.TestCase):
                 self.assertFalse(accept({**track,**update}))
         self.assertEqual(curated_opening.shortlist(selection,self.session.catalog.keywords,
                          request_text=text.replace('Daft Punk','Different Artist')),())
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_chat_and_talk_keep_the_exact_named_opener_and_publish_only_soft_inferred_style(self):
+        from hyphy_curator.opening import recommend_opening
+        from hyphy_engine.hyphy_curator_refill import requested_opening_genres, unqualified_artist
+
+        base = 'Start the set with “One More Time” by Daft Punk. '
+        same_pocket = 'After that, find other artists who work in the same pocket.'
+        term, root = 'One More Time','beatport:'
+
+        class HousePeer(ExactSearchPeer):
+            def query(self, script, kind=None):
+                if script=='get_browsed_genre' and self.rows:
+                    return opener['genre']
+                return super().query(script,kind)
+
+        cases = (
+            ('typed',base+same_pocket,'House',[],['French House'],(),('french house',)),
+            ('voice',base+same_pocket,'House',['French House'],None,(),('french house',)),
+            ('typed',base+'Then switch to UKG.','House',[],['UK Garage'],('uk garage',),()),
+            ('voice',base+'Then make it exclusively French touch.','House',[],['French House'],('french house',),()),
+            ('typed',base+'Use French House for the opener, Tech House for the rest of the set.',
+             'French House',['French House'],['Tech House'],('tech house',),()),
+            ('voice',base+'French touch on the opening record, UKG after that.',
+             'French House',['French House'],['UK Garage'],('uk garage',),()),
+        )
+        for source,text,tag,genres,follow,required,hints in cases:
+            with self.subTest(source=source,text=text):
+                self.setUp()
+                opener = {**self.native_opening(term),'year':2000,'artist':'Daft Punk','genre':tag,'remix':''}
+                if source=='typed':
+                    self.agent.disable()
+                    self.session.restore_lead_mode('off')
+                model = {'mode':'open','artist':'Daft Punk','title':term,'genres':genres,
+                         'continuation_genres':follow,'start_year':None,'end_year':None}
+                self.resolver.side_effect = lambda command,*_: curated_opening.resolve(command,(opener,),None,
+                    interpreter=Mock(return_value=model),recommender=lambda brief,**options:
+                        recommend_opening(brief,discover=None,**options))
+
+                def capture(*args,**kwargs):
+                    job = CatalogSearch(*args,clock=lambda:self.now,**kwargs)
+                    self.session.catalog_job = job
+                    return job
+
+                with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                      patch('hyphy_engine.vdj_session.CatalogSearch',side_effect=capture),
+                      patch.object(self.session,'_launch'),
+                      patch.object(self.session,'verify_manual_opening'),
+                      patch.object(self.session,'start_rolling_opening') as start):
+                    result = self.agent.message(text,source=source,message_id=f'named-style-{source}',approved=True,
+                                                approve_preparation=source=='typed')
+                    job = self.session.catalog_job
+                    self.assertIsInstance(job,CatalogSearch,result.get('playbackRequest'))
+                    if tag=='French House':
+                        self.assertFalse(job.opening_picks[0]({**opener,'genre':'House'}))
+                    peer = HousePeer(root,{(root,term):(
+                        ('netsearch://bp12',term,300_000,'Different Artist'),
+                        ('netsearch://bp13',term,300_000,'Daft Punk'),
+                        ('netsearch://bp11',term,300_000,'Daft Punk'),
+                    )})
+                    for _ in range(75):
+                        job.step(peer)
+                        if job.done:
+                            break
+                        self.now += .15
+                    self.assertTrue(job.done)
+                    self.assertEqual(self.session.state['catalogSearch'].get('firstPlayableId'),opener['id'])
+                    self.agent.tick(force=True)
+                    start.assert_called_once()
+                    self.assertEqual(start.call_args.args,(opener['id'],))
+                    self.assertEqual(start.call_args.kwargs['curator_artist'],'Daft Punk')
+                    self.assertEqual(start.call_args.kwargs['expected_folder'],identity(root))
+                state = self.session.rolling_queue_snapshot()
+                self.assertTrue(state.get('curatorNamedOpener'))
+                self.assertEqual(requested_opening_genres(state),required)
+                self.assertEqual(tuple(state.get('curatorOpeningStyleHints',())),hints)
+                if not required:
+                    self.assertEqual(unqualified_artist({**state,'curatorOpeningArtist':'Daft Punk'}),'Daft Punk')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_named_style_requires_an_independent_genre_reference_and_preserves_explicit_scope(self):
+        base = 'Start the set with One More Time by Daft Punk.'
+        model = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                 'continuation_genres':['French House'],'start_year':None,'end_year':None}
+        examples = (
+            (base+' Then stay in French house.',model,(),('french house',),()),
+            (base+' Then switch to DnB.',{**model,'continuation_genres':['Drum and Bass']},
+             (),('drum and bass',),()),
+            ('Play a French house set. '+base,{**model,'genres':['French House'],
+              'continuation_genres':['Tech House']},('french house',),None,()),
+            ('Start the set with French House by Daft Punk and keep going.',{**model,'title':'French House'},
+             (),None,('french house',)),
+            ('Start the set with Tech House Then by Daft Punk. Then find related tracks.',
+             {**model,'title':'Tech House Then','genres':['Tech House'],'continuation_genres':None},
+             (),None,('tech house',)),
+            (base+' Use French House for the opener and Tech House for the rest.',
+             {**model,'genres':['French House','House'],'continuation_genres':['Tech House']},
+             ('french house',),('tech house',),()),
+        )
+        for text, decision, start, follow, hints in examples:
+            with self.subTest(text=text):
+                selection = curated_opening.resolve(text,(),None,interpreter=Mock(return_value=decision),
+                                                     recommender=Mock(return_value=()))
+                self.assertEqual((selection.direction.genres,selection.continuation_genres,selection.style_hints),
+                                 (start,follow,hints))
+        dated = curated_opening.resolve(base+' Play only tracks from 2000 to 2009.',(),None,
+            interpreter=Mock(return_value={**model,'start_year':2000,'end_year':2009}),recommender=Mock(return_value=()))
+        self.assertEqual((dated.direction.start_year,dated.direction.end_year),(2000,2009))
+        self.assertIsNone(dated.native_title)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_named_genre_exclusions_fail_closed_before_catalog_or_playback(self):
+        base = 'Start the set with One More Time by Daft Punk.'
+        model = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                 'continuation_genres':['Tech House'],'start_year':None,'end_year':None}
+        examples = (
+            ('typed',base+' No French House for the opener. Then play Tech House.'),
+            ('voice',base+' Then avoid French house, but only Tech House.'),
+            ('typed',base+' Then avoid French house and play tech house.'),
+            ('voice',base+' Then play anything but French house or tech house.'),
+        )
+        for source,text in examples:
+            with self.subTest(source=source,text=text):
+                self.setUp()
+                if source=='typed':
+                    self.agent.disable()
+                    self.session.restore_lead_mode('off')
+                rank = Mock(side_effect=AssertionError('Unsupported exclusions never reach the catalog'))
+                self.resolver.side_effect = lambda command,*_: curated_opening.resolve(command,(),None,
+                    interpreter=Mock(return_value=model),recommender=rank)
+                with (patch('hyphy_engine.curated_opening.Thread',
+                            side_effect=lambda *,target,**_:SimpleNamespace(start=target)),
+                      patch.object(self.session,'discover_more') as discover,
+                      patch.object(self.session,'start_rolling_opening') as start):
+                    self.agent.message(text,source=source,message_id=f'excluded-{source}',approved=True,
+                                       approve_preparation=source=='typed')
+                    self.agent.tick(force=True)
+                rank.assert_not_called()
+                discover.assert_not_called()
+                start.assert_not_called()
+                request = self.agent.playback_request or {}
+                self.assertEqual(request.get('status'),'failed',self.agent.state)
+                self.assertIn('Genre exclusions for a named opener',request.get('message',''))
+
+    def test_named_genre_exclusion_keeps_separate_transport_conditions(self):
+        named = 'Start the set with One More Time by Daft Punk. '
+        exclusion = "I don't want French house afterward."
+        for text in (named+exclusion,named+exclusion+' Wait until midnight.',
+                     named+"I don't want to start just yet.",
+                     named+"I don't want French house afterward or music now.",
+                     'If you are ready, '+named+exclusion):
+            self.assertFalse(curated_opening.may_start(text),text)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_structured_requested_artist_reaches_the_exact_co_credited_native_start(self):

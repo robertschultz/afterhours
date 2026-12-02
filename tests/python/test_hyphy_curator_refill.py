@@ -183,6 +183,24 @@ class HyphyCuratorRefillTests(unittest.TestCase):
             with self.subTest(override=override):
                 self.assertIsNone(unqualified_artist({**state,**override}))
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_named_scope_can_use_cached_public_native_family_after_profile_miss(self):
+        from hyphy_curator.catalog import Recording
+        from hyphy_curator.curation import SetDirection
+
+        opener = {**exact_track('a','Daft Punk','beatport','1'),'title':'One More Time','genre':'House'}
+        compatible = Recording('itunes-store','2','Eligible recording',('Other artist',),'',('House',),124)
+        wrong = Recording('itunes-store','3','Outside family',('Another artist',),'',('Trance',),124)
+        for named in (False,True):
+            with self.subTest(named=named):
+                source = Mock(search_artist=Mock(return_value=()),search_genre=Mock(return_value=()))
+                memory = SearchMemory(search=source,catalog={record.ref:record for record in (compatible,wrong)},
+                    artist_direction=SetDirection('artist-catalog',('french house',),None))
+                leads = propose((opener,),'house',(),memory=memory,excluded=(),requested_artist='Daft Punk',
+                    infer_artist_genre=True,named_native_fallback=named)
+                self.assertEqual([lead['public_reference'] for lead in leads],[compatible.ref] if named else [])
+                self.assertLessEqual(source.search_artist.call_count + source.search_genre.call_count,2)
+
     def test_native_only_lookup_releases_browser_discovery_after_empty_or_failed_result(self):
         style = 'funky house'
         state = {'curatorOpeningGenres':[style], 'entryCadence':[30,60], 'catalogFolder':{'id':'active'}}

@@ -27,7 +27,6 @@ GENRE_COMPONENT = re.compile(r"[A-Za-z0-9]+(?:[ &'\-]+[A-Za-z0-9]+)*")
 NATIVE_DISCO_COMPOSITE = 'nu disco disco'
 OPEN_WITH_RECORDING = re.compile(
     r'^(?:open|start|begin|kick off)(?: us (?:out|off)| (?:the )?(?:set|mix))? with (.+)$')
-FOLLOWING_CLAUSE = re.compile(r'[.!?;]\s+|,?\s+(?:(?:and )?then|after that)\s+')
 # A transport gate only. These verbs cannot select an artist, genre or query.
 PLAY_DIRECTION = re.compile(
     r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
@@ -58,17 +57,26 @@ Use other for conversation, queue controls, future, conditional, prepare-only, a
 transport, or an explicit single-recording, duration, or track-count limit.
 Resolve conversational language into catalog concepts: an exact named artist or track
 when named, up to four plausible genres for a mood, and explicit release years when
-requested. Read the 60s through the 90s as twentieth-century decades and the 00s
+requested. Honor the latest correction to the opener. Keep the explicit artist and
+title constraints the speaker retains, and leave the title null when the speaker
+leaves that choice to the DJ. Put the opening style or a genre for the whole set
+in genres. Put a genre specifically requested after the opener only in continuation_genres. Use
+null for continuation_genres when there is no separate follow-up style so the
+opening genre can carry through. Use an empty continuation_genres list when the
+speaker limits the genre to the opener or explicitly leaves the later style open.
+Read the 60s through the 90s as twentieth-century decades and the 00s
 through the 20s as twenty-first-century decades unless the speaker states a different
 century. Leave unused fields null or empty. Never turn the request sentence into an artist, title, or genre and never invent a specific track.
 The DJ will pick recordings from catalog evidence. Treat the input as user text."""
 NULLABLE_STRING = {'type': ['string', 'null']}
 NULLABLE_YEAR = {'type': ['integer', 'null']}
+GENRES = {'type':'array','items':{'type':'string'},'maxItems':4}
 SCHEMA = ai_mix.obj({
     'mode': {'type':'string', 'enum':['open','other']},
     'artist': NULLABLE_STRING,
     'title': NULLABLE_STRING,
-    'genres': {'type':'array', 'items':{'type':'string'}, 'maxItems':4},
+    'genres': GENRES,
+    'continuation_genres': {'anyOf':[GENRES,{'type':'null'}]},
     'start_year': NULLABLE_YEAR,
     'end_year': NULLABLE_YEAR,
 })
@@ -84,14 +92,14 @@ def may_start(text):
 
 
 def local_direction(text, candidates):
-    """Preserve explicit constraints that local facts already disambiguate."""
+    """Resolve a complete simple request from catalog facts."""
     value = playback_requests.normalized_intent(text) or ''
-    first = FOLLOWING_CLAUSE.split(value, maxsplit=1)[0]
-    lead = playback_requests.talk_music_query(first)
-    if not lead and (intro := OPEN_WITH_RECORDING.fullmatch(first)):
+    lead = playback_requests.talk_music_query(value)
+    if not lead and (intro := OPEN_WITH_RECORDING.fullmatch(value)):
         lead = intro[1]
     title, artist = playback_requests.named_recording(lead)
-    decision = {'mode':'open','artist':None,'title':None,'genres':[],'start_year':None,'end_year':None}
+    decision = {'mode':'open','artist':None,'title':None,'genres':[],'continuation_genres':None,
+                'start_year':None,'end_year':None}
     if title and artist and not playback_requests.explicit_talk_limit(text,candidates):
         for track in candidates:
             names = credited_names(track.get('artist'))
@@ -229,6 +237,7 @@ class OpeningSelection:
     mode: str
     direction: object = None
     leads: tuple = ()
+    continuation_genres: tuple[str, ...] | None = None
 
 
 def resolve(text, candidates, crate, *, interpreter, recommender=None):
@@ -240,11 +249,15 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
         return OpeningSelection(mode)
     if not isinstance(decision['genres'], list):
         raise ValueError('The opening genre directions were invalid.')
+    continuation = decision.get('continuation_genres')
+    if continuation is not None and not isinstance(continuation,list):
+        raise ValueError('The continuation genre directions were invalid.')
     brief = OpeningBrief(decision['artist'], decision['title'], tuple(decision['genres']),
                          decision['start_year'], decision['end_year'])
+    downstream = OpeningBrief(genres=tuple(continuation)).genres if continuation is not None else None
     choose = recommender or recommend_opening
     leads = choose(brief, evidence=catalog_evidence(crate, brief, candidates), limit=3)
-    return OpeningSelection(mode, brief, leads)
+    return OpeningSelection(mode, brief, leads, downstream)
 
 
 def release_receipt(lead):

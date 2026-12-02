@@ -225,6 +225,75 @@ class CuratedOpeningTests(unittest.TestCase):
         start.assert_not_called()
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_compound_manual_request_keeps_previous_set_until_one_exact_opener_is_verified(self):
+        from hyphy_curator.opening import recommend_opening
+        from hyphy_engine.hyphy_curator_refill import requested_opening_genres
+
+        text = 'Play Forrest Frank, then stay in contemporary Christian pop for the rest of the set.'
+        opener = {**self.native_opening('Sunlit Opener'),'artist':'Forrest Frank','genre':'Christian'}
+        manual = self.native_opening('Operator record','netsearch://bp99')
+        scope = {'deck':1,'id':manual['id'],'crossfader':.5}
+        witness = {**scope,'incomingDeck':2,'incomingId':None,'deckCount':4}
+        model = {'mode':'open','artist':'Forrest Frank','title':None,'genres':[],
+                 'continuation_genres':['Contemporary Christian Pop'],'start_year':None,'end_year':None}
+        output = {'output':[{'type':'message','content':[{'type':'output_text','text':json.dumps(model)}]}]}
+        provide = Mock(return_value=output)
+
+        def rank(brief, **kwargs):
+            return recommend_opening(brief,discover=None,**kwargs)
+
+        def resolve(text, candidates, _crate):
+            return curated_opening.resolve(text,(*candidates,opener),None,recommender=rank,
+                interpreter=lambda direction:curated_opening.interpret(direction,opener=None,provider_call=provide))
+
+        self.agent.opening_resolver = resolve
+        for source in ('typed','voice'):
+            with self.subTest(source=source):
+                self.agent.disable()
+                if source=='voice':
+                    self.agent.enable(True,seconds=60,requests=5,talk=True)
+                self.session.update(telemetry=None)
+                self.session.restore_lead_mode('off' if source=='typed' else 'all')
+                self.session.update(phase='takeover',order=[manual],candidates=[manual],
+                    curatorOpeningGenres=['funky house'],telemetry={'crossfader':.5,'decks':[
+                        {'deck':1,'playing':True,'id':manual['id']},{'deck':2,'playing':False}]})
+                with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                      patch('hyphy_engine.ai_mix.api_key',return_value='fixture'),
+                      patch('hyphy_engine.ai_mix.request_cost',return_value=0),
+                      patch.object(self.session,'capture_manual_opening',return_value=witness),
+                      patch.object(self.session,'discover_more') as discover,
+                      patch.object(self.session,'start_rolling_opening') as start):
+                    decision = self.agent.message(text,source=source,message_id=f'compound-{source}',
+                        approved=True,approve_preparation=source=='typed')
+                    request = decision['playbackRequest']
+                    self.assertEqual(request['status'],'choosing')
+                    self.assertEqual(requested_opening_genres(self.session.state),('funky house',))
+                    self.assertEqual(self.session.state['order'],[manual])
+                    shortlist, = discover.call_args.kwargs['opening_shortlist']
+                    self.assertTrue(shortlist[1](opener))
+                    start.assert_not_called()
+
+                    folder = opener['engine']['folder_id']
+                    self.session.folder = {'id':folder,'name':'Beatport'}
+                    self.session.update(candidates=[manual,opener],catalogSearch={'status':'complete','folder':folder,
+                        'openingNonce':request['firstRecordSearch'],'firstPlayableId':opener['id'],
+                        'foundIds':[opener['id']]})
+                    self.agent.tick(force=True)
+                    self.assertEqual(start.call_args.args,(opener['id'],))
+                    self.assertEqual(start.call_args.kwargs['manual_playing'],witness)
+                    self.assertEqual(self.agent.playback_request['status'],'starting')
+                    genres = requested_opening_genres(self.session.rolling_queue_snapshot())
+                    self.assertEqual(genres,('contemporary christian pop',))
+                    self.assertTrue(curated_opening.rolling_native_genre_matches(genres,{'genre':'Contemporary Christian Pop'}))
+                    self.assertFalse(curated_opening.rolling_native_genre_matches(genres,opener))
+        self.assertEqual(provide.call_count,2)
+        body = json.loads(provide.call_args.args[0])
+        schema = body['text']['format']['schema']
+        self.assertIn('continuation_genres',schema['required'])
+        self.assertEqual(json.loads(body['input'])['operatorRequest'],text)
+        self.planner.assert_not_called()
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_manual_talk_uses_exact_measured_archive_after_44_browser_misses(self):
         from hyphy_curator.opening import OpeningBrief
         from hyphy_engine.catalog import CatalogTemporarilyUnavailable
@@ -857,13 +926,70 @@ class CuratedOpeningTests(unittest.TestCase):
     def test_named_opener_from_speech_preserves_title_and_requested_credit(self):
         catalog=[{'title':'Get Lucky','artist':'Daft Punk, Pharrell Williams & Nile Rodgers'},
                  {'title':'One More Time','artist':'Daft Punk'}]
+        result=curated_opening.local_direction('Put on Get Lucky by Daft Punk',catalog)
+        self.assertEqual((result['title'],result['artist']),('Get Lucky','Daft Punk'))
         for phrase in ('Put on Get Lucky by Daft Punk Then keep the music rolling',
                        'Put on Get Lucky by Daft Punk. Then keep the music rolling.',
                        'Let’s start with Get Lucky by Daft Punk and then build a set from there.'):
-            result=curated_opening.local_direction(phrase,catalog)
-            self.assertEqual((result['title'],result['artist']),('Get Lucky','Daft Punk'))
+            self.assertIsNone(curated_opening.local_direction(phrase,catalog))
         result=curated_opening.local_direction('Could you open the set with One More Time by Daft Punk?',catalog)
         self.assertEqual((result['title'],result['artist']),('One More Time','Daft Punk'))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_compound_intent_separates_opening_evidence_from_later_genre(self):
+        from hyphy_curator.opening import recommend_opening
+
+        opener = {**self.native_opening('Sunlit Opener'), 'artist':'Forrest Frank', 'genre':'Christian'}
+        text = 'Play Forrest Frank, then stay in contemporary Christian pop for the rest of the set.'
+        model = {'mode':'open','artist':'Forrest Frank','title':None,'genres':[],
+                 'continuation_genres':['Contemporary Christian Pop','contemporary christian pop'],
+                 'start_year':None,'end_year':None}
+        interpret = Mock(return_value=model)
+
+        def rank(brief, **kwargs):
+            return recommend_opening(brief,discover=None,**kwargs)
+
+        choice = curated_opening.resolve(text,(opener,),None,interpreter=interpret,recommender=rank)
+        self.assertEqual((choice.direction.artist.casefold(),choice.direction.genres),('forrest frank',()))
+        self.assertEqual(choice.continuation_genres,('contemporary christian pop',))
+        predicate, = [accepts for _, accepts in curated_opening.shortlist(choice, lambda title,*_:title)]
+        self.assertTrue(predicate(opener))
+        self.assertFalse(predicate({**opener,'artist':'Someone Else'}))
+        self.assertFalse(predicate({**opener,'duration':30}))
+        self.assertFalse(predicate({**opener,'catalog':{'provider':'beatport','track_id':'777'}}))
+        interpret.assert_called_once_with(text)
+
+        named = 'Start with Sunlit Opener by Forrest Frank, then stay in contemporary Christian pop.'
+        interpret.return_value = {**model,'title':'Sunlit Opener'}
+        choice = curated_opening.resolve(named,(opener,),None,interpreter=interpret,recommender=rank)
+        self.assertEqual((choice.direction.artist,choice.direction.title),('Forrest Frank','Sunlit Opener'))
+        self.assertEqual(choice.continuation_genres,('contemporary christian pop',))
+        self.assertEqual(len(choice.leads),1)
+
+        strict = 'Find an opening track by Forrest Frank explicitly tagged contemporary Christian pop.'
+        interpret.return_value = {**model,'genres':['contemporary Christian pop'],'continuation_genres':None}
+        choice = curated_opening.resolve(strict,(opener,),None,interpreter=interpret,recommender=rank)
+        self.assertEqual(choice.direction.genres,('contemporary christian pop',))
+        self.assertEqual(choice.leads,())
+        self.assertIsNone(choice.continuation_genres)
+        reference = {**self.native_opening('New Opener','netsearch://bp12'),'artist':'New Artist','genre':'Disco'}
+        for continuation,suffix in ((None,'.'),(['Disco'],', then stay in disco.')):
+            correction = 'Play Sunlit Opener by Forrest Frank. Actually, start with New Opener by New Artist'+suffix
+            interpret.return_value = {**model,'artist':'New Artist','title':'New Opener','continuation_genres':continuation}
+            choice = curated_opening.resolve(correction,(opener,reference),None,interpreter=interpret,recommender=rank)
+            self.assertEqual((choice.direction.artist,choice.direction.title),('New Artist','New Opener'))
+            self.assertEqual(choice.continuation_genres,('disco',) if continuation else None)
+            self.assertEqual(len(choice.leads),1)
+        broadened = ('Play Sunlit Opener by Forrest Frank. Actually, choose the opening track by Forrest Frank, '
+                     'then stay in contemporary Christian pop.')
+        interpret.return_value = model
+        choice = curated_opening.resolve(broadened,(opener,),None,interpreter=interpret,recommender=rank)
+        self.assertEqual(choice.direction.artist,'Forrest Frank')
+        self.assertIsNone(choice.direction.title)
+        self.assertEqual(choice.continuation_genres,('contemporary christian pop',))
+        with self.assertRaisesRegex(ValueError,'continuation genre'):
+            curated_opening.resolve(text,(opener,),None,interpreter=Mock(return_value={**model,'continuation_genres':'House'}),
+                                    recommender=Mock(side_effect=AssertionError('Do not search on malformed intent')))
 
     def test_opening_authority_across_model_generated_speech(self):
         path=Path(__file__).resolve().parents[1]/'fixtures'/'curator-opening-prompts.json'

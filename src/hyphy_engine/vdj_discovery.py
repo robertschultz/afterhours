@@ -153,6 +153,7 @@ class CatalogSearch:
         self.related_prefetch_running = False
         self.related_witnesses = {}
         self.timed_reserve_scope = None
+        self.timed_tail_retry_scope = None
         self.timed_reserve_witnesses = {}
         self.timed_reserve_expires = None
         self.ordinary_tail_witness = None
@@ -557,7 +558,7 @@ class CatalogSearch:
                 matches=(not exceeds_scan_duration(track)
                          and (track.get('catalog') or {}).get('provider')==root['provider']
                          and (selected.get('folder') or {}).get('id')==root['id'])
-            if matches and self.timed_reserve_scope:
+            if matches and (self.timed_reserve_scope or self.timed_tail_retry_scope):
                 matches = (selected['id'] == (track.get('engine') or {}).get('selection_id')
                            and selected.get('detail_read_complete') is not False)
             if self.opening_exclude_id and track.get('id')==self.opening_exclude_id:
@@ -612,7 +613,8 @@ class CatalogSearch:
                     if self.related_prefetch or exact_peer or getattr(self,'genre_redirect',None) or self.genre_page:
                         # The speculative window has no spare budget for
                         # SQLite contention. Normal analysis archives accepted rows.
-                        if self.timed_reserve_scope:
+                        timed_witness = self.timed_reserve_scope or self.timed_tail_retry_scope
+                        if timed_witness:
                             body = timed_reserve_catalog_witness
                         else:
                             body = ordinary_tail_catalog_witness if tail_retry else related_catalog_witness
@@ -626,7 +628,7 @@ class CatalogSearch:
                                 self.ordinary_tail_witness = track['id'], witness
                             if self.related_prefetch:
                                 self.related_witnesses[track['id']] = witness
-                            if self.timed_reserve_scope:
+                            if timed_witness:
                                 self.timed_reserve_witnesses[track['id']] = witness
                     else:
                         # Keep the archive record even if the working pool is full.

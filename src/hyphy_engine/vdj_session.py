@@ -6089,9 +6089,10 @@ class DJSession:
                     if rolling:
                         clock_elapsed = time.monotonic()-observed_at
                         options = {'lookahead_seconds':lookahead_slack-clock_elapsed}
-                        if can_budget_catalog and final_rolling and has_rolling_lease and not timed_rolling:
-                            # A penultimate lookup can expire in the first few seconds of
-                            # the final record. The measured exit already bounds a retry.
+                        if (can_budget_catalog and final_rolling and has_rolling_lease
+                                and (not timed_rolling or self.state.get('curatorOpeningGenres'))):
+                            # A tail lookup is bounded by the measured exit, whether
+                            # it outlives a pending Curator request or an empty native page.
                             options['tail_runway'] = max(0,exit_runway-clock_elapsed)
                         rolling.tick(self,discovery_slack,**options)
                     self.service_catalog(client,discovery_slack,

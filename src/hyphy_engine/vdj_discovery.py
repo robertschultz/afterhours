@@ -386,6 +386,8 @@ class CatalogSearch:
                 or session.availability.blocked(candidate['id'])
                 or loader.automatic_preparation_handle(candidate) is None):
             return None
+        if self.clock()>=self.deadline:
+            return None
         metadata = {key:value for key,value in candidate.items() if key!='engineChecked'}
         session.keep_catalog_candidate({**metadata,'playback_verified':False},None,None,replace=True)
         if not any(row['id']==track['id'] for row in session.state['candidates']):

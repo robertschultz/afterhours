@@ -17,6 +17,7 @@ GAIN_FLOOR = .1
 SIGNAL_FLOOR = .01
 FADE_STEPS = 8
 FADE_STEP_SECONDS = .34
+MINIMUM_PREPARATION_SECONDS = 12
 MIXER_EPSILON = .003
 GUARD = '$hmo'
 SLOTS = ('$hm0', '$hm1')
@@ -336,12 +337,27 @@ def replace(session, client, outgoing, first, folder_id, authorize):
     cross = witness['crossfader']
     level = witness['outgoingLevel']
     candidate_duration = first.get('duration')
+    cadence = session.state.get('entryCadence') or ()
+    follow_on = max(MINIMUM_PREPARATION_SECONDS,cadence[0]) if cadence else MINIMUM_PREPARATION_SECONDS
+    minimum_remaining = follow_on + FADE_STEPS*FADE_STEP_SECONDS
     session.availability.require_track(first)
     _load(session, client, guard, first)
     ids = witness['id'], first_id
     mixer = TransitionMixer(session.q, session.send)
     bands = {key: .5 for key in CONTROLS[:3] + mixer.lead_controls(client)}
     read = lambda field, deck=None, arg=None: session.read(client, field, deck, arg)
+
+    def verify_runway(position_ms=None, *, after_fade=False):
+        duration = number(read('duration_ms',incoming),1000,86_400_000,'opener duration')/1000
+        if (duration < MIN_DURATION_SECONDS or (
+                type(candidate_duration) in (int,float) and isfinite(candidate_duration) and candidate_duration>0
+                and abs(duration-candidate_duration) > REISSUE_DURATION_TOLERANCE_SECONDS)):
+            raise OpenerAudioFailed('The incoming opener duration does not match the full recording.')
+        if position_ms is None:
+            position_ms = number(read('position_ms',incoming),-3_600_000,3_600_000,'incoming playhead')
+        if duration-position_ms/1000 < (follow_on if after_fade else minimum_remaining):
+            raise OpenerAudioFailed('The incoming opener is too close to its end for the next handoff.')
+
     previous_position = number(read('position_ms',previous),-3_600_000,3_600_000,'manual playhead')
     start_confirmed = False
     fade_dispatched = False
@@ -390,11 +406,7 @@ def replace(session, client, outgoing, first, folder_id, authorize):
                 position = number(read('position_ms', incoming), -3_600_000, 3_600_000, 'incoming playhead')
                 signal = number(read('pre_fader_signal_level', incoming), 0, 1, 'incoming signal')
                 if position > entry_seconds * 1000 + 25 and signal >= SIGNAL_FLOOR:
-                    if type(candidate_duration) in (int,float) and isfinite(candidate_duration) and candidate_duration>0:
-                        duration = number(read('duration_ms',incoming),1000,86_400_000,'opener duration')/1000
-                        if (duration < MIN_DURATION_SECONDS
-                                or abs(duration-candidate_duration) > REISSUE_DURATION_TOLERANCE_SECONDS):
-                            raise OpenerAudioFailed('The muted opener duration does not match the full recording. No crossfade was sent.')
+                    verify_runway(position)
                     advancing = True
                     break
             if not advancing:
@@ -405,6 +417,8 @@ def replace(session, client, outgoing, first, folder_id, authorize):
                 next_level = round(level * min(1, fraction * 2), 6)
                 if number(read('pre_fader_signal_level', incoming), 0, 1, 'incoming signal') < SIGNAL_FLOOR:
                     raise OpenerAudioFailed('The requested opener lost signal during the manual handoff.')
+                if step==1:
+                    verify_runway()
                 fade_dispatched = True
                 guard.actions([Action('set_control', incoming, ('level', next_level)),
                                Action('set_crossfader', args=(next_cross,))], ids,
@@ -417,6 +431,7 @@ def replace(session, client, outgoing, first, folder_id, authorize):
             if (number(read('position_ms', incoming), -3_600_000, 3_600_000, 'incoming playhead') <= position + 25
                     or number(read('signal_level', incoming), 0, 1, 'routed opener signal') < SIGNAL_FLOOR):
                 raise OpenerAudioFailed('The routed opener stopped advancing or supplying signal.')
+            verify_runway(after_fade=True)
             guard.actions([Action('pause', previous)], ids, playing=guard.pair, cross=destination,
                           incoming_level=observed_level)
         except (PlaybackError, OSError, ValueError, Cancelled) as error:

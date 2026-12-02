@@ -306,6 +306,39 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertIs(self.agent.playback_request,request)
         self.assertEqual((request['id'],request['status']),('manual-style','starting'))
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_manual_archive_admission_expires_during_same_root_readback(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        outgoing = self.native_opening('Manual program','netsearch://bp201')
+        cached = {**self.native_opening('Recently measured','netsearch://bp202'),
+                  'artist':'Other Artist','genre':'Funky House'}
+        root = {'id':identity('beatport:'),'name':'Beatport','provider':'beatport'}
+        self.session.folder = root
+        self.session.update(order=[outgoing],candidates=[outgoing],telemetry={'decks':[
+            {'deck':2,'id':outgoing['id'],'loaded':True,'playing':True}]})
+        chosen = curated_opening.OpeningSelection('open',OpeningBrief(genres=('funky house',)))
+        authorize = Mock()
+        job = CatalogSearch(self.session,['Funky House'],'','',40,300,clock=lambda:self.now,
+            authorize=authorize,search_services=True,opening_nonce='manual-test',
+            opening_recovery=curated_opening.native_genre_recovery(chosen,self.session.catalog.keywords),
+            opening_exclude_id=outgoing['id'],opening_previous_order=(outgoing['id'],))
+        job.manual_cached_candidate = cached
+        job.service_roots = (root,)
+        job.first_verified_root = 0
+        job.folder = root
+        job.deadline = self.now + .10
+
+        def slow_root(_):
+            self.now = job.deadline
+            return root
+
+        with patch.object(self.session.catalog,'folder',side_effect=slow_root) as read:
+            self.assertIsNone(job.admit_manual_cached_opening(object(),authorize))
+        read.assert_called_once()
+        self.assertEqual(self.session.state['candidates'],[outgoing])
+        self.assertEqual(job.seen,set())
+
     def test_manual_shortlist_retains_the_previous_queue_and_can_leave_a_service_subfolder(self):
         self.session.restore_lead_mode('off')
         child='beatport:/Top 100'

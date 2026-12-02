@@ -154,10 +154,8 @@ def timed_direction_limit(direction, native_rows):
 def timed_catalog_recording(track, folder, family, namespace, *, requested=()):
     """Check exact current catalog metadata without claiming playable audio."""
     if requested:
-        from hyphy_curator.opening import opening_genre_matches
-
         return (timed_catalog_identity(track,folder,namespace) and not curated_opening.short_or_overlong(track)
-                and opening_genre_matches(requested, (track.get('genre') or '',)))
+                and curated_opening.rolling_native_genre_matches(requested,track))
     genre = timed_genre(track.get('genre'))
     return bool(family and timed_catalog_identity(track,folder,namespace)
                 and (genre == family or family == 'house' and genre in HOUSE_STYLES))
@@ -397,8 +395,6 @@ class RollingQueue:
                 return
             genre_brief = requested_opening_genres(state) if self.hyphy_curator.enabled else ()
             timed_genres = bool(timed_set and genre_brief and not requested_era(state))
-            if genre_brief:
-                from hyphy_curator.opening import opening_genre_matches
             fit_miss = pending.get('measuredFitMissId')
             if not timed_set and (fit_miss or self.measured_fit_misses):
                 plan = state.get('executionPlan') or {}
@@ -630,7 +626,7 @@ class RollingQueue:
                 operator = identity in operator_deferred
                 if strict_era and not operator and not self.matches_era(era, self.era_leads.get(identity), track):
                     return False
-                if genre_brief and not operator and not opening_genre_matches(genre_brief, (track.get('genre') or '',)):
+                if genre_brief and not operator and not curated_opening.rolling_native_genre_matches(genre_brief,track):
                     return False
                 return (identity not in unavailable and identity not in ids and identity not in self.missed
                         and identity not in self.measured_fit_misses and song_identity(track)[0] not in titles
@@ -1386,13 +1382,11 @@ class RollingQueue:
 
     @staticmethod
     def native_genre_anchors(order, folder, provider, genres):
-        from hyphy_curator.opening import opening_genre_matches
-
         verified = []
         for row in reversed(order[-EXPLICIT_GENRE_NATIVE_ANCHORS:]):
             reference = exact_native_catalog_reference(row['id'], row.get('catalog'))
             if ((row.get('engine') or {}).get('folder_id') == folder and reference
-                    and reference[0] == provider and opening_genre_matches(genres, (row.get('genre') or '',))):
+                    and reference[0] == provider and curated_opening.rolling_native_genre_matches(genres,row)):
                 verified.append(row)
         return [str(row.get(field) or '').strip() for field in ('label', 'artist') for row in verified]
 
@@ -1650,7 +1644,7 @@ class RollingQueue:
                     and not curated_opening.short_or_overlong(row)
                     and (timed_catalog_recording(row,folder,style,session.loader.namespace)
                          if reserve_supply or inferred_genre_page
-                         else opening_genre_matches(genres, (row.get('genre') or '',)))
+                         else curated_opening.rolling_native_genre_matches(genres,row))
                     and (not native_reference
                          or exact_native_catalog_reference(row['id'],row.get('catalog')) == native_reference))
             if genre_request:

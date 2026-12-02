@@ -1,7 +1,7 @@
 """Optional background discovery for the native rolling queue."""
 
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import logging
 from math import isfinite
@@ -224,7 +224,7 @@ def propose_native_genre(order, genres, *, folder, tempo, max_shift, candidates=
     """Offer same-genre native observations as bounded search leads."""
     from hyphy_curator.curation import valid_bpm
     from hyphy_curator.opening import OpeningBrief, opening_genre_matches
-    from hyphy_engine.curated_opening import catalog_evidence
+    from hyphy_engine.curated_opening import NATIVE_DISCO_COMPOSITE, catalog_evidence, rolling_native_genre_tags
 
     sources = [exact_native_catalog_reference(row['id'], row.get('catalog')) for row in reversed(order)
                if (row.get('engine') or {}).get('folder_id') == folder]
@@ -246,7 +246,12 @@ def propose_native_genre(order, genres, *, folder, tempo, max_shift, candidates=
                 and valid_bpm(track.bpm) and (not valid_bpm(tempo)
                                              or tempo / (1 + shift) <= track.bpm <= tempo / (1 - shift)))
 
-    records = catalog_evidence(crate, brief, candidates, excluded_ids=unavailable_ids)
+    aliases = (NATIVE_DISCO_COMPOSITE,) if brief.genres == ('disco',) else ()
+    records = catalog_evidence(crate, brief, candidates, excluded_ids=unavailable_ids, style_aliases=aliases)
+    if aliases:
+        records = tuple(replace(track,genres=tuple(dict.fromkeys(
+            evidence for tag in track.genres for evidence in rolling_native_genre_tags(brief.genres,tag))))
+            for track in records if track.ref[0] == source)
     ranked = sorted((track for track in records if eligible(track)), key=lambda track: (
         not camelot_compatible(order[-1].get('camelot'), track.camelot),
         abs(track.bpm - tempo) if valid_bpm(tempo) else 0,

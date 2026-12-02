@@ -2138,6 +2138,39 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['d']['id'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_disco_reuses_verified_composite_tags_without_artist_or_work_repeats(self):
+        composite = 'Nu Disco / Disco'
+        rows = []
+        for number, (key, artist, genre) in enumerate((
+                ('a','Opening Artist',composite), ('b','Tail Artist',composite),
+                ('c','Nu Disco Artist','Nu Disco'), ('d','Tail Artist feat. Guest',composite),
+                ('e','Opening Artist',composite), ('f','Wrong Tag Artist','Nu Disco / House'),
+                ('g','New Artist',composite)),1):
+            digest = locator_digest(f'netsearch://bp{number}')
+            rows.append({**track(key),'artist':artist,'genre':genre,'duration':300,
+                         'catalog':{'provider':'beatport','track_id':str(number)},
+                         'engine':{'selection_id':digest}})
+        rows[4].update(title='A (Extended Mix)',remix='Extended Mix')
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        session.update(curatorOpeningGenres=['disco'],entryCadence=[30,60])
+        curator = Mock(enabled=True,hints=Mock(return_value=()),pending_hints=Mock(return_value=True))
+        roller = RollingQueue(curator)
+
+        roller.tick(session,35,tail_runway=35)
+        page = session.catalog_job
+        self.assertEqual(page.terms,['disco'])
+        self.assertEqual(page.required_folder,session.folder['id'])
+        page.phase = 'read'
+        self.read_timed_catalog_rows([native[key] for key in 'cdefg'])
+        self.assertEqual(page.seen,{native['g']['id']})
+        roller.tick(session,34,tail_runway=34)
+        pending = session.state['queuedUpdate']
+        self.assertEqual(pending['rollingTrackId'],native['g']['id'])
+        self.assertEqual(pending['tracks'][-1]['genre'],composite)
+        self.assertEqual(pending['protectedIds'],[native[key]['id'] for key in 'ab'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_genre_tail_yields_fresh_exact_leads_to_native_pages(self):
         rows = []
         for number, (key, artist, genre, provider, prefix) in enumerate((

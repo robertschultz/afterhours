@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from hyphy_engine.catalog import locator_digest
 from hyphy_engine.hyphy_curator_refill import (
     HyphyCuratorRefill, PlaybackConstraints, RelatedArtist, SearchMemory, exact_playback_constraints, propose, propose_era,
+    propose_native_genre,
 )
 from hyphy_engine.native_sources import linked_apple_recording
 from hyphy_engine.vdj_catalog import VirtualDJCatalog
@@ -58,6 +59,26 @@ class HyphyCuratorRefillTests(unittest.TestCase):
                      searched={'closer artist closest groove','other artist another groove'})
         self.assertEqual(refill.future.result(timeout=2),())
         self.assertEqual(public.call_args.kwargs['phase_genres'],('funky house',))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_native_disco_cache_reuses_only_the_affirmative_disco_component(self):
+        def track(number, artist, tag):
+            digest = locator_digest(f'netsearch://bp{number}')
+            return {**exact_track('a',artist,'beatport',str(number)),'id':f'virtualdj:{digest}',
+                    'engine':{'selection_id':digest,'folder_id':'active'},'title':f'Record {number}',
+                    'genre':tag,'duration':300}
+
+        opener = track(10,'Opening Artist','Nu Disco / Disco')
+        ranked = track(11,'New Artist','Nu Disco / Disco')
+        decoys = (track(12,'Another Artist','Nu Disco'),track(13,'Another Artist','Nu Disco /// Disco'),
+                  track(14,'Another Artist','Funky House / House'),track(15,'Opening Artist','Nu Disco / Disco'))
+        crate = Mock(opening_style_evidence=Mock(return_value=[*decoys,ranked]),planner_facts=Mock(return_value=()))
+        wanted = dict(folder='active',tempo=124,max_shift=8,crate=crate)
+        leads = propose_native_genre([opener],('disco',),**wanted)
+        self.assertEqual([(lead['native_reference'],lead['genres']) for lead in leads],
+                         [(('beatport','11'),('Nu Disco / Disco','Disco'))])
+        crate.opening_style_evidence.assert_called_once_with(('disco','nu disco disco'))
+        self.assertEqual(propose_native_genre([opener],('house',),**wanted),())
 
     def test_related_artist_cache_refresh_never_blocks_playback_and_retains_provenance(self):
         entered, allow_finish = Event(), Event()

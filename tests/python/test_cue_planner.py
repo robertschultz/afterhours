@@ -359,6 +359,57 @@ class CueTests(unittest.TestCase):
                 self.assertLess(max(cp._verified_cadence_error(plan,2,tail['cueCandidates'],cadence[0],fade_beats=fade)
                                     for fade in (8,16)),.5)
 
+    def test_first_uncommitted_successor_fits_the_following_cadence(self):
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        for ownership in ('automatic','applied','operator','pinned','explicit cue'):
+            with self.subTest(ownership=ownership):
+                state, tracks, queued = self.rolling_tail_fixture((80,96,112,128,160,224,320),96)
+                opener, successor, next_track = tracks[0], tracks[2], tracks[3]
+                order = [opener,successor,next_track]
+                incumbent = next(cue for cue in successor['cueCandidates'] if cue['entryBeat']==96)
+                preferred = next(cue for cue in successor['cueCandidates'] if cue['entryBeat']==48)
+                preferred['entry']['levelVariationDb'] = .25
+                state['executionPlan']['orderIds'] = [opener['id']]
+                state['executionPlan']['applied'] = True
+                state['aiReview']['selections'] = state['aiReview']['selections'][:1]
+                state['aiReview']['transitions'] = []
+                state['order'] = order[:1]
+                queued['tracks'] = order[:2]
+                if ownership=='operator':
+                    queued['sourceById'][successor['id']] = 'operator'
+                elif ownership=='pinned':
+                    state['setPins'] = [successor['id']]
+                elif ownership=='explicit cue':
+                    queued['cueChoices'] = [{'trackId':successor['id'],'windowId':incumbent['id'],'reason':'Approved cue'}]
+                elif ownership=='applied':
+                    previously_applied = cp.complete_background_queue(state,order[:2],[],queued['reason'],1)
+                    previously_applied['executionPlan']['applied'] = True
+                    previously_applied['aiReview']['selections'][1]['provisionalCadence'] = True
+                    state.update(**previously_applied,order=order[:2],setlist={'sourceById':{successor['id']:'planner'}})
+                    queued.update(tracks=order,rollingTrackId=next_track['id'],sourceById={next_track['id']:'planner'})
+
+                measured = [next_track] if ownership=='applied' else []
+                _, prepared = session.fit_background_tracks(state,queued,queued['tracks'],measured,1)
+                plan = prepared['executionPlan']
+                self.assertEqual(plan['selections'][0]['id'],state['aiReview']['selections'][0]['candidateId'])
+                choice = plan['selections'][1]
+                self.assertEqual(choice['id'],preferred['id'] if ownership=='automatic' else incumbent['id'])
+                if ownership!='automatic':
+                    continue
+                self.assertTrue(prepared['aiReview']['selections'][1]['provisionalCadence'])
+                queued.update(tracks=order,rollingTrackId=next_track['id'],sourceById={next_track['id']:'planner'})
+                state.update(**prepared,order=order[:2],index=1,setlist={'sourceById':{successor['id']:'planner'}})
+                _, extended = session.fit_background_tracks(state,queued,order,[next_track],2)
+                plan = extended['executionPlan']
+                self.assertEqual(plan['selections'][1],choice)
+                self.assertEqual(plan['tempoSchedule'][1]['durationBeats'],0)
+                current = {'id':successor['id'],'bpm':120,'beatPosition':choice['entryBeat']+75}
+                applied = {**extended,'index':1,'executionPlan':{**plan,'applied':True}}
+                for fade in (8,16):
+                    timing = copilot_commands.retime(applied,current,fade,entry_interval=60,actual_entry=choice)
+                    self.assertAlmostEqual(timing['plannedEntryInterval'],60)
+
     def test_rolling_tail_scores_only_fades_the_replayed_outros_can_support(self):
         session = DJSession(threading.Lock())
         self.addCleanup(session.crate.close)

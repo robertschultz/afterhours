@@ -66,6 +66,9 @@ VOICE_STOP_EVIDENCE_SECONDS = .15
 MIXER_ARM_DIAGNOSTIC_MAX_AGE = 2
 CUE_DURATION_MATCH_SECONDS = .05
 MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
+MIN_ENTRY_CADENCE_SECONDS = 30
+MAX_ENTRY_CADENCE_SECONDS = 300
+MAX_ENTRY_CADENCE_INTERVALS = 8
 
 
 SCOPED_DRAFT_CHOICES = ('genreRedirectScope','genreTrajectoryScope','ordinaryTailScope','timedReserveScope')
@@ -205,9 +208,11 @@ def validate_order(ids, candidates, max_tempo_shift=8, seconds=30, tempo_targets
 
 def validate_entry_cadence(value):
     if value is not None and (
-            not isinstance(value, list) or not 1 <= len(value) <= 8
-            or any(type(seconds) is not int or not 30 <= seconds <= 180 for seconds in value)):
-        raise ValueError('Choose one to eight entry intervals between 30 and 180 seconds.')
+            not isinstance(value, list) or not 1 <= len(value) <= MAX_ENTRY_CADENCE_INTERVALS
+            or any(type(seconds) is not int or not MIN_ENTRY_CADENCE_SECONDS <= seconds <= MAX_ENTRY_CADENCE_SECONDS
+                   for seconds in value)):
+        raise ValueError(f'Choose one to eight entry intervals between {MIN_ENTRY_CADENCE_SECONDS} and '
+                         f'{MAX_ENTRY_CADENCE_SECONDS} seconds.')
     return value
 
 
@@ -697,7 +702,7 @@ class DJSession:
             request = {'expected':copy.deepcopy(expected), 'receipt':receipt,
                        'decks':(cued['deck'], deck_rotation.following(cued['deck'], self.decks)),
                        'command':copy.deepcopy(control.get('command')),
-                       'expiresAt':time.monotonic()+min(240, max(30, remaining+30))}
+                       'expiresAt':time.monotonic()+min(MAX_ENTRY_CADENCE_SECONDS+60, max(30, remaining+30))}
             self.pending_cadence = request
             self.cadence_requests[request_id] = request
             if len(self.cadence_requests)>32:
@@ -5163,7 +5168,8 @@ class DJSession:
         try:
             entry_cadence = validate_entry_cadence([int(item) for item in cadence_setting.split(',')]) if cadence_setting else None
         except ValueError as error:
-            raise ValueError('Set ROLLING_ENTRY_CADENCE to one to eight comma-separated intervals between 30 and 180 seconds.') from error
+            raise ValueError(f'Set ROLLING_ENTRY_CADENCE to one to eight comma-separated intervals between '
+                             f'{MIN_ENTRY_CADENCE_SECONDS} and {MAX_ENTRY_CADENCE_SECONDS} seconds.') from error
 
         with self.lock:
             state=self.state

@@ -201,6 +201,24 @@ class QueueControlTests(unittest.TestCase):
 
 
 class AgentTests(unittest.TestCase):
+    def test_approved_model_cadence_schema_matches_the_five_minute_engine_limit(self):
+        from hyphy_engine.dj_agent import planning_request, validate_decision
+
+        packet = {'reason':'operator message','operatorRequest':{
+            'id':'long-cadence','role':'user','text':'Change the interval to three and a half minutes, then five.'},
+            'cadencePolicy':{'requestId':'long-cadence'}}
+        payload,_ = planning_request(packet)
+        properties = json.loads(payload)['text']['format']['schema']['properties']
+        cadence = properties['cadenceChange']['anyOf'][1]['properties']
+        self.assertEqual(cadence['requestId']['enum'],['long-cadence'])
+        self.assertEqual(cadence['intervalsSeconds']['maxItems'],8)
+        self.assertEqual(cadence['intervalsSeconds']['items'],{'type':'integer','minimum':30,'maximum':300})
+        proposal = {**decision(),'cadenceChange':{'requestId':'long-cadence','intervalsSeconds':[210,300]}}
+        self.assertEqual(validate_decision(proposal,Session().snapshot())['cadenceChange']['intervalsSeconds'],[210,300])
+        proposal['cadenceChange']['intervalsSeconds'] = [301]
+        with self.assertRaisesRegex(ValueError,'30 and 300 seconds'):
+            validate_decision(proposal,Session().snapshot())
+
     def test_planner_distinguishes_track_cadence_seconds_from_blend_beats(self):
         s=Session();s.update(secondsPerTrack=30,executionPlan={'secondsBetweenEntries':30,'transitions':[{'fadeBeats':16},{'fadeBeats':32}]})
         timing=music_context(s.snapshot())['timing']

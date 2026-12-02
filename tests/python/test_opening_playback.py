@@ -1113,7 +1113,8 @@ class OpeningTests(unittest.TestCase):
                 self.assertTrue(session.state['telemetry']['decks'][0]['playing'])
 
     def test_curated_opening_binds_optional_cadence_before_start(self):
-        for value, expected in (('', None), ('30, 60', [30, 60]), ('20,60', None), ('bad', None)):
+        for value, expected in (('', None), ('30, 60', [30, 60]), ('210,300', [210,300]),
+                                ('20,60', None), ('301',None), ('bad', None)):
             with self.subTest(value=value):
                 session, report, trace, *_ = self.forrest_opening()
                 selection_id = identity('netsearch://bp101')

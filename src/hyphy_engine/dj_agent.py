@@ -21,7 +21,8 @@ from urllib.error import HTTPError, URLError
 from hyphy_engine import ai_mix
 from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.catalog import search_terms
-from hyphy_engine.vdj_session import validate_entry_cadence, validate_order, song_identity, TempoFitError
+from hyphy_engine.vdj_session import (MIN_ENTRY_CADENCE_SECONDS, MAX_ENTRY_CADENCE_SECONDS, MAX_ENTRY_CADENCE_INTERVALS,
+                                     validate_entry_cadence, validate_order, song_identity, TempoFitError)
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine import tempo_planner
 from hyphy_engine import music_facts
@@ -85,8 +86,8 @@ SCHEMA = ai_mix.obj({
         'requestId':STR,'action':{'type':'string','enum':['hold','resume']}})]},
     'genreRedirect':{'anyOf':[{'type':'null'},ai_mix.obj({'requestId':STR,'genre':STR})]},
     'cadenceChange':{'anyOf':[{'type':'null'},ai_mix.obj({
-        'requestId':STR,'intervalsSeconds':{'type':'array','minItems':1,'maxItems':8,
-            'items':{'type':'integer','minimum':30,'maximum':180}}})]},
+        'requestId':STR,'intervalsSeconds':{'type':'array','minItems':1,'maxItems':MAX_ENTRY_CADENCE_INTERVALS,
+            'items':{'type':'integer','minimum':MIN_ENTRY_CADENCE_SECONDS,'maximum':MAX_ENTRY_CADENCE_SECONDS}}})]},
     'playbackAction':{'anyOf':[{'type':'null'},ai_mix.obj({'requestId':STR,'action':{'type':'string','enum':['start-now']}})]},
     'sessionScope':{'anyOf':[{'type':'null'},ai_mix.obj({'mode':{'type':'string','enum':['ongoing','finite','clarify']},'message':STR})]},
     'sessionPlan':prompt_plan.SCHEMA,

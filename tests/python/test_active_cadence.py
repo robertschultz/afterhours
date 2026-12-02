@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from hyphy_engine import copilot_commands, cue_planner
-from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.vdj_session import DJSession, validate_entry_cadence
 
 
 def deck_reading(index, beat=20):
@@ -175,6 +175,63 @@ class ActiveCadenceTests(unittest.TestCase):
         self.assertIsNone(session.service_cadence(deck_reading(1), retained, 0))
         self.assertIn('No verified full blend fits', session.state['cadenceControl']['message'])
         self.assertEqual(session.state['timing'], retained)
+
+    def test_accepts_long_intervals_only_on_their_measured_exit(self):
+        self.assertEqual(validate_entry_cadence([30,210,300]),[30,210,300])
+        for invalid in ([],[29],[301],[300.0],[True],[30]*9):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError,'30 and 300 seconds'):
+                validate_entry_cadence(invalid)
+
+        for interval in (210,300):
+            for evidence in ('replay','unverified','too short'):
+                with self.subTest(interval=interval,evidence=evidence):
+                    session = running()
+                    self.addCleanup(session.crate.close)
+                    source = session.state['analysis']['tracks'][1]
+                    cue, = source['cueCandidates']
+                    target = 4+interval*2
+                    if evidence!='too short':
+                        source.update(duration=interval+40)
+                        source['cueCandidates'].append({**cue,'id':'verified-late-exit',
+                            'exitBeat':target,'exitSeconds':target/2,
+                            'endBeat':target+16,'endSeconds':(target+16)/2,'replayVerified':evidence=='replay'})
+                    else:
+                        source['duration'] = 96
+                    initial = session.state['timing'].copy()
+                    with patch.object(session,'send') as send:
+                        receipt = self.request(session,[interval,30])
+                        self.assertEqual(receipt['status'],'pending')
+                        self.assertIsNone(session.service_cadence(deck_reading(0),initial,0))
+                        retained = following(session)
+                        changed = session.service_cadence(session.state['telemetry'],retained,0)
+                    send.assert_not_called()
+                    if evidence=='replay':
+                        pattern, anchor, timing = changed
+                        self.assertEqual((pattern,anchor),([interval,30],1))
+                        self.assertEqual((timing['mixAtBeat'],timing['fadeBeats']),(target,8))
+                        self.assertEqual(timing['requestedEntryInterval'],interval)
+                        self.assertEqual(timing['plannedEntryInterval'],interval)
+                    else:
+                        self.assertIsNone(changed)
+                        self.assertEqual(session.cadence_receipt(receipt['id'])['status'],'blocked')
+                        self.assertEqual(session.state['timing'],retained)
+
+    def test_change_waits_for_the_prepared_boundary_on_a_five_minute_record(self):
+        session = running()
+        self.addCleanup(session.crate.close)
+        session.state['entryCadence'] = [300,60]
+        session.state['timing'].update(mixAtBeat=604,endBeat=612,requestedEntryInterval=300)
+        source = session.state['analysis']['tracks'][1]
+        source['cueCandidates'].append({**source['cueCandidates'][0],'id':'verified-210-second-exit',
+            'exitBeat':424,'exitSeconds':212,'endBeat':440,'endSeconds':220})
+        with patch('hyphy_engine.vdj_session.time.monotonic',return_value=100) as clock:
+            self.request(session,[210,30])
+            self.assertGreater(session.pending_cadence['expiresAt'],390)
+            clock.return_value = 390
+            retained = following(session)
+            _,_,timing = session.service_cadence(session.state['telemetry'],retained,0)
+        self.assertEqual(session.cadence_receipt('new')['status'],'confirmed')
+        self.assertEqual(timing['plannedEntryInterval'],210)
 
     def test_exact_cancellation_supersession_and_conflicting_reuse(self):
         session = running()

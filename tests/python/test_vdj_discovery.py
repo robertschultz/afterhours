@@ -221,6 +221,7 @@ class QueueRevisionTests(unittest.TestCase):
     def test_ordinary_rolling_skips_only_the_exact_rejected_automatic_stream(self):
         s,original,_ = self.changed_preload()
         s.update(entryCadence=None, rollingQueue={'status':'ready'})
+        s.state['telemetry']['decks'][0].update(loaded=False,id=None)
         with (patch('hyphy_engine.cue_planner.verify_receipts'), patch.object(s,'send') as send,
               patch.object(s.availability,'record') as record):
             order,plan=s.substitute_rejected_preload(2)

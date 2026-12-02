@@ -4254,10 +4254,11 @@ class DJSession:
                 self.check()
                 if not timed:
                     try:
-                        _, incoming = copilot_commands.playing_pair(state)
+                        _, incoming = copilot_commands.playing_pair({**state,'order':order[:index]})
                     except ValueError as exc:
                         raise NativeStreamRejected('The playing deck changed while the next stream was rejected.') from exc
-                    if incoming.get('loaded') and incoming.get('id') != track_id:
+                    if not (incoming.get('loaded') is False and not incoming.get('id')
+                            or incoming.get('loaded') is True and incoming.get('id') == track_id):
                         raise NativeStreamRejected('The incoming deck changed while its stream was rejected.')
                 reason = f"{rejected['title']} was rejected by the playback software. Keeping the playing track and refitting the remaining queue."
             else:

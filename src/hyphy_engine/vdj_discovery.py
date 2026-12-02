@@ -255,8 +255,9 @@ class CatalogSearch:
             if message is None:
                 rows = 'row' if self.native_rows_read == 1 else 'rows'
                 recordings = 'recording' if self.matched == 1 else 'recordings'
+                candidates = 'candidate' if self.added == 1 else 'candidates'
                 message = (f'Catalog check read {self.native_rows_read} {rows}. '
-                           f'{self.matched} eligible {recordings}, {self.added} new candidates.')
+                           f'{self.matched} eligible {recordings}, {self.added} new {candidates}.')
                 labels = {'tempo':'tempo outside the window','catalogGenre':'outside the catalog genre',
                           'recordingIdentity':'recording ID mismatch','exactLead':'artist, title or edition mismatch',
                           'relatedArtistCredit':'related artist credit mismatch','alreadyPlayedOrQueued':'already played or queued'}

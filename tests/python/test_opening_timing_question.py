@@ -1,4 +1,5 @@
 """An ambiguous scene clock can prompt a question without playback authority."""
+from itertools import product
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -28,8 +29,8 @@ class OpeningTimingQuestionTests(unittest.TestCase):
             approved=approved,approve_preparation=True)
 
     def test_question_has_no_start_authority_until_the_same_operator_confirms_now(self):
-        for origin in ('typed','voice'):
-            with self.subTest(origin=origin):
+        for origin, answer in product(('typed','voice'),('Yes, now.','Play it now.')):
+            with self.subTest(origin=origin,answer=answer):
                 booth = self.booth(origin)
                 with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:fixtures.completed(work())),
                       patch.object(booth.session,'discover_more') as discover,
@@ -46,12 +47,12 @@ class OpeningTimingQuestionTests(unittest.TestCase):
                     repeat = self.turn(booth,origin,AMBIGUOUS)
                     self.assertEqual(repeat['clarification'],question['clarification'])
 
-                    confirmed = self.turn(booth,origin,'Play it now.',message='answer')
+                    confirmed = self.turn(booth,origin,answer,message='answer')
                     self.assertIsNone(confirmed['clarification'])
                     self.assertEqual(confirmed['playbackRequest']['id'],'answer')
                     self.assertTrue(confirmed['playbackRequest']['curatedOpening'])
                     operator = next(row for row in confirmed['messages'] if row['id']=='answer')
-                    self.assertEqual(operator['text'],'Play it now.')
+                    self.assertEqual(operator['text'],answer)
                     brief = booth.resolver.call_args.args[0]
                     self.assertIn('start now',brief.casefold())
                     self.assertIn('concrete loading bay after midnight',brief.casefold())
@@ -82,16 +83,46 @@ class OpeningTimingQuestionTests(unittest.TestCase):
                 elif case=='operator deck':
                     booth.session.update(telemetry={'decks':[{'deck':1,'playing':True}]})
                 origin = 'typed' if case=='other source' else 'voice'
-                answer = 'After midnight.' if case=='later' else 'Play it now.'
+                answer = 'After midnight.' if case=='later' else 'Yes, now.'
                 with (patch('hyphy_engine.curated_opening.begin',side_effect=AssertionError('No curation from this answer')),
                       patch.object(booth.session,'discover_more') as discover,
                       patch.object(booth.session,'start_rolling_opening') as start):
                     response = self.turn(booth,origin,answer,message='answer',approved=case!='unapproved')
                     self.assertIsNone(response['clarification'])
                     self.assertIsNone(response['playbackRequest'])
+                    if case!='later':
+                        self.assertIn('no longer active',response['messages'][-1]['text'])
                     booth.resolver.assert_not_called()
                     discover.assert_not_called()
                     start.assert_not_called()
+
+    def test_voice_question_requires_a_current_operator_talk_allowance(self):
+        booth = self.booth('voice')
+        booth.agent.disable()
+        booth.agent.enable(True, seconds=60, requests=5, talk=False)
+        with (patch('hyphy_engine.dj_agent.threading.Thread') as worker,
+              patch.object(booth.session,'discover_more') as discover,
+              patch.object(booth.session,'start_rolling_opening') as start):
+            reply = self.turn(booth,'voice',AMBIGUOUS)
+            self.assertIsNone(reply['clarification'])
+            self.assertIsNone(reply['playbackRequest'])
+            self.assertIsNone(booth.agent.opening_timing_question)
+            self.assertFalse(any('planning a set for later' in message['text'] for message in reply['messages']))
+            self.assertFalse(worker.call_args.kwargs['args'][0].get('canRequestStart'))
+            discover.assert_not_called()
+            start.assert_not_called()
+
+    def test_talk_question_expires_with_its_shorter_assigned_turn(self):
+        booth = self.booth('voice')
+        reply = self.turn(booth,'voice',AMBIGUOUS)
+        self.assertEqual(reply['clarification']['expiresAt'],booth.agent.deadline)
+        booth.now = reply['clarification']['expiresAt']
+        self.assertIsNone(booth.agent.snapshot()['clarification'])
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=AssertionError('Expired Talk turn')),
+              patch.object(booth.session,'discover_more') as discover):
+            refused = self.turn(booth,'voice','Yes, right now.',message='expired-yes')
+            self.assertIsNone(refused['playbackRequest'])
+            discover.assert_not_called()
 
     def test_stop_keeps_its_ordinary_transport_path_and_retires_the_question(self):
         for origin in ('typed','voice'):

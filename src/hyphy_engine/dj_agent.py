@@ -1120,7 +1120,11 @@ class DJAgent:
 
     def current_opening_timing_question(self, session, pending=None):
         pending = self.opening_timing_question if pending is None else pending
-        if not pending or self.clock()>=pending['expiresAt']:
+        now = self.clock()
+        if not pending or now>=pending['expiresAt']:
+            return None
+        allowance = self._operator_allowance
+        if pending['source']=='voice' and (not allowance.talk or not allowance.remaining or now>=allowance.deadline):
             return None
         control = session.get('copilot') or {}
         latest = next((m for m in reversed(self.state['messages']) if m['role']=='user'),None)
@@ -1129,8 +1133,7 @@ class DJAgent:
         if (current!=pending['authority'] or not latest or latest['id']!=pending['requestId']
                 or latest['source']!=pending['source'] or session.get('active') or session.get('resumeBlocked')
                 or not playback_requests.idle_decks(session) or self.playback_pending() or self.curated_job
-                or control.get('held') or (control.get('command') or {}).get('status')=='pending'
-                or pending['source']=='voice' and not self._operator_allowance.talk):
+                or control.get('held') or (control.get('command') or {}).get('status')=='pending'):
             return None
         return pending
 
@@ -1847,11 +1850,12 @@ class DJAgent:
                 timing = self.current_opening_timing_question(timing_state)
                 former_timing = self.opening_timing_question
                 self.opening_timing_question = None
+                talk_authorized = voice_start and not self._external_allowance and self._operator_allowance.talk
                 permitted = (approved is True and surface in (None,'set') and
-                             (source=='voice' and voice_start or source=='typed' and approve_preparation is True))
+                             (talk_authorized or source=='typed' and approve_preparation is True))
                 answer = playback_requests.normalized_intent(text) or ''
                 immediate = re.fullmatch(r'(?:(?:start|play|begin)(?: (?:it|the set|the music))?|put (?:it|the music) on) '
-                                         r'(?:right )?now',answer)
+                                         r'(?:right )?now',answer) or answer in ('now','right now')
                 if (former_timing and source in ('typed','voice') and immediate
                         and queue_mode in ('steer','fresh-start')):
                     with self.session.lock:
@@ -1884,8 +1888,11 @@ class DJAgent:
                     self.opening_timing_reply(text,message_id,source,question)
                     authority = (timing_state['id'],self.generation,self.state['revision'],
                                  dj_settings.selection_epoch(timing_state),getattr(self.session,'_transport_generation',None))
+                    expires_at = self.clock()+90
+                    if source=='voice':
+                        expires_at = min(expires_at,self._operator_allowance.deadline)
                     self.opening_timing_question = {'kind':'opening-timing','requestId':message_id,'source':source,
-                        'question':question,'sessionId':timing_state['id'],'expiresAt':self.clock()+90,
+                        'question':question,'sessionId':timing_state['id'],'expiresAt':expires_at,
                         'authority':authority,'confirmedBrief':timing_brief}
                     self.save()
                     return self.snapshot()

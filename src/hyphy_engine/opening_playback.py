@@ -4,7 +4,7 @@ Runs inside the session's sole OSC worker. A/B stay under that owner while
 the existing isolated Deck 3 mailbox measures the opening pair. No model
 request, audible-deck scan, speculative transition, or repeated Play occurs.
 """
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import copy
 import queue
 import threading
@@ -470,8 +470,14 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
         if any(number(s.read(client,'deck_number',deck),1,4)!=deck for deck in single_roster):
             raise BridgeError('The physical deck roster could not be verified before opening playback.')
 
-    def require_paused_opening():
-        if (not folder_id or s.catalog.folder(client)['id']!=folder_id):
+    def require_paused_opening(stage):
+        from hyphy_engine.vdj_catalog import search_root_class
+
+        observed = s.catalog.folder(client).get('id') if folder_id else None
+        if not folder_id or observed!=folder_id:
+            with suppress(Exception):
+                s.event('The opening catalog changed before the next native action.', 'opening-folder',
+                        stage=stage, expectedRoot=search_root_class(folder_id), observedRoot=search_root_class(observed))
             raise BridgeError('The browser folder changed before the opening. The selected recording was kept paused.')
         if (as_bool(s.read(client,'automix'))
                 or any(as_bool(s.read(client,'playing',deck)) for deck in single_roster)):
@@ -493,12 +499,12 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
 
     def authorize_replacement_load():
         authorize_solo_opening()
-        require_paused_opening()
+        require_paused_opening('replacement-load')
         if (as_bool(s.read(client,'loaded',1))
                 and s.read(client,'selection_id',1)!=replaces_rejected):
             raise BridgeError('The paused deck changed after the rejected opening. No replacement was loaded.')
 
-    if single:require_paused_opening()
+    if single:require_paused_opening('load')
     policy=snapshot.get('setlist') or {}
     can_omit=policy.get('allowReorder',True) and not policy.get('lockedIds')
     mixing_only=(snapshot.get('copilot') or {}).get('mode')=='mix'
@@ -534,7 +540,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             if single:
                 with s.lock:
                     authorize_solo_opening()
-                    require_paused_opening()
+                    require_paused_opening('rejected-load')
                     startup.update(status='blocked',rejectedLoad={
                         'trackId':first['id'],'selectionId':first['engine']['selection_id'], 'folderId':folder_id,
                     })
@@ -548,7 +554,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             order.pop(0)
     first=order[0]
     def guarded_opening(**options):
-        require_paused_opening()
+        require_paused_opening('prepare-cue' if options.get('actions') else 'play')
         with s.preparation_authority(authorize_solo_opening):
             dispatch_opening(selection_id=first['engine']['selection_id'],folder_id=folder_id,
                 deck_count=len(single_roster),level=(s.mixer.baselines.get(1) or {}).get('level'),

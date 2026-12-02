@@ -15,7 +15,7 @@ from hyphy_engine.native_recording import ExactRecording, NativeRecordings
 from hyphy_engine.playback import PlaybackReadTimeout
 from test_native_recording import database
 from hyphy_engine.vdj_catalog import (identity, paused_load_target, load_exact_recording, dispatch_exact_load,
-                         ExactRestoreCleanupUnconfirmed, PausedTargetChanged)
+                         ExactRestoreCleanupUnconfirmed, ExactRestoreFolderChanged, PausedTargetChanged)
 from hyphy_engine.vdj_session import DJSession, Cancelled, RecordingLookupIncomplete, TimedRefillRevoked
 
 
@@ -496,6 +496,70 @@ class ExactRestoreTests(unittest.TestCase):
             return result
         job.request = request
         return peer, job, helper
+
+    def test_spare_exact_restore_reports_each_folder_check_without_loading(self):
+        for checkpoint in ('before-target', 'before-dispatch'):
+            with self.subTest(checkpoint=checkpoint):
+                session = self.session()
+                peer, job, helper = self.background(session=session)
+                job.exact_preparation = ExactRecording(identity(LOCATOR), LOCATOR)
+                helper.loader = session.loader
+                changed = 'synthetic:/private-operator-folder'
+
+                def move_browser():
+                    peer.values['get_browsed_folder_path'] = changed
+                    if checkpoint == 'before-dispatch':
+                        session.folder = {'id': identity(changed)}
+                        session.catalog_job = SimpleNamespace(done=False,service_navigation=('prior-root',10))
+
+                read = peer.query
+
+                def query(script, kind=None):
+                    if script == 'automix' and checkpoint == 'before-dispatch':
+                        move_browser()
+                    return read(script, kind)
+
+                if checkpoint == 'before-target':
+                    peer.after_stage = move_browser
+                peer.query = query
+                with self.assertRaisesRegex(BridgeError, 'catalog folder changed'):
+                    job.load(helper, peer, TRACK, 3)
+                self.assertFalse(peer.sent)
+                self.assertEqual(len(peer.stages), 1)
+                self.assertEqual(peer.variables['$hyphy_engine_restore_3'], '0.0')
+                self.assertEqual(job.load_dispatches, 0)
+                self.assertIsNone(job.requested_load)
+                details = session.state['events'][-1]['restoreScope']
+                self.assertEqual(details['checkpoint'], checkpoint)
+                pending = checkpoint == 'before-dispatch'
+                self.assertEqual(details['requestedFolderMatchesSession'], not pending)
+                self.assertEqual(details['observedFolderMatchesSession'], pending)
+                self.assertEqual(details['knownRootNavigationPending'], pending)
+                self.assertTrue(details['emptyTargetRequired'])
+                self.assertFalse(details['recordingFolderMatchesRequest'])
+                self.assertNotIn(changed, str(details))
+                self.assertNotIn(LOCATOR, str(details))
+
+    def test_spare_exact_restore_preserves_folder_refusal_if_diagnostics_fail(self):
+        query_counts = []
+        for diagnostic_error in (None, RuntimeError('Event sink unavailable')):
+            with self.subTest(diagnostic_error=diagnostic_error):
+                session = self.session()
+                peer, job, helper = self.background(session=session)
+                job.exact_preparation = ExactRecording(identity(LOCATOR), LOCATOR)
+                helper.loader = session.loader
+                peer.after_stage = lambda: peer.values.update(get_browsed_folder_path='synthetic:/changed')
+                peer.query = Mock(wraps=peer.query)
+                with patch.object(job, 'record_restore_scope', side_effect=diagnostic_error) as diagnose:
+                    with self.assertRaisesRegex(ExactRestoreFolderChanged, 'catalog folder changed') as raised:
+                        job.load(helper, peer, TRACK, 3)
+                self.assertEqual(raised.exception.checkpoint, 'before-target')
+                self.assertIs(diagnose.call_args.args[1], raised.exception)
+                self.assertFalse(peer.sent)
+                self.assertEqual(job.load_dispatches, 0)
+                self.assertEqual(peer.variables['$hyphy_engine_restore_3'], '0.0')
+                query_counts.append(peer.query.call_count)
+        self.assertEqual(query_counts[0], query_counts[1])
 
     def test_spare_same_folder_prefers_exact_provider_locator_over_browser_selection(self):
         beatport, apple_music = 'netsearch://bp317', 'netsearch://ap9317'

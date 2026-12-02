@@ -979,6 +979,11 @@ class OpeningTests(unittest.TestCase):
                 if outcome=='changed native folder':
                     self.assertFalse(active_receipts)
                     self.assertIn('browser folder changed',state['message'])
+                    [diagnostic]=[row for row in state['events'] if row['kind']=='opening-folder']
+                    self.assertEqual({name:diagnostic[name] for name in ('stage','expectedRoot','observedRoot')},
+                                     {'stage':'load','expectedRoot':'beatport','observedRoot':'apple-music'})
+                    self.assertNotIn(folder_id,str(diagnostic))
+                    self.assertNotIn(expected_locator,str(diagnostic))
                     self.assertEqual(trace,[])
                     continue
                 if outcome in ('foreign before cue','foreign before Play','folder before Play'):

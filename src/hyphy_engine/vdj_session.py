@@ -5569,6 +5569,7 @@ class DJSession:
                         return None
                     cadence_scope = timed_reserve_scope(self.state, self.folder)
                     ordinary_scope = None if pending.get('entryCadence') else ordinary_tail_scope(self.state,self.folder)
+                    continuation_scope = self.timed_play_retry_scope(), self._transport_generation
                 tracks = queued.get('partialTracks') or queued['tracks']
                 prepared = queued.get('partialPrepared') or queued['prepared']
                 protected = max(index+1, len(queued['protectedIds']))
@@ -5591,27 +5592,35 @@ class DJSession:
                 early_successor = (index==0 and ('openingPair' in reserve_scope
                     or source.get('cuePreparationScope')==cue_planner.FIRST_SUCCESSOR_CUE_SCOPE))
                 refined = False
+                short_exit_target = None
 
                 def choose_exit(outgoing):
-                    return copilot_commands.retime(candidate, outgoing, next_recipe['fadeBeats'],
+                    fade = next_recipe['fadeBeats']
+                    latest = None
+                    if short_exit_target is not None:
+                        runway = self.recording_preparation_runway(outgoing['id'],outgoing)
+                        latest = outgoing['beatPosition'] + runway*outgoing['bpm']/60 - fade
+                    return copilot_commands.retime(candidate, outgoing, fade,
                         entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor) if entry_cadence else None,
                         actual_entry=actual_entry, elapsed_loop_seconds=elapsed_loop_seconds, continuation=True,
-                        minimum_exit_beat=self.tempo_ramp.reserved_exit if self.tempo_ramp else None)
+                        minimum_exit_beat=self.tempo_ramp.reserved_exit if self.tempo_ramp else None,latest_beat=latest)
 
                 def revision_is_current():
                     self.check()
                     control = self.state['copilot']
                     current = self.state.get('queuedUpdate') or {}
                     return (current.get('id') == queued['id'] and self.queue_revision_authorized(current)
-                            and not control['held'] and (control.get('command') or {}).get('status') != 'pending')
+                            and not control['held'] and (control.get('command') or {}).get('status') != 'pending'
+                            and (short_exit_target is None or (self.timed_play_retry_scope(),
+                                 self._transport_generation)==continuation_scope))
 
                 def recovery_is_current(grid_change):
                     return (revision_is_current()
                             and (not grid_change or timed_reserve_scope(self.state, self.folder) == cadence_scope)
                             and (not ordinary_scope or ordinary_scope == ordinary_tail_scope(self.state,self.folder)))
 
-                def prepare_current(operation,*args,first_successor=False,**kwargs):
-                    scoped = (queued.get('timedScope') or
+                def prepare_current(operation,*args,first_successor=False,target_witness=None,**kwargs):
+                    scoped = (target_witness is not None or queued.get('timedScope') or
                               automatic_queue_revision(queued) and getattr(self.loader,'supports_scoped_load',False) is True)
                     if not scoped:
                         return operation(*args,**kwargs)
@@ -5624,13 +5633,14 @@ class DJSession:
                             if first_successor and (not self.first_successor_rearm(current,next_track,index)
                                     or current['timedReserveScope']['openingPair']!=opening_pair):
                                 raise TimedRefillRevoked('The first successor no longer owns automatic cue preparation.')
-                            if keep_loaded and (as_bool(self.read(client,'playing',incoming))
-                                                or not self.matches_recording(client,next_track,incoming)):
-                                raise PausedTargetChanged('The paused recording changed during metadata recovery.')
+                            recheck_paused = keep_loaded or short_exit_target is not None and target_witness is None
+                            if recheck_paused and (as_bool(self.read(client,'playing',incoming))
+                                                   or not self.matches_recording(client,next_track,incoming)):
+                                raise PausedTargetChanged('The paused recording changed during handoff preparation.')
 
                     trace = first_successor and os.getenv('HYPHY_FIRST_SUCCESSOR_TRACE')=='1'
                     with self.preparation_authority(require_continuation_revision,trace_first_successor=trace,
-                                                    first_successor_target=opening_pair if first_successor else None):
+                                                    first_successor_target=opening_pair if first_successor else target_witness):
                         if not trace:
                             return operation(*args,**kwargs)
                         with self.first_successor_load_span('paused-cue-preparation',incoming):
@@ -5649,10 +5659,53 @@ class DJSession:
                 try:
                     current_pair = {**pending,'telemetry':reading}
                     if early_successor:
-                        outgoing, _ = self.require_first_successor_pair(current_pair,opening_pair)
+                        outgoing, paused = self.require_first_successor_pair(current_pair,opening_pair)
                     else:
-                        outgoing, _ = copilot_commands.playing_pair(current_pair)
-                    choose_exit(outgoing)
+                        outgoing, paused = copilot_commands.playing_pair(current_pair)
+                    try:
+                        choose_exit(outgoing)
+                    except copilot_commands.NoVerifiedHandoff:
+                        # Try the same measured recording before any Load or arm.
+                        with self.lock:
+                            if not revision_is_current():
+                                return None
+                            live = self.state['queuedUpdate']
+                            previous = self.state['transitions'][-1] if self.state['transitions'] else {}
+                            owned_paused = (paused.get('loaded') is False and not paused.get('id')
+                                or index > 0 and paused.get('loaded') is True and previous.get('verified') is True
+                                and paused.get('id')==order[index-1]['id']==previous.get('from')
+                                and outgoing['id']==previous.get('to'))
+                            if (early_successor or keep_loaded or not rows or next_recipe['fadeBeats']!=16
+                                    or self.decks!=deck_rotation.TWO or not self.native_analysis or not (self.folder or {}).get('id')
+                                    or next_recipe['technique']!='restrained-bass-swap'
+                                    or len(tracks)!=index+2 or len(live['tracks'])!=len(tracks)
+                                    or live.get('mixTransitions') or live.get('cueChoices') or live.get('tempoTargets')
+                                    or self.state.get('tempoTargets') or self.state.get('resumeBlocked')
+                                    or not self.state.get('rollingQueue') or dj_settings.lead(self.state)!='all'
+                                    or not self.state['setlist']['allowReorder'] or not owned_paused
+                                    or not self.owns_timed_play_window(continuation_scope[0][0],(active,incoming))
+                                    or (self.timed_play_retry_scope(),self._transport_generation)!=continuation_scope
+                                    or not unprotected_automatic_choice(self.state,live,next_track['id'],keep_siblings=True)
+                                    or getattr(self.loader,'supports_exact_automatic_preparation',False) is not True
+                                    or getattr(self.loader,'supports_scoped_load',False) is not True
+                                    or getattr(self.loader,'supports_atomic_target',False) is not True
+                                    or self.loader.automatic_preparation_handle(next_track) is None):
+                                raise
+                        short_exit_target = [active,incoming,paused.get('id'),paused['loaded']]
+                        prepared['aiReview']['transitions'][index].update(blendBeats=8,
+                            reason='The later measured exit supports an eight-beat blend.')
+                        prepared['analysis']['frozenTempo'] = copy.deepcopy(rows)
+                        short_plan = cue_planner.compile_plan(prepared['aiReview'],prepared['analysis'],tracks,
+                            pending['secondsPerTrack'],pending['mixStyle'])
+                        if (short_plan.get('tempoSchedule') != rows
+                                or short_plan['selections'] != candidate_plan['selections']):
+                            raise
+                        prepared['executionPlan'] = short_plan
+                        candidate_plan = {**short_plan,'applied':True}
+                        candidate['executionPlan'] = candidate_plan
+                        next_recipe = copy.deepcopy(short_plan['transitions'][index])
+                        choose_exit(outgoing)
+                        refined = True
                     self.verify_analysis_receipts({'tracks': prepared['analysis']['tracks'][index:index+2]})
                     with self.lock:
                         if not revision_is_current():
@@ -5663,7 +5716,8 @@ class DJSession:
                     try:
                         prepare_current(ready,client,next_track,incoming,target,index+1,override=candidate_plan,
                                         effective_tempo=current_flat_tempo,first_successor=early_successor,
-                                        measured_rearm=early_successor,keep_loaded=keep_loaded)
+                                        measured_rearm=early_successor or short_exit_target is not None,
+                                        keep_loaded=keep_loaded,target_witness=short_exit_target)
                     except (CueGridOriginChanged, TrackMetadataChanged) as correction:
                         with self.lock:
                             if not revision_is_current():
@@ -5825,7 +5879,11 @@ class DJSession:
                     self.update(copilotTargets=self.mixer.targets())
                     self.event(f"{next_recipe['label']} prepared · {next_recipe['reason']}", 'technique')
                     self.event(next_recipe['leadControlNote'], 'technique')
-                self.event('Upcoming tracks are ready. Using the verified exit on the playing recording.', 'timing')
+                if short_exit_target is not None:
+                    self.event('Using a later verified exit with an eight-beat blend.', 'timing',
+                               stage='shorter-rolling-handoff',mixAtBeat=next_window['mixAtBeat'])
+                else:
+                    self.event('Upcoming tracks are ready. Using the verified exit on the playing recording.', 'timing')
                 return revised, fresh, next_recipe, next_window
 
             def advance_verified_track(incoming, expected):

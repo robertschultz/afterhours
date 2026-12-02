@@ -6121,8 +6121,10 @@ class DJSession:
                                 physical = self.recording_preparation_runway(track['id'],current)
                                 explicit_retry_deadline = observed_at + min(exit_runway,physical)
                                 options['tail_runway'] = max(0,explicit_retry_deadline-now)
-                                rolling.rearm_held_explicit_genre_tail(self,current,options['tail_runway'])
-                        rolling.tick(self,discovery_slack,**options)
+                        if explicit_retry_deadline is not None:
+                            rolling.tick_explicit_genre_tail(self,current,discovery_slack,**options)
+                        else:
+                            rolling.tick(self,discovery_slack,**options)
                     catalog_options = {'lookahead_seconds':lookahead_slack-(time.monotonic()-observed_at)}
                     if isinstance(getattr(self.catalog_job,'timed_tail_retry_scope',None),tuple):
                         catalog_options['explicit_retry_deadline'] = explicit_retry_deadline

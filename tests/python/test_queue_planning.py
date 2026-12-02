@@ -2488,6 +2488,31 @@ class QueuePlanningTests(unittest.TestCase):
             send.assert_not_called()
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_audio_worker_rearm_does_not_spend_stale_nominal_budget_in_the_same_slice(self):
+        session = self.session
+        roller,native,page = self.exhausted_explicit_genre_tail(penultimate=True)
+        roller.tick(session,45)
+        self.assertEqual(session.state['rollingQueue'],{'status':'held'})
+        session.update(index=1)
+        current = {'id':native['b']['id'],'position':16,'beatPosition':33,'bpm':125,'playing':True}
+        clock = [100.]
+        with (patch('hyphy_engine.rolling_queue.monotonic',side_effect=lambda:clock[0]),
+              patch.object(roller,'tick',wraps=roller.tick) as tick):
+            # The worker sampled nominal slack while Held, before this call can rearm.
+            roller.tick_explicit_genre_tail(session,current,22.674,lookahead_seconds=0,tail_runway=144)
+            tick.assert_not_called()
+            self.assertEqual(session.state['rollingQueue'],{'status':'searching','reason':'native-genre-tail-retry'})
+            self.assertIs(session.catalog_job,page)
+            clock[0] += 2
+            roller.tick_explicit_genre_tail(session,current,21,lookahead_seconds=0,tail_runway=142)
+            self.assertEqual(session.state['rollingQueue']['status'],'searching')
+            self.assertIs(session.catalog_job,page)
+            clock[0] += 7
+            roller.tick_explicit_genre_tail(session,current,135,lookahead_seconds=0,tail_runway=135)
+            self.assertIsNot(session.catalog_job,page)
+            self.assertEqual(session.catalog_job.terms,['Current Label'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_exhausted_explicit_genre_keeps_verified_runway_after_nominal_goal(self):
         from hyphy_engine.copilot_commands import continuation_runway
         session = self.session

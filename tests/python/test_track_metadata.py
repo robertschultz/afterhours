@@ -1,13 +1,23 @@
 """Normalization fixtures only; no real Beatport, VirtualDJ or audio access."""
 import json
 import unittest
-from hyphy_engine.track_metadata import FACT_FIELDS, WHEEL, finite_number, musical_key, vdj_track
+from hyphy_engine.track_metadata import FACT_FIELDS, WHEEL, finite_number, musical_key, repeats_work, vdj_track, work_history
 
 
 class TrackMetadataTests(unittest.TestCase):
     def raw(self, **changes):
         return {"id": "a" * 64, "folder": {"id": "b" * 64}, "title": "Synthetic mix",
                 "artist": "Fixture artist", "bpm": 128, "key": "Am", **changes}
+
+    def test_dated_remix_matches_the_same_work_only_with_a_shared_credit(self):
+        first = {'title':'I Believe','artist':'Celvin Rotane','remix':'Dub'}
+        remake = {'title':'I Believe 2008','artist':'Celvin Rotane','remix':'Rotane & Verdez Remix'}
+        self.assertTrue(repeats_work(remake, work_history([first])))
+        self.assertTrue(repeats_work(first, work_history([remake])))
+        edit = {'title':'I Believe 2008 (Radio Edit)','artist':'Celvin Rotane'}
+        self.assertTrue(repeats_work(edit, work_history([first])))
+        self.assertFalse(repeats_work({**remake,'artist':'Another Artist'}, work_history([first])))
+        self.assertFalse(repeats_work({**remake,'remix':'Original Mix'}, work_history([first])))
 
     def test_all_24_keys_round_trip_through_canonical_names(self):
         for mode, codes in WHEEL.items():

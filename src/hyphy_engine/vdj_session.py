@@ -412,7 +412,7 @@ class DJSession:
                   'agentDirection', 'genreRedirect', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
                   'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'maxTempoShift',
                   'genreTrajectory', 'genreTrajectoryDiscover',
-                  'rollingEra', 'curatorOpeningGenres', 'curatorOpeningArtist')
+                  'rollingEra', 'curatorOpeningGenres', 'curatorOpeningArtist', 'curatorNamedOpener', 'curatorOpeningStyleHints')
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
             selected['catalogFolder'] = self.folder
@@ -5258,6 +5258,8 @@ class DJSession:
                 if first_release:
                     state['order'][0]['firstRelease'] = copy.deepcopy(first_release)
                 state['curatorOpeningArtist'] = anchor
+                state.pop('curatorNamedOpener',None)
+                state.pop('curatorOpeningStyleHints',None)
                 return self.start(immediate=True,initialize_mixer=True,rolling_queue=True,startup_id=startup_id,
                                   _single_rolling_opener=True,
                                   **({'entry_cadence':entry_cadence} if entry_cadence else {}),
@@ -7199,6 +7201,8 @@ class DJSession:
             self._launch(work, 'loading')
             if not resume and not _single_rolling_opener:
                 self.state.pop('curatorOpeningArtist',None)
+                self.state.pop('curatorNamedOpener',None)
+                self.state.pop('curatorOpeningStyleHints',None)
             self.state.pop('scopedStop',None)
             self.state.pop('scopedStartCleanup',None)
             # The worker cannot update or execute while admission owns this lock.

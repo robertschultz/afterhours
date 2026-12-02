@@ -219,7 +219,8 @@ def relationships(track, anchors, played):
     return facts
 
 
-def rank_candidates(tracks, requested_style, anchors, recent, preferred, discovery=DISCOVERY, set_slot=None):
+def rank_candidates(tracks, requested_style, anchors, recent, preferred, discovery=DISCOVERY, set_slot=None,
+                    style_hints=()):
     """Weigh evidence and diversify supply without claiming that a candidate is loadable."""
     tracks=list(tracks)
     graph={}
@@ -243,6 +244,9 @@ def rank_candidates(tracks, requested_style, anchors, recent, preferred, discove
         score = (3 if requested_style and genre == requested_style else 0)
         if not requested_style and edges.get('sharedGenre'):
             score += 1.25
+        if style_hints and normalized(str(track.get('genre') or '').replace('&',' and ')) in style_hints:
+            score += .65
+            facts[track_id]['matchesOpeningStyleHint'] = True
         score += 1.2 if edges.get('sharedLabel') else 0
         score += .7 if edges.get('sharedArtists') else 0
         score += .8 if related_credit else 0

@@ -125,6 +125,14 @@ def requested_opening_genres(state):
     return tuple(genre for genre in genres if isinstance(genre, str) and genre.strip())
 
 
+def opening_style_hints(state):
+    if any(state.get(key) for key in ('curatorOpeningGenres','rollingEra','curatorGenrePhase',
+                                     'genreRedirect','genreTrajectory')):
+        return frozenset()
+    hints = state.get('curatorOpeningStyleHints')
+    return frozenset(genre for genre in hints if isinstance(genre,str)) if isinstance(hints,(list,tuple)) else frozenset()
+
+
 def curated_artist_name(value):
     if (isinstance(value,str) and 0<len(value.strip())<=120 and ';' not in value
             and all(character.isprintable() for character in value) and normalized(value)):
@@ -142,7 +150,8 @@ def unqualified_artist(state):
     requested_house_style = style_for(direction)
     if (EXPLICIT_ROTATION_LIMIT.search(direction) or GENRE_REDIRECT.fullmatch(direction)
             or literal_genre in DIRECTED_GENRES
-            or (requested_house_style and requested_house_style != style_for(artist))):
+            or (state.get('curatorNamedOpener') is not True and requested_house_style
+                and requested_house_style != style_for(artist))):
         return None
     return artist
 
@@ -349,7 +358,8 @@ def infer_artist_set_direction(seed, now, memory, constraints):
 
 
 def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints(), phase_genres=(),
-            requested_artist=None, infer_artist_genre=False, receipt=None, observed_genre=None):
+            requested_artist=None, infer_artist_genre=False, receipt=None, observed_genre=None,
+            named_native_fallback=False):
     """Translate the full existing queue into a Hyphy Curator continuation brief."""
     from hyphy_curator.catalog import ArtistRadio, Recording
     from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
@@ -403,9 +413,11 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
         now, prefix=prefix, max_new_tracks=4, search_budget=2-len(profile_attempts), excluded_queries=excluded,
         playback_feedback=feedback,
     )
-    if (len(plan.selections)==len(order) and observed_genre and not phase_genres
-            and not (infer_artist_genre and memory.artist_direction)):
-        observed = SetDirection('native-rolling-genre',(observed_genre,),brief.target_bpm)
+    fallback_genres = genres if named_native_fallback and style else ()
+    if not fallback_genres and observed_genre and not (infer_artist_genre and memory.artist_direction):
+        fallback_genres = (observed_genre,)
+    if len(plan.selections)==len(order) and fallback_genres and not phase_genres:
+        observed = SetDirection('native-rolling-genre',fallback_genres,brief.target_bpm)
         plan, _ = curator.refill(now,prefix=replace(prefix,direction=observed),max_new_tracks=4,search_budget=0,
                                  excluded_queries=excluded,playback_feedback=feedback)
     attempts = (*profile_attempts, *attempts)
@@ -799,6 +811,13 @@ class HyphyCuratorRefill:
             phase_options['requested_artist'] = requested_artist
         if artist_scope and self.lookup is propose:
             phase_options['infer_artist_genre'] = True
+            tail = snapshot[-1]
+            folder = (state.get('catalogFolder') or {}).get('id')
+            engine = tail.get('engine') or {}
+            if (state.get('curatorNamedOpener') is True and folder and engine.get('folder_id') == folder
+                    and exact_native_catalog_reference(tail['id'],tail.get('catalog'))
+                    and engine.get('selection_id') == recording_digest(tail['id'],namespace='virtualdj')):
+                phase_options['named_native_fallback'] = True
         if era or genres:
             candidates = tuple(state.get('candidates', ()) if not renewing_native else _native_candidates)
             unavailable = frozenset(row['trackId'] for row in state.get('recordingAvailability', ())

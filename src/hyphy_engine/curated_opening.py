@@ -25,6 +25,9 @@ MIN_DURATION_SECONDS = 45
 REISSUE_DURATION_TOLERANCE_SECONDS = 4
 REMASTER_SUFFIX = re.compile(r' (?:[0-9]{4} )?remaster(?:ed)?(?: [0-9]{4})?$')
 GENRE_COMPONENT = re.compile(r"[A-Za-z0-9]+(?:[ &'\-]+[A-Za-z0-9]+)*")
+UNSUPPORTED_GENRE_EXCLUSION = re.compile(
+    r'\b(?:no|not(?! only\b)|don t|dont|never|avoid|skip|without|except|excluding|'
+    r'anything but|everything but|other than|instead of|rather than|stay away from) (?:[^\W_]+ ){0,4}$')
 NATIVE_DISCO_COMPOSITE = 'nu disco disco'
 OPEN_WITH_RECORDING = re.compile(
     r'^(?:open|start|begin|kick off)(?: us (?:out|off)| (?:the )?(?:set|mix))? with (.+)$')
@@ -150,6 +153,9 @@ in genres. Put a genre specifically requested after the opener only in continuat
 null for continuation_genres when there is no separate follow-up style so the
 opening genre can carry through. Use an empty continuation_genres list when the
 speaker limits the genre to the opener or explicitly leaves the later style open.
+For a named recording separate genre requirements the speaker actually states
+from the genre the recording might belong to. A request for related artists or
+similar music does not itself require any specific genre tag.
 Read the 60s through the 90s as twentieth-century decades and the 00s
 through the 20s as twenty-first-century decades unless the speaker states a different
 century. Leave unused fields null or empty. Never turn the request sentence into an artist, title, or genre and never invent a specific track.
@@ -474,6 +480,50 @@ class OpeningSelection:
     leads: tuple = ()
     continuation_genres: tuple[str, ...] | None = None
     native_title: NativeTitleOpening | None = None
+    style_hints: tuple[str, ...] = ()
+
+
+def named_genre_directions(text, brief, continuation):
+    """Confirm spoken genre labels without changing their structured scope."""
+    title, artist = (normalized(value.replace('&',' and ')) for value in (brief.title,brief.artist))
+
+    def spoken(value):
+        words = r'[\W_]+'.join(map(re.escape,value.split()))
+        return rf'(?<!\w){words}(?!\w)'
+
+    # A genre in the matching record title or artist is not a genre request.
+    words = text.casefold().replace('&',' and ')
+    subject = (rf'{spoken(title)}[\W_]+(?:by|from)[\W_]+{spoken(artist)}|'
+               rf"{spoken(artist)}['’]s[\W_]+{spoken(title)}")
+    words,count = re.subn(subject,' __recording__ ',words)
+    if not count:
+        # A genre in a recording title or credit is not a separate request.
+        for value in (title,artist):
+            words = re.sub(spoken(value),' __recording__ ',words)
+
+    aliases = playback_requests.spoken_genre_names
+    opening = tuple(dict.fromkeys(aliases(label)[0] for label in brief.genres))
+    following = (tuple(dict.fromkeys(aliases(label)[0] for label in continuation))
+                 if continuation is not None else None)
+    genres = playback_requests.SIMPLE_STYLES | set(opening) | set(following or ())
+    labels = {name:aliases(genre)[0] for genre in genres for name in aliases(genre)}
+    names = '|'.join(map(re.escape,sorted(labels,key=lambda name:(-len(name),name))))
+    pattern = re.compile(rf'(?<!\w)(?:{names})(?!\w)')
+    mentioned = set()
+    for sentence in map(normalized,re.split(r'[.!?;]\s+',words)):
+        for match in pattern.finditer(sentence):
+            if UNSUPPORTED_GENRE_EXCLUSION.search(sentence[:match.start()]):
+                raise ValueError('Genre exclusions for a named opener need a separate instruction. '
+                                 'Please state the genres you want for the opener and the rest of the set.')
+            mentioned.add(labels[match[0]])
+
+    required = tuple(genre for genre in opening if genre in mentioned)
+    follow = tuple(genre for genre in following if genre in mentioned) if following else following
+    if following and not follow:
+        follow = None  # An inferred follow-up cannot replace an explicit set genre.
+    hints = () if follow or (follow is None and required) else tuple(
+        genre for genre in (following if following is not None else opening) if genre not in mentioned)
+    return replace(brief,genres=required),follow,hints
 
 
 def resolve(text, candidates, crate, *, interpreter, recommender=None):
@@ -497,6 +547,9 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
     brief = OpeningBrief(decision['artist'], decision['title'], tuple(decision['genres']),
                          decision['start_year'], decision['end_year'])
     downstream = OpeningBrief(genres=tuple(continuation)).genres if continuation is not None else None
+    style_hints = ()
+    if brief.artist and brief.title:
+        brief,downstream,style_hints = named_genre_directions(text,brief,downstream)
     choose = recommender or recommend_opening
     evidence = catalog_evidence(crate,brief,candidates)
     try:
@@ -505,9 +558,9 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
         native = named_native_opening(text,brief)
         if not native or not (error.http_status in (429,503) or error.background_conflict):
             raise
-        return OpeningSelection(mode,brief,(),downstream,native)
+        return OpeningSelection(mode,brief,(),downstream,native,style_hints)
     return OpeningSelection(mode,brief,leads,downstream,
-                            named_native_opening(text,brief) if not leads else None)
+                            named_native_opening(text,brief) if not leads else None,style_hints)
 
 
 def release_receipt(lead):

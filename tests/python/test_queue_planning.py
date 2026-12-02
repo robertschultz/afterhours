@@ -880,6 +880,72 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(session.state['queuedUpdate']['status'],'needs-analysis')
         self.assertIs(session.state['order'],order)
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_named_style_hint_ranks_measured_peers_without_requiring_an_exact_provider_genre_tag(self):
+        rows = []
+        for number,(key,artist,genre) in enumerate((('a','Daft Punk','House'),('b','House Artist','House'),
+                                                    ('c','French Artist','French House'),('d','Other Artist','Trance')),1):
+            rows.append({**track(key),'artist':artist,'genre':genre,'duration':300,
+                         'catalog':{'provider':'beatport','track_id':str(number)},
+                         'engine':{'selection_id':locator_digest(f'netsearch://bp{number}')}})
+        for seen,expected in ((['b','c','d'],'c'),(['b','d'],'b')):
+            with self.subTest(verified=seen):
+                session = self.session
+                session.update(active=False)
+                native = self.timed_set(['a','b'],rows=rows,seen=seen)
+                session.update(order=[native['a']],curatorOpeningArtist='Daft Punk',curatorNamedOpener=True,
+                               curatorOpeningStyleHints=['french house'],
+                               curatorOpeningGenres=[],agentDirection='Start with One More Time by Daft Punk then find similar tracks.')
+                session.catalog_job.timed_scope = timed_catalog_scope(session.state,session.folder)
+                roller = RollingQueue(Mock(enabled=True,hints=Mock(return_value=()),related_artists=Mock(return_value=())))
+                roller.tick(session,40)
+                draft = session.state['queuedUpdate']
+                self.assertEqual(draft['rollingTrackId'],native[expected]['id'])
+                self.assertEqual(draft['protectedIds'],[native['a']['id']])
+                self.assertEqual(draft['status'],'needs-analysis')
+                self.assertEqual([row['id'] for row in session.state['order']],[native['a']['id']])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_warm_public_artist_profile_remains_advisory_for_named_native_successors(self):
+        from hyphy_curator.catalog import Recording
+
+        rows = []
+        for number,(key,artist,genre,service,prefix) in enumerate((
+            ('a','Daft Punk','House','beatport','bp'),('b','Related Artist','House','beatport','bp'),
+            ('c','French Artist','French House','beatport','bp'),('d','Same Style Foreign','French House','apple-music','ap'),
+            ('e','Unrelated Genre','Trance','beatport','bp'),
+        ),1):
+            rows.append({**track(key),'artist':artist,'genre':genre,'duration':300,
+                         'catalog':{'provider':service,'track_id':str(number)},
+                         'engine':{'selection_id':locator_digest(f'netsearch://{prefix}{number}')}})
+        for seen,expected in ((['b','d','e'],'b'),(['b','c','d','e'],'c')):
+            with self.subTest(verified=seen):
+                session = self.session
+                session.update(active=False)
+                native = self.timed_set(['a','b'],rows=rows,seen=seen)
+                session.update(order=[native['a']],curatorOpeningArtist='Daft Punk',curatorNamedOpener=True,
+                    curatorOpeningGenres=[],
+                    agentDirection='Start with One More Time by Daft Punk then find related artists.')
+                session.catalog_job.timed_scope = timed_catalog_scope(session.state,session.folder)
+                catalog = Mock(spec=['search_artist'])
+                catalog.search_artist.return_value = (
+                    Recording('itunes-store','1','French Work One',('Daft Punk',),'',('French House',),125),
+                    Recording('itunes-store','2','French Work Two',('Daft Punk',),'',('French House',),125),
+                )
+                curator = HyphyCuratorRefill(enabled=True)
+                roller = RollingQueue(curator)
+                state = session.rolling_queue_snapshot()
+                with (patch('hyphy_curator.sources.public_catalog_search',return_value=catalog),
+                      patch.object(curator,'related_artists',return_value=())):
+                    curator.hints(state,state['order'],'house',())
+                    curator.future.result(timeout=2)
+                    self.assertEqual(curator.artist_genres(state),('french house',))
+                    roller.tick(session,40)
+                draft = session.state['queuedUpdate']
+                self.assertEqual(draft['rollingTrackId'],native[expected]['id'])
+                self.assertEqual(draft['protectedIds'],[native['a']['id']])
+                self.assertEqual(draft['status'],'needs-analysis')
+
     def test_rolling_replaces_only_its_failed_catalog_lookup_after_cleanup(self):
         self.session.plan(['a','b'])
         self.session.update(index=1,active=True,phase='playing',rollingQueue={'status':'ready'},

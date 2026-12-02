@@ -1067,6 +1067,12 @@ class SessionTests(unittest.TestCase):
     def test_measured_set_crossfades_on_time_when_stems_drop_before_play(self):
         self.simulate_run(30,8,128,control='stems-drop')
 
+    def test_ordinary_rolling_handoff_budgets_slow_mixer_readback_before_play(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer',ordinary_mixer=True)
+
+    def test_ordinary_rolling_handoff_still_refuses_changed_mixer_controls(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-takeover',ordinary_mixer=True)
+
     def test_slow_serial_mixer_readback_finishes_inside_the_alternating_handoff_windows(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer')
 
@@ -1254,7 +1260,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(peer.writes,['pitch_lock ? nothing : deck 2 play ? nothing : deck 2 pitch 100.333333%'])
         self.assertTrue(client.read(Reading('linked_pitch')))
 
-    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False):
+    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False,ordinary_mixer=False):
         """Deterministic peer simulation; this does not play or assess music."""
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
         flat_observations=[]
@@ -1522,7 +1528,10 @@ class SessionTests(unittest.TestCase):
                 for deck in decks:
                     # Optional native controls timed out on the final playing
                     # deck while the next waveform was still being measured.
-                    deck.update(position=deck['beatPosition']*60/155,controls={})
+                    # A grid-origin correction changes the beat label and
+                    # preserves the audio timestamp at the same verified cue.
+                    beat = deck['beatPosition'] - deck.get('gridFixtureOffset',0)
+                    deck.update(position=beat*60/155,controls={})
             if rolling_rescue=='cue-cadence' and len(stale_cue_read)==1 and kwargs.get('clock_only'):
                 s.update(entryCadenceRevision='new-cadence')
                 native = copy.deepcopy(decks)
@@ -1650,8 +1659,9 @@ class SessionTests(unittest.TestCase):
                 s.execute(c,Action('set_control',deck,('eq_low_freq',.71)))
             if rolling_rescue=='grid' and rescue_load and checked is not None:
                 self.assertEqual((checked['id'], cue['entryBeat']), ('2', 72))
-                decks[deck-1].update(beatPosition=cue['entryBeat'])
+                decks[deck-1].update(beatPosition=cue['entryBeat'],gridFixtureOffset=8)
                 return
+            decks[deck-1].pop('gridFixtureOffset',None)
             loads.append((track['id'],deck))
             s.wait_observed(c,10 if rescue_load and rolling_rescue=='exhausted' else 5)
             if cue:self.assertEqual(cue['trackId'],track['id'])
@@ -2236,6 +2246,28 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(sync_sources,[(2,1)])
                 self.assertTrue(decks[1]['playing'])
                 return
+            elif ordinary_mixer:
+                from hyphy_engine.vdj_mixing import MixerControlChanged
+                from hyphy_engine.vdj_session import RollingContinuationHeld
+
+                if control=='slow-mixer-takeover':
+                    with self.assertRaisesRegex(MixerControlChanged,'Armed mixer controls changed'):
+                        s.start(rolling_queue=True,loop_strategy='none')
+                    self.assertEqual(sync_sources,[])
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertFalse(decks[1]['playing'])
+                    return
+                with self.assertRaisesRegex(RollingContinuationHeld,'No verified handoff'):
+                    s.start(rolling_queue=True,loop_strategy='none')
+                state = s.snapshot()
+                handoffs = state['transitions']
+                self.assertEqual(len(handoffs), 3)
+                self.assertEqual(sync_sources, [(2,1),(1,2),(2,1)])
+                self.assertIsNone(state['entryCadence'])
+                self.assertTrue(all(row['verified'] and
+                    0<=row['observedStartBeat']-row['timing']['mixAtBeat']<=1 for row in handoffs))
+                self.assertTrue(any(deck['playing'] for deck in decks))
+                return
             elif control=='slow-mixer-takeover':
                 from hyphy_engine.vdj_mixing import MixerControlChanged
                 with self.assertRaisesRegex(MixerControlChanged,'Armed mixer controls changed'):
@@ -2763,7 +2795,7 @@ class SessionTests(unittest.TestCase):
         if revise:
             self.assertEqual([t['id'] for t in result['order']],['0','1','3','2'])
             self.assertEqual([(t['from'],t['to']) for t in result['transitions']],[('0','1'),('1','3'),('3','2')])
-        self.assertEqual(len(result['transitions']),3)
+        self.assertEqual(len(result['transitions']),3,result['message'])
         blends=[16]*3 if control=='skip' else [blend]*3
         fades=[command for command,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in command]
         self.assertEqual(len(fades),3)

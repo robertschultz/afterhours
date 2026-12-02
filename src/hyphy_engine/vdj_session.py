@@ -5080,7 +5080,10 @@ class DJSession:
             # connection's last read group. The next group is fully re-read.
             delay = (goal-observed+.125)*beat_seconds-duration
             if delay > 0:
-                self.sleep(delay)
+                if prepared_handoff is not None and not self.state.get('entryCadence'):
+                    self.wait_observed(client,delay)
+                else:
+                    self.sleep(delay)
             beat = observed
 
     def retry_timed_exit(self, client, expired, pair, authority, current, window, cue, interval, elapsed_loop):
@@ -6032,6 +6035,8 @@ class DJSession:
                 can_budget_catalog = bool(planned and callable(getattr(client,'catalog_step_budget',None)))
                 final_rolling = bool(final and planned and rolling)
                 timed_rolling = bool(entry_cadence and final_rolling)
+                guarded_rolling_handoff = bool(rolling and planned and loop_strategy == 'none'
+                                               and callable(getattr(client, 'native_deadline', None)))
                 with self.lock:
                     had_rolling_lease = bool(final_rolling and self.state.get('rollingQueue'))
 
@@ -6234,7 +6239,7 @@ class DJSession:
                         assess_incoming_loop()
                     guard_plain_play = bool(planned and loop_strategy != 'outgoing' and loop_swap is None)
                     mixer_lead = plain_lead if guard_plain_play else max(4,current['bpm']*1.5/60)
-                    if self.mixer and not final and entry_cadence and (
+                    if self.mixer and not final and (entry_cadence or guarded_rolling_handoff) and (
                             current['beatPosition']>=goal or
                             ((not tempo_row or self.tempo_ramp.done)
                              and current['beatPosition']>=goal-mixer_lead)):
@@ -6444,7 +6449,7 @@ class DJSession:
                     raise BridgeError('Tempo ramp was not confirmed before the handoff. No transition was started.')
                 self.verify_preparation_quarantine(client)
                 fade_beats = window['fadeBeats']
-                if self.mixer and not entry_cadence:
+                if self.mixer and not entry_cadence and prepared_handoff is None:
                     self.mixer.validate_armed(client)
                     observed=number(self.read(client,'beat_position', active),-10000,100000)
                     if observed-goal>1:

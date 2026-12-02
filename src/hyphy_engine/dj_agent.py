@@ -1779,12 +1779,16 @@ class DJAgent:
         if external and (queue_mode!='steer' or performance_context or native_context or recap_context or surface=='recap'):
             raise ValueError('External directions support the current music queue only.')
         if not isinstance(message_id,str) or not 1<=len(message_id)<=100:raise ValueError('A message ID is required.')
-        if source!='voice' and queue_mode=='steer' and playback_requests.intent(text)=='fresh-start':
+        no_new_start=curated_opening.withholds_start(text)
+        literal_opening=curated_opening.bound_named_opening(text) if no_new_start else None
+        if source!='voice' and queue_mode=='steer' and not no_new_start and playback_requests.intent(text)=='fresh-start':
             queue_mode='fresh-start'
         if queue_mode not in ('steer','replace','fresh-start'):
             raise ValueError('Choose Fresh queue, Start new queue, or Steer this queue.')
         if queue_mode=='fresh-start' and (source not in ('typed','voice') or approved is not True):
             raise ValueError('Approve planning to start a new queue from Operator.')
+        if no_new_start and queue_mode=='fresh-start':
+            queue_mode='steer'
         if surface not in (None,'catalog','settings','set','recap'):raise ValueError('Unknown conversation surface.')
         if surface=='recap':return self.recap_message(text,source,message_id,recap_context)
         context=performance_context or {}
@@ -1802,14 +1806,15 @@ class DJAgent:
             if any(m['id']==message_id for m in self.state['messages']):return self.snapshot()
             voice_start=(source=='voice' and not self.text_turn and not self.background_allowance
                          and self.remaining>0 and self.clock()<self.deadline)
-            voice_choice=source=='voice' and playback_requests.open_choice(text)
+            voice_choice=source=='voice' and not no_new_start and playback_requests.open_choice(text)
             manual_opening=False
             manual_playing=None
             manual_witness=None
             active_fresh=False
             if source=='voice':
                 current=self.session.snapshot()
-                if queue_mode=='steer' and playback_requests.intent(text)=='fresh-start' and not playback_requests.idle_decks(current):
+                if (queue_mode=='steer' and not no_new_start and playback_requests.intent(text)=='fresh-start'
+                        and not playback_requests.idle_decks(current)):
                     voice_choice=True
                     manual_fresh=not current.get('active') and dj_settings.lead(current) in ('off','all')
                     if not manual_fresh and (not current.get('active') or current.get('phase') not in ('playing','mixing')):
@@ -1821,7 +1826,7 @@ class DJAgent:
                         and playback_requests.explicit_talk_limit(text,current.get('candidates',[]),
                                                                   clarification=bool(self.clarification))):
                     return self.hold_talk_limit(text,message_id,current,queue_mode)
-                voice_fresh=(approved is True and voice_start and
+                voice_fresh=(approved is True and voice_start and not no_new_start and
                              playback_requests.fresh_voice_request(text,current))
                 if queue_mode=='fresh-start' and not voice_fresh:
                     raise ValueError('A fresh voice set requires an explicit play request while the decks are idle.')
@@ -1847,9 +1852,9 @@ class DJAgent:
                 lead=dj_settings.lead(current)
                 idle=playback_requests.idle_decks(current)
                 manual_mode = lead=='off' or (lead=='all' and not current.get('active') and not idle)
-                manual_opening=(manual_mode and approved is True
+                manual_opening=(manual_mode and approved is True and (not no_new_start or literal_opening)
                                 and (voice_start or source=='typed' and approve_preparation is True)
-                                and curated_opening.may_start(text)
+                                and (literal_opening or curated_opening.may_start(text))
                                 and not playback_requests.queue_intent(playback_requests.normalized_intent(text) or ''))
                 if manual_opening and not idle:
                     if not current.get('active') and not current.get('resumeBlocked'):
@@ -1995,6 +2000,8 @@ class DJAgent:
                 self.save();return self.snapshot()
             self.catalog_browser.browse=None
             transport=playback_requests.intent(text) if queue_mode=='steer' and not voice_choice else None
+            if no_new_start and transport in ('start','continue','select-and-start','fresh-start'):
+                transport=None
             go_opening=control=='go' and playback_requests.ready_opening(self.session.snapshot())
             if go_opening:
                 # The same word starts a prepared opening or advances a running
@@ -2075,10 +2082,12 @@ class DJAgent:
                 self.seen_context = context_key(result)
                 self.save()
                 return self.snapshot()
-            followup=bool(self.clarification and self.playback_request and
+            awaiting_answer=bool(self.clarification and self.playback_request and
                 self.playback_request.get('status')=='clarifying' and
                 self.playback_request['sessionId']==self.session.snapshot()['id'] and
                 self.clock()<self.playback_request['expiresAt'] and queue_mode=='steer')
+            followup=awaiting_answer and not no_new_start
+            interlude=awaiting_answer and no_new_start and curated_opening.read_only_interlude(text)
             if queue_mode in ('replace','fresh-start'):
                 if (source!='typed' and not (source=='voice' and voice_fresh)) or approved is not True:
                     raise ValueError('Use Fresh queue in Operator to replace the stopped set.')
@@ -2090,7 +2099,7 @@ class DJAgent:
                     if source!='voice':raise
                     return self.hold_start(text,message_id,self.session.snapshot(),queue_mode,source,str(error))
                 if queue_mode=='fresh-start':transport='fresh-start'
-            elif not followup:
+            elif not followup and not interlude:
                 self.cancel_playback('A newer direction replaced the pending start.')
                 self.clarification=None
             if hasattr(self.session,'recall_records'):
@@ -2170,12 +2179,14 @@ class DJAgent:
                     self.state.update(status='searching',message=summary)
             elif followup:
                 self.playback_request['revision']=self.state['revision']
-            if (transport in (None,'select-and-start') and not followup and queue_mode=='steer' and surface in (None,'set')
+            if (not no_new_start and transport in (None,'select-and-start') and not followup
+                    and queue_mode=='steer' and surface in (None,'set')
                     and ((source=='typed' and approved is True and approve_preparation is True) or voice_start)):
                 self.start_candidate={'id':message_id,'text':text.strip(),'source':source,
                     'sessionId':self.session.snapshot()['id'],'revision':self.state['revision'],'generation':self.generation,
                     'decisionExpiresAt':min(self.deadline,self.clock()+180),'expiresAt':self.clock()+900,
                     'prepareApproved':source=='typed' and approved is True and approve_preparation is True,
+                    'transportRequested':curated_opening.authorizes_start(text),
                     'curationApproved':source=='typed' and approved is True and approve_preparation is True and approve_session_curation is True}
             self.queue_control_request=None
             action=copilot_commands.conversational_queue_action(text)
@@ -2223,7 +2234,8 @@ class DJAgent:
                     'expected':self.settings.expected(current,self.state['revision'])}
             typed_opening = (source=='typed' and self.text_turn and approve_preparation is True
                              and not approve_session_curation)
-            if (approved is True and (voice_start or typed_opening) and surface is None and not followup
+            if ((not no_new_start or literal_opening) and approved is True and (voice_start or typed_opening)
+                    and surface is None and not followup
                     and (transport in (None,'fresh-start','select-and-start') or manual_opening)
                     and not self.queue_control_request and not self.cadence_request
                     and not self.genre_redirect_request and not self.mentioned_agents):
@@ -2547,12 +2559,13 @@ class DJAgent:
             if ((pending or catalog_ready) and self.trajectory_current(self.trajectory_request,operator,s,rev,generation)
                     and not request.get('genreTrajectory')):
                 packet['genreTrajectoryPolicy']={'requestId':operator['id']}
-            if (pending and candidate.get('id')==(operator or {}).get('id') and
+            if (pending and candidate.get('transportRequested') is True and candidate.get('id')==(operator or {}).get('id') and
                     candidate.get('revision')==rev and candidate.get('generation')==generation and
                     candidate.get('sessionId')==s['id'] and self.clock()<candidate.get('decisionExpiresAt',0) and
                     not s.get('active') and not any(d.get('playing') for d in (s.get('telemetry') or {}).get('decks',[]))):
                 packet['canRequestStart']=True
-            if request.get('status') in ('choosing','clarifying') and request.get('sessionId')==s['id'] and self.clock()<request['expiresAt']:
+            if (request.get('status') in ('choosing','clarifying') and request.get('sessionId')==s['id']
+                    and request.get('revision')==rev and self.clock()<request['expiresAt']):
                 grant=self.curation.grant or {}
                 end=(grant['expiresAt'] if grant.get('requestId')==request.get('id') else
                      self.curation.expiry(night_end(self.settings.state.get('plan'),self.clock())))
@@ -2949,8 +2962,18 @@ class DJAgent:
     def begin_curated_opening(self, text, message_id, snapshot, *, source='voice', manual=False,
                               manual_playing=None, manual_witness=None):
         lead=dj_settings.lead(snapshot)
+        literal = curated_opening.bound_named_opening(text)
+        explicit = curated_opening.may_start(text)
+        candidate = self.start_candidate or {}
+        semantic = (not explicit and not manual and not snapshot.get('order') and not snapshot.get('resumeBlocked')
+                    and candidate.get('id')==message_id and candidate.get('source')==source
+                    and candidate.get('text')==text.strip() and candidate.get('sessionId')==snapshot['id']
+                    and candidate.get('revision')==self.state['revision']
+                    and candidate.get('generation')==self.generation
+                    and self.clock()<candidate.get('decisionExpiresAt',0)
+                    and curated_opening.may_interpret_opening(text))
         if (self.opening_resolver is None or not self.remaining or not self.turn_budget
-                or not curated_opening.may_start(text)
+                or (literal is None and (curated_opening.withholds_start(text) or not (explicit or semantic)))
                 or snapshot.get('active') or (not manual_playing and not playback_requests.idle_decks(snapshot))
                 or lead not in (('off','all') if manual_playing else ('off',) if manual else ('all',))
                 or not self.settings.state['discover'] or self.catalog_browser.active()
@@ -2961,10 +2984,10 @@ class DJAgent:
         if playback_requests.opening_track_phase(direction,candidates):
             return
         if source=='typed' and (playback_requests.explicit_talk_limit(text,candidates)
-                                or playback_requests.talk_scope(text,candidates)=='finite'):
+                                or literal is None and playback_requests.talk_scope(text,candidates)=='finite'):
             return
         crate=self.session.crate
-        known_direction = curated_opening.local_direction(text,candidates)
+        known_direction = literal or (curated_opening.local_direction(text,candidates) if explicit else None)
         if known_direction is None:
             self.remaining-=1
             self.turn_budget-=1
@@ -2974,6 +2997,8 @@ class DJAgent:
             'lead':lead,
             'manualPlaying':manual_playing,
             'manualWitness':manual_witness,
+            'literalOpening':literal,
+            'transportRequested':bool(literal or curated_opening.authorizes_start(text)),
             'manualOrderIds':tuple(row['id'] for row in snapshot.get('order',())) if manual_playing else (),
             'controlContext':copilot_commands.context(snapshot) if manual else None,
             'id':message_id, 'source':source, 'revision':self.state['revision'], 'generation':self.generation,
@@ -3022,6 +3047,11 @@ class DJAgent:
         latest=next((row for row in reversed(self.state['messages']) if row.get('role')=='user'),{})
         if latest.get('id')!=job['id'] or latest.get('source')!=job['source']:
             return False
+        if not job['transportRequested']:
+            self.state.update(status='pending',message='Checking what the request needs.')
+            return False
+        if literal := job.get('literalOpening'):
+            opening = curated_opening.restrict_literal_opening(opening,literal)
         searches=curated_opening.shortlist(opening,self.session.catalog.keywords,request_text=latest['text'])
         if not searches:
             self.fail_curated_opening(job['id'],'No catalog-backed opening matched that direction.')
@@ -3906,7 +3936,8 @@ class DJAgent:
             return
         operator=packet.get('operatorRequest') or {}
         latest=next((m for m in reversed(self.state['messages']) if m.get('role')=='user'),{})
-        if (not packet.get('canRequestStart') or packet['reason']!='operator message' or
+        if (not packet.get('canRequestStart') or candidate.get('transportRequested') is not True
+                or packet['reason']!='operator message' or
                 action['requestId']!=candidate.get('id') or candidate.get('id')!=operator.get('id') or
                 any(candidate.get(k)!=latest.get(k) for k in ('id','text','source')) or
                 candidate.get('sessionId')!=session['id'] or candidate.get('revision')!=revision or

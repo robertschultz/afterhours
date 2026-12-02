@@ -38,15 +38,20 @@ NATIVE_OPENING_CONTINUATION = re.compile(
     rf'(?:music|tracks|songs) {SAME_STYLE}))')
 # A transport gate only. These verbs cannot select an artist, genre or query.
 PLAY_DIRECTION = re.compile(
-    r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
-    r"kick (?:it|us|the set) off\b|get (?:the music|(?:me |us )?(?:some music|a .+ set))\b|"
+    r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open)\b|"
+    r"put (?:on\b|together (?=something\b|[^,;]{1,100}\b(?:set|mix|playlist)\b)|"
+    r".{1,160} on(?: first| now| right now)?(?:$|[,;]))|"
+    r"kick (?:(?:it|us|the set) )?off\b|get (?:the music|(?:me |us )?(?:some music|a .+ set))\b|"
     r"give (?:me|us) (?:some|something|a (?:set|mix))\b|"
     r"build (?:(?:me|us) a (?:set|mix)|a (?:set|mix) of)\b|take (?:me|us) back\b)"
 )
 DEFERRED = re.compile(
     r"\b(?:not (?:yet|now)|never (?:play|start)|tomorrow|tonight|later|wait until|"
     r"next (?:week|month|year|(?:mon|tues|wednes|thurs|fri|satur|sun)day)|"
-    r"(?:when|once|if) (?:i|we|you|they)\b|unless\b|"
+    r"(?:when|once|if|as soon as|provided that|unless)\b|"
+    r"at (?:midnight|noon|[0-9]{1,2}(?::[0-9]{2})(?:\s*[ap]\.?m\.?)?|[0-9]{1,2}\s*[ap]\.?m\.?)\b|"
+    r"after (?:(?:the )?(?:current|playing|next)|this) (?:track|song|record|set)\b|"
+    r"(?:after|when|once) (?:the )?(?:track|song|record|set) (?:ends?|finishes?|is (?:done|over))\b|"
     r"in (?:[0-9]+|a|an|one|two|three|four|five|ten|fifteen|twenty|thirty|sixty) (?:seconds?|minutes?|hours?|days?)\b|"
     r"(?:after|before|until) (?:(?:the|my|our|your) (?:show|event|party|set|meeting)|"
     r"dinner|lunch|breakfast|midnight|noon|[0-9])|"
@@ -54,6 +59,78 @@ DEFERRED = re.compile(
     r"(?:don't|do not|don't you) (?:want|play|start|put|begin)|"
     r"(?:prepare|plan) (?:only|a set)|without (?:playing|starting)|"
     r"what (?:would|should|could) you play|recommend (?:me )?a set)\b"
+)
+QUOTED_RECORDING = re.compile(r'“[^”]+”|"[^"]+"')
+HYPOTHETICAL_OPENER = re.compile(r"^what (?:would|should|could) you play\b")
+READ_ONLY = re.compile(
+    r"^(?:who|what|when|where|why|how|which|is|are)\b|"
+    r"^(?:do|does|did) (?:i|you|we|they|it|this|that|the)\b|"
+    r"^(?:(?:give|show|tell) (?:me|us) |put together )(?:some |a |an )?(?:information|details|options|examples|ideas|"
+    r"report|summary|overview|history|background|recommendations?)\b"
+)
+NEGATED_TRANSPORT = re.compile(
+    r"\b(?:do not|don'?t|did not|didn'?t|not(?: to)?|never|avoid|skip|hold off(?: on)?) "
+    r"(?:(?:ever|actually|automatically) )*"
+    r"(?:play(?:ing)?|start(?:ing)?|begin(?:ning)?|mix(?:ing)?|hear(?:ing)?|put(?:ting)? (?:the )?(?:music )?on|turn(?:ing)? on (?:the |any )?(?:music|audio))\b"
+)
+MUSIC_OFF = re.compile(
+    r"^(?:no|without) (?:music|audio|playback|mixing)\b|"
+    r"^(?:i (?:want|would prefer|prefer)|i'd (?:like|prefer)) silence\b|"
+    r"\b(?:keep|leave) (?:it|everything) (?:off|silent|paused|stopped)\b|"
+    r"\b(?:music|audio|playback|decks?|booth) (?:to )?(?:(?:stay|remain|be|turned|switched) )?"
+    r"(?:off|silent|paused|stopped|muted)\b"
+)
+SENTENCE_BOUNDARY = re.compile(r"[.!?;]\s+")
+INDEPENDENT_CONSTRAINT = re.compile(r"[.!?;,]\s*|\b(?:but|however)\s+")
+STARTED_PLAYBACK = (r"(?:when|once|after) (?:you(?:'ve| have) (?:already )?started|"
+                    r"(?:the music|the set|it) (?:starts|has started|is playing|settles in)|it's playing)")
+CONTINUATION_DIRECTIVE = re.compile(
+    rf"(?:then |from there )?(?:keep (?:it|the (?:music|set|mix)) going|keep playing|continue (?:playing|mixing)) "
+    rf"{STARTED_PLAYBACK}")
+CONTINUATION_PREFIX = re.compile(STARTED_PLAYBACK)
+SCENE_CLOCK = re.compile(
+    r"(?P<subject>\bfor (?:a|an|the) [^,;]+?)(?P<clock> (?:after|before) "
+    r"(?:(?:the|my|our|your) (?:show|event|party|set|meeting)|dinner|lunch|breakfast|midnight|noon))\b")
+SCENE_ACTION = re.compile(r"\s[a-z]+ing (?:down|up|in|out|off|the|their|its|into|through)\b")
+IMMEDIATE_START = re.compile(r"^(?:play|start|begin|put (?:it )?on) (?:right )?now\b")
+MUSIC_BRIEF = re.compile(
+    r"^(?:(?:give (?:me|us)|build(?: me| us)?|do(?! not\b)) "
+    r"(?:(?!(?:about|of|on|for|with|by|from|and|or)\b)\S+ ){0,8}(?:music|groove|opener|mix|set|playlist|"
+    r"house|techno|garage|trance|disco|boogie|soul|funk|pop|jazz|hip[ -]hop|ambient|rock|reggae|"
+    r"drum and bass|jungle|breakbeat|afrobeats|christian|dance|electro)\b|"
+    r"(?:pick|choose|find|select) (?:the|a|some|our) (?:(?:good|right|next|first|opening) )*"
+    r"(?:music|groove|opener|mix|record|track)\b)"
+)
+COMMITTED_OPENER = re.compile(
+    r"^(?:first track is |(?:i (?:want|would like)|i'd like) .{1,180} to open\b|"
+    r".{1,100} should open (?:the|this|our) (?:set|mix)\b)"
+)
+PREPARE_LATER = re.compile(r"\b(?:for (?:the )?future|without (?:(?:starting|beginning|playing) (?:the )?)?playback)\b")
+APPROVAL_EVENT = (r"(?:(?:i|we) (?:approve|confirm|give the go-ahead)|"
+                  r"(?:i've|we've|i have|we have) (?:approved|confirmed|given the go-ahead))\b")
+START_PREREQUISITE = re.compile(
+    r"\b(?:upon|after|pending|subject to) (?:(?:my|our|the (?:operator's|user's)) )?(?:approval|confirmation|go-ahead)\b|"
+    rf"\b(?:after|until|once) {APPROVAL_EVENT}|"
+    r"\b(?:wait|hold off) (?:for|until) (?:(?:my|our|the (?:operator's|user's)) (?:approval|confirmation|go-ahead)|"
+    r"(?:me|us) to (?:approve|confirm|give the go-ahead))\b|"
+    r"\b(?:let me|i (?:need|want) to) (?:approve|confirm|review) [^.!?;]{0,150}\bfirst\b|"
+    r"\b(?:i'll|i will) (?:start|play)(?: [^.!?;]{0,70})? myself\b"
+)
+OFFLINE_ARTIFACT = re.compile(
+    r"^(?:give (?:me|us)|(?:build|make|create)(?: me| us)?|put together) (?:a |an |the |some )?"
+    r"(?:[^.!?;]{0,100}\b(?:playlist|set\s*list|track\s*list)\b|"
+    r"[^.!?;]{0,100}\b(?:downloadable|exportable|printable|shareable) [^.!?;]{0,80}\b(?:mix|set)\b|"
+    r"[^.!?;]{0,100}\b(?:mix|set)\s+(?:(?:that )?(?:i|we) (?:can|could)|to) (?:download|export|print|share)\b|"
+    r"[^.!?;]{0,100}\b(?:as|into|in|to) (?:a |an |the )?"
+    r"(?:playlist file|text file|document|spreadsheet|(?:m3u8?|csv|pdf)(?: file)?)\b)"
+)
+ARTIFACT_PLAYBACK = re.compile(r"\b(?:and|then) (?:then )?(?:play|start playing) (?:it|the playlist|the music)\b")
+DISCUSS_WORDS = re.compile(
+    r"^(?:summarize|explain|repeat|translate|define|quote|read|parse|classify)\b|"
+    r"\b(?:the )?following (?:operator )?(?:command|instruction|phrase|prompt|request|sentence)\b"
+)
+NAMED_PLAY_CLAUSE = re.compile(
+    r"(?:play(?: me)?|start playing|put on) (?P<title>\w[^,.!?;]{0,179}) by (?P<artist>\w[^,.!?;]{0,119})"
 )
 INSTRUCTIONS = """Classify the operator's latest words for a DJ booth. Use open only for a
 clear request to start music now without an explicit limit. In a live booth, a direct
@@ -91,13 +168,119 @@ SCHEMA = ai_mix.obj({
 })
 
 
+def opening_clauses(text):
+    return tuple(playback_requests.normalized_intent(clause) or ''
+                 for clause in SENTENCE_BOUNDARY.split(text))
+
+
+def start_is_deferred(clauses):
+    first, *following = clauses
+    for index, clause in enumerate(clauses):
+        if not index and first.startswith('picture ') and any(MUSIC_BRIEF.match(item) for item in following):
+            continue  # An imagined room is context for a separate music decision.
+        if index:
+            head, *rest = INDEPENDENT_CONSTRAINT.split(clause, maxsplit=1)
+            if (CONTINUATION_DIRECTIVE.fullmatch(head) or rest and CONTINUATION_PREFIX.fullmatch(head)):
+                # Refers to playback that has already started. An independent
+                # condition after it can still explicitly defer the opening.
+                clause = rest[0] if rest else ''
+        if not index and following and HYPOTHETICAL_OPENER.match(first):
+            continue
+        if PLAY_DIRECTION.match(clause):
+            now = bool(IMMEDIATE_START.match(clause))
+            # A clock can describe the event in a music brief. Require either
+            # explicit immediate transport or a modifying action on the scene.
+            clause = SCENE_CLOCK.sub(
+                lambda match: match['subject'] if now or SCENE_ACTION.search(match['subject']) else match[0],
+                clause)
+            scene_brief = re.match(r"^(?:play|put on) the kind of (?:music|set|mix) (?:you'd|you would) "
+                                   r"(?:want|play) for (?:a|an|the) ",clause)
+            if scene_brief:
+                # A relative clause can describe the depicted event. Other
+                # clocks or instructions still retain their normal meaning.
+                context = clause[scene_brief.end():]
+                clause = clause[:scene_brief.end()] + re.sub(r'\bwhen (?=(?:a|an|the) )','as ',context,count=1)
+        if DEFERRED.search(clause):
+            return True
+    return False
+
+
 def may_start(text):
     direction = playback_requests.normalized_intent(text) or ''
-    if DEFERRED.search(direction) or direction.startswith(('if ', 'when ', 'after ', 'before ')):
+    if withholds_start(direction):
         return False
-    clauses = (playback_requests.normalized_intent(clause) or ''
-               for clause in re.split(r'[.!?;]\s+', direction))
-    return any(playback_requests.open_choice(clause) or PLAY_DIRECTION.match(clause) for clause in clauses)
+    return any(playback_requests.open_choice(clause) or PLAY_DIRECTION.match(clause)
+               for clause in opening_clauses(direction))
+
+
+def withholds_start(text):
+    """Keep read-only, deferred and negated directions from granting a start."""
+    direction = playback_requests.normalized_intent(text) or ''
+    if not direction or direction.startswith(('if ', 'when ', 'after ', 'before ')):
+        return True
+    # The classifier receives the exact input; a quoted track title cannot
+    # turn a playback request into a deterministic refusal.
+    unquoted = QUOTED_RECORDING.sub('the named recording', direction)
+    clauses = opening_clauses(unquoted)
+    first, *following = clauses
+    constraints = (playback_requests.normalized_intent(part) or ''
+                   for part in INDEPENDENT_CONSTRAINT.split(unquoted))
+    if (DISCUSS_WORDS.search(first) or PREPARE_LATER.search(unquoted) or START_PREREQUISITE.search(unquoted)
+            or NEGATED_TRANSPORT.search(unquoted) or any(MUSIC_OFF.search(part) for part in constraints)):
+        return True
+    continued = any(PLAY_DIRECTION.match(clause.removeprefix('then ')) for clause in following)
+    artifact_only = OFFLINE_ARTIFACT.match(first) and not ARTIFACT_PLAYBACK.search(first)
+    return bool((not continued and (READ_ONLY.match(first) or artifact_only)) or start_is_deferred(clauses))
+
+
+def read_only_interlude(text):
+    """An unrelated question can leave an earlier start clarification pending."""
+    direction = playback_requests.normalized_intent(text) or ''
+    clauses = opening_clauses(QUOTED_RECORDING.sub('the named recording', direction))
+    return len(clauses)==1 and bool(READ_ONLY.match(clauses[0])) and not (
+        NEGATED_TRANSPORT.search(direction) or MUSIC_OFF.search(direction) or PREPARE_LATER.search(direction))
+
+
+def authorizes_start(text):
+    """Keep a model interpretation from creating transport authority on its own."""
+    if withholds_start(text):
+        return False
+    direction = playback_requests.normalized_intent(text) or ''
+    if playback_requests.intent(direction) in ('select-and-start','fresh-start'):
+        return True
+    clauses = opening_clauses(QUOTED_RECORDING.sub('the named recording', direction))
+    return any(playback_requests.open_choice(clause) or PLAY_DIRECTION.match(clause.removeprefix('then '))
+               or MUSIC_BRIEF.match(clause) or COMMITTED_OPENER.match(clause)
+               or (OFFLINE_ARTIFACT.match(clause) and ARTIFACT_PLAYBACK.search(clause)) for clause in clauses)
+
+
+def may_interpret_opening(text):
+    """Admit ambiguous directions to the model without granting transport."""
+    return not withholds_start(text)
+
+
+def bound_named_opening(text):
+    """An affirmative standalone Play can bind a title that sounds negative."""
+    direction = playback_requests.normalized_intent(text) or ''
+    match = NAMED_PLAY_CLAUSE.fullmatch(direction)
+    if not match or not withholds_start(direction):
+        return None
+    outside_title = direction[:match.start('title')]+'the named recording'+direction[match.end('title'):]
+    if withholds_start(outside_title) or playback_requests.explicit_talk_limit(outside_title):
+        return None
+    return match['title'], match['artist']
+
+
+def restrict_literal_opening(selection, binding):
+    """Only the bound title and credit can reach native discovery."""
+    from hyphy_curator.opening import OpeningBrief
+
+    title, artist = binding
+    expected_title, expected_artist = normalized(title), normalized(artist)
+    leads = tuple(lead for lead in selection.leads
+                  if normalized(lead.title)==expected_title and expected_artist in
+                  {normalized(', '.join(lead.artists)), *(normalized(credit) for credit in lead.artists)})
+    return OpeningSelection('open', OpeningBrief(artist=artist,title=title), leads)
 
 
 def local_direction(text, candidates):
@@ -297,7 +480,12 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
     from hyphy_curator.musicbrainz import MusicBrainzDeferred
     from hyphy_curator.opening import OpeningBrief, recommend_opening
 
-    decision = local_direction(text,candidates) or interpreter(text)
+    if binding := bound_named_opening(text):
+        title, artist = binding
+        decision = {'mode':'open','artist':artist,'title':title,'genres':[],
+                    'start_year':None,'end_year':None}
+    else:
+        decision = (local_direction(text,candidates) if may_start(text) else None) or interpreter(text)
     mode = decision['mode']
     if mode != 'open':
         return OpeningSelection(mode)

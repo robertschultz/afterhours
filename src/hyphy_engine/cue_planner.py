@@ -761,7 +761,7 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                 draft[index] = cue
                 selections = chosen.copy()
                 selections[index] = {**chosen[index], 'candidateId':cue['id'],
-                                     'reason':'Local measured cue fit: both opening bars better support the short overlap.'}
+                                     'reason':'Local measured cue fit: the opening bars better support the short overlap.'}
                 try:
                     candidate_review, candidate_plan = build(draft,selections)
                 except ValueError:

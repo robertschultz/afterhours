@@ -944,8 +944,11 @@ class TransitionMixer(PlaybackAutomation):
                 **({'bassSwap':swap, 'incomingSignalProof':proof} if measured else {}),
                 **controls}
 
-    def short_fade_ready(self, controls):
-        if not {'out_low','out_lead','in_low','in_lead','out_high'}.issubset(self.done):
+    def short_fade_ready(self, controls, *, before_treble=False):
+        steps = {'out_low','out_lead','in_low','in_lead'}
+        if not before_treble:
+            steps.add('out_high')
+        if not steps.issubset(self.done):
             return False
         outgoing,incoming = controls['outgoing'],controls['incoming']
         return (outgoing['eq_low_freq'] <= .03 and outgoing['eq_mid_freq'] <= .03
@@ -953,12 +956,17 @@ class TransitionMixer(PlaybackAutomation):
                 and abs(incoming['eq_high_freq']-.5) <= .03
                 and abs(incoming['level']-self.baselines[self.incoming]['level']) <= .03)
 
-    def verify_short_fade_controls(self, client):
+    def verify_short_fade_controls(self, client, *, before_treble=False):
         outgoing = {control:value(self.read_field(client,'control',self.outgoing,control))
                     for control in ('eq_low_freq','eq_mid_freq')}
         incoming = {control:value(self.read_field(client,'control',self.incoming,control)) for control in CONTROLS}
-        if not self.short_fade_ready({'incoming':incoming,'outgoing':outgoing}):
-            raise MixerControlChanged('EQ or level changed before the final short crossfade.')
+        if before_treble:
+            treble = value(self.read_field(client,'control',self.outgoing,'eq_high_freq'))
+            if abs(treble-self.armed[self.outgoing]['eq_high_freq'])>.025:
+                raise MixerControlChanged('Outgoing treble changed before the short EQ recheck.')
+        if not self.short_fade_ready({'incoming':incoming,'outgoing':outgoing},before_treble=before_treble):
+            location = 'before the short EQ recheck' if before_treble else 'before the final short crossfade'
+            raise MixerControlChanged(f'EQ or level changed {location}.')
 
     def verify_handoff(self, client):
         if not {'out_lead','in_lead','in_low'}.issubset(self.done):

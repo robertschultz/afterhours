@@ -231,6 +231,7 @@ class SessionCurationTests(unittest.TestCase):
         deadline=a.snapshot()['clarification']['expiresAt'];e.return_value=(decision(),{})
         a.message('What is your name?',message_id='unrelated',approved=True);settled(a)
         self.assertEqual(a.snapshot()['clarification']['expiresAt'],deadline);self.assertEqual(s.calls,[])
+        self.assertNotIn('sessionIntent',e.call_args.args[0]);self.assertNotIn('canRequestStart',e.call_args.args[0])
         clock[0]=deadline+1;e.return_value=(scoped('ongoing',['t00','t01','t02']),{})
         a.message('A full set please',message_id='late',approved=True,approve_preparation=True,approve_session_curation=True);settled(a)
         for _ in range(3):a.tick(force=True);settled(a)

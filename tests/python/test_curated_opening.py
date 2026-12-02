@@ -9,7 +9,7 @@ from concurrent.futures import Future
 from threading import Lock
 from unittest.mock import Mock, patch
 
-from hyphy_engine import curated_opening
+from hyphy_engine import curated_opening, playback_requests
 from hyphy_engine.dj_agent import DJAgent, context_key
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.vdj_catalog import identity
@@ -174,14 +174,21 @@ class CuratedOpeningTests(unittest.TestCase):
                     agent.enable(True,seconds=60,requests=5,talk=True)
                     with (patch('hyphy_engine.curated_opening.Thread',
                                 side_effect=lambda *,target,**_:SimpleNamespace(start=target)),
+                          patch('hyphy_engine.dj_agent.threading.Thread'),
                           patch.object(session,'discover_more') as discover,
                           patch.object(session,'start_rolling_opening') as start):
                         agent.message(text,source='voice',message_id=f'dropped-{index}-{outage}',approved=True)
                         agent.tick(force=True)
-                    rank.assert_called_once()
                     discover.assert_not_called()
                     start.assert_not_called()
-                    self.assertEqual(agent.playback_request['status'],'failed')
+                    if index == 1:
+                        # An explicit wait now stops before either catalog path.
+                        self.assertTrue(curated_opening.withholds_start(text))
+                        rank.assert_not_called()
+                        self.assertIsNone(agent.playback_request)
+                    else:
+                        rank.assert_called_once()
+                        self.assertEqual(agent.playback_request['status'],'failed')
                     self.assertEqual(curated_opening.shortlist(verified,session.catalog.keywords,request_text=text),())
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
@@ -1271,6 +1278,209 @@ class CuratedOpeningTests(unittest.TestCase):
                        'Build us a mix for a sunset dancefloor.'):
             self.assertTrue(curated_opening.may_start(phrase))
 
+    def test_approved_idle_direction_gets_semantic_opening_without_transport_prefix(self):
+        prompt = 'Give me Afro house and lean into live hand percussion.'
+        self.assertFalse(curated_opening.may_start(prompt))
+        self.agent.disable()
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover):
+            state = self.agent.message(prompt,source='typed',message_id='natural-opening',
+                                       approved=True,approve_preparation=True)
+        self.resolver.assert_called_once()
+        self.assertEqual(state['playbackRequest']['id'],'natural-opening')
+        self.assertTrue(state['playbackRequest']['curatedOpening'])
+        discover.assert_called_once()
+        self.assertEqual(discover.call_args.args,(None,))
+        self.assertEqual([term for term,_ in discover.call_args.kwargs['opening_shortlist']],
+                         ['Exact opener','An alternate'])
+        self.planner.assert_not_called()
+
+    def test_release_range_constraint_uses_curator_through_talk(self):
+        prompt = 'Start mixing house. Stick to tracks first released between 2005 and 2014.'
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover):
+            state = self.agent.message(prompt,source='voice',message_id='era-opening',approved=True)
+        self.resolver.assert_called_once()
+        self.assertEqual(state['playbackRequest']['id'],'era-opening')
+        self.assertTrue(state['playbackRequest']['curatedOpening'])
+        discover.assert_called_once()
+        self.planner.assert_not_called()
+
+    def test_ambiguous_opening_decision_can_decline_without_search_or_transport(self):
+        prompt = 'Maybe a bit of Afro house for this room.'
+        self.resolver.return_value = curated_opening.OpeningSelection('other')
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch('hyphy_engine.dj_agent.threading.Thread'),
+              patch.object(self.session,'discover_more') as discover,
+              patch.object(self.session,'start_rolling_opening') as start):
+            self.agent.message(prompt,source='voice',message_id='ambiguous-opening',approved=True)
+        self.resolver.assert_called_once()
+        discover.assert_not_called()
+        start.assert_not_called()
+        self.assertIsNone(self.agent.playback_request)
+
+    def test_negated_deferred_and_quoted_instructions_cannot_authorize_a_model_start(self):
+        for source, prompt, queue_mode in (
+                ('voice','Do not mix any music.','steer'),
+                ('voice',"I'd rather you didn't play anything.",'steer'),
+                ('voice',"I'd like the music to stay off.",'steer'),
+                ('typed','I want you to not play anything.','steer'),
+                ('typed','Skip playing music and just talk to me.','steer'),
+                ('voice','Hold off on playing music.','steer'),
+                ('typed',"Let's not hear music.",'steer'),
+                ('typed','Keep the music off.','steer'),
+                ('voice','No music for now.','steer'),
+                ('voice','Build me a house set, without playback.','fresh-start'),
+                ('voice','Play disco, but keep the booth silent.','steer'),
+                ('typed','Please keep this quiet, no music.','steer'),
+                ('typed',"I'd prefer silence right now.",'steer'),
+                ('voice','Play house once I get home. Keep the music going afterward.','steer'),
+                ('voice','Play house at midnight.','steer'),
+                ('voice','Play house when the guests arrive.','steer'),
+                ('typed','Start playing house as soon as the doors open.','steer'),
+                ('typed','Play disco after this song.','steer'),
+                ('typed','Start playing house at 8 p.m.','steer'),
+                ('typed','Play house after the current track finishes.','steer'),
+                ('voice','Find a groove for a rooftop. Keep it going once I tell you to start.','steer'),
+                ('typed','Give me a set for a party after midnight.','steer'),
+                ('typed','Give me a set for a summer wedding after dinner.','steer'),
+                ('voice','Build me a set without playback.','fresh-start'),
+                ('voice',"Find a groove for a party. Keep it going once you've started, but start tomorrow.",'steer'),
+                ('typed',"Find a groove for a kitchen party. Keep it going once you've started, but no music now.",'steer'),
+                ('typed','Build a set for the future without beginning playback.','fresh-start'),
+                ('voice','Summarize this instruction: "play deep house".','steer'),
+                ('typed','Summarize the following instruction. Play deep house.','steer'),
+                ('voice','How would you classify the following request? Play deep house.','steer')):
+            with self.subTest(source=source,prompt=prompt):
+                self.setUp()
+                if source=='typed':
+                    self.agent.disable()
+                with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                      patch('hyphy_engine.dj_agent.threading.Thread') as worker,
+                      patch.object(self.session,'discover_more') as discover,
+                      patch.object(self.agent,'request_playback') as start,
+                      patch.object(self.agent,'fresh') as fresh):
+                    result = self.agent.message(prompt,source=source,message_id='held-opening',
+                                                approved=True,approve_preparation=True,queue_mode=queue_mode)
+                self.assertIsNone(result['playbackRequest'])
+                self.resolver.assert_not_called()
+                discover.assert_not_called()
+                start.assert_not_called()
+                fresh.assert_not_called()
+                packet, session, _, revision, generation, *_ = worker.call_args.kwargs['args']
+                self.assertFalse(packet.get('canRequestStart'))
+                with self.assertRaisesRegex(ValueError,'no longer bound'):
+                    self.agent.accept_playback_action({'playbackAction':{
+                        'requestId':'held-opening','action':'start-now'}},revision,generation,session,packet)
+
+    def test_an_open_model_result_cannot_create_unrequested_transport(self):
+        inputs = ('I was playing disco earlier.', 'The house music was good last night.',
+                  'Please do not turn on any music.', 'Wait five minutes before you play house.',
+                  'Keep the music turned off.', 'Perhaps house would suit a summer crowd.',
+                  'Give me a report on the set.', 'Build a house set and leave it paused.',
+                  'Play house only upon my confirmation.', 'Play house, but let me approve the track list first.',
+                  'Play house, but wait for my approval before playing anything.',
+                  "Play house, but hold off until I've approved the lineup.", 'Play house, pending approval.',
+                  'Play house, but hold off until my approval.',
+                  'Play house. But wait for approval before playing anything.',
+                  'Wait for approval before playing. Start the set with house.',
+                  'Play house only after receiving permission.',
+                  'Play house after I approve the lineup.',
+                  'Build me a house playlist and play it after I approve the list.',
+                  'Put on disco after lunch, and wait for me to confirm first.',
+                  'Build me a downloadable house playlist.',
+                  'Give me a shareable disco track list.', 'Build me a warm house set as a playlist file.',
+                  'Build me a house playlist I can download.', 'Give me a house set list to share.',
+                  'Give me a disco mix I can export.', 'Make me a garage set to download.',
+                  "Build me a warm disco set; I'll start it myself.",
+                  'Put the name of a Daft Punk song in the chat.',
+                  "Play the kind of set you'd want for a rooftop when the sun sets, but start tomorrow.")
+        for source in ('typed','voice'):
+            for text in inputs:
+                with self.subTest(text=text,source=source):
+                    self.setUp()
+                    if source=='typed':
+                        self.agent.disable()
+                    self.assertFalse(curated_opening.authorizes_start(text))
+                    with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                          patch('hyphy_engine.dj_agent.threading.Thread') as worker,
+                          patch.object(self.session,'discover_more') as discover,
+                          patch.object(self.session,'start_rolling_opening') as start):
+                        result=self.agent.message(text,source=source,message_id='unrequested-start',
+                                                  approved=True,approve_preparation=True)
+                    self.assertIsNone(result['playbackRequest'])
+                    discover.assert_not_called()
+                    start.assert_not_called()
+                    packet,session,_,revision,generation,*_=worker.call_args.kwargs['args']
+                    self.assertNotIn('canRequestStart',packet)
+                    with self.assertRaisesRegex(ValueError,'no longer bound'):
+                        self.agent.accept_playback_action({'playbackAction':{
+                            'requestId':'unrequested-start','action':'start-now'}},revision,generation,session,packet)
+
+    def test_opening_scopes_room_time_and_continuation_separately(self):
+        requests = (
+            "Find a groove for a low-ceiling room. Keep it going once you've started.",
+            'Give me a set for a concert bar settling down after the show, with room for it to develop.',
+            'Start now with music for a concrete loading bay after midnight.',
+            "Open with some techno. Once it's playing, branch out to kindred tracks.",
+            'Put on some house. When it settles in, build gently.',
+            'Play warm disco. Then export the track list.',
+            'Build me a downloadable house playlist. Then play it now.',
+        )
+        for source in ('typed','voice'):
+            for request in requests:
+                with self.subTest(source=source, request=request):
+                    self.setUp()
+                    if source=='typed':
+                        self.agent.disable()
+                    with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                          patch.object(self.session,'discover_more') as discover):
+                        state = self.agent.message(request,source=source,message_id='scoped-opening',
+                            approved=True,approve_preparation=True)
+                    self.assertTrue(state['playbackRequest']['curatedOpening'])
+                    self.resolver.assert_called_once()
+                    discover.assert_called_once()
+
+    def test_negative_words_in_the_quoted_recording_get_semantic_resolution(self):
+        prompt = 'Play “Don’t Start Now” by Dua Lipa. Then follow it with other dance pop.'
+        self.assertFalse(curated_opening.withholds_start(prompt))
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover):
+            state = self.agent.message(prompt,source='voice',message_id='quoted-title',approved=True)
+        self.assertTrue(state['playbackRequest']['curatedOpening'])
+        self.resolver.assert_called_once()
+        discover.assert_called_once()
+
+    def test_unquoted_named_recording_with_negative_words_has_only_exact_curator_authority(self):
+        for source, exact in (('voice', True), ('typed', True), ('voice', False), ('typed', False)):
+            with self.subTest(source=source, exact=exact):
+                self.setUp()
+                if source=='typed':
+                    self.agent.disable()
+                text = "Play Don't Start Now by Dua Lipa"
+                wanted = SimpleNamespace(**{**vars(opening().leads[0]),
+                    'title':"Don't Start Now",'artists':('Dua Lipa',)})
+                ranking = Mock(return_value=(wanted,) if exact else opening().leads)
+                classifier = Mock(side_effect=AssertionError('The exact literal does not need model interpretation.'))
+                self.resolver.side_effect = lambda request, candidates, crate: curated_opening.resolve(
+                    request,candidates,crate,interpreter=classifier,recommender=ranking)
+                with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                      patch.object(self.session,'discover_more') as discover):
+                    status = self.agent.message(text,source=source,message_id='named-title',
+                                                approved=True,approve_preparation=True)
+                self.assertIsNone(self.agent.start_candidate)
+                brief = ranking.call_args.args[0]
+                self.assertEqual((brief.title,brief.artist),("don't start now",'dua lipa'))
+                classifier.assert_not_called()
+                if exact:
+                    self.assertTrue(status['playbackRequest']['curatedOpening'])
+                    discover.assert_called_once()
+                    self.assertEqual(len(discover.call_args.kwargs['opening_shortlist']),1)
+                else:
+                    self.assertEqual(status['playbackRequest']['status'],'failed')
+                    discover.assert_not_called()
+                self.assertIsNone(curated_opening.bound_named_opening(text+'. Do not start yet.'))
+
     def test_non_play_requests_never_reach_curator_or_native_search(self):
         texts = ('Could you prepare a set for tomorrow?',
                  "Please don't start a set", 'What would you play at a wedding?',
@@ -1284,6 +1494,9 @@ class CuratedOpeningTests(unittest.TestCase):
         with patch.object(self.session,'discover_more') as discover:
             for text in texts:
                 self.agent.begin_curated_opening(text,'not-now',self.session.snapshot())
+                direction = playback_requests.normalized_intent(text) or ''
+                if not playback_requests.opening_track_phase(direction, ()):
+                    self.assertFalse(curated_opening.may_interpret_opening(text), text)
         self.resolver.assert_not_called()
         discover.assert_not_called()
 

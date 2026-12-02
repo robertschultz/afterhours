@@ -39,7 +39,9 @@ TRACK_COUNT = (
     rf"{TRACK_KIND}(?![\w -]*\bevery\b)"
 )
 SPOKEN_BOUND = re.compile(
-    r"\b(?:and then stop|then stop|keep it to|stick to|only play|play only|only$|exclusively$|"
+    r"\b(?:and then stop|then stop|"
+    r"(?:keep it to|stick to|only play|play only)(?! (?:songs?|tracks?|recordings?) (?:first )?released\b)|"
+    r"only$|exclusively$|"
     r"(?:play|start) (?:the |this |whole |full )?album|the (?:whole|entire) album|album$|"
     r"from start to finish|front to back|until (?:noon|midnight|\d)|"
     rf"{TRACK_COUNT}|"

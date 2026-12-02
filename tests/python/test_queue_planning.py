@@ -2489,6 +2489,55 @@ class QueuePlanningTests(unittest.TestCase):
             send.assert_not_called()
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_catalog_filters_against_applied_handoff_instead_of_native_original(self):
+        from hyphy_engine import tempo_planner
+
+        tempo = 112.41397094726562
+        rows = []
+        for number,(key,artist,genre,bpm) in enumerate((
+                ('a','First Artist','Disco',tempo),('b','Playing Artist','Disco',120),
+                ('c','New Artist','Disco',106),('d','Fast Artist','Disco',125),
+                ('e','Other Style','House',106),('f','Playing Artist','Disco',106)),1):
+            rows.append({**track(key,'2A',bpm),'artist':artist,'genre':genre,'duration':210,
+                         'catalog':{'provider':'apple-music','track_id':str(number)},
+                         'engine':{'selection_id':locator_digest(f'netsearch://ap{number}')}})
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        order = session.state['order']
+        ids = [row['id'] for row in order]
+        plan = {'id':'measured','applied':True,'targetBpm':tempo,'orderIds':ids,
+                'tempoSchedule':[{'trackId':identity,'fromBpm':tempo,'toBpm':tempo,
+                                  'startOffsetBeats':4,'durationBeats':0,'settleBeats':8,'maxPitchPercent':8}
+                                 for identity in ids]}
+        session.update(curatorOpeningGenres=['disco'],entryCadence=[30,60],executionPlan=plan,maxTempoShift=8)
+        curator = Mock(enabled=True,hints=Mock(return_value=()),ready_native_hints=Mock(return_value=()),
+                       ready_archive_native_hints=Mock(return_value=()))
+        roller = RollingQueue(curator)
+        roller.tick(session,45,tail_runway=100)
+        page = session.catalog_job
+        self.assertEqual(page.terms,['disco'])
+        self.assertAlmostEqual(page.bpm_min,tempo/1.08,places=5)
+        self.assertAlmostEqual(page.bpm_max,tempo/.92,places=5)
+        self.assertEqual(order[-1]['bpm'],120)
+        self.assertEqual(tempo_planner.protected_handoff_tempo(session.rolling_queue_snapshot(),order),(tempo,8))
+        self.assertIsNone(tempo_planner.protected_handoff_tempo(session.rolling_queue_snapshot(),[order[0],native['c']]))
+        self.assertIsNone(tempo_planner.protected_handoff_tempo({**session.state,'index':0},[*order,native['c']]))
+        self.assertIsNone(tempo_planner.protected_handoff_tempo({**session.state,'executionPlan':{**plan,'applied':False}}))
+        rebound = {**plan,'tempoSchedule':[plan['tempoSchedule'][0],{**plan['tempoSchedule'][1],'toBpm':tempo+1}]}
+        session.update(executionPlan=rebound)
+        with self.assertRaisesRegex(BridgeError,'timed catalog request changed'):
+            page.authorize()
+        session.update(executionPlan=plan)
+        page.phase = 'read'
+        self.read_timed_catalog_rows([native['d'],native['e'],native['f'],native['c']],exact=True)
+        self.assertEqual(page.matched,1)
+        self.assertEqual(page.seen,{native['c']['id']})
+        roller.tick(session,45,tail_runway=100)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['c']['id'])
+        self.assertEqual([row['id'] for row in session.state['order']],ids)
+        self.assertEqual(session.state['executionPlan'],plan)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_tail_resumes_a_read_timeout_after_nominal_discovery_runway_is_lost(self):
         from hyphy_engine.copilot_commands import continuation_runway
         from hyphy_engine.vdj_discovery import timed_reserve_catalog_witness
@@ -3831,6 +3880,7 @@ class QueuePlanningTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_archive_preflight_frozen_route_rejects_batch_and_reads_next_ranked_lead(self):
+        from hyphy_engine.hyphy_curator_refill import propose_native_genre
         from hyphy_engine.record_crate import RecordCrate
 
         session, native, ids, _, roller = self.generic_timed_reserve(explicit=True,genre='Funky House')
@@ -3851,12 +3901,19 @@ class QueuePlanningTests(unittest.TestCase):
                     {'deck':2,'id':ids[0],'playing':False,'loaded':True}]})
         curator = HyphyCuratorRefill(enabled=True,clock=lambda:10,artist_relations=Mock())
         roller.hyphy_curator = curator
+
+        def stale_rank(*args, **options):
+            return propose_native_genre(*args,**{**options,'tempo':145})
+
         with (patch.object(session,'discover_more',side_effect=BridgeError('Fixture browser closed')),
               patch.object(session,'revise_queue',wraps=session.revise_queue) as revise):
-            roller.tick(session,60,tail_runway=60)
-            first = curator.archive_native_lookup
-            rejected_ids = {row['id'] for row in rejected}
-            self.assertEqual({row['id'] for _,row in first.future.result(timeout=2)},rejected_ids)
+            # Feed a stale rank to exercise the final route validation even
+            # though normal archive discovery now rejects these BPMs earlier.
+            with patch('hyphy_engine.hyphy_curator_refill.propose_native_genre',side_effect=stale_rank):
+                roller.tick(session,60,tail_runway=60)
+                first = curator.archive_native_lookup
+                rejected_ids = {row['id'] for row in rejected}
+                self.assertEqual({row['id'] for _,row in first.future.result(timeout=2)},rejected_ids)
             roller.tick(session,60,tail_runway=60)
             self.assertIsNone(session.state['queuedUpdate'])
             self.assertEqual({call.args[0][-1] for call in revise.call_args_list},rejected_ids)

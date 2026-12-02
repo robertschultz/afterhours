@@ -121,6 +121,60 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         self.assertEqual(public.call_args.kwargs['phase_genres'],('funky house',))
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_timed_curator_uses_the_same_protected_tempo_for_working_archive_and_public_leads(self):
+        from hyphy_curator.rolling import RollingCurator
+
+        def recording(number, artist, tempo, *, genre='Disco', provider='apple-music'):
+            prefix = 'ap' if provider=='apple-music' else 'bp'
+            digest = locator_digest(f'netsearch://{prefix}{number}')
+            return {'id':f'virtualdj:{digest}', 'artist':artist, 'title':f'Record {number}',
+                    'genre':genre, 'bpm':tempo, 'duration':210,
+                    'catalog':{'provider':provider,'track_id':str(number)},
+                    'engine':{'name':'virtualdj','selection_id':digest,'folder_id':'active'}}
+
+        tempo = 112.41397094726562
+        order = [recording(1,'Opening Artist',tempo),recording(2,'Playing Artist',120)]
+        before = recording(3,'Fresh Artist',106)
+        too_fast = recording(4,'Fast Artist',125)
+        over_limit = recording(5,'Near Artist',122)  # Fits 8%, but the protected plan gives 7%.
+        observations = [too_fast, over_limit, recording(6,'Playing Artist',106),
+                        recording(7,'Wrong Provider',106,provider='beatport'),
+                        recording(8,'Wrong Genre',106,genre='Tech House'), before]
+        ids = [row['id'] for row in order]
+        schedule = [{'trackId':identity,'toBpm':tempo,'maxPitchPercent':7} for identity in ids]
+        plan = {'id':'applied','applied':True,'orderIds':ids,'tempoSchedule':schedule}
+        state = {'order':order,'active':True,'index':1,'entryCadence':[30,60],'maxTempoShift':7,
+                 'curatorOpeningGenres':['disco'],'catalogFolder':{'id':'active'},'executionPlan':plan,
+                 'candidates':observations}
+        public = Mock(side_effect=AssertionError('Native evidence should supply this exact lead'))
+        refill = HyphyCuratorRefill(lookup=public,enabled=True)
+        self.assertEqual(refill.hints(state,order,'disco',()),())
+        working = refill.future.result(timeout=2)
+        self.assertEqual([lead['native_reference'] for lead in working],[('apple-music','3')])
+        self.assertEqual(refill.ready_native_hints(state,order,'disco'),working)
+        changed = {**state,'executionPlan':{**plan,'tempoSchedule':[schedule[0],{**schedule[1],'toBpm':120}]}}
+        self.assertEqual(refill.ready_native_hints(changed,order,'disco'),())
+        public.assert_not_called()
+
+        crate = Mock(opening_style_evidence=Mock(return_value=observations),
+                     read_exact_metadata=Mock(return_value=(before,)))
+        options = {'scope':('archive-test',),'provider':'apple-music','crate':crate,
+                   'max_shift':8,'excluded_ids':()}
+        self.assertEqual(refill.ready_archive_native_hints(state,order,**options),())
+        archived = refill.archive_native_lookup.future.result(timeout=2)
+        self.assertEqual(archived,((working[0],before),))
+        crate.read_exact_metadata.assert_called_once_with((before['id'],))
+
+        constraints = exact_playback_constraints(state,order)
+        with patch.object(RollingCurator,'refill',autospec=True,
+                          side_effect=lambda _self,_now,*,prefix,**_options:(prefix,())) as evaluate:
+            propose(order,'disco',(),memory=SearchMemory(search=Mock()),excluded=(),constraints=constraints)
+        prefix = evaluate.call_args.kwargs['prefix']
+        self.assertIsNone(prefix.direction.target_bpm)
+        self.assertEqual(prefix.selections[-1].recording.bpm,tempo)
+        self.assertEqual(order[-1]['bpm'],120)
+
+    @unittest.skipUnless(find_spec("hyphy_curator"), "optional Hyphy Curator is not installed")
     def test_native_disco_cache_reuses_only_the_affirmative_disco_component(self):
         def track(number, artist, tag):
             digest = locator_digest(f'netsearch://bp{number}')

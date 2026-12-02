@@ -405,7 +405,8 @@ class DJSession:
         """Detach the inputs to refill selection, including exact earlier recordings."""
         fields = ('id', 'startedAt', 'index', 'active', 'phase', 'order', 'candidates', 'entryCadence',
                   'agentDirection', 'genreRedirect', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
-                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'genreTrajectory', 'genreTrajectoryDiscover',
+                  'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'maxTempoShift',
+                  'genreTrajectory', 'genreTrajectoryDiscover',
                   'rollingEra', 'curatorOpeningGenres')
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
@@ -414,6 +415,7 @@ class DJSession:
             plan = self.state.get('executionPlan')
             if plan:
                 selected['executionPlan'] = {key: plan.get(key) for key in ('id', 'applied', 'targetBpm')}
+                selected['protectedHandoffTempo'] = tempo_planner.protected_handoff_tempo(self.state)
             pending = self.state.get('queuedUpdate')
             if pending:
                 selected['queuedUpdate'] = {key: value for key, value in pending.items()

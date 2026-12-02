@@ -55,6 +55,38 @@ def finite(value, low, high):
         raise ValueError('Invalid tempo plan value.')
     return float(value)
 
+def protected_handoff_tempo(state, order=None):
+    """Tempo and pitch limit the exact applied route promises to a new recording."""
+    recorded = state.get('order') or ()
+    index = state.get('index')
+    # A single-recording opener ranks with its separate startup tempo witness.
+    if (len(recorded) < 2 or not state.get('entryCadence') or state.get('active') is not True or type(index) is not int
+            or not 0 <= index < len(recorded) <= index + 2):
+        return None
+    if order is not None and order is not recorded and tuple(row['id'] for row in order) != tuple(
+            row['id'] for row in recorded):
+        return None  # A staged or reordered tail has no applied departure yet.
+    if 'protectedHandoffTempo' in state:
+        return state['protectedHandoffTempo']
+    plan = state.get('executionPlan') or {}
+    rows = plan.get('tempoSchedule') or ()
+    if (plan.get('applied') is not True or len(rows) != len(recorded)
+            or tuple(plan.get('orderIds') or ()) != tuple(track['id'] for track in recorded)):
+        return None
+    tail = rows[-1]
+    limit = state.get('maxTempoShift',8)
+    if tail.get('trackId') != recorded[-1]['id'] or tail.get('maxPitchPercent') != limit:
+        return None
+    try:
+        return finite(tail.get('toBpm'),40,300), finite(limit,0,8)
+    except ValueError:
+        return None
+
+def native_recording_tempo_window(target, max_pitch):
+    """Invert the deck's pitch rule: native BPM × (1 + pitch) = handoff BPM."""
+    shift = max_pitch / 100
+    return max(40,(target-1e-6)/(1 + shift)), min(300,(target+1e-6)/(1 - shift))
+
 def _requests(order, targets):
     if targets is None:
         return {}

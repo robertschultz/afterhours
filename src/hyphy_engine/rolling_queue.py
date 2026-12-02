@@ -1272,8 +1272,7 @@ class RollingQueue:
                                         **({'crate':session.crate} if genres else {}))
         exact = tuple(lead for lead in leads if independent(lead['artist']) and not self.repeats_manual_program(lead))
         if not (exact and self.search(session,state,order,style,True,only_leads=exact,displaced=displaced)
-                or related and self.search_related(session,state,order,style,related,None,
-                                                   displaced=displaced if displaced and not displaced.done else None)):
+                or related and self.search_related(session,state,order,style,related,None,displaced=displaced)):
             if not self.pending_curator(state,order,style,True,len(order)-state['index']<=2):
                 probe.deadline = now
                 return False
@@ -1981,12 +1980,9 @@ class RollingQueue:
                 raise BridgeError('The related-artist search lost its current playback window.')
 
         low, high = discovery_tempo_window(state,staged,handoff)
-        if displaced:
-            # This is the same worker's generic same-credit lookup. Keep its
-            # results and yield the catalog before issuing any peer search.
-            displaced.finish('The automatic same-artist lookup yielded to a related artist.')
+        replace = {'_replace_catalog':(displaced,'The automatic same-artist lookup yielded to a related artist.')} if displaced else {}
         try:
-            session.discover_more(relation.name,bpm_min=low,bpm_max=high,authorize=authorize)
+            session.discover_more(relation.name,bpm_min=low,bpm_max=high,authorize=authorize,**replace)
         except (ValueError,BridgeError):
             return False
         job = session.catalog_job
@@ -2270,10 +2266,9 @@ class RollingQueue:
                 query = term
             if not query:
                 continue
-            if displaced is not None and session.catalog_job is displaced and not displaced.done:
-                displaced.finish('The automatic recent-artist lookup yielded to an exact Curator lead.')
+            replace = {'_replace_catalog':(displaced,'The automatic recent-artist lookup yielded to an exact Curator lead.')} if displaced else {}
             try:
-                session.discover_more(query,bpm_min=low,bpm_max=high)
+                session.discover_more(query,bpm_min=low,bpm_max=high,**replace)
             except (ValueError, BridgeError):
                 continue
             job = session.catalog_job

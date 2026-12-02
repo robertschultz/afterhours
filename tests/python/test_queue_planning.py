@@ -5149,7 +5149,8 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(proof['recentCreditOverlap'],[])
 
     def test_timed_alternating_artists_give_exact_related_supply_one_bounded_opportunity(self):
-        for outcome in ('exact','related','expired','existing-exact','owned-recent-exact','owned-recent-unresolved','foreground-recent-exact',
+        for outcome in ('exact','related','expired','existing-exact','owned-recent-exact','owned-recent-related','owned-recent-unresolved',
+                        'owned-recent-invalid-exact','owned-recent-invalid-related','foreground-recent-exact',
                         'zero-runway','no-runway','incompatible-fresh','operator','artist-only','stop','new-cadence','new-root'):
             with self.subTest(outcome=outcome):
                 if outcome!='exact':
@@ -5162,10 +5163,14 @@ class QueuePlanningTests(unittest.TestCase):
                 curator.pending_hints.return_value = outcome=='owned-recent-unresolved'
                 curator.hints.return_value = (({'artist':'Independent Artist','title':native['e']['title']},)
                                               if outcome in ('exact','owned-recent-exact','foreground-recent-exact') else ())
-                relation = RelatedArtist('Independent Artist','00000000-0000-0000-0000-000000000002',
+                relation = RelatedArtist('Unsupported / Artist' if outcome=='owned-recent-invalid-related' else 'Independent Artist',
+                    '00000000-0000-0000-0000-000000000002',
                     'https://api.listenbrainz.org/1/lb-radio/artist/00000000-0000-0000-0000-000000000001',
                     'Dom Dolla',datetime.now(timezone.utc))
-                curator.related_artists.return_value = (relation,) if outcome not in ('exact','owned-recent-unresolved') else ()
+                curator.related_artists.return_value = () if outcome in (
+                    'exact','owned-recent-unresolved','owned-recent-invalid-exact') else (relation,)
+                if outcome=='owned-recent-invalid-exact':
+                    curator.hints.return_value = ({'artist':'Independent Artist','title':'Unsupported / Title'},)
                 if outcome=='operator':
                     session.update(timedContinuation=[{**native['d'],'queueSource':'operator'}])
                     first_job.seen.add(native['e']['id'])
@@ -5184,7 +5189,7 @@ class QueuePlanningTests(unittest.TestCase):
                         first_job.set_rolling_seed('Graymaxx',native['d']['title'],exact_credits=True)
                         first_job.external_request_id = 'operator-request'
                 roller = RollingQueue(curator)
-                if outcome in ('owned-recent-exact','owned-recent-unresolved'):
+                if outcome.startswith('owned-recent-'):
                     roller.timed_scope = timed_catalog_scope(session.state,session.folder)
                     self.assertTrue(roller.search(session,session.state,session.state['order'],'house',True,
                         only_leads=({'artist':'Graymaxx','title':native['d']['title']},)))
@@ -5194,12 +5199,12 @@ class QueuePlanningTests(unittest.TestCase):
                 seconds = 20 if outcome in ('no-runway','incompatible-fresh') else 27
                 with patch('hyphy_engine.rolling_queue.monotonic',side_effect=lambda:clock[0]):
                     roller.tick(session,seconds,tail_runway=0 if outcome=='zero-runway' else seconds)
-                    if outcome in ('exact','related','expired','stop','new-cadence','new-root','owned-recent-exact'):
+                    if outcome in ('exact','related','expired','stop','new-cadence','new-root','owned-recent-exact','owned-recent-related'):
                         self.assertIsNone(session.state['queuedUpdate'])
                         job = session.catalog_job
                         self.assertIsNot(job,first_job)
                         self.assertLessEqual(job.deadline-job.clock(),4)
-                        if outcome=='owned-recent-exact':
+                        if outcome in ('owned-recent-exact','owned-recent-related'):
                             self.assertTrue(first_job.done)
                             curator.hints.assert_called_once()
                         if outcome=='expired':
@@ -5240,6 +5245,8 @@ class QueuePlanningTests(unittest.TestCase):
                             curator.hints.assert_not_called()
                         if outcome=='zero-runway':
                             curator.hints.assert_not_called()
+                        if outcome.startswith('owned-recent-invalid-'):
+                            self.assertFalse(first_job.done)
                         if outcome=='owned-recent-unresolved':
                             self.assertIsNone(session.state['queuedUpdate'])
                             self.assertFalse(first_job.done)
@@ -5252,7 +5259,7 @@ class QueuePlanningTests(unittest.TestCase):
                             roller.tick(session,seconds,tail_runway=seconds)
                             self.assertFalse(first_job.done)
                     draft = session.state['queuedUpdate']
-                    selected = native['e' if outcome in ('exact','related','owned-recent-exact') else 'd']['id']
+                    selected = native['e' if outcome in ('exact','related','owned-recent-exact','owned-recent-related') else 'd']['id']
                     self.assertEqual(draft['tracks'][-1]['id'],selected)
                     if outcome in ('expired','existing-exact','no-runway','incompatible-fresh'):
                         proof=next(event['musicEvidence'] for event in reversed(session.state['events']) if 'musicEvidence' in event)

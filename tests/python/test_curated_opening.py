@@ -50,7 +50,7 @@ class CuratedOpeningTests(unittest.TestCase):
         self.resolver = Mock(return_value=opening())
         self.planner = Mock(side_effect=AssertionError('Do not use the legacy planner for a curated opening'))
         self.agent = DJAgent(self.session, clock=lambda:self.now, opening_resolver=self.resolver, evaluator=self.planner)
-        self.agent.enable(True, seconds=60, requests=5)
+        self.agent.enable(True, seconds=60, requests=5, talk=True)
 
     def test_native_adapter_reads_automix_for_the_guarded_opener(self):
         peer=Mock()

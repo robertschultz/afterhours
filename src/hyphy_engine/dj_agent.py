@@ -1041,7 +1041,7 @@ class DJAgent:
         self.reset_profile=lambda:None
         self.mentioned_agents=[]
         self.lock=threading.RLock();self.worker=None;self.seen_context=None;self.overtaken_runs=0
-        self._operator_allowance=SimpleNamespace(deadline=0,remaining=0,text_turn=False,background_allowance=False)
+        self._operator_allowance=SimpleNamespace(deadline=0,remaining=0,text_turn=False,background_allowance=False,talk=False)
         self._external_allowance=None
         self._external_grants={}
         self.external_receipt=lambda:None
@@ -1610,7 +1610,9 @@ class DJAgent:
             self.remember(self.state['direction'],previous.get('order') or previous.get('candidates',[]),
                           'previous set' if previous.get('order') else 'previous search')
             self.generation+=1;self.seen_context=None
-            if not preserve_voice:self.deadline=0;self.remaining=0
+            if not preserve_voice:
+                self.deadline=0;self.remaining=0
+                self._operator_allowance.talk=False
             self.background_allowance=False
             self.curation.end('revoked','A fresh set ended the previous run’s curation allowance.')
             self.catalog_curation=None
@@ -1632,7 +1634,7 @@ class DJAgent:
             self.mentioned_agents=[]
             self.save();return self.snapshot()
 
-    def enable(self,approved=False,seconds=120,requests=6):
+    def enable(self,approved=False,seconds=120,requests=6,*,talk=False):
         if approved is not True:raise ValueError('Approve the bounded conversation before using OpenAI.')
         with self.lock:
             self._use_allowance()
@@ -1640,6 +1642,7 @@ class DJAgent:
                 raise ValueError('A conversation allowance is already active.')
             self.generation+=1;self.deadline=self.clock()+seconds;self.remaining=requests
             self.background_allowance=False
+            self._operator_allowance.talk=talk
             # A fresh conversation allowance (typed or Talk) starts a fresh turn budget.
             self.turn_budget=TEXT_REQUESTS*LOOP_REQUESTS
             self.text_turn=False
@@ -1649,7 +1652,8 @@ class DJAgent:
 
     def disable(self,preserve_playback=False,*,preserve_voice_allowance=False):
         with self.lock:
-            keep_voice=(preserve_voice_allowance and not self._external_allowance and not self.text_turn
+            keep_voice=(preserve_voice_allowance and self._operator_allowance.talk and not self._external_allowance
+                        and not self.text_turn
                         and not self.background_allowance and self.remaining>0 and self.clock()<self.deadline)
             self.cancel_cadence_turn(voice_only=preserve_playback)
             request=self.queue_control_request
@@ -1664,6 +1668,7 @@ class DJAgent:
                 # retract or fund a separately paired external request.
                 self._operator_allowance.remaining=0;self._operator_allowance.deadline=0
                 self._operator_allowance.background_allowance=False
+                self._operator_allowance.talk=False
                 if preserve_playback:return self.snapshot()
             # Closing the microphone does not retract an explicit start. The
             # existing decision count and original deadline can keep that set
@@ -1674,7 +1679,9 @@ class DJAgent:
                 self.save();return self.snapshot()
             committed=preserve_playback and self.playback_request and self.playback_request['status']=='preparing' and self.pipeline and 'reviewRemaining' in self.pipeline
             self.generation+=1
-            if not keep_voice:self.deadline=0;self.remaining=0
+            if not keep_voice:
+                self.deadline=0;self.remaining=0
+                self._operator_allowance.talk=False
             self.background_allowance=False
             self.planner.cancel_evaluating('Evaluation ended before the decision was accepted.')
             if not committed:
@@ -2242,7 +2249,7 @@ class DJAgent:
             if (s.get('copilot') or {}).get('mode')=='off':
                 if self.curated_job is not None and self.curated_job.get('manual'):
                     if self.advance_curated_opening(self.session.snapshot()):return
-                if ((self.remaining and (self.text_turn or self.background_allowance or external))
+                if ((self.remaining and (not self._operator_allowance.talk or self.text_turn or self.background_allowance or external))
                         or self.pipeline or self.state['status'] in ('pending','evaluating')):
                     self.disable(preserve_voice_allowance=True)
                 return

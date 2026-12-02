@@ -165,7 +165,7 @@ No camera or direct music audio is supplied.'''
             if self.cancel_connect:
                 self.end(sid)
                 raise ValueError('Voice connection was cancelled.')
-            self.agent.enable(True,max_seconds,decisions)
+            self.agent.enable(True,max_seconds,decisions,talk=True)
             self.timer=threading.Timer(max_seconds,self.end,args=(sid,));self.timer.daemon=True;self.timer.start()
             if client_lease:
                 self.lease_deadline=time.monotonic()+CLIENT_LEASE_SECONDS

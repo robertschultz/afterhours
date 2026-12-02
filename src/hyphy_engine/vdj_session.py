@@ -7310,10 +7310,10 @@ class DJSession:
                         try:
                             with self.lock,short_budget(cutoff):
                                 require_short_mix()
+                                if not self.matches_recording(client,track,active):
+                                    raise MixerControlChanged('The outgoing recording changed. No Pause was sent.')
                                 if retry_master is not None:
                                     require_endpoint_retry_scope()
-                                elif not self.matches_recording(client,track,active):
-                                    raise MixerControlChanged('The outgoing recording changed. No Pause was sent.')
                                 if time.monotonic()>=cutoff:
                                     raise BridgeError('The short crossfade endpoint proof expired. No outgoing Pause was sent.')
                                 self.execute(client, Action('pause', active))

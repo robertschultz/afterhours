@@ -1214,7 +1214,8 @@ class SessionTests(unittest.TestCase):
 
     def test_short_eq_endpoint_quiet_recheck_never_releases_on_uncertain_proof(self):
         for condition in ('persistent','late','missing','stop','fader','master','spare','shared-budget',
-                          'incoming-eq','control','final-read-expired'):
+                          'incoming-eq','control','final-read-expired','foreign-after-roles',
+                          'final-identity-expired','final-identity-control'):
             with self.subTest(condition=condition):
                 self.simulate_run(30,8,128,bpms=[120]*4,control=f'short-eq-endpoint-recheck-{condition}',
                                   four=condition=='spare')
@@ -1853,6 +1854,8 @@ class SessionTests(unittest.TestCase):
                     from hyphy_engine.dj_bridge import BridgeDeadlineReached
                     raise BridgeDeadlineReached('Response lost after Play.')
             elif script.endswith(' pause'):
+                if endpoint_retry=='foreign-after-roles' and script=='deck 1 pause' and decks[0]['id']=='3':
+                    self.fail('Outgoing Pause targeted the replacement recording.')
                 if control=='short-eq-endpoint-pause-ignored' and s.state['phase']=='mixing':
                     return
                 for command in script.split(' & '):
@@ -1894,7 +1897,10 @@ class SessionTests(unittest.TestCase):
             if script=='pitch_lock':return flat_drift=='linked' and len(flat_observations)>1
             if script in ('fake_eq','fake_mixer'):return False
             _,deck,key=script.split(maxsplit=2);deck=int(deck)
-            if key=='masterdeck':return master[0]==deck
+            if key=='masterdeck':
+                if endpoint_retry=='foreign-after-roles' and deck==2 and len(endpoint_meter_reads)==2:
+                    decks[0]['id']='3'
+                return master[0]==deck
             if key.startswith('cross_assign'):
                 return deck not in changed_assignments and key==("cross_assign 'left'" if deck%2 else "cross_assign 'right'")
             if key.startswith('has_stems'):
@@ -2020,6 +2026,10 @@ class SessionTests(unittest.TestCase):
                 elif endpoint_retry=='final-read-expired' and len(endpoint_meter_reads)==2 and len(endpoint_attempts)==4:
                     sleep(.3)
                     raise PlaybackReadTimeout('The final read-only endpoint guard did not respond.')
+                elif len(endpoint_attempts)==5 and endpoint_retry=='final-identity-expired':
+                    sleep(.3)
+                elif len(endpoint_attempts)==5 and endpoint_retry=='final-identity-control':
+                    s.state['copilot']['command']={'id':'operator','action':'hold','status':'pending'}
             if key=='get_bpm':return decks[deck-1]['bpm']
             if key=='loaded':return decks[deck-1]['loaded']
             if key=='deck_has_error':return decks[deck-1].get('error',False)
@@ -2669,6 +2679,9 @@ class SessionTests(unittest.TestCase):
                           'short-eq-endpoint-recheck-incoming-eq':'Incoming EQ/level endpoint was not confirmed',
                           'short-eq-endpoint-recheck-control':'endpoint recheck lost its playback authority',
                           'short-eq-endpoint-recheck-final-read-expired':'endpoint recheck expired. No outgoing Pause was sent.',
+                          'short-eq-endpoint-recheck-foreign-after-roles':'The outgoing recording changed. No Pause was sent.',
+                          'short-eq-endpoint-recheck-final-identity-expired':'The short crossfade endpoint proof expired. No outgoing Pause was sent.',
+                          'short-eq-endpoint-recheck-final-identity-control':'endpoint recheck lost its playback authority',
                           'short-eq-endpoint-delayed':'endpoint readback timed out during playback',
                           'short-eq-endpoint-timeout-persistent':'endpoint readback timed out during playback',
                           'short-eq-endpoint-changed-after-retry':'playhead moved outside the verified range at the short crossfade endpoint',
@@ -2789,6 +2802,9 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(s.state['activeHandoff']['shortFade']['endpointReadRetries'],1)
                 elif endpoint_retry:
                     self.assertEqual(len(endpoint_meter_reads),1 if endpoint_retry=='shared-budget' else 2)
+                    if endpoint_retry=='foreign-after-roles':
+                        self.assertEqual(decks[0]['id'],'3')
+                        self.assertFalse(any('deck 1 pause' in cmd for cmd,_,_ in sent))
                     if endpoint_retry!='stop':
                         stage = s.state['activeHandoff']['shortFade']
                         self.assertEqual(stage['endpointReadRetries'],1)

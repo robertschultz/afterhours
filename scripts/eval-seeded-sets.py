@@ -405,6 +405,8 @@ def main():
     parser.add_argument('--handoffs',type=int,choices=(15,30,40),default=40)
     parser.add_argument('--fixtures', type=Path, default=PROMPTS, help='A generated or authored prompt corpus.')
     parser.add_argument('--all', action='store_true', help='Run every prompt in the selected corpus.')
+    parser.add_argument('--entry-seconds', type=int, choices=(30,60),
+                        help='Use the same entry interval for every selected fixture.')
     parser.add_argument('--workers', type=int, default=1, help='Process fixtures independently in parallel, up to eight.')
     parser.add_argument('--jsonl', type=Path, help='Save each completed result to a new local JSONL file.')
     parser.add_argument('--drop-after',type=int,help='Drop the active stream once after this many handoffs.')
@@ -427,6 +429,9 @@ def main():
         for row in records
     ):
         parser.error('Prompt IDs must be distinct and playback settings valid.')
+    if options.entry_seconds is not None:
+        for row in records:
+            row['entrySeconds'] = options.entry_seconds
     selection = options.case or (list(corpus) if options.all else DEFAULT_CASES)
     if options.seed is not None:
         rng = Random(options.seed)
@@ -454,6 +459,8 @@ def main():
         command = [sys.executable, '-B', str(Path(__file__).resolve()), '--worker', '--case', key,
                    '--handoffs', str(options.handoffs), '--timeout', str(options.timeout),
                    '--fixtures', str(fixtures)]
+        if options.entry_seconds is not None:
+            command += ['--entry-seconds', str(options.entry_seconds)]
         if options.drop_after is not None:
             command += ['--drop-after', str(options.drop_after)]
         try:

@@ -26,7 +26,8 @@ from hyphy_engine.track_metadata import musical_key, remember_work, repeats_work
 from hyphy_engine.catalog import (CatalogTemporarilyUnavailable, is_digest, locator_digest as identity,
                                   recording_digest, search_terms as split_search_terms)
 from hyphy_engine.vdj_mixing import (
-    NativeHandoff, TransitionMixer, MixerControlChanged, ShortEQEndpointUnverified, ShortEQInputUnverified,
+    NativeHandoff, TransitionMixer, MixerControlChanged,
+    ShortEQControlUnverified, ShortEQEndpointUnverified, ShortEQInputUnverified,
     SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, SHORT_EQ_TEMPO_TOLERANCE_BPM, SHORT_EQ_TREBLE_MAX,
     mixer_control_readback, transition_recipe,
 )
@@ -2124,12 +2125,13 @@ class DJSession:
         except MixerControlChanged as exc:
             if cleanup_failed:
                 message=(str(exc)+' Automation cancellation is unconfirmed. Inspect the mixer before resuming.'
-                         if isinstance(exc,ShortEQEndpointUnverified) else
+                         if isinstance(exc,(ShortEQControlUnverified,ShortEQEndpointUnverified)) else
                          'Mixer controls changed and automation cancellation is unconfirmed. Inspect the mixer before resuming.')
                 self.update(phase='error',message=message,lastError=message)
                 self.event(message,'error')
             else:
-                if isinstance(exc,(ShortEQInputUnverified,ShortEQEndpointUnverified,PausedMetadataCueChanged)):
+                if isinstance(exc,(ShortEQControlUnverified,ShortEQEndpointUnverified,ShortEQInputUnverified,
+                                   PausedMetadataCueChanged)):
                     message = str(exc)+' Automatic mixing is paused.'
                 elif str(exc).startswith('Deck tempos moved'):
                     message = 'Deck tempos changed. Automatic mixing is paused; the current track keeps playing.'
@@ -6799,12 +6801,23 @@ class DJSession:
                         # A quiet routed reading can be brief while the incoming
                         # bands finish their ramps. Never substitute a source meter.
                         stage = self.handoff.short_fade
-                        delay = min(.12,.25*60/incoming_reading['bpm'])
+                        now = time.monotonic()
+                        beat_seconds = 60/incoming_reading['bpm']
+                        delay = min(.12,.25*beat_seconds)
+                        dispatch = self.mixer.short_midrange_dispatch
+                        if dispatch and self.mixer.ramps.get('in_mid')==incoming:
+                            sent_at,beats = dispatch
+                            # Use the exact sent duration to choose when to read.
+                            # Only actual readback can establish a settled band.
+                            delay = max(delay,sent_at+beats*beat_seconds-now)
                         if (first['status']!='signal-quiet' or not first['level']
                                 or stage['phase']!='overlap' or abs(t['crossfader']-stage['hold'])>.005
-                                or 'outgoingTrebleSignalRetry' in stage or cutoff-time.monotonic()<=delay+.08):
+                                or 'outgoingTrebleSignalRetry' in stage or cutoff-now<=delay+.08):
                             return first
-                        stage['outgoingTrebleSignalRetry'] = retry = {'first':first}
+                        readback = {}
+                        stage['outgoingTrebleSignalRetry'] = retry = {
+                            'first':first,'scheduledWaitSeconds':delay,'controlReadback':readback,
+                        }
                         self.sleep(delay)
                         with self.lock:
                             require_treble_scope()
@@ -6822,7 +6835,15 @@ class DJSession:
                             level = number(self.read(client,'signal_level',incoming),0,1)
                             if time.monotonic()>=cutoff:
                                 raise BridgeError('The short EQ step out_high missed its timing window. No late EQ was sent.')
-                            self.mixer.verify_short_fade_controls(client,before_treble=True)
+                            try:
+                                self.mixer.verify_short_fade_controls(client,before_treble=True,readback=readback)
+                            except ShortEQControlUnverified as exc:
+                                if time.monotonic()>=cutoff:
+                                    raise BridgeError('The short EQ step out_high missed its timing window. No late EQ was sent.') from exc
+                                raise
+                            finally:
+                                if readback:
+                                    retry['controlReadbackWithinWindow'] = time.monotonic()<cutoff
                             location = 'during the short EQ treble recheck'
                             out_now = sample_short_clock(active,outgoing_reading,location)
                             in_now = sample_short_clock(incoming,incoming_reading,location)

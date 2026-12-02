@@ -35,6 +35,10 @@ class MixerControlChanged(BridgeError):
     """An operator changed the owned mixer before a blend was dispatched."""
 
 
+class ShortEQControlUnverified(MixerControlChanged):
+    """The observed EQ or level did not confirm a planned short overlap."""
+
+
 class ShortEQInputUnverified(MixerControlChanged):
     """The incoming signal or its clock could not authorize an EQ step."""
     def __init__(self, proof):
@@ -612,6 +616,7 @@ class TransitionMixer(PlaybackAutomation):
         self.lead_mode = None
         self.armed = None
         self.arm_readback = None
+        self.short_midrange_dispatch = None
         self.resume_controls = {}
         self.signal_pair = None
 
@@ -735,6 +740,7 @@ class TransitionMixer(PlaybackAutomation):
 
     def arm(self, client, outgoing, incoming, recipe):
         self.arm_readback = None
+        self.short_midrange_dispatch = None
         if as_bool(self.read_field(client, 'playing', incoming)):
             raise BridgeError('Incoming deck started manually; EQ was not changed.')
         self.outgoing,self.incoming,self.recipe = outgoing,incoming,recipe
@@ -806,6 +812,9 @@ class TransitionMixer(PlaybackAutomation):
         clock = self.outgoing if looping and deck == self.incoming else deck
         self.ramps[name]=clock
         self.execute(client, Action('ramp', clock, (f'hyphy_engine_{name}', control, deck, start, end, beats)))
+        if (name=='in_mid' and control=='eq_mid_freq' and deck==clock==self.incoming
+                and self.recipe.get('fadeBeats')==SHORT_EQ_FADE_BEATS):
+            self.short_midrange_dispatch = time.monotonic(),beats
 
     def begin(self, client):
         self.arm_readback = None
@@ -972,17 +981,20 @@ class TransitionMixer(PlaybackAutomation):
                 and abs(incoming['eq_high_freq']-.5) <= .03
                 and abs(incoming['level']-self.baselines[self.incoming]['level']) <= .03)
 
-    def verify_short_fade_controls(self, client, *, before_treble=False):
+    def verify_short_fade_controls(self, client, *, before_treble=False, readback=None):
         outgoing = {control:value(self.read_field(client,'control',self.outgoing,control))
                     for control in ('eq_low_freq','eq_mid_freq')}
         incoming = {control:value(self.read_field(client,'control',self.incoming,control)) for control in CONTROLS}
         if before_treble:
-            treble = value(self.read_field(client,'control',self.outgoing,'eq_high_freq'))
-            if abs(treble-self.armed[self.outgoing]['eq_high_freq'])>.025:
-                raise MixerControlChanged('Outgoing treble changed before the short EQ recheck.')
+            outgoing['eq_high_freq'] = value(self.read_field(client,'control',self.outgoing,'eq_high_freq'))
+        if readback is not None:
+            readback.update(outgoing=outgoing,incoming=incoming)
+        if before_treble and abs(outgoing['eq_high_freq']-self.armed[self.outgoing]['eq_high_freq'])>.025:
+            raise ShortEQControlUnverified('The outgoing treble was not confirmed before the short EQ recheck.')
         if not self.short_fade_ready({'incoming':incoming,'outgoing':outgoing},before_treble=before_treble):
-            location = 'before the short EQ recheck' if before_treble else 'before the final short crossfade'
-            raise MixerControlChanged(f'EQ or level changed {location}.')
+            if before_treble:
+                raise ShortEQControlUnverified('The planned EQ or channel level was not confirmed before the short EQ recheck.')
+            raise MixerControlChanged('EQ or level changed before the final short crossfade.')
 
     def verify_handoff(self, client):
         if not {'out_lead','in_lead','in_low'}.issubset(self.done):

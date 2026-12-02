@@ -931,15 +931,18 @@ class CuratedOpeningTests(unittest.TestCase):
                 self.resolver.assert_not_called()
 
     def test_verified_stall_gets_one_bounded_replacement_window(self):
-        for case in ('recovery window', 'agent expiry', 'request expiry', 'second attempt', 'late receipt'):
+        for case in ('recovery window', 'early stall', 'after rejected Load', 'agent expiry', 'request expiry',
+                     'already extended', 'late receipt'):
             with self.subTest(case=case):
-                self.now = 55 if case == 'late receipt' else 35.1
+                self.now = {'late receipt':55, 'early stall':14, 'after rejected Load':30}.get(case,35.1)
                 self.agent.deadline = 43 if case == 'agent expiry' else 100
                 failed = self.rejected_curated_session(
-                    attempts=('prior',) if case == 'second attempt' else (), witnessed=False)
+                    attempts=('prior',) if case in ('after rejected Load','already extended') else (), witnessed=False)
                 request = self.agent.playback_request
-                request.update(firstRecordDeadline=35 if case != 'second attempt' else 40,
+                request.update(firstRecordDeadline=40 if case == 'already extended' else 35,
                                expiresAt=42 if case == 'request expiry' else 100)
+                if case == 'already extended':
+                    request['stalledRecoveryGranted'] = True
                 digest = failed['engine']['selection_id']
                 cue = {'beat':-.008,'positionMs':-4,'crossfader':0,'deckCount':4,
                        'target':{'loaded':True,'selectionId':digest,'volume':.7,'pitch':.5,'pfl':False}}
@@ -959,8 +962,9 @@ class CuratedOpeningTests(unittest.TestCase):
                     self.assertEqual(request['status'],'failed')
                     continue
                 discover.assert_called_once()
-                cutoff = {'agent expiry':43, 'request expiry':42, 'second attempt':40}.get(case,55)
+                cutoff = {'agent expiry':43, 'request expiry':42, 'already extended':40}.get(case,55)
                 self.assertAlmostEqual(request['firstRecordDeadline'],cutoff)
+                self.assertTrue(request['stalledRecoveryGranted'])
                 authorize = discover.call_args.kwargs['authorize']
                 self.now = cutoff - .1
                 authorize()

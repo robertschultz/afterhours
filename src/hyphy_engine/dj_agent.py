@@ -4177,11 +4177,11 @@ class DJAgent:
         latest = next((row for row in reversed(self.state['messages']) if row.get('role')=='user'), {})
         now = self.clock()
         lookup_deadline = request.get('firstRecordDeadline', 0)
-        if stalled and not rejected:
+        grant_recovery = stalled and not request.get('stalledRecoveryGranted')
+        if grant_recovery:
             # Give the verified, paused opener one extra lookup window. Later
-            # alternates share it, and a late receipt cannot revive old authority.
-            recovery_window = STALLED_OPENING_RECOVERY_SECONDS
-            lookup_deadline = min(lookup_deadline + recovery_window, max(lookup_deadline, now + recovery_window))
+            # alternates share it, whether or not a Load had already failed.
+            lookup_deadline += STALLED_OPENING_RECOVERY_SECONDS
         cutoff = min(self.deadline, lookup_deadline, request['expiresAt'])
         if (not request.get('curatedOpening') or request.get('source') not in ('voice','typed') or not request.get('freshQueue')
                 or not match or match[0]!=request.get('firstRecordSearch') or not track_id or not selection
@@ -4247,6 +4247,8 @@ class DJAgent:
                            replacesStalled=copy.deepcopy(cue) if stalled else None,
                            message=('The stalled opening is paused. Checking the next verified option.' if stalled
                                     else 'The opening stream was rejected. Checking the next verified option.'))
+            if grant_recovery:
+                request['stalledRecoveryGranted'] = True
             request.pop('startupId',None)
             self.curated_opening_match=(nonce,tuple(check for _,check in searches),match[2])
             self.session.event(('The opening clock did not advance. Checking the next verified recording.' if stalled

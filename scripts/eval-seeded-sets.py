@@ -129,9 +129,10 @@ class Catalog:
         return [row for row in self.recordings if normalized(row.artists[0]) == normalized(name)][:limit]
 
     def search_genre(self, genre, *, limit, page):
-        from hyphy_engine.dj_discovery import normalized
+        from seeded_decks import fixture_genre_lookup_key
 
-        matches = [row for row in self.recordings if normalized(row.genres[0]) == normalized(genre)]
+        key = fixture_genre_lookup_key(genre)
+        matches = [row for row in self.recordings if fixture_genre_lookup_key(row.genres[0]) == key]
         return matches[page*limit:(page+1)*limit]
 
 

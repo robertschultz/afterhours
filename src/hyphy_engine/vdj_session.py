@@ -1053,7 +1053,7 @@ class DJSession:
                     return scope
                 pending = merge_cleanup_pending(state.get('cleanupPending'))
                 reason = playback_requests.native_start_block(state)
-                if not any(pending.get(key) for key in ('analysis','loops','ramps')):
+                if not any(pending.get(key) for key in ('analysis','loops','ramps','mixerArmScratch')):
                     raise playback_requests.FreshSetBlocked(reason)
                 addressed_ramps = {int(name[0]) for name in pending.get('ramps',[])
                                    if name[:2] in ('1:','2:','3:','4:')}
@@ -1731,7 +1731,9 @@ class DJSession:
             describe=getattr(owner,'cleanup_descriptors',None)
             if callable(describe):analysis=describe()
         with self.lock:
-            sources=[{'ramps':names,'analysis':analysis,'loops':loops,'unknown':not (names or analysis or loops)}]
+            mixer_arm_scratch = kind=='mixer-arm-scratch'
+            sources=[{'ramps':names,'analysis':analysis,'loops':loops,'mixerArmScratch':mixer_arm_scratch,
+                      'unknown':not (names or analysis or loops or mixer_arm_scratch)}]
             if self.state.get('resumeBlocked'):sources.insert(0,self.state.get('cleanupPending'))
             self.state.update(resumeBlocked=True,cleanupPending=merge_cleanup_pending(*sources))
 
@@ -1755,6 +1757,16 @@ class DJSession:
             stops.append(Action('cancel_ramp', int(deck) if separator else None, (name,)))
         if stops and fresh_set_decks is None:execute_playback(client, *stops)
         remaining=[];errors=[]
+        mixer_arm_scratch = pending.get('mixerArmScratch',False)
+        if mixer_arm_scratch:
+            clear = getattr(client,'clear_mixer_arm_scratch',None)
+            try:
+                if not callable(clear):
+                    raise BridgeError('The paused mixer guard belongs to the original playback adapter.')
+                clear()
+                mixer_arm_scratch = False
+            except (BridgeError,OSError) as exc:
+                errors.append(str(exc))
         for descriptor in pending.get('analysis',[]):
             try:
                 if fresh_set_decks is None:cleanup_analysis_deck(client,descriptor)
@@ -1777,6 +1789,7 @@ class DJSession:
         result={'ramps':names if fresh_set_decks is not None else [],'unknown':unknown}
         if remaining:result['analysis']=remaining
         if retained_loops:result['loops']=retained_loops
+        if mixer_arm_scratch:result['mixerArmScratch']=True
         # A final read timeout must retain the updated restoration stage, so a
         # later explicit Stop can verify success without overwriting controls.
         self.update(resumeBlocked=True,cleanupPending=pending)
@@ -1784,7 +1797,7 @@ class DJSession:
             result['unknown']=True
             self.update(resumeBlocked=True,cleanupPending=result)
             raise BridgeError('A deck started during automation cleanup; recovery remains blocked.')
-        blocked=unknown or bool(remaining or retained_loops or result['ramps'])
+        blocked=unknown or bool(remaining or retained_loops or result['ramps'] or mixer_arm_scratch)
         self.update(resumeBlocked=blocked,cleanupPending=result if blocked else None)
         if errors:raise BridgeError('Native automation cleanup remains unconfirmed: '+'; '.join(errors))
 
@@ -2015,10 +2028,12 @@ class DJSession:
 
     def restore_unstarted_mixer_arm(self, client, scope, pair, recipe, *, handoff=None):
         """Undo one positively owned silent arm after the worker rejects Play."""
+        from hyphy_engine.virtualdj_playback import MixerArmCleanupUnconfirmed
+
         mixer = self.mixer
         guard = getattr(client,'guarded_mixer_disarm',None)
         deadline = getattr(client,'native_deadline',None)
-        if (not callable(guard) or not callable(deadline) or mixer is None or scope is None
+        if (not callable(guard) or not callable(deadline) or mixer is None or mixer.lead_mode!='frequency-eq' or scope is None
                 or handoff is not None and handoff.dispatched):
             return False
         cutoff = time.monotonic()+MIXER_ARM_DIAGNOSTIC_MAX_AGE
@@ -2058,16 +2073,23 @@ class DJSession:
                 controls = mixer.unstarted_arm_readback(client,recipe,exact=True)
                 if not controls:
                     return False
-                if not guard(pair,ids,int(count),controls=controls,dispatch=dispatch):
+                if not guard(pair,ids,int(count),controls=controls,cutoff=cutoff,dispatch=dispatch):
                     self.event(f'Paused Deck {deck_rotation.letter(pair[1])} mixer restoration was withheld.',
                                'mixer-cleanup',deck=pair[1],status='withheld',controls=list(controls))
                     return False
+        except MixerArmCleanupUnconfirmed:
+            self.remember_cleanup_failure('mixer-arm-scratch',None)
+            self.event('The paused mixer guard could not be cleared. Stop to verify native cleanup before restarting.',
+                       'mixer-cleanup',deck=pair[1],status='cleanup-pending')
+            return False
         except (BridgeError,OSError,ValueError):
             if attempted:
                 self.event('The paused mixer restore could not be confirmed. No command was repeated.',
                            'mixer-cleanup',deck=pair[1],status='unconfirmed')
             return False
-        mixer.arm_readback = None
+        finally:
+            if attempted:
+                mixer.arm_readback = None
         self.event(f'Restored the unused mixer settings on paused Deck {deck_rotation.letter(pair[1])}.',
                    'mixer-cleanup',deck=pair[1],status='restored',controls=list(controls))
         return True
@@ -2175,10 +2197,11 @@ class DJSession:
                         self.background_job=None
                     if expired_window is not None and expired_window.mixer_arm and not cleanup_failed:
                         sampled_at,pair,_ = expired_window.mixer_arm
-                        if (time.monotonic()-sampled_at <= MIXER_ARM_DIAGNOSTIC_MAX_AGE
-                                and self.restore_unstarted_mixer_arm(client,expired_window.disarm_scope,pair,
-                                    expired_window.recipe,handoff=expired_window.handoff)):
-                            expired_window.mixer_arm = None
+                        if time.monotonic()-sampled_at <= MIXER_ARM_DIAGNOSTIC_MAX_AGE:
+                            self.restore_unstarted_mixer_arm(client,expired_window.disarm_scope,pair,
+                                expired_window.recipe,handoff=expired_window.handoff)
+                            if self.mixer.arm_readback is None or self.state.get('resumeBlocked'):
+                                expired_window.mixer_arm = None
                     if (expired_arm is not None and not cleanup_failed
                             and time.monotonic()-expired_arm.observed_at <= MIXER_ARM_DIAGNOSTIC_MAX_AGE):
                         self.restore_unstarted_mixer_arm(client,expired_arm.scope,expired_arm.pair,expired_arm.recipe)
@@ -2715,7 +2738,7 @@ class DJSession:
             pending = self.state.get('cleanupPending') or {}
             analysis = pending.get('analysis') or []
             if (self.decks != deck_rotation.TWO or not self.state.get('resumeBlocked')
-                    or pending.get('unknown') or pending.get('ramps') or pending.get('loops')
+                    or pending.get('unknown') or pending.get('ramps') or pending.get('loops') or pending.get('mixerArmScratch')
                     or not all(row.get('deck') in (3, 4) and (row.get('identityChanged') or
                                ((row.get('identityUnconfirmed')
                                  or (row.get('isolatedPendingLoad') and row.get('loadPending')))

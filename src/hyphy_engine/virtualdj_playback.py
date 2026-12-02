@@ -57,7 +57,9 @@ READ_FIELDS = {
     'stems_ready': ('has_stems "ready"', 'bool'),
 }
 CONTROLS = frozenset(('eq_low_freq', 'eq_mid_freq', 'eq_high_freq', 'level', 'stem Vocal', 'stem Instru', 'filter'))
-ARMED_MIXER_CONTROLS = CONTROLS - {'filter'}
+ARMED_MIXER_CONTROLS = frozenset(('eq_low_freq', 'eq_mid_freq', 'eq_high_freq', 'level'))
+MIXER_ARM_SCRATCH = ('$hma', '$hmo', '$hmi')
+MIXER_ARM_CLEAR_RESERVE = .35
 ACTION_TEMPLATES = {
     'start': 'play',
     'start_synced': 'play_sync',
@@ -184,6 +186,10 @@ class VirtualDJPlayback:
             yield VirtualDJConnection(client)
 
 
+class MixerArmCleanupUnconfirmed(PlaybackError):
+    """The private nonce or locator slots might still be armed."""
+
+
 class VirtualDJConnection:
     supports_local_first_beat = True
     supports_stems = True
@@ -206,7 +212,23 @@ class VirtualDJConnection:
     def status(self):
         return self.client.status()
 
-    def guarded_mixer_disarm(self, pair, ids, deck_count, *, controls, dispatch):
+    def clear_mixer_arm_scratch(self):
+        """Revoke the marker before clearing locators, without mixer writes."""
+        client = self.client
+        failed = False
+        for slot in MIXER_ARM_SCRATCH:
+            try:
+                client.send(f"set_var '{slot}' 0")
+            except (PlaybackError,OSError):
+                failed = True
+        try:
+            if failed or any(client.query(f"get_var '{slot}'",'text') not in (0,0.0,'0','0.0')
+                             for slot in MIXER_ARM_SCRATCH):
+                raise MixerArmCleanupUnconfirmed('The paused mixer guard was not cleared.')
+        except (PlaybackError,OSError) as exc:
+            raise MixerArmCleanupUnconfirmed('Paused mixer guard cleanup is unconfirmed. No command was repeated.') from exc
+
+    def guarded_mixer_disarm(self, pair, ids, deck_count, *, controls, cutoff, dispatch):
         """Restore only a never-started arm while the exact incoming deck is silent."""
         from hyphy_engine import deck_rotation
         from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
@@ -228,8 +250,7 @@ class VirtualDJConnection:
                for locator,expected in zip(locators,ids,strict=True)):
             return False
 
-        marker = '$hma'
-        slots = '$hmo', '$hmi'
+        marker, *slots = MIXER_ARM_SCRATCH
         ready = 3*(secrets.randbelow(999_999)+1)
         accepted,rejected = ready+1,ready+2
         command = ' & '.join([*(native_action(Action('set_control',incoming,(name,row['before'])))
@@ -255,43 +276,37 @@ class VirtualDJConnection:
         def receipt():
             return str(client.query(f"get_var '{marker}'",'text')).removesuffix('.0')
 
-        staged = []
+        staged = False
         try:
-            for slot,locator in zip(slots,locators,strict=True):
-                staged.append(slot)
-                client.send_text(f"set_var '{slot}'",locator)
-                if client.query(f"get_var '{slot}'",'text')!=locator:
+            with client.native_deadline(cutoff-MIXER_ARM_CLEAR_RESERVE):
+                client.check_budget()
+                staged = True
+                for slot,locator in zip(slots,locators,strict=True):
+                    client.send_text(f"set_var '{slot}'",locator)
+                    if client.query(f"get_var '{slot}'",'text')!=locator:
+                        return False
+                client.send(f"set_var '{marker}' {ready}")
+                if receipt()!=str(ready):
                     return False
-            client.send(f"set_var '{marker}' {ready}")
-            if receipt()!=str(ready):
-                return False
-            if any(client.query(f'deck {deck} get_filepath','text')!=locator
-                   for deck,locator in zip(pair,locators,strict=True)):
-                return False
-            dispatch(command)
-            outcome = receipt()
-            if outcome==str(rejected):
-                return False
-            if outcome!=str(accepted):
-                raise PlaybackError('Paused mixer restore is unconfirmed. No command was repeated.')
-            if any(self.read(Reading('recording_id',deck))!=expected for deck,expected in zip(pair,ids,strict=True)):
-                raise PlaybackError('Paused mixer restore identity readback is unconfirmed.')
-            for name,row in controls.items():
-                actual = self.read(Reading('control',incoming,name))
-                if type(actual) not in (int,float) or not math.isfinite(actual) or abs(actual-row['before'])>.001:
-                    raise PlaybackError('Paused mixer restore readback is unconfirmed. No command was repeated.')
-            return True
+                if any(client.query(f'deck {deck} get_filepath','text')!=locator
+                       for deck,locator in zip(pair,locators,strict=True)):
+                    return False
+                dispatch(command)
+                outcome = receipt()
+                if outcome==str(rejected):
+                    return False
+                if outcome!=str(accepted):
+                    raise PlaybackError('Paused mixer restore is unconfirmed. No command was repeated.')
+                if any(self.read(Reading('recording_id',deck))!=expected for deck,expected in zip(pair,ids,strict=True)):
+                    raise PlaybackError('Paused mixer restore identity readback is unconfirmed.')
+                for name,row in controls.items():
+                    actual = self.read(Reading('control',incoming,name))
+                    if type(actual) not in (int,float) or not math.isfinite(actual) or abs(actual-row['before'])>.001:
+                        raise PlaybackError('Paused mixer restore readback is unconfirmed. No command was repeated.')
+                return True
         finally:
-            cleanup_unconfirmed = False
-            for slot in staged:
-                try:
-                    client.send(f"set_var '{slot}' 0")
-                    if client.query(f"get_var '{slot}'",'text') not in (0,0.0,'0','0.0'):
-                        cleanup_unconfirmed = True
-                except (PlaybackError,OSError):
-                    cleanup_unconfirmed = True
-            if cleanup_unconfirmed:
-                raise PlaybackError('Paused mixer guard cleanup is unconfirmed. No command was repeated.')
+            if staged:
+                self.clear_mixer_arm_scratch()
 
     def guarded_stream_switch(self, pair, ids, deck_count, *, promote=False, dispatch):
         """Start a paused successor, or route it after its clock is confirmed."""

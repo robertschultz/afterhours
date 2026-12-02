@@ -1,11 +1,12 @@
 """Offline checks for restoring a mixer arm after no native Play was sent."""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import re
 from threading import Lock
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_mixing import TransitionMixer
 from hyphy_engine.vdj_session import DJSession, TimedHandoffWindowExpired, UnstartedMixerWindowExpired
@@ -23,11 +24,27 @@ class ArmPeer(NativeGuardPeer):
         self.fader = 0
         self.mutation = None
         self.lost_receipt = False
+        self.now = 0
+        self.deadline = None
+        self.inflight = None
+        self.defer_first_restore = False
+        self.fail_scratch_clear = False
 
-    def native_deadline(self, _cutoff):
-        return nullcontext()
+    @contextmanager
+    def native_deadline(self, cutoff):
+        previous = self.deadline
+        self.deadline = min(previous,cutoff) if previous is not None else cutoff
+        try:
+            yield
+        finally:
+            self.deadline = previous
+
+    def check_budget(self):
+        if self.deadline is not None and self.now >= self.deadline:
+            raise BridgeDeadlineReached('Synthetically expired readback.')
 
     def query(self, script, kind=None):
+        self.check_budget()
         if script=='crossfader':
             return self.fader
         if script in ('mixermode','fake_eq','fake_mixer','get_decks'):
@@ -46,19 +63,33 @@ class ArmPeer(NativeGuardPeer):
         return super().query(script,kind)
 
     def send(self, script):
+        self.check_budget()
         if script.startswith('set_var '):
+            if self.fail_scratch_clear and script=="set_var '$hma' 0":
+                raise OSError('Synthetic marker revocation failure.')
             return super().send(script)
         if not script.startswith('( param_equal '):
             for action in script.split(' & '):
                 self.set_control(action)
             return
         self.scripts.append(script)
+        if self.defer_first_restore:
+            self.defer_first_restore = False
+            self.now = self.deadline+.01
+            self.inflight = script
+            return
+        self.apply_guard(script)
+
+    def apply_guard(self, script):
+        marker = "'$hma'"
+        ready = int(re.search(r"param_equal `get_var '\$hma'` (\d+)",script)[1])
+        if self.variables[marker]!=ready:
+            return
         if self.mutation:
             self.mutation()
         # Only the observed native values can authorize the final commands.
         incoming_changes = re.findall(r'param_equal `deck (\d) ([a-z_]+)` ([\d.]+)%',script)
         compare_recordings = re.findall(r"param_equal `deck (\d) get_filepath` `get_var ('[^']+')`",script)
-        marker = "'$hma'"
         if (self.fader!=0 or any(self.playing[deck] for deck in (2,3,4)) or not self.playing[1]
                 or any(self.locators[int(deck)]!=self.variables[slot] for deck,slot in compare_recordings)
                 or any(self.controls[int(deck)][control]!=float(percent)/100
@@ -124,6 +155,7 @@ class UnstartedMixerArmTests(unittest.TestCase):
         self.assertIn("param_equal `deck 2 get_filepath` `get_var '$hmi'`",script)
         self.assertEqual(self.peer.variables["'$hmi'"],0)
         self.assertEqual(self.peer.variables["'$hmo'"],0)
+        self.assertEqual(self.peer.variables["'$hma'"],0)
         self.assertEqual(self.session.snapshot()['phase'],'error')
         self.assertTrue(any(row.get('status')=='restored' for row in self.session.snapshot()['events']))
         self.peer.playing[1] = False
@@ -221,6 +253,37 @@ class UnstartedMixerArmTests(unittest.TestCase):
         self.assertEqual(len(self.peer.scripts),1)
         self.assertTrue(any(row.get('status')=='unconfirmed' for row in self.session.snapshot()['events']))
         self.assertFalse(any(row.get('status')=='restored' for row in self.session.snapshot()['events']))
+
+    def test_receipt_deadline_leaves_time_to_revoke_an_inflight_guard(self):
+        self.peer.defer_first_restore = True
+        self.run_expiry()
+        self.assertEqual(len(self.peer.scripts),1)
+        self.assertIsNotNone(self.peer.inflight)
+        self.assertTrue(all(value==0 for value in self.peer.variables.values()))
+        self.session.state['copilot']['mode'] = 'off'
+        self.peer.apply_guard(self.peer.inflight)
+        self.assertEqual(self.peer.controls[2]['eq_mid_freq'],0)
+
+    def test_unconfirmed_scratch_clear_is_retained_and_verified_by_paused_cleanup(self):
+        self.peer.defer_first_restore = True
+        self.peer.fail_scratch_clear = True
+        self.run_expiry()
+        result = self.session.snapshot()
+        self.assertTrue(result['resumeBlocked'])
+        self.assertEqual(result['cleanupPending'], {'ramps': [], 'unknown': False, 'mixerArmScratch': True})
+        self.assertEqual(self.peer.variables["'$hmo'"],0)
+        self.assertEqual(self.peer.variables["'$hmi'"],0)
+        self.peer.fail_scratch_clear = False
+        self.peer.playing[1] = False
+        self.session.retry_paused_cleanup(self.client)
+        self.assertFalse(self.session.snapshot()['resumeBlocked'])
+        self.assertTrue(all(value==0 for value in self.peer.variables.values()))
+        self.assertEqual(len(self.peer.scripts),1)
+
+    def test_stem_arm_is_outside_frequency_eq_recovery(self):
+        self.session.mixer.lead_mode = 'stems'
+        self.run_expiry()
+        self.assertEqual(self.peer.scripts,[])
 
 
 if __name__ == '__main__':

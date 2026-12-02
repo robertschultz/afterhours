@@ -34,6 +34,9 @@ class SpareLoadIdentityChanged(BridgeError):
 class SpareLoadIdentityUnconfirmed(BridgeError):
     """An owned spare reports a load but its exact identity read timed out."""
 
+class SpareLoadPending(BridgeError):
+    """The isolated deck is empty, with an owned Load that may still finish."""
+
 PLUGIN_INFO=PLUGIN_BUNDLE / 'Contents/Info.plist'
 
 
@@ -92,7 +95,7 @@ def cleanup_descriptor(value):
             type(baseline.get('pfl')) is not bool or not isinstance(effect,str) or
             not re.fullmatch(r'[A-Za-z0-9 _.\-]{0,80}',effect)):
         raise BridgeError('Analysis cleanup baseline is invalid.')
-    for field in ('loadPending','unloadRequested','restoreRequested','identityChanged','identityUnconfirmed'):
+    for field in ('loadPending','unloadRequested','restoreRequested','identityChanged','identityUnconfirmed','isolatedPendingLoad'):
         if type(value.get(field,False)) is not bool:raise BridgeError('Analysis cleanup stage is invalid.')
     error = str(value.get('error') or '')[:300]
     # Older Stop retries persisted the exact mismatch error without its flag.
@@ -104,6 +107,7 @@ def cleanup_descriptor(value):
             'restoreRequested':value.get('restoreRequested',False),'error':error,
             **({'identityChanged': True} if revoked else {}),
             **({'identityUnconfirmed': True} if value.get('identityUnconfirmed') else {}),
+            **({'isolatedPendingLoad': True} if value.get('isolatedPendingLoad') else {}),
             **({'fourDeck':True} if value['deck'] in (1,2) else {})}
 
 def merge_cleanup_pending(*sources):
@@ -126,7 +130,7 @@ def merge_cleanup_pending(*sources):
                 if before:
                     for field in ('unloadRequested','restoreRequested'):row[field]=row[field] or before[field]
                     row['loadPending']=row['loadPending'] and before['loadPending']
-                    for field in ('identityChanged','identityUnconfirmed'):
+                    for field in ('identityChanged','identityUnconfirmed','isolatedPendingLoad'):
                         if before.get(field):row[field] = True
                 decks[deck]=row
         retained_loops = source.get('loops', [])
@@ -212,7 +216,7 @@ def cleanup_analysis_deck(client, descriptor, *, verify_only=False):
             # Empty alone can still mean a download is in flight. A native
             # load error on our stopped, isolated deck settles that attempt.
             if not as_bool(client.query(f'deck {deck} deck_has_error','bool')):
-                raise BridgeError(f'Analysis deck {deck} stream load is still unconfirmed; isolation and ownership were retained.')
+                raise SpareLoadPending(f'Analysis deck {deck} stream load is still unconfirmed; isolation and ownership were retained.')
             guard_isolation(client,deck)
             if as_bool(client.query(f'deck {deck} loaded','bool')):
                 raise BridgeError(f'Analysis deck {deck} changed during cleanup; ownership was retained.')
@@ -305,6 +309,8 @@ class BackgroundAnalysis:
         self.exact_track_failure=None
         self.exact_preparation=None
         self.require_fresh_decode=False
+        self.fresh_decode_receipt=None
+        self.first_successor_cadence=None
         self.status='queued';self.message='Upcoming recordings waiting for background analysis.'
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
         self.owner_id=uuid.uuid4().hex;self.requested_load=None;self.cleanup_state={}
@@ -568,6 +574,7 @@ class BackgroundAnalysis:
                     except (ValueError,OSError):pass
                 checked=helper.analyze_deck(client,track,self.deck,clock=self.clock)
                 evidence=track_analysis([checked])['tracks'][0]
+                receipt=None
                 waveform_ready = timed or bool(evidence.get('energyMap')) and verified_waveform(
                     track['engine']['selection_id'],evidence['duration'],evidence['energyMap']['reportDigest'])
                 if self.require_fresh_decode or not evidence.get('energyMap') or not waveform_ready:
@@ -587,6 +594,8 @@ class BackgroundAnalysis:
                     evidence['firstBeatReadback'] = copy.deepcopy(readback)
                 self.message='Verifying mix cues · '+track['title']
                 timed_option = {'timed': True} if timed else {}
+                if self.first_successor_cadence is not None:
+                    timed_option['first_successor_cadence'] = self.first_successor_cadence
                 evidence['cueCandidates']=helper.measure_cues(client,checked,evidence,checked['bpm'],s['secondsPerTrack'],
                                                               deck=self.deck,isolated=True,**timed_option)
                 evidence['preparationSeconds']=s['secondsPerTrack']
@@ -595,7 +604,14 @@ class BackgroundAnalysis:
                     if (not cue_planner.padded_cue_duration(evidence['duration'],evidence.get('energyMap'))
                             or all(cue.get('seekCalibration') for cue in evidence['cueCandidates'])):
                         evidence['cueSeekVersion'] = cue_planner.CUE_SEEK_VERSION
-                self.result.append(evidence);self.cache[track['id']]=copy.deepcopy(evidence)
+                if self.require_fresh_decode:
+                    self.check()
+                    self.fresh_decode_receipt=receipt
+                if self.first_successor_cadence is not None:
+                    evidence['cuePreparationScope']=cue_planner.FIRST_SUCCESSOR_CUE_SCOPE
+                else:
+                    self.cache[track['id']]=copy.deepcopy(evidence)
+                self.result.append(evidence)
                 self.session.availability.verified(track['id'])
             self.status='complete';self.message='Upcoming recordings analyzed; validating their handoffs.'
         except AnalysisCancelled:
@@ -661,6 +677,7 @@ class BackgroundAnalysis:
                  'error':self.cleanup_state.get('error',''),
                  **({'identityChanged': True} if self.cleanup_state.get('identityChanged') else {}),
                  **({'identityUnconfirmed': True} if self.cleanup_state.get('identityUnconfirmed') else {}),
+                 **({'isolatedPendingLoad': True} if self.cleanup_state.get('isolatedPendingLoad') else {}),
                  **({'fourDeck':True} if self.deck in (1,2) else {})}]
     def snapshot(self):
         return {'revision':self.revision,'status':self.status,'message':self.message,

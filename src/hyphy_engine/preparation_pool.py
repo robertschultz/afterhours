@@ -29,6 +29,8 @@ class PreparationPool:
         self.authorize=None
         self.timed_scope_revoked=False
         self.opening_spare_fallback = None
+        self.only_deck = None
+        self.first_successor_cadence = None
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
         draft = state.get('queuedUpdate') or {}
@@ -65,7 +67,19 @@ class PreparationPool:
 
     def decks(self):
         choose=getattr(self.session,'preparation_decks',None)
-        return choose() if choose else (3,4)
+        decks = choose() if choose else (3,4)
+        return tuple(deck for deck in decks if deck==self.only_deck) if self.only_deck else decks
+
+    @classmethod
+    def for_opening_successor(cls, session, startup_id, track, handle, deck, authorize, *, following_cadence):
+        """A single provisional track may use the unclaimed second silent spare."""
+        pool = cls(session,startup_id,[track])
+        pool.only_deck = deck
+        pool.authorize = authorize
+        pool.exact_handles = {track['id']:handle}
+        pool.fresh_decode_ids = frozenset((track['id'],))
+        pool.first_successor_cadence = following_cadence
+        return pool
 
     def navigation_idle(self):
         """Catalog navigation is free once every preparation load is verified."""
@@ -142,6 +156,15 @@ class PreparationPool:
         for job in list(self.jobs):
             if job.done and not getattr(job,'pool_closed',False):
                 self.cache.update(job.cache)
+                if self.only_deck is not None:
+                    # The optional opening lane owns a separate native cleanup
+                    # budget. Report its result before attempting any restore.
+                    if job.error:
+                        self.remember_failure(job)
+                    else:
+                        self.result.extend(job.result)
+                        self.done=True
+                    return
                 recover = self.opening_spare_fallback is not None and job.opening_read_failure
                 try:job.close(client)
                 except SpareLoadIdentityUnconfirmed:
@@ -175,6 +198,7 @@ class PreparationPool:
                 job.authorize=self.authorize
                 job.exact_preparation=self.exact_handles.get(track['id'])
                 job.require_fresh_decode=track['id'] in self.fresh_decode_ids
+                job.first_successor_cadence=self.first_successor_cadence
                 self.jobs.append(job);active.append(job);loading=job;break
             if not active:
                 self.error='Both preparation decks are in use. Current playback keeps priority.';self.done=True;return

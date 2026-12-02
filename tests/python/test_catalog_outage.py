@@ -2,14 +2,18 @@
 
 import unittest
 from contextlib import nullcontext
+from copy import deepcopy
 from threading import Lock
 from unittest.mock import Mock, patch
 
+from hyphy_engine import cue_planner
 from hyphy_engine.catalog import CatalogTemporarilyUnavailable, locator_digest
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.vdj_catalog import VirtualDJRecordingLoader
-from hyphy_engine.vdj_session import Cancelled, DJSession, NativeStreamRejected
+from hyphy_engine.vdj_session import Cancelled, DJSession, NativeStreamRejected, TimedRefillRevoked
+from test_exact_recording_restore import Peer as ExactPeer
+from test_vdj_catalog import CatalogPeer
 
 
 class CatalogOutageTests(unittest.TestCase):
@@ -117,6 +121,85 @@ class CatalogOutageTests(unittest.TestCase):
                         self.session.load(self.peer,self.track,2,measured_rearm=True)
                 self.session.folder=previous_folder
                 sent.assert_not_called()
+
+    def first_successor_draft(self):
+        self.session.native_analysis = True
+        self.session.folder = {'id':locator_digest('applemusic:')}
+        self.track['engine']['folder_id'] = self.session.folder['id']
+        tid = self.track['id']
+        opener = {'id':'opener'}
+        queued = {'source':'planner','sourceById':{tid:'planner'},'rollingTrackId':tid,
+                  'timedScope':('timed',),'timedReserveScope':{'source':'curator-reference','trackIds':[tid],
+                                                              'openingPair':[1,2,None,False]},
+                  'tracks':[opener,deepcopy(self.track)],
+                  'prepared':{'analysis':{'tracks':[opener,{'id':tid,
+                    'cuePreparationScope':cue_planner.FIRST_SUCCESSOR_CUE_SCOPE}]},
+                    'executionPlan':{'selections':[{'trackId':'opener'},{'trackId':tid}]}}}
+        self.session.update(queuedUpdate=queued)
+        return queued
+
+    def test_verified_first_successor_rearms_exactly_and_ordinary_queues_use_the_browser(self):
+        for mode in ('verified','ordinary'):
+            with self.subTest(mode=mode):
+                queued = self.first_successor_draft()
+                if mode=='ordinary':
+                    queued['prepared']['analysis']['tracks'][1].pop('cuePreparationScope')
+                    queued['timedReserveScope'].pop('openingPair')
+                measured = self.session.first_successor_rearm(queued,self.track,0)
+                self.assertEqual(measured,mode!='ordinary')
+                if mode=='verified':
+                    peer = ExactPeer()
+                    peer.values['get_browsed_folder_path'] = 'applemusic:'
+                else:
+                    peer = CatalogPeer()
+                    peer.locator = self.locator
+                    peer.folder = 'applemusic:'
+                before = self.session.snapshot()
+                with (patch.object(self.session,'select') as browse,
+                      patch.object(self.session,'wait_observed'),
+                      self.assertLogs('hyphy_engine.vdj_session',level='WARNING') as trace,
+                      self.session.preparation_authority(lambda:None,trace_first_successor=True)):
+                    self.session.load(peer,self.track,2,measured_rearm=measured)
+                self.assertEqual(len(peer.sent),1)
+                self.assertEqual(self.session.snapshot(),before)
+                self.assertNotIn(self.locator,str(trace.output))
+                if mode=='verified':
+                    browse.assert_not_called()
+                    self.assertEqual(peer.sent[0][1],self.locator)
+                    self.assertIn('exact-load-readback',trace.output[0])
+                    self.assertNotIn(self.locator,peer.sent[0][0])
+                    self.assertEqual(peer.variables['$hyphy_engine_restore_2'],'0.0')
+                else:
+                    browse.assert_called_once()
+                    self.assertEqual(peer.sent,['deck 2 play ? nothing : deck 2 load'])
+                    self.assertIn('browser-lookup',trace.output[0])
+                    self.assertIn('selected-load-readback',trace.output[1])
+
+    def test_first_successor_rearm_revokes_when_operator_pins_the_staged_recording(self):
+        queued = self.first_successor_draft()
+        self.assertTrue(self.session.first_successor_rearm(queued,self.track,0))
+        self.assertFalse(self.session.first_successor_rearm(queued,self.track,1))
+        missing_witness = deepcopy(queued)
+        missing_witness['timedReserveScope'].pop('openingPair')
+        self.assertFalse(self.session.first_successor_rearm(missing_witness,self.track,0))
+        wrong_supplier = {**self.track,'catalog':{'provider':'beatport','track_id':'123456'}}
+        self.assertFalse(self.session.first_successor_rearm(queued,wrong_supplier,0))
+        peer = ExactPeer()
+        peer.values['get_browsed_folder_path'] = 'applemusic:'
+        peer.after_stage = lambda: self.session.update(setPins=[self.track['id']])
+
+        def authorize():
+            if not self.session.first_successor_rearm(queued,self.track,0):
+                raise TimedRefillRevoked('The staged recording is operator-owned.')
+
+        with (patch.object(self.session,'select') as browse,
+              self.session.preparation_authority(authorize),
+              self.assertRaises(TimedRefillRevoked),
+              self.assertNoLogs('hyphy_engine.vdj_session',level='WARNING')):
+            self.session.load(peer,self.track,2,measured_rearm=True)
+        browse.assert_not_called()
+        self.assertEqual(peer.sent,[])
+        self.assertEqual(peer.variables['$hyphy_engine_restore_2'],'0.0')
 
     def search_job(self):
         self.session.update(active=True,phase='playing',startedAt=1,rollingQueue={'status':'ready'})

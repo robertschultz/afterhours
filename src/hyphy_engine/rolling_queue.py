@@ -365,12 +365,14 @@ class RollingQueue:
         try:
             ready = getattr(self.hyphy_curator,'ready_archive_native_hints',None)
             scope = self.opening_archive_scope(session)
-            if callable(ready) and scope:
+            if scope:
                 _,reserve,_,_,opener,tempo,max_shift,_ = scope
+                state = {**state,'quickTargetBpm':tempo,'maxTempoShift':max_shift}
+            if callable(ready) and scope:
                 excluded = {row['id'] for row in state['candidates']} | {opener,self.manual_program_id}
                 excluded.discard(None)
                 excluded.update(row['trackId'] for row in state.get('recordingAvailability',()))
-                ready({**state,'quickTargetBpm':tempo},order,scope=scope,provider=reserve[-1],crate=session.crate,
+                ready(state,order,scope=scope,provider=reserve[-1],crate=session.crate,
                       max_shift=max_shift,excluded_ids=excluded)
             neighbors = ()
             related = getattr(self.hyphy_curator, 'related_artists', None)
@@ -382,6 +384,76 @@ class RollingQueue:
         except (BridgeError, OSError, RuntimeError, ValueError) as error:
             # The opener still owns transport. The normal refill can retry.
             LOG.debug('Opening discovery prefetch unavailable: %s', type(error).__name__)
+
+    @staticmethod
+    def opening_working_candidate_current(session, track):
+        state = session.state
+        identity = track['id']
+        policy = state['setlist']
+        if (identity in state.get('setPins',()) or identity in policy.get('lockedIds',())
+                or policy.get('sourceById',{}).get(identity)=='operator'):
+            return False
+        current = next((row for row in state['candidates'] if row['id']==identity),None)
+        return (current is not None and current.get('engineChecked') is True
+                and timed_reserve_catalog_witness(current)==timed_reserve_catalog_witness(track))
+
+    def opening_successor_lead(self, session, scope):
+        """One ranked exact lead for the other silent spare while the opener is measured."""
+        state = session.rolling_queue_snapshot()
+        ready = getattr(self.hyphy_curator,'ready_native_hints',None)
+        completed = getattr(self.hyphy_curator,'completed_archive_native_hints',None)
+        loader = session.loader
+        if (self.opening_archive_scope(session)!=scope or state.get('mixStyle')!='phrase' or state.get('timedContinuation')
+                or not ordinary_curator_allowed(state)
+                or EXPLICIT_ROTATION_LIMIT.search(normalized(state.get('agentDirection')))
+                or getattr(loader,'supports_exact_automatic_preparation',False) is not True
+                or getattr(loader,'supports_scoped_load',False) is not True):
+            return None
+        opener = state['order'][0]
+        folder = (session.folder or {}).get('id')
+        genres, provider = scope[1][-2:]
+        prior_credit = credit(opener.get('artist'))
+        history = work_history((opener,))
+        tempo, maximum_shift = scope[5:7]
+        shift = maximum_shift/100 if finite(maximum_shift) and 0<=maximum_shift<=8 else .08
+        unavailable = {row['trackId'] for row in state.get('recordingAvailability',())}
+        unavailable.update(state.get('draftPreparationMissIds',()))
+
+        def prepare(lead, track):
+            ref = exact_native_catalog_reference(track['id'],track.get('catalog'))
+            credits = credit(track.get('artist'))
+            bpm = track.get('bpm')
+            if (not ref or ref[0]!=provider or ref!=lead.get('native_reference')
+                    or not self.matches_native_lead(lead,track)
+                    or not timed_catalog_recording(track,folder,genres[0],loader.namespace,requested=genres)
+                    or not prior_credit or not credits or prior_credit & credits
+                    or repeats_work(track,history) or self.repeats_manual_program(track)
+                    or track['id'] in self.missed or track['id'] in self.measured_fit_misses
+                    or track['id'] in unavailable or not finite(bpm) or not tempo/(1+shift)<=bpm<=tempo/(1-shift)
+                    or session.availability.blocked(track['id'])):
+                return None
+            return loader.automatic_preparation_handle(track)
+
+        # The archive intentionally excludes working rows. Reuse the existing
+        # Curator Future's exact native leads to corroborate those rows.
+        if callable(ready):
+            leads = ready(state,state['order'],genres[0])
+            if isinstance(leads,(tuple,list)) and leads:
+                working = {exact_native_catalog_reference(row['id'],row.get('catalog')):row
+                           for row in state['candidates'] if row.get('engineChecked') is True}
+                for lead in leads[:3]:
+                    reference = lead.get('native_reference') if isinstance(lead,dict) else None
+                    if (not isinstance(reference,tuple) or len(reference)!=2
+                            or not all(isinstance(part,str) for part in reference)):
+                        continue
+                    track = working.get(reference)
+                    if (track is not None and self.opening_working_candidate_current(session,track)
+                            and (handle:=prepare(lead,track)) is not None):
+                        return track,handle,'working-catalog'
+        for lead, track in completed(scope) if callable(completed) else ():
+            if handle := prepare(lead,track):
+                return track,handle,'archive'
+        return None
 
     def refresh_verified_references(self, state, catalog):
         scope = playback_feedback_scope(state)

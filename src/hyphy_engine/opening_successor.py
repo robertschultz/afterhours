@@ -1,0 +1,317 @@
+"""Overlap one exact successor's silent preparation with the rolling opener."""
+from contextlib import nullcontext
+import time
+
+from hyphy_engine import copilot_commands, cue_planner
+from hyphy_engine.background_analysis import guard_isolation, SpareLoadIdentityUnconfirmed, SpareLoadPending
+from hyphy_engine.deck_rotation import TWO
+from hyphy_engine.dj_bridge import BridgeError, as_bool
+from hyphy_engine.preparation_pool import PreparationPool
+from hyphy_engine.track_metadata import finite_number
+
+
+POST_OPENER_GRACE_SECONDS = 2.5
+SPARE_RELEASE_SECONDS = 1.25
+ISOLATION_READ_SECONDS = .35
+LOOKUP_POLL_SECONDS = .2
+PROGRAM_CLOCK_CONFIRM_SECONDS = .1
+PROGRAM_CLOCK_SLACK_SECONDS = .45  # Adjacent native clock observations can straddle one OSC round trip.
+PROGRAM_POSITION_ADVANCE_SECONDS = .01
+PROGRAM_BEAT_ADVANCE = .01
+
+
+class OpeningSuccessor:
+    def __init__(self, session, rolling, startup, authorize_opener):
+        self.session = session
+        self.rolling = rolling
+        self.startup = startup
+        self.authorize_opener = authorize_opener
+        self.scope = None
+        self.pool = None
+        self.cutoff = None
+        self.track = None
+        self.source = None
+        self.next_lookup = 0
+        self.claimed_at = None
+        self.measurement = None
+        self.finished = False
+        self.lead = None
+        self.quarantined_deck = None
+        self.clock_anchor = None
+        self.clock_last = None
+
+    def following_interval(self):
+        cadence, anchor = self.scope[1][1:3]
+        return cue_planner.cadence_interval(cadence,1,anchor or 0)
+
+    def proves_following_exit(self, prepared):
+        """Keep a paced outro and one later verified window on the new lead."""
+        plan = prepared['executionPlan']
+        selected = plan['selections'][1]
+        row = plan['tempoSchedule'][1]
+        source = prepared['analysis']['tracks'][1]
+        if (selected['trackId']!=self.track['id'] or source['id']!=self.track['id']
+                or source.get('cuePreparationScope')!=cue_planner.FIRST_SUCCESSOR_CUE_SCOPE):
+            return False
+        bpm = row['toBpm']
+        entry = selected['entryBeat']
+        target = entry + self.following_interval() * bpm / 60
+        release = entry + max(plan['transitions'][0]['fadeBeats']+copilot_commands.HANDOFF_LEAD_BEATS,
+                              row['startOffsetBeats']+row['durationBeats']+row['settleBeats'])
+        fade = min(16,selected['maxBlendBeats'])
+        if fade < 8:
+            return False
+        cues = source['cueCandidates']
+        try:
+            outgoing = copilot_commands.verified_outro(cues,release,target,fade,allow_bar_shift=True)
+            reserve = max(release,target+16)
+            copilot_commands.verified_outro(cues,reserve,reserve,fade,allow_bar_shift=True)
+        except copilot_commands.NoVerifiedHandoff:
+            return False
+        error = abs(outgoing['exitBeat']-target)
+        return error<=4 and error*60/bpm<=cue_planner.TIMED_CUE_FIT_SECONDS
+
+    def observe_program_clock(self, current):
+        # is_sync describes phase/tempo alignment. Preparation depends on
+        # continuous transport, including on a deck that reports alignment.
+        if (current.get('controls') or {}).get('loop') is True:
+            return False
+        sampled = finite_number(current.get('phaseClock'),0,1e12)
+        position = finite_number(current.get('position'),-3600,3600)
+        beat = finite_number(current.get('beatPosition'),-10000,100000)
+        bpm = finite_number(current.get('bpm'),40,300)
+        if None in (sampled,position,beat,bpm) or abs(bpm-self.scope[5])>.15:
+            return False
+        reading = sampled,position,beat
+        if self.clock_anchor is None:
+            self.clock_anchor = self.clock_last = reading
+            return True
+        previous_clock, previous_position, previous_beat = self.clock_last
+        if sampled == previous_clock:
+            return reading==self.clock_last
+        if sampled < previous_clock or position < previous_position-.04 or beat < previous_beat-.08:
+            return False
+        beat_rate = self.scope[5]/60
+        for clock, prior_position, prior_beat in (self.clock_anchor,self.clock_last):
+            elapsed = sampled-clock
+            if (abs(position-prior_position-elapsed)>PROGRAM_CLOCK_SLACK_SECONDS
+                    or abs(beat-prior_beat-elapsed*beat_rate)>max(.5,PROGRAM_CLOCK_SLACK_SECONDS*beat_rate)):
+                return False
+        self.clock_last = reading
+        return True
+
+    def program_clock_advances(self):
+        anchor_clock, anchor_position, anchor_beat = self.clock_anchor
+        clock, position, beat = self.clock_last
+        return (clock-anchor_clock >= PROGRAM_CLOCK_CONFIRM_SECONDS
+                and position-anchor_position >= PROGRAM_POSITION_ADVANCE_SECONDS
+                and beat-anchor_beat >= PROGRAM_BEAT_ADVANCE)
+
+    def authorize(self):
+        self.authorize_opener()
+        with self.session.lock:
+            if (time.monotonic() >= self.cutoff
+                    or self.rolling.opening_archive_scope(self.session)!=self.scope
+                    or self.session.state.get('timedContinuation')
+                    or (self.source=='working-catalog'
+                        and not self.rolling.opening_working_candidate_current(self.session,self.track))
+                    or self.pool.only_deck not in self.session.preparation_decks()):
+                raise BridgeError('The first successor no longer owns its silent preparation window.')
+
+    def step(self, client, opener_pool, current, physical_runway, *, observed_at, window=None):
+        if self.finished:
+            if self.measurement is not None and not self.observe_program_clock(current):
+                self.measurement = None
+            return
+        if self.scope is None:
+            with self.session.lock:
+                scope = self.rolling.opening_archive_scope(self.session)
+            if not isinstance(scope,tuple) or scope[0]!='first-successor':
+                self.finished = True
+                return
+            self.scope = scope
+            bpm = scope[5]
+            # Preserve two full bars for native handoff checks, plus time to
+            # close the silent spare and authorize the normal paused load.
+            self.lead = max(8, copilot_commands.HANDOFF_LEAD_BEATS*60/bpm+3)
+        nominal = self.scope[1][1][0] - max(0,current['position']-self.startup['entrySeconds'])
+        if window is not None:
+            nominal = min(nominal,(window['mixAtBeat']-current['beatPosition'])*60/current['bpm'])
+        cutoff = observed_at + min(nominal,physical_runway) - self.lead
+        self.cutoff = cutoff if self.cutoff is None else min(self.cutoff,cutoff)
+        if (time.monotonic() >= self.cutoff or physical_runway < 12 or not self.observe_program_clock(current)):
+            self.close(client)
+            return
+        if not self.program_clock_advances():
+            return
+        try:
+            self.step_pool(client,opener_pool,physical_runway)
+        except (BridgeError, OSError, ValueError):
+            # An optional miss or revoked request never blocks the opener.
+            self.close(client)
+
+    def step_pool(self, client, opener_pool, physical_runway):
+        native_deadline = getattr(client,'native_deadline',None)
+        if self.pool is None:
+            # Hold the opener's spare until its exact Load has settled. The
+            # successor never competes for the opener's deck or browser.
+            child = next(iter(opener_pool.jobs), None)
+            if not child or not child.loaded or child.deck not in (3,4):
+                return
+            other = 4 if child.deck==3 else 3
+            if other not in self.session.preparation_decks():
+                self.finished = True
+                return
+            if time.monotonic()<self.next_lookup:
+                return
+            self.next_lookup = time.monotonic()+LOOKUP_POLL_SECONDS
+            with self.session.lock:
+                candidate = self.rolling.opening_successor_lead(self.session,self.scope)
+            if candidate is None:
+                return
+            with native_deadline(self.cutoff) if callable(native_deadline) else nullcontext():
+                if as_bool(self.session.read(client,'loop_active',self.startup['deck'])):
+                    self.finished = True
+                    return
+            self.track, handle, self.source = candidate
+            self.claimed_at = time.time()
+            self.pool = PreparationPool.for_opening_successor(
+                self.session,self.startup['id'],self.track,handle,other,self.authorize,
+                following_cadence=(self.following_interval(),self.scope[5]))
+            self.session.event('Verifying the first successor on the other muted spare.','analysis',
+                               stage='first-successor-decode-started',trackId=self.track['id'],source=self.source)
+        with native_deadline(self.cutoff) if callable(native_deadline) else nullcontext():
+            self.pool.step(client,physical_runway)
+            if not self.pool.done:
+                return
+            self.authorize()
+            child = next(iter(self.pool.jobs),None)
+            receipt = child.fresh_decode_receipt if child else None
+            if (not self.pool.error and receipt and len(self.pool.result)==1
+                    and (measurement:=self.pool.result[0])['id']==self.track['id']
+                    and receipt.get('recordingId')==self.track['engine']['selection_id']
+                    and receipt.get('method')=='two-stable-scans-and-native-sound-end'
+                    and (observed:=finite_number(receipt.get('verifiedAt'),0,1e11)) is not None
+                    and self.claimed_at <= observed <= time.time()
+                    and receipt.get('reportDigest')==(measurement.get('energyMap') or {}).get('reportDigest')
+                    and any(cue.get('replayVerified') is True for cue in measurement.get('cueCandidates',()))
+                    and self.session.catalog.folder(client)['id']==self.scope[1][0][2]):
+                self.authorize()
+                self.measurement = measurement
+        self.close(client)
+
+    def loading_confirmed(self):
+        return bool(self.pool and any(child.loaded for child in self.pool.jobs))
+
+    def opener_ready(self):
+        if self.cutoff is not None:
+            self.cutoff = min(self.cutoff,time.monotonic()+POST_OPENER_GRACE_SECONDS)
+
+    def close(self, client):
+        if self.finished:
+            return
+        self.finished = True
+        child = next(iter(self.pool.jobs),None) if self.pool else None
+        if child is None:
+            return
+        self.pool.closed = True
+        native_deadline = getattr(client,'native_deadline',None)
+        deadline = min(time.monotonic(),self.cutoff) + SPARE_RELEASE_SECONDS
+        try:
+            with native_deadline(deadline) if callable(native_deadline) else nullcontext():
+                child.close(client)
+        except (BridgeError, OSError, ValueError) as exc:
+            self.measurement = None
+            self.retain_cleanup(client,child,exc,deadline)
+
+    def retain_cleanup(self, client, child, error, deadline):
+        s = self.session
+        # An unresolved exact Load on an otherwise verifiably isolated C/D
+        # spare can be parked. Lost isolation or a partial restore still holds.
+        stage = child.cleanup_state
+        if (isinstance(error,(SpareLoadPending,SpareLoadIdentityUnconfirmed))
+                and child.owned and child.requested_load and child.deck in (3,4)
+                and s.decks==TWO and child.deck in s.preparation_decks()
+                and not (stage.get('unloadRequested') or stage.get('restoreRequested'))):
+            native_deadline = getattr(client,'native_deadline',None)
+            bound = min(deadline,time.monotonic()+ISOLATION_READ_SECONDS)
+            try:
+                with native_deadline(bound) if callable(native_deadline) else nullcontext():
+                    guard_isolation(client,child.deck)
+            except (BridgeError,OSError,ValueError):
+                pass
+            else:
+                witness = 'isolatedPendingLoad' if isinstance(error,SpareLoadPending) else 'identityUnconfirmed'
+                child.cleanup_state[witness] = True
+                self.quarantined_deck = child.deck
+        s.remember_cleanup_failure('background',child)
+        if self.quarantined_deck is not None:
+            s.event('The optional preparation deck is isolated with an unresolved load. The opener keeps playing.',
+                    'analysis',stage='first-successor-spare-isolated',deck=child.deck)
+
+    def quarantine_allows_opener(self):
+        return (self.quarantined_deck is not None
+                and self.session.quarantined_preparation_decks()==(self.quarantined_deck,))
+
+    def publish(self, client, observe):
+        """Use ordinary queue revision, measured fit and verified receipt gates."""
+        if self.measurement is None:
+            return
+        deadline = self.cutoff + SPARE_RELEASE_SECONDS
+        if time.monotonic() >= deadline:
+            return
+        native_deadline = getattr(client,'native_deadline',None)
+        try:
+            with native_deadline(deadline) if callable(native_deadline) else nullcontext():
+                observe()
+                if as_bool(self.session.read(client,'loop_active',self.startup['deck'])):
+                    return
+        except (BridgeError,OSError,ValueError):
+            return
+        s = self.session
+        with s.lock:
+            if time.monotonic() >= deadline:
+                return
+            lease = self.rolling.archive_preparation_scope(s)
+            if (not lease or self.rolling.opening_archive_scope(s)!=self.scope
+                    or s.state['startup']['status']!='ready' or s.state.get('timedContinuation')):
+                return
+            current, paused = copilot_commands.playing_pair(s.state)
+            if type(paused.get('loaded')) is not bool or not self.observe_program_clock(current):
+                return
+            previous_candidates = s.state['candidates']
+            provider = self.scope[1][-1]
+            allowed = lambda: (time.monotonic()<deadline and self.rolling.archive_preparation_scope(s)==lease
+                               and self.rolling.opening_archive_scope(s)==self.scope)
+            if self.source=='working-catalog':
+                if not allowed() or not self.rolling.opening_working_candidate_current(s,self.track):
+                    return
+            elif not s.admit_recalled_metadata([self.track],provider=provider,authorize=allowed,
+                                               preserve=tuple(row['id'] for row in previous_candidates)):
+                    return
+            track_id = self.track['id']
+            published = False
+            draft = None
+            try:
+                s.revise_queue([self.startup['openingId'],track_id],
+                               reason=f"Continuing the set with {self.track['title']}.",source='planner',announce=False)
+                draft = s.state['queuedUpdate']
+                draft.update(status='analyzing',rollingTrackId=track_id,timedScope=self.scope[1][0],
+                             timedReserveScope={'scope':self.scope[1],'trackIds':[track_id],
+                                                'source':'curator-reference','openingPair':list(self.scope[7])})
+                if s.queue_revision_authorized(draft):
+                    published = s.fit_prepared_prefix(s.snapshot(),draft,{track_id:self.measurement},complete=True,
+                                                      accept=self.proves_following_exit)
+            except (BridgeError, OSError, ValueError):
+                pass
+            finally:
+                if not published:
+                    if draft is not None and s.state['queuedUpdate'] is draft:
+                        s.update(queuedUpdate=None)
+                    if self.source=='archive':
+                        s.state['candidates'] = previous_candidates
+            if published:
+                s.update(rollingQueue={'status':'preparing','next':self.track['title']},
+                         message='First successor verified for the next safe handoff.')
+                s.event('The first successor is verified for the normal handoff.','queue-ready',
+                        stage='first-successor-prepared',trackId=track_id,source=self.source)

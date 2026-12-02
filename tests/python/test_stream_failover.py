@@ -93,6 +93,9 @@ class PlaybackPeer:
             kind, deck, args = action.kind, action.deck, action.args
             if kind in ('start', 'start_synced', 'pause'):
                 self.decks[deck]['playing'] = kind != 'pause'
+                if (kind == 'start' and self.failure == 'replacement rejected after play'
+                        and self.decks[deck]['id'] == record_id(1)):
+                    self.decks[deck].update(playing=False, error=True)
             elif kind == 'unload_if_paused':
                 assert not self.decks[deck]['playing']
                 self.decks[deck]['id'] = None
@@ -138,7 +141,8 @@ class StreamFailoverTests(unittest.TestCase):
         peer.failure = failure
         session = DJSession(Lock(), playback=peer)
         self.addCleanup(session.crate.close)
-        _, report, response = fixture(count=3)
+        retry = failure in ('replacement already rejected', 'replacement rejected after play')
+        _, report, response = fixture(count=4 if retry else 3)
         order = report['tracks']
         ids = {track['id']: record_id(index) for index, track in enumerate(order)}
         for track in order:
@@ -151,6 +155,8 @@ class StreamFailoverTests(unittest.TestCase):
         report['fingerprint'] = cue_planner.fingerprint(order)
         session.update(candidates=order)
         session.plan([track['id'] for track in order], seconds=30)
+        if retry:
+            session.state['setlist']['sourceById'] = {track['id']: 'planner' for track in order}
         review = ai_mix.validate_plan(response, report, 30)
         plan = cue_planner.compile_plan(review, report, order, 30)
         session.update(analysis=report, aiReview=review, executionPlan={**plan, 'applied': True})
@@ -164,6 +170,8 @@ class StreamFailoverTests(unittest.TestCase):
                 session.stop()
             elif failure == 'foreign deck':
                 peer.decks[3].update(id='foreign', playing=True)
+            elif failure == 'replacement already rejected':
+                peer.decks[2]['error'] = True
 
         if failure:
             peer.inject_drop = inject_drop
@@ -174,8 +182,14 @@ class StreamFailoverTests(unittest.TestCase):
               patch.object(session, 'choose_rotation', return_value=rotation),
               patch.object(session, 'sleep', side_effect=peer.sleep),
               patch('hyphy_engine.vdj_session.time.monotonic', side_effect=lambda: peer.now),
-              patch('hyphy_engine.vdj_session.time.time', side_effect=lambda: peer.now)):
-            session.start()
+              patch('hyphy_engine.vdj_session.time.time', side_effect=lambda: peer.now),
+              patch('hyphy_engine.rolling_queue.RollingQueue') as rolling):
+            def finish_fixture(worker, _slack, **_options):
+                if worker.state['index'] == len(worker.state['order']) - 1:
+                    worker.update(rollingQueue=None)
+
+            rolling.return_value.tick.side_effect = finish_fixture
+            session.start(rolling_queue=retry)
             session.worker.join(3)
             self.assertFalse(session.worker.is_alive())
         return session.snapshot(), peer
@@ -237,6 +251,19 @@ class StreamFailoverTests(unittest.TestCase):
         self.assertEqual(peer.actions.count(Action('start', 2)), 1)
         self.assertEqual(peer.crossfader, 0)
         self.assertFalse(any(deck['playing'] for deck in peer.decks.values()))
+
+    def test_definitively_rejected_replacement_is_omitted_in_queue_order(self):
+        for failure in ('replacement already rejected', 'replacement rejected after play'):
+            with self.subTest(failure=failure):
+                result, peer = self.run_set(failure)
+                self.assertEqual(result['phase'], 'completed', result['message'])
+                self.assertEqual([track['id'] for track in result['order']], [record_id(i) for i in (0, 2, 3)])
+                self.assertEqual(peer.prepared, [(1, record_id(0)), (2, record_id(1)),
+                                                 (2, record_id(2)), (1, record_id(3))])
+                self.assertEqual([(row['from'], row['to']) for row in result['transitions'] if row['verified']],
+                                 [(record_id(2), record_id(3))])
+                promoted = [switch[1][1] for switch in peer.switches if switch[-1]]
+                self.assertEqual(promoted, [record_id(2)])
 
 
 class NativeGuardPeer:

@@ -30,7 +30,8 @@ FOLLOWING_CLAUSE = re.compile(r'[.!?;]\s+|,?\s+(?:(?:and )?then|after that)\s+')
 PLAY_DIRECTION = re.compile(
     r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
     r"kick (?:it|us|the set) off\b|get (?:the music|(?:me |us )?(?:some music|a .+ set))\b|"
-    r"give (?:me|us) (?:some music|something|a (?:set|mix))\b|take (?:me|us) back\b)"
+    r"give (?:me|us) (?:some|something|a (?:set|mix))\b|"
+    r"build (?:(?:me|us) a (?:set|mix)|a (?:set|mix) of)\b|take (?:me|us) back\b)"
 )
 DEFERRED = re.compile(
     r"\b(?:not (?:yet|now)|never (?:play|start)|tomorrow|tonight|later|wait until|"

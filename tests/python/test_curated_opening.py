@@ -375,13 +375,20 @@ class CuratedOpeningTests(unittest.TestCase):
             with self.subTest(id=scenario['id']):
                 self.assertTrue(curated_opening.may_start(scenario['prompt']))
 
+    def test_set_and_music_request_forms_reach_the_same_opening_gate(self):
+        for phrase in ('Give me some 90s house with tight drums.',
+                       'Build a set of 2010s nu disco with some melody.',
+                       'Build us a mix for a sunset dancefloor.'):
+            self.assertTrue(curated_opening.may_start(phrase))
+
     def test_non_play_requests_never_reach_curator_or_native_search(self):
         texts = ('Could you prepare a set for tomorrow?',
                  "Please don't start a set", 'What would you play at a wedding?',
                  'Could you put together a set without playing it?', 'Play house later',
                  'Play house after dinner', 'Play house when I ask again',
                  'Start preparing a house set for later', 'Give me information about this set',
-                 'Play house in 5 minutes', 'Play house tonight', 'Play house if I tell you to',
+                 'Build a set of disco without playing it', 'Give me some jazz after dinner',
+                 'Build a set of techno for tomorrow', 'Play house in 5 minutes', 'Play house tonight', 'Play house if I tell you to',
                  'Play house after the show', 'Play house unless the stream is running', 'Play house next week',
                  'Open with three house tracks, then move into techno')
         with patch.object(self.session,'discover_more') as discover:

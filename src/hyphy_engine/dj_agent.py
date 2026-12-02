@@ -1053,6 +1053,7 @@ class DJAgent:
         self.preparation_grant=None;self.auto_prepare_turn=False;self.suspended_preparation=None
         self.preparation_requests=[]
         self.playback_request=None;self.session_scope=None;self.clarification=None;self.start_candidate=None
+        self.opening_timing_question = None
         self.active_fresh_request=None
         self.voice_stop_requests = VoiceStopRequests()
         self.queue_control_request=None
@@ -1116,6 +1117,31 @@ class DJAgent:
 
     def playback_pending(self):
         return (self.playback_request or {}).get('status') in ('choosing','preparing','starting')
+
+    def current_opening_timing_question(self, session, pending=None):
+        pending = self.opening_timing_question if pending is None else pending
+        if not pending or self.clock()>=pending['expiresAt']:
+            return None
+        control = session.get('copilot') or {}
+        latest = next((m for m in reversed(self.state['messages']) if m['role']=='user'),None)
+        current = (session['id'],self.generation,self.state['revision'],dj_settings.selection_epoch(session),
+                   getattr(self.session,'_transport_generation',None))
+        if (current!=pending['authority'] or not latest or latest['id']!=pending['requestId']
+                or latest['source']!=pending['source'] or session.get('active') or session.get('resumeBlocked')
+                or not playback_requests.idle_decks(session) or self.playback_pending() or self.curated_job
+                or control.get('held') or (control.get('command') or {}).get('status')=='pending'
+                or pending['source']=='voice' and not self._operator_allowance.talk):
+            return None
+        return pending
+
+    def opening_timing_reply(self, text, message_id, source, reply, *, current=True):
+        now = self.clock()
+        self.state['messages'] = (self.state['messages']+[
+            {'id':message_id,'role':'user','source':source,'text':text.strip(),'at':now,'queueMode':'steer'},
+            {'id':message_id+'-reply','role':'assistant','source':'engine','text':reply,'at':now},
+        ])[-24:]
+        if current:
+            self.state.update(revision=self.state['revision']+1,status='ready',message=reply)
 
     def _origin(self,source,external=None):
         grant=external if source=='mcp' else None
@@ -1526,7 +1552,14 @@ class DJAgent:
             stop_progress = getattr(self.session, 'voice_stop_progress', None)
             stop_session = stop_progress() if callable(stop_progress) and self.voice_stop_requests.current_id else session
             voice_stop = self.voice_stop_requests.snapshot(stop_session, self.playback_request, message_id=voice_stop_request_id)
-            return {**{k:copy.deepcopy(v) for k,v in self.state.items() if k!='conversationHistory'},
+            timing = self.current_opening_timing_question(session)
+            timing_view = ({key:timing[key] for key in ('requestId','question','sessionId','expiresAt','kind')}
+                           if timing else None)
+            visible = {k:copy.deepcopy(v) for k,v in self.state.items() if k!='conversationHistory'}
+            for row in visible['messages']:
+                if 'openingTimingResponse' in row:
+                    row['text'] = row.pop('openingTimingResponse')
+            return {**visible,
                     'externalReceipt':external_receipt,
                     **({'lastSet':latest} if latest else {}),
                     'settings':self.settings.snapshot(session,self.state['direction'],self.state['revision'],hasattr(self.session,'copilot_command'),
@@ -1541,7 +1574,7 @@ class DJAgent:
                     'curationSecondsRemaining':max(0,math.ceil(curation['expiresAt']-now))
                         if curation and curation['status'] in ('preparing','active') else 0,
                     'queueRunwaySeconds':queue_planning.runway(session,now),
-                    'clarification':copy.deepcopy(self.clarification),
+                    'clarification':copy.deepcopy(self.clarification or timing_view),
                     'sessionScope':copy.deepcopy(self.session_scope),
                     'playbackCommands':['start','stop','start-new-queue'],
                     'evaluating':bool(self.worker and self.worker.is_alive()),
@@ -1789,6 +1822,9 @@ class DJAgent:
             raise ValueError('Approve planning to start a new queue from Operator.')
         if no_new_start and queue_mode=='fresh-start':
             queue_mode='steer'
+        timing_brief = (curated_opening.ambiguous_scene_opening(text)
+                        if approved is True and no_new_start and source in ('typed','voice')
+                        and queue_mode=='steer' and surface in (None,'set') else None)
         if surface not in (None,'catalog','settings','set','recap'):raise ValueError('Unknown conversation surface.')
         if surface=='recap':return self.recap_message(text,source,message_id,recap_context)
         context=performance_context or {}
@@ -1806,6 +1842,53 @@ class DJAgent:
             if any(m['id']==message_id for m in self.state['messages']):return self.snapshot()
             voice_start=(source=='voice' and not self.text_turn and not self.background_allowance
                          and self.remaining>0 and self.clock()<self.deadline)
+            if self.opening_timing_question or timing_brief:
+                timing_state = self.session.snapshot()
+                timing = self.current_opening_timing_question(timing_state)
+                former_timing = self.opening_timing_question
+                self.opening_timing_question = None
+                permitted = (approved is True and surface in (None,'set') and
+                             (source=='voice' and voice_start or source=='typed' and approve_preparation is True))
+                answer = playback_requests.normalized_intent(text) or ''
+                immediate = re.fullmatch(r'(?:(?:start|play|begin)(?: (?:it|the set|the music))?|put (?:it|the music) on) '
+                                         r'(?:right )?now',answer)
+                if (former_timing and source in ('typed','voice') and immediate
+                        and queue_mode in ('steer','fresh-start')):
+                    with self.session.lock:
+                        current = timing and self.current_opening_timing_question(self.session.snapshot(),timing)
+                        if not current or current['source']!=source or not permitted:
+                            self.opening_timing_reply(text,message_id,source,
+                                'That timing question is no longer active. Tell me which set to play.',current=False)
+                        else:
+                            self.message(current['confirmedBrief'],source=source,message_id=message_id,
+                                         approved=approved,approve_preparation=approve_preparation,
+                                         performance_context=performance_context,surface=surface,
+                                         native_context=native_context,approve_session_curation=approve_session_curation)
+                            latest = next((m for m in reversed(self.state['messages']) if m['id']==message_id),None)
+                            if latest:
+                                latest['openingTimingResponse'] = text.strip()
+                    self.save()
+                    return self.snapshot()
+                if (timing and timing['source']==source and permitted and queue_mode=='steer'
+                        and re.fullmatch(r'(?:(?:just )?planning(?: for later)?|(?:for )?later|not now|(?:after|before) [^.!?;]+)',answer)):
+                    self.opening_timing_reply(text,message_id,source,'I’ll keep this as a plan. Playback stays unchanged.')
+                    self.save()
+                    return self.snapshot()
+                control = timing_state.get('copilot') or {}
+                if (timing_brief and permitted and not timing_state.get('active') and not timing_state.get('resumeBlocked')
+                        and playback_requests.idle_decks(timing_state) and not self.playback_pending()
+                        and not self.clarification and not self.curated_job and not self.awaiting_catalog
+                        and not self.pipeline and not (self.worker and self.worker.is_alive())
+                        and not control.get('held') and (control.get('command') or {}).get('status')!='pending'):
+                    question = 'Do you want me to play this now, or are you planning a set for later?'
+                    self.opening_timing_reply(text,message_id,source,question)
+                    authority = (timing_state['id'],self.generation,self.state['revision'],
+                                 dj_settings.selection_epoch(timing_state),getattr(self.session,'_transport_generation',None))
+                    self.opening_timing_question = {'kind':'opening-timing','requestId':message_id,'source':source,
+                        'question':question,'sessionId':timing_state['id'],'expiresAt':self.clock()+90,
+                        'authority':authority,'confirmedBrief':timing_brief}
+                    self.save()
+                    return self.snapshot()
             voice_choice=source=='voice' and not no_new_start and playback_requests.open_choice(text)
             manual_opening=False
             manual_playing=None

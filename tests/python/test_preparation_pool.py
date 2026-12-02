@@ -144,7 +144,13 @@ class PoolTests(unittest.TestCase):
             def __init__(j,s,rev,tracks,cache,deck):
                 j.tracks=tracks;j.deck=deck;j.loaded=None;j.done=False;j.error=None;j.cache={};j.result=[]
                 j.owned=True;j.serviced=0;j.status='analyzing';j.message='checking';j.cancelled=threading.Event()
-            def step(j,c,seconds):calls.append((j.tracks[0]['id'],j.deck));j.serviced+=1
+                j.suspended=True
+            def clock(j, *, suspended=None):
+                if suspended is not None:j.suspended=suspended
+                return 0
+            def step(j,c,seconds):
+                j.clock(suspended=seconds<12)
+                calls.append((j.tracks[0]['id'],j.deck));j.serviced+=1
             def close(j,c):j.owned=False
             def invalidate_catalog(j):pass
         with patch('hyphy_engine.preparation_pool.BackgroundAnalysis',Job):
@@ -155,7 +161,9 @@ class PoolTests(unittest.TestCase):
             self.assertEqual(calls[-1],('1',4));pool.jobs[1].loaded='1'
             for _ in range(6):pool.step(peer,40)
             self.assertEqual(calls[-6:].count(('0',3)),4);self.assertEqual(calls[-6:].count(('1',4)),2)
+            self.assertTrue(all(not j.suspended for j in pool.jobs))
             count=len(calls);pool.step(peer,11);self.assertEqual(len(calls),count)
+            self.assertTrue(all(j.suspended for j in pool.jobs))
             self.assertEqual([r['deck'] for r in pool.snapshot()['decks']],[3,4])
             pool.jobs[0].done=True;pool.jobs[0].result=[tracks[0]];pool.step(peer,40)
             self.assertEqual(calls[-1],('2',3))

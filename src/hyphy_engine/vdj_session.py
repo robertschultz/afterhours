@@ -3889,9 +3889,11 @@ class DJSession:
         return observed
 
     def measure_cues(self,client,track,evidence,target_bpm,seconds,deck=1,isolated=None, *, timed=False,
-                     first_successor_cadence=None):
+                     first_successor_cadence=None,solo_opening_cadence=None):
         isolated=deck in (3,4) if isolated is None else isolated is True
         if deck not in ((1,2,3,4) if isolated else (1,)):raise ValueError('Cue analysis uses paused deck A or an isolated spare deck.')
+        if solo_opening_cadence is not None and (not isolated or not timed or first_successor_cadence is not None):
+            raise ValueError('The live opening cadence needs its own timed analysis on a muted spare.')
         def guard():
             self.check_cue_authority()
             if isolated:
@@ -3921,7 +3923,20 @@ class DJSession:
         seek_kind = 'seek_fraction_if_paused' if calibration else 'seek_fraction'
         seek_duration = calibration['duration'] if calibration else saved
 
-        def at(offset, *, grid_anchor=False):
+        class OptionalCueReadUnavailable(Exception):
+            pass
+
+        def read_cue(*, grid_anchor=False, optional=False):
+            try:
+                return (number(self.read(client,'beat_position',deck),-10000,100000),
+                        number(self.read(client,'position_ms',deck),
+                               -6000 if grid_anchor else 0,1200000)/1000)
+            except PlaybackReadTimeout as exc:
+                if not optional:
+                    raise
+                raise OptionalCueReadUnavailable() from exc
+
+        def at(offset, *, grid_anchor=False, optional=False):
             guard()
             self.execute(client, Action('seek_first_beat', deck))
             self.sleep(.12)
@@ -3933,9 +3948,49 @@ class DJSession:
             # origin for offset selection, using the same bounded allowance
             # as native first-beat analysis. Every playable cue and its replay
             # must still read within the recording; do not clamp the grid.
-            return (number(self.read(client,'beat_position', deck),-10000,100000),
-                    number(self.read(client,'position_ms', deck),
-                           -6000 if grid_anchor else 0,1200000)/1000)
+            return read_cue(grid_anchor=grid_anchor,optional=optional)
+
+        def replays(beat, seconds, seek_seconds, *, optional=False):
+            guard()
+            self.execute(client,Action(seek_kind,deck,(seek_seconds/seek_duration,)))
+            self.sleep(.12)
+            if calibration:
+                guard()
+            replay_beat,replay_time=read_cue(optional=optional)
+            return abs(replay_beat-beat)<=.2 and abs(replay_time-seconds)<=.2
+
+        def measure_candidate(offset, policy, *, replay_exit=False):
+            entry,entry_time=at(offset,optional=replay_exit)
+            intro,intro_time=at(offset+policy['blendBeats'],optional=replay_exit)
+            exit_beat,exit_time=at(offset+policy['spanBeats'],optional=replay_exit)
+            end,end_time=at(offset+policy['spanBeats']+policy['blendBeats'],optional=replay_exit)
+            # A fluid grid's absolute beat numbering can shift across tempo
+            # regions. Validate the measured span, not a global offset guess.
+            if (abs((intro-entry)-policy['blendBeats'])>.2 or
+                    abs((exit_beat-entry)-policy['spanBeats'])>.2 or
+                    abs((end-exit_beat)-policy['blendBeats'])>.2):
+                self.event('Candidate crosses a changing native beat span; skipped.', 'analysis',
+                           trackId=track['id'], observedBeats=[entry,intro,exit_beat,end])
+                return None
+            native={'anchorBeat':anchor,'offsetBeats':offset,'entryBeat':entry,'entrySeconds':entry_time,
+                    'introEndSeconds':intro_time,'exitBeat':exit_beat,'exitSeconds':exit_time,
+                    'endBeat':end,'endSeconds':end_time}
+            try:cue=cue_planner.candidate(evidence,rows,native,policy)
+            except ValueError:return None  # Native readback may invalidate an estimated window.
+            # Confirm the absolute cue on the paused analysis deck. The
+            # optional live opener window also replays its earlier exit.
+            if (not replays(entry,entry_time,cue['entrySeconds'],optional=replay_exit)
+                    or replay_exit and not replays(exit_beat,exit_time,cue['exitSeconds'],optional=True)):
+                self.event('Absolute cue could not be reproduced; skipped.','analysis',trackId=track['id'])
+                return None
+            if replay_exit:
+                guard()
+                cue['exitReplayVerified'] = True
+            cue['replayVerified']=True
+            if calibration:
+                cue['seekCalibration'] = calibration.copy()
+            return cue
+
         anchor,anchor_time=at(0,grid_anchor=True)
         span=cue_planner.excerpt_beats(seconds,target_bpm)
         if first_successor_cadence is not None:
@@ -3946,6 +4001,7 @@ class DJSession:
                 span = min(span,cue_planner.excerpt_beats(following_seconds,following_tempo))
         preferred_span=span
         probe_budget = cue_planner.FIRST_SUCCESSOR_PROBE_LIMIT if first_successor_cadence is not None else None
+        early = None
         # Requested pacing can exceed a short recording's verified audio.
         # Work down through shorter complete phrases without lowering the
         # signal, grid, or replay requirements for any proposed transition.
@@ -3955,6 +4011,24 @@ class DJSession:
             policy=cue_planner.propose_offsets(evidence,rows,anchor_time,track['bpm'],target_bpm,seconds,
                                               limit=10 if timed else 8,timed=timed,span_beats=span)
             result=[]
+            if (solo_opening_cadence is not None and span==preferred_span
+                    and evidence.get('variableTempo') is False):
+                for offset, short_span in cue_planner.solo_opening_windows(
+                        solo_opening_cadence,anchor,policy,track['bpm']):
+                    # Keep both the measured body and the fade on whole bars.
+                    short_policy = {**policy,'spanBeats':short_span,
+                                    'blendBeats':min(policy['blendBeats'],short_span//8*4)}
+                    try:
+                        early=measure_candidate(offset,short_policy,replay_exit=True)
+                    except OptionalCueReadUnavailable:
+                        # The seek already returned. Only continue if this is
+                        # still our exact paused and isolated analysis deck.
+                        guard()
+                        self.event('The earlier opening cue did not return a clock reading. Checking ordinary exits.',
+                                   'analysis',trackId=track['id'],stage='optional-opening-cue-read-missed')
+                        break
+                    if early is not None:
+                        break
             offsets = policy['offsets']
             if first_successor_cadence is not None:
                 offsets = cue_planner.first_successor_offsets(
@@ -3962,38 +4036,9 @@ class DJSession:
             for offset in offsets:
                 if probe_budget is not None:
                     probe_budget -= 1
-                entry,entry_time=at(offset)
-                intro,intro_time=at(offset+policy['blendBeats'])
-                exit_beat,exit_time=at(offset+policy['spanBeats'])
-                end,end_time=at(offset+policy['spanBeats']+policy['blendBeats'])
-                # A fluid grid's absolute beat numbering can shift across tempo
-                # regions. Validate the measured span, not a global offset guess.
-                if (abs((intro-entry)-policy['blendBeats'])>.2 or
-                        abs((exit_beat-entry)-policy['spanBeats'])>.2 or
-                        abs((end-exit_beat)-policy['blendBeats'])>.2):
-                    self.event('Candidate crosses a changing native beat span; skipped.', 'analysis',
-                               trackId=track['id'], observedBeats=[entry,intro,exit_beat,end])
+                cue=measure_candidate(offset,policy)
+                if cue is None:
                     continue
-                native={'anchorBeat':anchor,'offsetBeats':offset,'entryBeat':entry,'entrySeconds':entry_time,
-                        'introEndSeconds':intro_time,'exitBeat':exit_beat,'exitSeconds':exit_time,
-                        'endBeat':end,'endSeconds':end_time}
-                try:cue=cue_planner.candidate(evidence,rows,native,policy)
-                except ValueError:continue  # Fluid-grid readback may invalidate an estimated window.
-                # Prove that execution can reproduce the absolute cue before the
-                # candidate is offered to the planner. Both decks remain paused.
-                guard()
-                self.execute(client, Action(seek_kind,deck,(cue['entrySeconds']/seek_duration,)))
-                self.sleep(.12)
-                if calibration:
-                    guard()
-                replay_beat=number(self.read(client,'beat_position', deck),-10000,100000)
-                replay_time=number(self.read(client,'position_ms', deck),0,1200000)/1000
-                if abs(replay_beat-entry)>.2 or abs(replay_time-entry_time)>.2:
-                    self.event('Absolute cue could not be reproduced; skipped.','analysis',trackId=track['id'])
-                    continue
-                cue['replayVerified']=True
-                if calibration:
-                    cue['seekCalibration'] = calibration.copy()
                 result.append(cue)
                 if first_successor_cadence is not None and len(result)==cue_planner.FIRST_SUCCESSOR_CUE_LIMIT:
                     break
@@ -4001,7 +4046,7 @@ class DJSession:
                 if span!=preferred_span:
                     self.event(f'{track["title"]}: verified a shorter {span//4}-bar excerpt for this handoff.',
                                'analysis',trackId=track['id'])
-                return result
+                return [early,*result] if early is not None else result
             span//=2
         raise BridgeError(f'No usable measured excerpt was found for {track["title"]}. Try another recording.')
 

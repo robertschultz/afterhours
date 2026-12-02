@@ -282,7 +282,7 @@ def confirm_ready_alternate(session, client, candidate, plan, opener, authorize)
         return None
 
 
-def prepare_rolling_opener(session, client, snapshot, startup, order, observe, rolling):
+def prepare_rolling_opener(session, client, snapshot, startup, order, observe, rolling, *, solo=False):
     """Verify the already playing opener's exits, then release it to rolling refill."""
     from hyphy_engine.vdj_session import number
 
@@ -342,7 +342,12 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
             authorize()
             if rolling is not None:
                 rolling.prefetch_opening_hints(s, verified_opener=True)
-        job=BackgroundAnalysis(s,startup['id'],[first],s.analysis_cache)
+        cadence = snapshot.get('entryCadence') or ()
+        options = {}
+        if solo and s.native_analysis and s.playback is None and cadence and 30<=cadence[0]<=60:
+            options['solo_opening_cadence'] = cue_planner.SoloOpeningCadence(
+                startup['entryBeat'],cadence[0],startup['targetBpm'])
+        job=BackgroundAnalysis(s,startup['id'],[first],s.analysis_cache,**options)
         s.background_job=job
         if getattr(s.loader,'supports_scoped_load',False) is True:
             job.authorize=authorize
@@ -740,7 +745,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
         return current,duration-current['position']
 
     if single:
-        return prepare_rolling_opener(s,client,snapshot,startup,order,observe,rolling)
+        return prepare_rolling_opener(s,client,snapshot,startup,order,observe,rolling,solo=True)
 
     def require_recovery(successor_id=None):
         try:

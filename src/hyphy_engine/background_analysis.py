@@ -315,6 +315,7 @@ class BackgroundAnalysis:
         self.require_fresh_decode=False
         self.fresh_decode_receipt=None
         self.first_successor_cadence=None
+        self.solo_opening_cadence=None
         self.status='queued';self.message='Upcoming recordings waiting for background analysis.'
         self.thread=None;self.owned=False;self.loaded=None;self.baseline=None
         self.owner_id=uuid.uuid4().hex;self.requested_load=None;self.cleanup_state={}
@@ -598,7 +599,8 @@ class BackgroundAnalysis:
                 cached=self.cache.get(track['id'])
                 timed = bool(s.get('entryCadence'))
                 from hyphy_engine import cue_planner
-                if not self.require_fresh_decode and cue_planner.cached_cue_preparation(cached,s['secondsPerTrack'],timed):
+                if (not self.require_fresh_decode and self.solo_opening_cadence is None
+                        and cue_planner.cached_cue_preparation(cached,s['secondsPerTrack'],timed)):
                     try:
                         cue_planner.measured_rows(cached);self.result.append(cached);continue
                     except (ValueError,OSError):pass
@@ -626,6 +628,8 @@ class BackgroundAnalysis:
                 timed_option = {'timed': True} if timed else {}
                 if self.first_successor_cadence is not None:
                     timed_option['first_successor_cadence'] = self.first_successor_cadence
+                if self.solo_opening_cadence is not None:
+                    timed_option['solo_opening_cadence'] = self.solo_opening_cadence
                 evidence['cueCandidates']=helper.measure_cues(client,checked,evidence,checked['bpm'],s['secondsPerTrack'],
                                                               deck=self.deck,isolated=True,**timed_option)
                 evidence['preparationSeconds']=s['secondsPerTrack']
@@ -639,6 +643,8 @@ class BackgroundAnalysis:
                     self.fresh_decode_receipt=receipt
                 if self.first_successor_cadence is not None:
                     evidence['cuePreparationScope']=cue_planner.FIRST_SUCCESSOR_CUE_SCOPE
+                elif self.solo_opening_cadence is not None:
+                    evidence['cuePreparationScope']=cue_planner.SOLO_OPENING_CUE_SCOPE
                 else:
                     self.cache[track['id']]=copy.deepcopy(evidence)
                 self.result.append(evidence)

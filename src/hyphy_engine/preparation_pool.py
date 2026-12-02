@@ -19,7 +19,7 @@ def fresh_queue_recording_ids(draft):
 
 
 class PreparationPool:
-    def __init__(self,session,revision,tracks,cache=None):
+    def __init__(self,session,revision,tracks,cache=None,*,solo_opening_cadence=None):
         self.session=session;self.revision=revision;self.tracks=copy.deepcopy(tracks)
         self.cache=copy.deepcopy(cache or {});self.result=[];self.jobs=[];self.pending=[]
         self.done=False;self.error=None;self.analysis_timed_out=False;self.suspended=True;self.slice=0;self.closed=False
@@ -34,6 +34,7 @@ class PreparationPool:
         self.opening_spare_fallback = None
         self.only_deck = None
         self.first_successor_cadence = None
+        self.solo_opening_cadence = solo_opening_cadence
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
         draft = state.get('queuedUpdate') or {}
@@ -63,7 +64,8 @@ class PreparationPool:
             except BridgeError as exc:
                 self.error=str(exc);self.done=True;self.result=[];self.pending=[];return
             cached=self.cache.get(track['id'])
-            if cue_planner.cached_cue_preparation(cached,state['secondsPerTrack'],self.timed):
+            if (cue_planner.cached_cue_preparation(cached,state['secondsPerTrack'],self.timed)
+                    and (solo_opening_cadence is None or cue_planner.cached_solo_opening_exit(cached,solo_opening_cadence))):
                 try:cue_planner.measured_rows(cached);self.result.append(cached);continue
                 except (ValueError,OSError):pass
             self.pending.append(track)
@@ -202,6 +204,7 @@ class PreparationPool:
                 job.exact_preparation=self.exact_handles.get(track['id'])
                 job.require_fresh_decode=track['id'] in self.fresh_decode_ids
                 job.first_successor_cadence=self.first_successor_cadence
+                job.solo_opening_cadence=self.solo_opening_cadence
                 self.jobs.append(job);active.append(job);loading=job;break
             if not active:
                 self.error='Both preparation decks are in use. Current playback keeps priority.';self.done=True;return

@@ -15,8 +15,9 @@ class PausedGridPeer:
     """A fixed native grid can begin before the first playable sample."""
     locator = '/fixture/negative-grid-anchor.flac'
 
-    def __init__(self, anchor=-.002, negative_at=None, duration=400):
+    def __init__(self, anchor=-.002, negative_at=None, duration=400, bpm=155):
         self.anchor = anchor
+        self.bpm = bpm
         self.duration = duration
         self.position = anchor
         self.beat = 0
@@ -55,24 +56,78 @@ class PausedGridPeer:
         amount = script[len(prefix):]
         if amount.startswith('+'):
             self.beat = float(amount)
-            self.position = self.anchor + self.beat * 60 / 155
+            self.position = self.anchor + self.beat * 60 / self.bpm
             self.stage = 'candidate'
         elif amount.endswith('%'):
             self.position = float(amount[:-1]) * self.duration / 100
-            self.beat = (self.position - self.anchor) * 155 / 60
+            self.beat = (self.position - self.anchor) * self.bpm / 60
             self.stage = 'replay'
         else:
             raise AssertionError(f'Unexpected native seek: {script}')
 
 
 class NativeCueAnchorTests(unittest.TestCase):
-    def measure(self, peer, seconds=30, **options):
+    def measure(self, peer, seconds=30, *, silent_range=None, **options):
         rows, report, _ = fixture(count=1)
-        report['tracks'][0]['duration'] = peer.duration
+        if silent_range is not None:
+            lo, hi = silent_range
+            for row in rows:
+                if lo<=row['seconds']<hi:
+                    row.update(rmsDb=-70,lowDb=-75,highDb=-80)
+        report['tracks'][0].update(duration=peer.duration,bpm=peer.bpm,variableTempo=False)
         track = {**report['tracks'][0], 'engine': {'selection_id': identity(peer.locator)}}
         session = DJSession(threading.Lock())
         with patch('hyphy_engine.cue_planner.measured_rows', return_value=rows), patch.object(session, 'sleep'):
-            return session.measure_cues(peer, track, report['tracks'][0], 155, seconds, deck=3, **options)
+            return session.measure_cues(peer, track, report['tracks'][0], peer.bpm, seconds, deck=3, **options)
+
+    def test_signed_opening_finds_earlier_verified_exit_and_preserves_later_cues(self):
+        original = self.measure(PausedGridPeer(anchor=-.004,bpm=120),timed=True)
+        self.assertEqual(original[0]['offsetBeats'],16)
+        self.assertEqual(original[0]['spanBeats'],64)
+        self.assertEqual(original[0]['exitBeat'],80)
+        peer = PausedGridPeer(anchor=-.004,bpm=120)
+        request = cue_planner.SoloOpeningCadence(0,30,120)
+        cues = self.measure(peer,timed=True,solo_opening_cadence=request)
+        early = cues[0]
+        self.assertEqual((early['offsetBeats'],early['spanBeats'],early['exitBeat']),(16,44,60))
+        self.assertAlmostEqual(early['exitSeconds'],29.996)
+        self.assertTrue(early['replayVerified'] and early['exitReplayVerified'])
+        self.assertEqual(cues[1:],original)
+        self.assertTrue(all(command.startswith('deck 3 goto') for command in peer.commands))
+        self.assertTrue(any(stage=='replay' and abs(position-29.996)<.01
+                            for stage,position in peer.readbacks))
+        self.assertEqual(copilot_commands.verified_outro(cues,50.8+8,60,8,allow_bar_shift=True)['exitBeat'],60)
+        self.assertEqual(copilot_commands.verified_outro(cues,76,76,16,allow_bar_shift=True)['exitBeat'],80)
+        cache = {'variableTempo':False,'bpm':120,'cueCandidates':original}
+        self.assertFalse(cue_planner.cached_solo_opening_exit(cache,request))
+        self.assertTrue(cue_planner.cached_solo_opening_exit(cache,cue_planner.SoloOpeningCadence(0,40,120)))
+
+    def test_earlier_exit_replay_failure_keeps_original_safe_windows(self):
+        class WrongExitPeer(PausedGridPeer):
+            def query(self, script, kind=None):
+                value = super().query(script,kind)
+                if script=='deck 3 get_beatpos' and self.stage=='replay' and abs(self.position-29.996)<.01:
+                    return value+1
+                return value
+
+        baseline = self.measure(PausedGridPeer(anchor=-.004,bpm=120),timed=True)
+        peer = WrongExitPeer(anchor=-.004,bpm=120)
+        request = cue_planner.SoloOpeningCadence(0,30,120)
+        self.assertEqual(self.measure(peer,timed=True,solo_opening_cadence=request),baseline)
+        otherwise_eligible = {**baseline[0],'cuePreparationScope':cue_planner.SOLO_OPENING_CUE_SCOPE,
+                              'cueCandidates':baseline,'timedPreparation':True,'preparationSeconds':30}
+        self.assertFalse(cue_planner.cached_cue_preparation(otherwise_eligible,30,True))
+        otherwise_eligible.pop('cuePreparationScope')
+        self.assertTrue(cue_planner.cached_cue_preparation(otherwise_eligible,30,True))
+
+    def test_shorter_opening_keeps_later_outro_when_earlier_fade_lacks_signal(self):
+        request = cue_planner.SoloOpeningCadence(0,30,120)
+        peer = PausedGridPeer(anchor=-.004,bpm=120)
+        cues = self.measure(peer,timed=True,solo_opening_cadence=request,silent_range=(30,39))
+        self.assertEqual(cues[0]['exitBeat'],80)
+        self.assertTrue(all('exitReplayVerified' not in cue for cue in cues))
+        self.assertFalse(any(stage=='replay' and abs(position-29.996)<.01
+                             for stage,position in peer.readbacks))
 
     def test_first_successor_replays_four_verified_cues_with_cadence_and_recovery_outros(self):
         whole = self.measure(PausedGridPeer(anchor=.25),timed=True)

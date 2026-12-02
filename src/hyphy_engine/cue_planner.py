@@ -5,6 +5,7 @@ All positions exposed to the model are measured again on the playback adapter's 
 """
 from bisect import bisect_right
 import copy
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -17,9 +18,34 @@ from hyphy_engine.vdj_mixing import transition_recipe
 
 VERSION = 'afterhours.cues.v1'
 FIRST_SUCCESSOR_CUE_SCOPE = 'first-successor'
+SOLO_OPENING_CUE_SCOPE = 'solo-opening'
 FIRST_SUCCESSOR_CUE_LIMIT = 4
 FIRST_SUCCESSOR_PROBE_LIMIT = 6
 TIMED_CUE_FIT_SECONDS = 2
+
+
+@dataclass(frozen=True)
+class SoloOpeningCadence:
+    entry_beat: float
+    interval_seconds: int
+    program_bpm: float
+
+
+def solo_opening_windows(request, anchor, policy, track_bpm):
+    """Offer whole-bar exits ahead of the existing ordinary cue windows."""
+    if not policy['offsets'] or abs(track_bpm-request.program_bpm) > .15:
+        return ()
+    interval_beats = request.interval_seconds*request.program_bpm/60
+    target = request.entry_beat+interval_beats-anchor
+    # Existing candidates may move forward within their measured outro window.
+    if policy['offsets'][0]+policy['spanBeats'] <= target:
+        return ()
+    whole_bar = round(target/4)*4
+    if abs(whole_bar-target)*60/request.program_bpm > TIMED_CUE_FIT_SECONDS:
+        return ()
+    qualify = ((offset,whole_bar-offset) for offset in policy['offsets']
+               if 32<=whole_bar-offset<policy['spanBeats'])
+    return tuple(qualify)[:2]
 
 
 def cadence_interval(pattern, index, anchor=0):
@@ -72,11 +98,29 @@ def padded_cue_duration(saved, energy):
 
 def cached_cue_preparation(cached, seconds, timed):
     if (not cached or not cached.get('cueCandidates') or cached.get('preparationSeconds') != seconds
-            or cached.get('cuePreparationScope')==FIRST_SUCCESSOR_CUE_SCOPE
+            or cached.get('cuePreparationScope') in (FIRST_SUCCESSOR_CUE_SCOPE,SOLO_OPENING_CUE_SCOPE)
             or bool(cached.get('timedPreparation')) != timed):
         return False
     return (not timed or not padded_cue_duration(cached.get('duration'),cached.get('energyMap'))
             or cached.get('cueSeekVersion') == CUE_SEEK_VERSION)
+
+
+def cached_solo_opening_exit(cached, request):
+    """Reuse ordinary evidence when it already supports the requested short exit."""
+    from hyphy_engine.copilot_commands import HANDOFF_LEAD_BEATS, NoVerifiedHandoff, verified_outro
+
+    bpm = cached.get('bpm')
+    if (cached.get('variableTempo') is not False
+            or type(bpm) not in (int,float) or not math.isfinite(bpm)
+            or abs(bpm-request.program_bpm)>.15):
+        return False
+    target = request.entry_beat+request.interval_seconds*request.program_bpm/60
+    try:
+        cue = verified_outro(cached['cueCandidates'],request.entry_beat+HANDOFF_LEAD_BEATS,
+                            target,16,allow_bar_shift=True)
+    except NoVerifiedHandoff:
+        return False
+    return abs(cue['exitBeat']-target)*60/request.program_bpm <= TIMED_CUE_FIT_SECONDS
 
 
 def window_stats(rows, start, end):

@@ -4,6 +4,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+from hyphy_engine import cue_planner
 from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.opening_playback import start_and_prepare
 from hyphy_engine.playback import PlaybackError
@@ -89,7 +90,7 @@ class SoloOpeningScopeTests(unittest.TestCase):
         successor_pool = Mock(done=False,only_deck=4,jobs=[])
         successor_pool.step.side_effect = lambda *_:session.cancel.set()
         with (patch('hyphy_engine.opening_playback.time.monotonic',side_effect=lambda:peer.now),
-              patch('hyphy_engine.opening_playback.BackgroundAnalysis',return_value=opener_pool),
+              patch('hyphy_engine.opening_playback.BackgroundAnalysis',return_value=opener_pool) as scan,
               patch.object(PreparationPool,'for_opening_successor',return_value=successor_pool) as prepare):
             if variant == 'physical spare playing':
                 with self.assertRaisesRegex(PlaybackError,'started manually'):
@@ -98,6 +99,8 @@ class SoloOpeningScopeTests(unittest.TestCase):
                 with self.assertRaises(Cancelled):
                     start_and_prepare(session,peer,[first],single=True,rolling=rolling)
             if variant == 'eligible':
+                self.assertEqual(scan.call_args.kwargs['solo_opening_cadence'],
+                                 cue_planner.SoloOpeningCadence(-.008,30,121))
                 curator.ready_archive_native_hints.assert_called_once()
                 prepare.assert_called_once()
                 self.assertEqual(prepare.call_args.args[2]['id'],successor['id'])

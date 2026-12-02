@@ -100,6 +100,7 @@ def ordinary_tail_scope(state, folder):
             or state['phase']!='playing' or state.get('resumeBlocked') or state.get('entryCadence')
             or state['mixStyle']!='phrase' or control.get('mode')!='leading' or control.get('held')
             or command.get('status')=='pending' or not state['setlist']['allowReorder']
+            or dj_settings.lead(state) != 'all'
             or not plan.get('applied') or not order or index!=len(order)-1
             or genre_redirect.active(state) or genre_redirect.crate_only(state)
             or genre_trajectory.refill_target(state)):
@@ -126,6 +127,13 @@ def ordinary_tail_draft_authorized(draft, state, folder):
     if stamp.get('recordingChanged') or tuple(stamp['scope'])!=ordinary_tail_scope(state,folder):
         return False
     recording = stamp['trackId']
+    if draft.get('metadataRecheckId') == recording:
+        try:
+            _, incoming = copilot_commands.playing_pair(state)
+        except ValueError:
+            return False
+        if incoming.get('loaded') is not True or incoming.get('id') != recording:
+            return False
     body = tuple(stamp.get('body') or ())
     current = next((row for row in state['candidates'] if row['id']==recording),None)
     if current is None or ordinary_tail_catalog_witness(current)!=body:

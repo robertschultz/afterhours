@@ -81,6 +81,38 @@ class PoolTests(unittest.TestCase):
         self.assertIsNone(pool.exact_load_miss)
         self.assertIsNone(pool.jobs[0].exact_preparation)
 
+    def test_confirmed_single_opener_uses_its_exact_muted_spare_handle(self):
+        for provider, locator in (('beatport','netsearch://bp101'), ('apple-music','netsearch://ap101')):
+            with self.subTest(provider=provider):
+                s=DJSession(threading.Lock());peer=PoolPeer()
+                opener = self.track(locator,'Opening Track',provider,'101')
+                s.update(active=True,phase='playing',order=[opener],startedAt=10,rollingQueue={'status':'ready'},
+                    startup={'id':'start','status':'analyzing','openingId':opener['id'],'playingAt':10,
+                             'requestedIds':[opener['id']]})
+                with (patch.object(s.recordings,'find',side_effect=AssertionError('Opener should skip native XML')),
+                      patch.object(BackgroundAnalysis,'step',autospec=True) as step):
+                    pool = PreparationPool(s,'start',[opener])
+                    pool.step(peer,35)
+                step.assert_called_once()
+                self.assertEqual([job.deck for job in pool.jobs],[3])
+                self.assertEqual(pool.jobs[0].exact_preparation.value_for(opener['engine']['selection_id']),locator)
+                self.assertFalse(peer.commands)
+
+    def test_stale_opening_or_unavailable_handle_keeps_original_spare_preparation(self):
+        for revision, provider in (('old-start','beatport'), ('start','unsupported')):
+            with self.subTest(revision=revision,provider=provider):
+                s=DJSession(threading.Lock());peer=PoolPeer()
+                opener = self.track('netsearch://bp101','Opening Track',provider,'101')
+                s.update(active=True,phase='playing',order=[opener],startedAt=10,rollingQueue={'status':'ready'},
+                    startup={'id':'start','status':'analyzing','openingId':opener['id'],'playingAt':10,
+                             'requestedIds':[opener['id']]})
+                pool = PreparationPool(s,revision,[opener])
+                with patch.object(BackgroundAnalysis,'step',autospec=True) as step:
+                    pool.step(peer,35)
+                step.assert_called_once()
+                self.assertIsNone(pool.jobs[0].exact_preparation)
+                self.assertIsNone(pool.exact_load_miss)
+
     def test_navigation_stays_owned_until_both_spare_loads_are_confirmed(self):
         session = DJSession(threading.Lock())
         pool = PreparationPool(session,'rev',[{'id':'first'},{'id':'second'}])

@@ -11,7 +11,7 @@ from threading import Thread
 from hyphy_engine import ai_mix, playback_requests
 from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.catalog import recording_digest
-from hyphy_engine.dj_discovery import credit, normalized
+from hyphy_engine.dj_discovery import credit, credited_names, normalized
 from hyphy_engine.native_sources import exact_native_catalog_reference
 
 
@@ -23,6 +23,9 @@ MIN_DURATION_SECONDS = 45
 # provider rounding differences but do not equate a different edit.
 REISSUE_DURATION_TOLERANCE_SECONDS = 4
 REMASTER_SUFFIX = re.compile(r' (?:[0-9]{4} )?remaster(?:ed)?(?: [0-9]{4})?$')
+OPEN_WITH_RECORDING = re.compile(
+    r'^(?:open|start|begin|kick off)(?: us (?:out|off)| (?:the )?(?:set|mix))? with (.+)$')
+FOLLOWING_CLAUSE = re.compile(r'[.!?;]\s+|,?\s+(?:(?:and )?then|after that)\s+')
 # A transport gate only. These verbs cannot select an artist, genre or query.
 PLAY_DIRECTION = re.compile(
     r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
@@ -43,7 +46,9 @@ DEFERRED = re.compile(
 )
 INSTRUCTIONS = """Classify the operator's latest words for a DJ booth. Use open only for a
 clear request to start music now without an explicit limit. An artist, genre, era, mood,
-named song, or a request for the DJ to choose is enough. A named song is the opener.
+named song, or a request for the DJ to choose is enough. Treat a specific song
+as the opening seed when the speaker asks to start there or keep playing afterward,
+including when speech transcription splits that into two sentences.
 Use other for conversation, queue controls, future, conditional, prepare-only, ambiguous
 transport, or an explicit single-recording, duration, or track-count limit.
 Resolve conversational language into catalog concepts: an exact named artist or track
@@ -74,10 +79,21 @@ def may_start(text):
 
 def local_direction(text, candidates):
     """Preserve explicit constraints that local facts already disambiguate."""
+    value = playback_requests.normalized_intent(text) or ''
+    first = FOLLOWING_CLAUSE.split(value, maxsplit=1)[0]
+    lead = playback_requests.talk_music_query(first)
+    if not lead and (intro := OPEN_WITH_RECORDING.fullmatch(first)):
+        lead = intro[1]
+    title, artist = playback_requests.named_recording(lead)
+    decision = {'mode':'open','artist':None,'title':None,'genres':[],'start_year':None,'end_year':None}
+    if title and artist and not playback_requests.explicit_talk_limit(text,candidates):
+        for track in candidates:
+            names = credited_names(track.get('artist'))
+            if normalized(title) == normalized(track.get('title')) and normalized(artist) in names:
+                return {**decision,'artist':names[normalized(artist)],'title':track['title']}
     selector = playback_requests.opening_selector(text,candidates)
     if not selector:
         return None
-    decision = {'mode':'open','artist':None,'title':None,'genres':[],'start_year':None,'end_year':None}
     if selector['kind']=='era':
         decision.update(start_year=selector['startYear'], end_year=selector['startYear']+9)
         if selector['genre']:
@@ -140,18 +156,26 @@ def short_or_overlong(track):
             or exceeds_scan_duration(track))
 
 
-def catalog_evidence(crate, direction, candidates):
+def catalog_evidence(crate, direction, candidates, *, excluded_ids=()):
     from hyphy_curator.catalog import Recording
 
     years = direction.start_year is not None or direction.end_year is not None
-    if years:
-        # This cache holds edition and file tags, not first-release facts.
-        return ()
     lookup = ' '.join(part for part in (direction.artist, direction.title, *direction.genres) if part)
     cached = crate.planner_facts(lookup, None, 0) if crate is not None else ()
+    if crate is not None and direction.genres and not (direction.artist or direction.title):
+        style_evidence = getattr(crate,'opening_style_evidence',None)
+        if callable(style_evidence):
+            cached = (*style_evidence(direction.genres), *cached)
+    if crate is not None and years:
+        # Tagged years are hints for which playable recordings to verify.
+        # Curator still has to confirm the first release from public evidence.
+        start, end = direction.start_year, direction.end_year
+        cached = (*crate.opening_year_evidence(start or 1900, end or 2100), *cached)
     records = {}
     for track in (*candidates, *cached):
         track_id = track.get('id')
+        if track_id in excluded_ids:
+            continue
         locator = exact_native_catalog_reference(track_id,track.get('catalog'))
         engine = track.get('engine') or {}
         if not locator and engine.get('name')=='virtualdj' and recording_digest(track_id,namespace='virtualdj'):
@@ -163,7 +187,10 @@ def catalog_evidence(crate, direction, candidates):
         if not locator or locator in records or not artist or not title or short_or_overlong(track):
             continue
         year = release_year(track)
-        records[locator] = Recording(*locator, title, (artist,), '', (track['genre'],) if track.get('genre') else (),
+        artists = tuple(credited_names(artist).values())
+        if not artists:
+            continue
+        records[locator] = Recording(*locator, title, artists, '', (track['genre'],) if track.get('genre') else (),
                                      track.get('bpm'), version=track.get('remix') or None,
                                      released_on=date(year, 1, 1) if year else None, duration_seconds=track.get('duration') or None,
                                      camelot=track.get('camelot'),

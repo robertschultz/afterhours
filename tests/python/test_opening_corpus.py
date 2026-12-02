@@ -1,8 +1,9 @@
 """Exercise prompts through Engine and Curator using no paid or native I/O.
 
-The model classification and provider responses are test fixtures. The real
-Curator ranks the recordings and the real Engine checks the browser rows and
-admits one exact opener. Dispatch of playback is checked separately.
+The model classification and provider responses are test fixtures. Every
+prompt runs real Curator ranking, native browser admission, guarded Play on
+a fixture host, and Engine rolling queue staging. Native handoffs are run
+separately through the real VirtualDJ booth.
 """
 from concurrent.futures import Future
 from contextlib import nullcontext
@@ -92,17 +93,17 @@ class CuratorOpeningCorpusTests(unittest.TestCase):
         session.catalog_job.era_recording=None
         self.assertFalse(accepts(row))
 
-    def test_all_twenty_five_spoken_prompts_rank_and_admit_one_provider_recording(self):
+    def test_all_twenty_five_spoken_prompts_start_and_stage_a_successor(self):
         cases = json.loads(CASES.read_text())
         self.assertEqual(len(cases), 25)
         for index, case in enumerate(cases):
             with self.subTest(scenario=case['id']):
-                self.check_opener(case, index)
+                self.check_opener(case, index, run_worker=True)
 
-    def test_a_curated_prompt_reaches_the_playing_worker_and_stages_a_refill(self):
+    def test_curated_admission_dispatches_the_exact_approved_opening(self):
         cases = json.loads(CASES.read_text())
         index = next(i for i, row in enumerate(cases) if row['id']=='artist-forrest-frank')
-        self.check_opener(cases[index],index,run_worker=True)
+        self.check_opener(cases[index],index)
 
     def check_opener(self, case, index, *, run_worker=False):
         from hyphy_curator.catalog import Recording
@@ -317,6 +318,8 @@ class CuratorOpeningCorpusTests(unittest.TestCase):
         self.assertEqual(state['startup']['id'],agent.playback_request['startupId'])
         self.assertEqual(state['startup']['openingId'],opener_id)
         self.assertEqual(state['startup']['status'],'ready',state['message'])
+        if state.get('rollingEra'):
+            self.assertEqual(state['order'][0]['firstRelease']['year'],first['year'])
         self.assertTrue(state['telemetry']['decks'][0]['playing'])
         self.assertEqual(len(staged),1)
         self.assertIsNotNone(staged[0],state['message'])

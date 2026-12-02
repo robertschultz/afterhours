@@ -208,10 +208,12 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
                  for row in plan.selections[len(order):])
 
 
-def propose_era(order, era, *, tempo, max_shift, excluded=(), constraints=PlaybackConstraints()):
+def propose_era(order, era, *, tempo, max_shift, candidates=(), crate=None, excluded=(),
+                unavailable_ids=(), constraints=PlaybackConstraints()):
     """Find dated successors without importing modern artist-radio candidates."""
     from hyphy_curator.curation import valid_bpm
     from hyphy_curator.opening import OpeningBrief, recommend_opening
+    from hyphy_engine.curated_opening import catalog_evidence
 
     start, end, genres = era
     # Keep the same catalog query as an opener without a requested genre.
@@ -236,7 +238,9 @@ def propose_era(order, era, *, tempo, max_shift, excluded=(), constraints=Playba
                 and not repeats_work({'title':track.title,'artist':artist,'remix':track.version}, history)
                 and (target is None or not valid_bpm(bpm) or target / (1 + shift) <= bpm <= target / (1 - shift)))
 
-    leads = recommend_opening(brief, limit=3, eligible=eligible)
+    native = catalog_evidence(crate, brief, candidates, excluded_ids=unavailable_ids)
+    leads = recommend_opening(brief, evidence=tuple(track for track in native if eligible(track)),
+                             limit=3, eligible=eligible)
     return tuple({'artist':', '.join(lead.artists), 'title':lead.title, 'version':lead.version,
                   'public_reference':lead.reference, 'source_url':lead.source_url, 'recording_lead':lead}
                  for lead in leads)
@@ -333,7 +337,7 @@ class HyphyCuratorRefill:
             self.pending_key = None
             self.key = None
 
-    def renew_expired_hints(self, state, order, style, *, activity=None, searched=()):
+    def renew_expired_hints(self, state, order, style, *, activity=None, searched=(), crate=None):
         """Start a new request only for the exact expired reservation."""
         key = hint_key(state, order, style)
         age = self.clock() - self.requested_at
@@ -347,10 +351,10 @@ class HyphyCuratorRefill:
         self.retire_pending_hints()
         self.future = None
         self.scope = None
-        self.hints(state, order, style, (), activity=activity, searched=searched)
+        self.hints(state, order, style, (), activity=activity, searched=searched, crate=crate)
         return self.future
 
-    def hints(self, state, order, style, neighbors, *, activity=None, searched=()):
+    def hints(self, state, order, style, neighbors, *, activity=None, searched=(), crate=None):
         era = requested_era(state)
         if not self.enabled or not order or (not style and not era):
             return ()
@@ -413,14 +417,18 @@ class HyphyCuratorRefill:
         phase_genres = (state.get('curatorGenrePhase') or {}).get('genres')
         phase_options = {'phase_genres':phase_genres} if phase_genres else {}
         if era:
+            candidates = tuple(state.get('candidates', ()))
+            unavailable = frozenset(row['trackId'] for row in state.get('recordingAvailability', ())
+                                    if row.get('code') in KNOWN_UNAVAILABLE_CODES)
             tempo = state.get('quickTargetBpm') or snapshot[-1].get('bpm')
             max_shift = state.get('maxTempoShift', 8)
 
         def work():
             try:
                 if era:
-                    rows = propose_era(snapshot, era, tempo=tempo, max_shift=max_shift,
-                                       excluded=excluded, constraints=constraints)
+                    rows = propose_era(snapshot, era, tempo=tempo, max_shift=max_shift, candidates=candidates,
+                                       crate=crate, excluded=excluded, unavailable_ids=unavailable,
+                                       constraints=constraints)
                 else:
                     rows = self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded,
                                        constraints=constraints, **phase_options)

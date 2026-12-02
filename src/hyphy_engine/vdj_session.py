@@ -389,7 +389,7 @@ class DJSession:
         fields = ('id', 'startedAt', 'index', 'active', 'phase', 'order', 'candidates', 'entryCadence',
                   'agentDirection', 'genreRedirect', 'rollingQueue', 'resumeBlocked', 'copilot', 'setlist', 'catalogSearch',
                   'setPins', 'timedContinuation', 'mixStyle', 'quickTargetBpm', 'genreTrajectory', 'genreTrajectoryDiscover',
-                  'rollingEra')
+                  'rollingEra', 'curatorOpeningGenres')
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
             selected['catalogFolder'] = self.folder
@@ -4231,11 +4231,17 @@ class DJSession:
             policy = state['setlist']
             queued = state.get('queuedUpdate')
             track_id = rejected['id']
-            if (state['phase'] != 'playing' or index != state['index']+1 or not state.get('entryCadence')
+            timed = bool(state.get('entryCadence'))
+            source = policy.get('sourceById', {}).get(track_id)
+            pinned = set(state.get('setPins', ()))
+            if (state['phase'] != 'playing' or index != state['index']+1
                     or not state.get('rollingQueue') or not policy['allowReorder'] or dj_settings.lead(state) != 'all'
-                    or policy.get('sourceById', {}).get(track_id) == 'operator'
-                    or any(track['id'] in policy['lockedIds'] for track in order[index:])
-                    or (queued and not queued.get('rollingTrackId'))):
+                    or state.get('resumeBlocked') or state['copilot'].get('held')
+                    or (state['copilot'].get('command') or {}).get('status') == 'pending'
+                    or source == 'operator' or (not timed and (metadata_change is not None or source != 'planner'))
+                    or any(track['id'] in policy['lockedIds'] or track['id'] in pinned for track in order[index:])
+                    or (queued and (not queued.get('rollingTrackId')
+                                    or any(value != 'planner' for value in queued.get('sourceById', {}).values())))):
                 if metadata_change is not None:
                     raise metadata_change
                 raise NativeStreamRejected('The playback software reports a streamed-track error.')
@@ -4245,6 +4251,14 @@ class DJSession:
                 targets = [row for row in targets if row['trackId'] != track_id]
             pending = None
             if metadata_change is None:
+                self.check()
+                if not timed:
+                    try:
+                        _, incoming = copilot_commands.playing_pair(state)
+                    except ValueError as exc:
+                        raise NativeStreamRejected('The playing deck changed while the next stream was rejected.') from exc
+                    if incoming.get('loaded') and incoming.get('id') != track_id:
+                        raise NativeStreamRejected('The incoming deck changed while its stream was rejected.')
                 reason = f"{rejected['title']} was rejected by the playback software. Keeping the playing track and refitting the remaining queue."
             else:
                 self.check()
@@ -4820,22 +4834,26 @@ class DJSession:
             prefer_exact = (rolling is not None and bool(planned and planned.get('applied'))
                             and recording_digest(order[index]['id'],namespace=self.loader.namespace) is not None)
             with self.observed_tempo_preparation(effective_tempo is not None):
-                try:
-                    ready(client,order[index],deck,target,index,measured_rearm=prefer_exact,
-                          effective_tempo=effective_tempo)
-                except NativeStreamRejected:
-                    order,planned = self.substitute_rejected_preload(index)
-                except TrackMetadataChanged as exc:
-                    if not rolling or not entry_cadence:
-                        raise
-                    self.telemetry(client,clock_only=True)
-                    order,planned = self.substitute_rejected_preload(index,metadata_change=exc)
-                    rolling.missed.add(exc.track['id'])
-                else:
-                    return
-                if index < len(order):
-                    ready(client,order[index],deck,target,index,measured_rearm=prefer_exact,
-                          effective_tempo=effective_tempo)
+                for attempt in range(3):
+                    try:
+                        ready(client,order[index],deck,target,index,measured_rearm=prefer_exact,
+                              effective_tempo=effective_tempo)
+                    except NativeStreamRejected:
+                        if attempt == 2:
+                            raise
+                        if not entry_cadence:
+                            self.telemetry(client,clock_only=True)
+                        order,planned = self.substitute_rejected_preload(index)
+                    except TrackMetadataChanged as exc:
+                        if attempt or not rolling or not entry_cadence:
+                            raise
+                        self.telemetry(client,clock_only=True)
+                        order,planned = self.substitute_rejected_preload(index,metadata_change=exc)
+                        rolling.missed.add(exc.track['id'])
+                    else:
+                        return
+                    if index >= len(order):
+                        return
         def work(client):
             nonlocal order,planned,entry_cadence,cadence_anchor
             self.update(rollingQueue={'status': 'ready'} if rolling else None,

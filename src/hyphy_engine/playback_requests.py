@@ -257,6 +257,15 @@ def exact_artist_credit(artist, track):
     return bool(artist) and (artist == normalized(names) or artist in credit(names))
 
 
+def requested_genre_label(query):
+    genre = re.sub(r'^(?:some|a|an|the) ', '', query)
+    genre = re.sub(r' (?:for me|for us)$', '', genre)
+    genre = re.sub(r' (?:set|mix)$', '', genre)
+    genre = re.sub(r' (?:music|tracks|songs)$', '', genre)
+    style = genre_label(genre)
+    return style if re.fullmatch(GENRE_WORDS, genre) and style in SIMPLE_STYLES else None
+
+
 def opening_selector(text, catalog=()):
     """Classify a simple opening only when its genre, era, or exact artist can be checked."""
     value = normalized_intent(text) or ''
@@ -274,12 +283,10 @@ def opening_selector(text, catalog=()):
     if named_recording(query)[0] and artist == clean:
         return None
     exact_artist = any(exact_artist_credit(artist, row) for row in catalog)
-    genre = re.sub(r'^some | music$', '', query)
-    style = genre_label(genre)
-    known_style = bool(re.fullmatch(GENRE_WORDS, genre) and style in SIMPLE_STYLES)
-    if exact_artist and not known_style:
+    style = requested_genre_label(query)
+    if exact_artist and not style:
         return {'kind':'artist', 'value':artist}
-    if known_style and not exact_artist:
+    if style and not exact_artist:
         return {'kind':'genre', 'value':style}
     return None
 
@@ -398,7 +405,8 @@ def queue_intent(value):
 def normalized_intent(text):
     if not isinstance(text, str):return None
     value=' '.join(text.casefold().replace('’',"'").split()).strip(' .!?')
-    value=re.sub(r'^(?:hey )?dot[, ]+', '', value)
+    value=re.sub(r'^(?:hey[, ]+)?dot[, ]+', '', value)
+    value=re.sub(r'^(?:hey|actually|alright),\s*', '', value)
     value=re.sub(r'^(?:ok(?:ay)?[, ]+|yes[, ]+)', '', value)
     value=re.sub(r'^(?:can|could|would|will) (?:you|we) (?:please )?', '', value)
     value=re.sub(r'^please |[, ]+please$', '', value).strip()
@@ -416,7 +424,9 @@ def fresh_voice_request(text, snapshot):
     if opening_track_phase(command,snapshot.get('candidates',[])):return False
     meaning=intent(text)
     if meaning not in ('start','select-and-start','fresh-start'):return False
-    if meaning=='select-and-start' and not (named_query(text) or requested_decade(text)):return False
+    if meaning=='select-and-start' and not (
+            named_query(text) or requested_decade(text) or requested_genre_label(talk_music_query(command))):
+        return False
     return idle_decks(snapshot)
 
 
@@ -439,7 +449,7 @@ def intent(text):
         return None
     existing=queue_intent(value)
     if existing:return existing
-    if re.fullmatch(r'(?:start|play) (?:a )?(?:new|fresh) (?:queue|set)(?: now)?',value):
+    if re.fullmatch(r'(?:start|play|begin) (?:(?:a )?(?:new|fresh|different)|another) (?:queue|set)(?: now)?',value):
         return 'fresh-start'
     if value in {'play', 'play music', 'play the music', 'play now', 'play it', 'play the set',
                  'play the queue', 'start', 'start playing', 'start playing music', 'start music',
@@ -452,5 +462,6 @@ def intent(text):
                  'start djing now','just play','just play music','just start playing'}:return 'start'
     # A request naming music must first pass normal discovery/selection. Never
     # start the old queue just because the sentence begins with "play".
-    if NAMED_PLAY.fullmatch(value) or requested_decade(text):return 'select-and-start'
+    if NAMED_PLAY.fullmatch(value) or requested_decade(text) or requested_genre_label(talk_music_query(value)):
+        return 'select-and-start'
     return None

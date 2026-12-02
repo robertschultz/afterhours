@@ -115,6 +115,17 @@ class CuratedOpeningTests(unittest.TestCase):
             self.agent.apply(revision)
         revise.assert_not_called()
 
+    def test_named_opener_from_speech_preserves_title_and_requested_credit(self):
+        catalog=[{'title':'Get Lucky','artist':'Daft Punk, Pharrell Williams & Nile Rodgers'},
+                 {'title':'One More Time','artist':'Daft Punk'}]
+        for phrase in ('Put on Get Lucky by Daft Punk Then keep the music rolling',
+                       'Put on Get Lucky by Daft Punk. Then keep the music rolling.',
+                       'Let’s start with Get Lucky by Daft Punk and then build a set from there.'):
+            result=curated_opening.local_direction(phrase,catalog)
+            self.assertEqual((result['title'],result['artist']),('Get Lucky','Daft Punk'))
+        result=curated_opening.local_direction('Could you open the set with One More Time by Daft Punk?',catalog)
+        self.assertEqual((result['title'],result['artist']),('One More Time','Daft Punk'))
+
     def test_opening_authority_across_model_generated_speech(self):
         path=Path(__file__).resolve().parents[1]/'fixtures'/'curator-opening-prompts.json'
         scenarios=json.loads(path.read_text())

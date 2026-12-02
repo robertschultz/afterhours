@@ -69,6 +69,17 @@ class PlaybackSession(ScenarioSession):
 
 
 class PlaybackRequestTests(unittest.TestCase):
+    def test_fresh_spoken_set_admission_handles_conversational_lead_ins(self):
+        paused = {'active':False,'phase':'stopped'}
+        request = 'Hey, can you play a funky house set for me'
+        self.assertEqual(intent(request),'select-and-start')
+        self.assertTrue(fresh_voice_request(request,paused))
+        self.assertEqual(opening_selector(request),{'kind':'genre','value':'funky house'})
+        self.assertFalse(fresh_voice_request(request,{'active':True,'phase':'playing'}))
+        self.assertEqual(intent('Actually, can you start another set?'),'fresh-start')
+        self.assertEqual(intent('Hey, Dot, can you stop?'),'stop')
+        self.assertFalse(fresh_voice_request('Hey, can you play a funky house set later?',paused))
+
     def test_simple_decade_requests_preserve_exact_dates_and_scope(self):
         for text, expected_year, expected_genre in (
             ('Play 90s music', 1990, None),

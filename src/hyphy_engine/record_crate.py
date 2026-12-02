@@ -197,6 +197,26 @@ class RecordCrate:
                 (start_year, end_year)).fetchall()
         return [json.loads(row['metadata']) for row in rows]
 
+    def opening_style_evidence(self, genres, *, limit=48):
+        """Retrieve style-tag matches separately from titles that contain genre words."""
+        from hyphy_engine.genre_trajectory import genre_label
+        wanted = frozenset(genre_label(genre) for genre in genres) - {''}
+        if not wanted:
+            return []
+        with self.lock:
+            labels = self.db.execute(
+                "SELECT DISTINCT json_extract(metadata, '$.genre') FROM records WHERE json_type(metadata, '$.genre') = 'text'"
+            ).fetchall()
+            matches = [label[0] for label in labels if genre_label(label[0]) in wanted]
+            if not matches:
+                return []
+            controls = ','.join('?' for _ in matches)
+            rows = self.db.execute(
+                f"SELECT metadata FROM records WHERE json_extract(metadata, '$.genre') IN ({controls}) "
+                "ORDER BY analysis_status='analyzed' DESC, last_seen DESC LIMIT ?", (*matches, limit)
+            ).fetchall()
+        return [json.loads(row['metadata']) for row in rows]
+
     def planner_facts(self, text, anchor, shift):
         # Bound JSON decoding while retrieving named, tempo-fit and recent tracks.
         named = self.search(text[:1600], limit=24) if text.strip() else []

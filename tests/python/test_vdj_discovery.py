@@ -218,6 +218,26 @@ class QueueRevisionTests(unittest.TestCase):
         self.assertIsNone(s.state['queuedUpdate'])
         send.assert_not_called()
 
+    def test_ordinary_rolling_skips_only_the_exact_rejected_automatic_stream(self):
+        s,original,_ = self.changed_preload()
+        s.update(entryCadence=None, rollingQueue={'status':'ready'})
+        with (patch('hyphy_engine.cue_planner.verify_receipts'), patch.object(s,'send') as send,
+              patch.object(s.availability,'record') as record):
+            order,plan=s.substitute_rejected_preload(2)
+        self.assertEqual([row['id'] for row in order],['0','1','3'])
+        self.assertEqual(plan['selections'][:2],original['selections'][:2])
+        self.assertEqual(record.call_args.args[:2],('2','native-stream-rejected'))
+        send.assert_not_called()
+
+    def test_ordinary_rolling_does_not_skip_a_rejected_stream_after_deck_change(self):
+        s,_,_ = self.changed_preload()
+        s.update(entryCadence=None, rollingQueue={'status':'ready'})
+        s.state['telemetry']['decks'][0].update(loaded=True,id='another')
+        with self.assertRaises(NativeStreamRejected):
+            s.substitute_rejected_preload(2)
+        self.assertIsNone(s.availability.blocked('2'))
+        self.assertEqual(len(s.state['order']),4)
+
     def test_rejected_preload_keeps_operator_queue_intact(self):
         s,_ = self.prepared()
         pending = {'tracks':s.state['order']}

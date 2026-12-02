@@ -2902,10 +2902,12 @@ class DJAgent:
         if playback_requests.opening_track_phase(direction,candidates):
             return
         crate=self.session.crate
-        if curated_opening.local_direction(text,candidates) is None:
+        known_direction = curated_opening.local_direction(text,candidates)
+        if known_direction is None:
             self.remaining-=1
             self.turn_budget-=1
         self.curated_job={
+            'requireNewOpening':bool(known_direction or (self.playback_request or {}).get('freshQueue')),
             'id':message_id, 'revision':self.state['revision'], 'generation':self.generation,
             'selectionEpoch':dj_settings.selection_epoch(snapshot), 'sessionId':snapshot['id'],
             'expiresAt':min(self.deadline,self.clock()+curated_opening.OPENING_TIMEOUT),
@@ -2940,6 +2942,9 @@ class DJAgent:
             return True
         request=self.playback_request or {}
         if opening.mode!='open':
+            if job.get('requireNewOpening'):
+                self.fail_curated_opening(job['id'], 'Curator could not resolve a new opener for this request.')
+                return True
             self.state.update(status='pending',message='Checking what the request needs.')
             return False
         searches=curated_opening.shortlist(opening,self.session.catalog.keywords)
@@ -3090,7 +3095,8 @@ class DJAgent:
         startup_id=uuid.uuid4().hex
         selector=playback_requests.opening_selector(request['intent'],candidates) if not curated else None
         proof = None
-        if match and (brief := match[2].direction) and (brief.start_year is not None or brief.end_year is not None):
+        brief = match[2].direction if match else None
+        if brief and (brief.start_year is not None or brief.end_year is not None):
             selector={'kind':'era','startYear':brief.start_year or 1900,'endYear':brief.end_year or 2100,
                       'genre':None,'genres':list(brief.genres)}
             lead = next(candidate for candidate in match[2].leads
@@ -3102,7 +3108,8 @@ class DJAgent:
                     expected_session_id=snapshot['id'],expected_folder=folder,
                     **({'first_release':proof} if proof else {}))
                 self.session.update(agentDirection=request['intent'],
-                    rollingEra=selector if selector and selector['kind']=='era' else None)
+                    rollingEra=selector if selector and selector['kind']=='era' else None,
+                    curatorOpeningGenres=list(brief.genres) if brief and not selector else [])
         except (ValueError,BridgeError,OSError) as exc:
             self.fail_planning(str(exc))
             return True
@@ -3446,7 +3453,7 @@ class DJAgent:
                         self.settings.state['revision']+=1
                     self.state.update(direction=p['direction'],deferredTracks=[])
                     self.session.update(agentDirection=p['direction'],genreRedirect=None,genreTrajectory=None,timedContinuation=[],
-                                        rollingEra=None)
+                                        rollingEra=None,curatorOpeningGenres=[])
                 self.state['deferredTracks']=[t for t in self.state['deferredTracks'] if t['trackId'] not in p['trackIds']]
                 starting=bool(self.playback_request and self.playback_request['status']=='choosing')
                 if paused and not starting and not (latest.get('executionPlan') or {}).get('applied'):

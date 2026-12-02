@@ -359,6 +359,46 @@ class CueTests(unittest.TestCase):
                 self.assertLess(max(cp._verified_cadence_error(plan,2,tail['cueCandidates'],cadence[0],fade_beats=fade)
                                     for fade in (8,16)),.5)
 
+    def test_short_entry_prefers_both_measured_bars_without_losing_rolling_cadence(self):
+        # Saved fixed-grid Last Dance -> No Dither profile. Each pair is
+        # [decoded RMS, bass, silent fraction] for one replayed four-beat bar.
+        entry_profile = {
+            0: (-20.57, -22.73, 1.46, [[-21.72,-24.18,0],[-19.94,-21.9,0]]),
+            16: (-16.83, -18.37, 3.11, [[-20.63,-23.12,0],[-20.63,-22.61,0]]),
+            32: (-14.79, -16.19, 1.47, [[-15.56,-17.03,0],[-14.19,-15.5,0]]),
+        }
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        for condition in ('automatic','no following exit','unverified','variable grid','unmeasured bars','sparse bar','operator'):
+            with self.subTest(condition=condition):
+                exits = (64,80,96,128,160,336) if condition!='no following exit' else (64,80,96,128,336)
+                state, records, queued = self.rolling_tail_fixture(exits,0,bpm=128.721542,cadence=(60,30))
+                outgoing, incoming = records[1:3]
+                outgoing.update(title='Last Dance',genre='Disco',camelot='11A',variableTempo=False)
+                incoming.update(title='No Dither',genre='Disco',camelot='4A',bpm=131.99969482421875,
+                                variableTempo=condition=='variable grid')
+                outgoing['cueCandidates'][0]['exit'].update(rmsDb=-18.7,bassDb=-23.42)
+                outgoing['cueCandidates'][0]['bassBars'] = {'exit':[[-18.98,-22.77,0],[-18.95,-23.3,0]]}
+                for cue in incoming['cueCandidates']:
+                    rms,bass,variation,bars = entry_profile.get(cue['entryBeat'],entry_profile[0])
+                    cue['entry'].update(rmsDb=rms,bassDb=bass,levelVariationDb=variation)
+                    cue['bassBars'] = {'entry':bars}
+                    if cue['entryBeat']==32 and condition=='unverified':
+                        cue['replayVerified'] = False
+                    elif cue['entryBeat']==32 and condition=='unmeasured bars':
+                        cue.pop('bassBars')
+                    elif cue['entryBeat']==32 and condition=='sparse bar':
+                        cue['bassBars']['entry'] = [bars[0],[*bars[1][:2],.02]]
+                if condition=='operator':
+                    queued['cueChoices'] = [{'trackId':incoming['id'],'windowId':'tail-0','reason':'Operator cue'}]
+                _,prepared = session.fit_background_tracks(state,queued,records[:3],[],2)
+                plan = prepared['executionPlan']
+                self.assertEqual(plan['transitions'][1]['fadeBeats'],8)
+                self.assertEqual(plan['selections'][2]['entryBeat'],32 if condition=='automatic' else 0)
+                self.assertTrue(all(plan['selections'][i]['replayVerified'] for i in range(3)))
+                self.assertLess(max(cp._verified_cadence_error(plan,2,incoming['cueCandidates'],60,fade_beats=fade)
+                                    for fade in (8,16)),2)
+
     def test_first_uncommitted_successor_fits_the_following_cadence(self):
         session = DJSession(threading.Lock())
         self.addCleanup(session.crate.close)

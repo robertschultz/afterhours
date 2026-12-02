@@ -27,6 +27,13 @@ def _search_root_descriptor(locator, provider, name):
     return {'id':identity(locator),'provider':provider,'name':name}
 
 
+def search_root_class(folder_id):
+    """Classify a known root without publishing its locator or the folder hash."""
+    if not folder_id:
+        return 'unknown'
+    return next((provider for locator,provider,_ in _SEARCH_ROOTS if identity(locator)==folder_id), 'other')
+
+
 def text_value(value):
     if not isinstance(value, str):
         raise BridgeError("VirtualDJ did not return text for a catalog property")

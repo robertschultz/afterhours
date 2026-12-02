@@ -6493,6 +6493,8 @@ class DJSession:
                 last_outgoing_beat = None
                 short_eq_progress = 0
                 overlap_recovered = False
+                bass_retry = None
+                bass_cutoff = None
                 if tempo_row:evidence.update(tempoPlan=copy.deepcopy(tempo_row),tempoSamples=copy.deepcopy(self.tempo_ramp.samples))
                 self.update(activeHandoff={k:evidence[k] for k in ('from','to','observedStartBeat','incomingCueBeat','timing')})
                 while time.monotonic() < deadline:
@@ -6502,10 +6504,17 @@ class DJSession:
                     interval = .035 if incoming_loop else .16
                     if staged_eq and short_eq_progress>=4.5:
                         interval = .045
-                    self.sleep(interval)
+                    retrying_bass = bass_retry is not None and 'in_low' not in self.mixer.done
+                    self.sleep(bass_retry[0] if retrying_bass else interval)
                     read_started = time.monotonic()
                     try:
-                        t = self.telemetry(client, clock_only=True) if incoming_loop or staged_eq else self.telemetry(client)
+                        if retrying_bass:
+                            if read_started>=bass_cutoff:
+                                raise BridgeError('The short EQ step in_low missed its timing window. No late EQ was sent.')
+                            with short_budget(bass_cutoff):
+                                t = self.telemetry(client,clock_only=True)
+                        else:
+                            t = self.telemetry(client, clock_only=True) if incoming_loop or staged_eq else self.telemetry(client)
                         incoming_reading, outgoing_reading = t['decks'][incoming-1], t['decks'][active-1]
                         loop_readback = self.handoff.advance_incoming_loop(client, outgoing_reading, incoming_reading)
                         progress = incoming_reading['beatPosition'] - entries[incoming]
@@ -6520,10 +6529,31 @@ class DJSession:
                                     or (short_fade['phase']=='overlap' and
                                         (t['crossfader']-short_fade['hold'])*(short_fade['end']-short_fade['hold'])>.015)):
                                 raise MixerControlChanged('The playing pair or crossfader changed during the short EQ handoff.')
+                            if retrying_bass:
+                                with self.lock:
+                                    require_short_mix()
+                                    if ((self.timed_play_retry_scope(),self._transport_generation)!=overlap_scope
+                                            or self.pair_decks!=(active,incoming)):
+                                        raise MixerControlChanged('The bass signal recheck lost its playback authority.')
+                                with short_budget(bass_cutoff):
+                                    if any(as_bool(self.read(client,'load_error',deck)) for deck in (active,incoming)):
+                                        raise MixerControlChanged('A playing deck reported an error during the bass signal recheck.')
+                                fresh_pair = (outgoing_reading,incoming_reading)
+                                if abs(t['crossfader']-short_fade['hold'])>.005 or any(
+                                        abs(now['bpm']-bpm)>.15
+                                        or abs(now['beatPosition']-beat-(now['phaseClock']-at)*bpm/60)>.30
+                                        for now,(beat,at,bpm) in zip(fresh_pair,bass_retry[1],strict=True)):
+                                    raise MixerControlChanged('The playhead, tempo or crossfader moved during the bass signal recheck.')
 
                             @contextmanager
                             def step_guard(name, last_beat):
+                                nonlocal bass_cutoff
                                 cutoff = read_started+(last_beat-progress)*60/incoming_reading['bpm']
+                                if name=='in_low':
+                                    bass_cutoff = cutoff if bass_cutoff is None else min(bass_cutoff,cutoff)
+                                    cutoff = bass_cutoff
+                                elif retrying_bass and 'in_low' not in self.mixer.done:
+                                    raise MixerControlChanged('Outgoing bass was not confirmed down during the bass signal recheck.')
                                 if time.monotonic()>=cutoff:
                                     raise BridgeError(f'The short EQ step {name} missed its timing window. No late EQ was sent.')
                                 # Low and mid are deliberately cut during the bass
@@ -6564,8 +6594,26 @@ class DJSession:
                                            'beat':progress,'routedLevel':incoming_reading.get('level')}
                                 with self.lock,short_budget(cutoff):
                                     require_short_mix()
+                                    if retrying_bass and name=='in_low':
+                                        short_fade['incomingBassRetry']['retry'] = receipt
                                     if input_proof['status']!='verified':
                                         raise ShortEQInputUnverified(receipt)
+                                    if retrying_bass and name=='in_low':
+                                        if ((self.timed_play_retry_scope(),self._transport_generation)!=overlap_scope
+                                                or self.pair_decks!=(active,incoming)):
+                                            raise MixerControlChanged('The bass signal recheck lost its playback authority.')
+                                        prove_pair(short_fade['hold'])
+                                        if (any(number(self.read(client,'control',deck,'eq_low_freq'),0,1)>.03
+                                                for deck in (active,incoming))
+                                                or abs(in_clock['bpm']-incoming_reading['bpm'])>.15
+                                                or abs(out_clock['bpm']-outgoing_reading['bpm'])>.15):
+                                            raise MixerControlChanged('Mixer controls changed during the bass signal recheck.')
+                                        for deck,reading in zip((active,incoming),fresh_pair,strict=True):
+                                            at = time.monotonic()
+                                            beat = number(self.read(client,'beat_position',deck),-10000,100000)
+                                            projected = reading['beatPosition']+(at-reading['phaseClock'])*reading['bpm']/60
+                                            if abs(beat-projected)>.30:
+                                                raise MixerControlChanged('The playhead moved during the bass signal recheck.')
                                     if time.monotonic()>=cutoff:
                                         raise BridgeError(f'The short EQ step {name} missed its timing window. No late EQ was sent.')
                                     yield
@@ -6579,6 +6627,8 @@ class DJSession:
                             options = {'step_guard': step_guard} if staged_eq else {}
                             controls = self.mixer.tick(client, progress, incoming_state=incoming_reading,
                                                        outgoing_state=outgoing_reading, **options)
+                            if retrying_bass and 'in_low' not in self.mixer.done:
+                                raise MixerControlChanged('Outgoing bass was not confirmed down during the bass signal recheck.')
                             self.update(transitionControl=controls)
                             evidence['mixerSamples'].append(controls)
                             if staged_eq and short_fade['phase']=='overlap':
@@ -6590,6 +6640,19 @@ class DJSession:
                                     raise BridgeError('The short EQ and incoming signal were not confirmed in time. No final fade was sent.')
                     except (BridgeError,OSError,ValueError) as exc:
                         if staged_eq:
+                            if (bass_retry is None and isinstance(exc,ShortEQInputUnverified)
+                                    and exc.proof['step']=='in_low' and exc.proof['status']=='signal-quiet'
+                                    and exc.proof['level']>0
+                                    and exc.proof['clockBasis']=='native-after-meter'
+                                    and short_fade['phase']=='overlap'
+                                    and abs(t['crossfader']-short_fade['hold'])<=.005):
+                                delay = min(.08,.25*60/incoming_reading['bpm'])
+                                if bass_cutoff-time.monotonic() > delay+.08:
+                                    # Re-enter the same mixer step so outgoing low readback is required again.
+                                    pair = (outgoing_reading,incoming_reading)
+                                    bass_retry = delay,tuple((row['beatPosition'],row['phaseClock'],row['bpm']) for row in pair)
+                                    short_fade['incomingBassRetry'] = {'first':exc.proof}
+                                    continue
                             if self.recover_short_overlap(client,(active,incoming),(track,expected),overlap_scope):
                                 overlap_recovered = True
                                 break

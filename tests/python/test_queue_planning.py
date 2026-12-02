@@ -3035,6 +3035,14 @@ class QueuePlanningTests(unittest.TestCase):
                 session.service_catalog(client,23,lookahead_seconds=23)
         return job
 
+    @staticmethod
+    def archive_fixture_record(template, catalog_id, bpm):
+        digest = locator_digest(f'netsearch://bp{catalog_id}')
+        return {**template,'id':'virtualdj:'+digest,'bpm':bpm,
+                'title':f'Archive recording {catalog_id}','artist':f'Archive artist {catalog_id}',
+                'engine':{**template['engine'],'selection_id':digest},
+                'catalog':{'provider':'beatport','track_id':str(catalog_id)}}
+
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_exact_curator_hint_uses_muted_preparation_without_reopening_catalog(self):
         from concurrent.futures import Future
@@ -3096,18 +3104,27 @@ class QueuePlanningTests(unittest.TestCase):
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_archive_lead_reaches_fresh_spare_preparation_without_browser_actions(self):
         from hyphy_engine.background_analysis import BackgroundAnalysis
+        from hyphy_engine.record_crate import RecordCrate
         from test_preparation_pool import PoolPeer
 
         session, native, ids, _, roller = self.generic_timed_reserve(explicit=True,genre='Funky House')
+        session.crate.close()
+        session.crate = RecordCrate()
+        session.crate.availability = session.availability
         self.addCleanup(session.crate.close)
         selected = native['d']['id']
         for committed in (native['a'],native['b']):
             session.crate.upsert(committed)
         session.crate.upsert({**native['c'],'genre':'Funky House','playback_verified':False})
         session.crate.upsert({**native['d'],'engineChecked':True,'playback_verified':True})
+        tempo_decoy = self.archive_fixture_record(native['d'],6,147)
+        session.crate.upsert(tempo_decoy)
         wrong_root = {**native['e'],'engine':{**native['e']['engine'],'folder_id':locator_digest('other root')}}
         session.crate.upsert(wrong_root)
-        session.update(index=1,candidates=[native['a'],native['b']],telemetry={
+        initial_plan = session.state['executionPlan']
+        zero_pitch = [{**row,'maxPitchPercent':0} for row in initial_plan['tempoSchedule']]
+        session.update(index=1,candidates=[native['a'],native['b']],maxTempoShift=0,
+                       executionPlan={**initial_plan,'tempoSchedule':zero_pitch},telemetry={
             'sampledAt':time.time(),'crossfader':0,'decks':[
                 {'deck':1,'id':ids[1],'playing':True,'loaded':True},
                 {'deck':2,'id':ids[0],'playing':False,'loaded':True}]})
@@ -3177,6 +3194,50 @@ class QueuePlanningTests(unittest.TestCase):
         child = session.background_job.jobs[0]
         self.assertTrue(child.require_fresh_decode)
         self.assertEqual(child.exact_preparation.value_for(native['d']['engine']['selection_id']), 'netsearch://bp4')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_archive_preflight_frozen_route_rejects_batch_and_reads_next_ranked_lead(self):
+        from hyphy_engine.record_crate import RecordCrate
+
+        session, native, ids, _, roller = self.generic_timed_reserve(explicit=True,genre='Funky House')
+        session.crate.close()
+        session.crate = RecordCrate()
+        session.crate.availability = session.availability
+        self.addCleanup(session.crate.close)
+        rejected = [self.archive_fixture_record(native['d'],i,bpm) for i,bpm in enumerate((145,147,148),7)]
+        valid = self.archive_fixture_record(native['d'],10,167)
+        for row in (*rejected,valid):
+            session.crate.upsert(row)
+        plan = session.state['executionPlan']
+        frozen = [{**row,'fromBpm':165,'toBpm':165,'durationBeats':0} for row in plan['tempoSchedule']]
+        session.update(index=1,candidates=[native['a'],native['b']],executionPlan={
+            **plan,'targetBpm':165,'tempoSchedule':frozen},telemetry={
+                'sampledAt':time.time(),'crossfader':0,'decks':[
+                    {'deck':1,'id':ids[1],'playing':True,'loaded':True},
+                    {'deck':2,'id':ids[0],'playing':False,'loaded':True}]})
+        curator = HyphyCuratorRefill(enabled=True,clock=lambda:10,artist_relations=Mock())
+        roller.hyphy_curator = curator
+        with (patch.object(session,'discover_more',side_effect=BridgeError('Fixture browser closed')),
+              patch.object(session,'revise_queue',wraps=session.revise_queue) as revise):
+            roller.tick(session,60,tail_runway=60)
+            first = curator.archive_native_lookup
+            rejected_ids = {row['id'] for row in rejected}
+            self.assertEqual({row['id'] for _,row in first.future.result(timeout=2)},rejected_ids)
+            roller.tick(session,60,tail_runway=60)
+            self.assertIsNone(session.state['queuedUpdate'])
+            self.assertEqual({call.args[0][-1] for call in revise.call_args_list},rejected_ids)
+            self.assertEqual(set(roller.archive_preflight_misses),rejected_ids)
+
+            roller.tick(session,60,tail_runway=60)
+            second = curator.archive_native_lookup
+            self.assertIsNot(second,first)
+            self.assertEqual([row['id'] for _,row in second.future.result(timeout=2)],[valid['id']])
+            roller.tick(session,60,tail_runway=60)
+        draft = session.state['queuedUpdate']
+        self.assertEqual(draft['rollingTrackId'],valid['id'])
+        self.assertEqual(draft['timedReserveScope']['source'],'curator-reference')
+        self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+        self.assertFalse(roller.missed & rejected_ids)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_tail_renews_expired_curator_result_without_retrying_browser_queries(self):

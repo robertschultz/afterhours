@@ -33,6 +33,23 @@ def service_track(i, *, provider='beatport', **extra):
 
 
 class RecordCrateTests(unittest.TestCase):
+    def test_disk_archive_reads_do_not_take_the_shared_crate_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as directory:
+            crate = RecordCrate(Path(directory) / 'archive crate.sqlite3')
+            record = service_track(1)
+            try:
+                crate.upsert(record)
+                with ThreadPoolExecutor(max_workers=1) as workers, crate.lock:
+                    ranked = workers.submit(crate.opening_style_evidence,('house',),
+                                            native_scope=('a'*64,'beatport'))
+                    self.assertEqual(ranked.result(timeout=2),[record])
+                    exact = workers.submit(crate.read_exact_metadata,[record['id']])
+                    self.assertEqual(exact.result(timeout=2),(record,))
+            finally:
+                crate.close()
+
     def test_exact_metadata_batch_is_bounded_detached_and_read_only(self):
         crate = RecordCrate()
         self.addCleanup(crate.close)

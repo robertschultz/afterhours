@@ -5,6 +5,7 @@ stable slots back the Catalog shelves; a separate, bounded session pool backs
 planning. Exact engine identities remain mandatory when a record is loaded.
 """
 import copy
+from contextlib import closing, contextmanager
 import json
 import math
 from pathlib import Path
@@ -221,14 +222,31 @@ class RecordCrate:
                 (start_year, end_year)).fetchall()
         return [json.loads(row['metadata']) for row in rows]
 
+    @contextmanager
+    def _metadata_reader(self, *, separate=False):
+        if not separate or self.path is None:
+            with self.lock:
+                yield None if self._closed else self.db
+            return
+        if self._closed:
+            yield None
+            return
+        # An archive scan must not hold the lock used by deck snapshots or writes.
+        uri = self.path.absolute().as_uri()+'?mode=ro'
+        with closing(sqlite3.connect(uri,uri=True,timeout=.25)) as reader:
+            reader.row_factory = sqlite3.Row
+            yield reader
+
     def opening_style_evidence(self, genres, *, limit=48, measured_scope=None, native_scope=None, excluded_ids=()):
         """Retrieve style-tag matches separately from titles that contain genre words."""
         from hyphy_engine.genre_trajectory import genre_label
         wanted = frozenset(genre_label(genre) for genre in genres) - {''}
         if not wanted:
             return []
-        with self.lock:
-            labels = self.db.execute(
+        with self._metadata_reader(separate=native_scope is not None) as reader:
+            if reader is None:
+                return []
+            labels = reader.execute(
                 "SELECT DISTINCT json_extract(metadata, '$.genre') FROM records WHERE json_type(metadata, '$.genre') = 'text'"
             ).fetchall()
             matches = [label[0] for label in labels if genre_label(label[0]) in wanted]
@@ -251,7 +269,7 @@ class RecordCrate:
             if excluded_ids:
                 scope_sql += ' AND id NOT IN (SELECT value FROM json_each(?))'
                 scope_params += (_json(sorted(excluded_ids)),)
-            rows = self.db.execute(
+            rows = reader.execute(
                 f"SELECT metadata FROM records WHERE json_extract(metadata, '$.genre') IN ({controls}) "
                 + scope_sql + " ORDER BY analysis_status='analyzed' DESC, last_seen DESC LIMIT ?",
                 (*matches, *scope_params, limit)
@@ -323,10 +341,10 @@ class RecordCrate:
         if not ids:
             return ()
         controls = ','.join('?' for _ in ids)
-        with self.lock:
-            if self._closed:
+        with self._metadata_reader(separate=True) as reader:
+            if reader is None:
                 return ()
-            rows = self.db.execute(f'SELECT id, metadata FROM records WHERE id IN ({controls})', ids).fetchall()
+            rows = reader.execute(f'SELECT id, metadata FROM records WHERE id IN ({controls})', ids).fetchall()
         records = {row['id']: recalled_metadata_body(json.loads(row['metadata'])) for row in rows}
         return tuple(records[track_id] for track_id in ids if track_id in records)
 

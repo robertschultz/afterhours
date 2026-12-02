@@ -413,7 +413,7 @@ class HyphyCuratorRefill:
         # A failed browser query does not invalidate a corroborated native ID.
         return tuple(row for row in rows if isinstance(row,dict) and row.get('native_reference'))[:3]
 
-    def ready_archive_native_hints(self, state, order, *, scope, provider, crate, excluded_ids):
+    def ready_archive_native_hints(self, state, order, *, scope, provider, crate, max_shift, excluded_ids):
         """Return ranked exact archived facts only from a completed discovery worker."""
         genres = requested_opening_genres(state)
         if not self.enabled or not order or len(genres)!=1 or not scope:
@@ -427,7 +427,6 @@ class HyphyCuratorRefill:
                 return lookup.future.result()
         folder = state['catalogFolder']['id']
         tempo = state.get('quickTargetBpm') or order[-1]['bpm']
-        shift = state.get('maxTempoShift',8)
         constraints = exact_playback_constraints(state,order)
         order = tuple({**row,'catalog':dict(row.get('catalog') or {})} for row in order)
         excluded_ids = frozenset(excluded_ids)
@@ -442,7 +441,7 @@ class HyphyCuratorRefill:
                 native_rows = crate.opening_style_evidence(style_labels,native_scope=(folder,provider),
                                                           excluded_ids=excluded_ids)
                 eligible_rows = tuple(row for row in native_rows if row.get('playback_verified') is not False)
-                leads = propose_native_genre(order,genres,folder=folder,tempo=tempo,max_shift=shift,
+                leads = propose_native_genre(order,genres,folder=folder,tempo=tempo,max_shift=max_shift,
                                              candidates=eligible_rows,unavailable_ids=excluded_ids,constraints=constraints)
                 wanted = {}
                 for lead in leads:

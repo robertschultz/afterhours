@@ -391,7 +391,7 @@ def complete_background_queue(snapshot, order, measured, reason, protected, tran
         return result
 
 
-def _verified_cadence_error(plan, index, exits, interval, *, fade_beats=None):
+def _verified_cadence_error(plan, index, exits, interval, *, fade_beats=None, ramp_margin=0):
     from hyphy_engine.copilot_commands import HANDOFF_LEAD_BEATS, NoVerifiedHandoff, verified_outro
 
     row = plan['tempoSchedule'][index]
@@ -400,7 +400,8 @@ def _verified_cadence_error(plan, index, exits, interval, *, fade_beats=None):
     bpm = row['toBpm']
     incoming = plan['transitions'][index-1]['fadeBeats'] if index else 0
     earliest = entry + max(incoming + HANDOFF_LEAD_BEATS,
-                           row['startOffsetBeats'] + row['durationBeats'] + row['settleBeats'])
+                           row['startOffsetBeats'] + row['durationBeats'] + row['settleBeats']
+                           + (ramp_margin if row['durationBeats'] else 0))
     target = entry + interval * bpm / 60
     if fade_beats is None:
         fade_beats = plan['transitions'][index]['fadeBeats']
@@ -411,6 +412,46 @@ def _verified_cadence_error(plan, index, exits, interval, *, fade_beats=None):
     except NoVerifiedHandoff:
         return math.inf
     return abs(exit_cue['exitBeat'] - target) * 60 / bpm
+
+
+def _cadence_tempo_prefix(plan, report, order, *, eligible, retained, anchor):
+    """Keep an optional ramp only when it fits the verified handoff cadence."""
+    cadence = report.get('entryCadence')
+    if not eligible or not cadence or report.get('tempoTargets') or any(interval not in (30,60) for interval in cadence):
+        return None
+    route = plan['tempoSchedule']
+    frozen = len(report.get('frozenTempo') or ())
+    through = None
+    exits = {row['id']:row['cueCandidates'] for row in report['tracks']}
+
+    def cadence_error(candidate, index):
+        interval = cadence_interval(cadence,index,anchor)
+        return _verified_cadence_error({**plan,'tempoSchedule':candidate},index,exits[order[index]['id']],interval,
+                                      ramp_margin=tempo_planner.LATE_START_TOLERANCE_BEATS)
+
+    for index, track in enumerate(order[frozen:-1],start=frozen):
+        row = route[index]
+        if (track['id'] not in eligible or not row['durationBeats']
+                or cadence_error(route,index) <= TIMED_CUE_FIT_SECONDS):
+            continue
+        flat = {**row,'toBpm':row['fromBpm'],'startOffsetBeats':0,'durationBeats':0,
+                'reason':'Hold the entry tempo for an on-time verified handoff.'}
+        try:
+            candidate = tempo_planner.schedule(order,plan['selections'],plan['transitions'],plan['targetBpm'],
+                                               row['maxPitchPercent'],frozen=[*route[:index],flat])
+        except ValueError:
+            continue
+        if cadence_error(candidate,index) > TIMED_CUE_FIT_SECONDS:
+            continue
+        # Keep any downstream locked or operator tempo row exactly as compiled.
+        if any(row['trackId'] in retained and row != candidate[i] for i,row in enumerate(route)):
+            continue
+        # A local improvement cannot push another measured handoff outside cadence.
+        if any(cadence_error(route,i) <= TIMED_CUE_FIT_SECONDS < cadence_error(candidate,i)
+               for i in range(index+1,len(order)-1)):
+            continue
+        route,through = candidate,index+1
+    return route[:through] if through is not None else None
 
 
 def _background_fit(snapshot, order, measured, reason, protected, transitions=None, tempo_targets=None,
@@ -600,6 +641,14 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                     continue
                 cues, chosen, fitted_review, plan = draft, selections, candidate_review, candidate_plan
                 errors = {**other_errors, index:fit}
+    if fit_provisional_tail and cadence and snapshot.get('rollingQueue') and not snapshot.get('tempoTargets'):
+        eligible = {a['id'] for a,b in zip(order,order[1:])
+            if all(sources.get(track['id'])=='planner' and track['id'] not in retained for track in (a,b))}
+        tempo_prefix = _cadence_tempo_prefix(plan,report,order,eligible=eligible,retained=retained,anchor=cadence_anchor)
+        if tempo_prefix is not None:
+            # Store the selected measured route, not the authority to retime another revision.
+            report['frozenTempo'] = tempo_prefix
+            plan = compile_plan(fitted_review,report,order,snapshot['secondsPerTrack'],snapshot['mixStyle'])
     result={'analysis':report,'aiReview':fitted_review,'executionPlan':plan}
     if cue_choices:result['cueChoices']=told
     return result

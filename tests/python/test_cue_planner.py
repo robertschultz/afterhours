@@ -198,6 +198,76 @@ class CueTests(unittest.TestCase):
         state['queuedUpdate'] = queued
         return state,order,queued
 
+    def test_rolling_tempo_keeps_verified_cadence_without_changing_a_protected_route(self):
+        for policy in ('automatic','frozen','explicit tempo','unverified exit','tempo incompatible',
+                       'outside short cadence','operator choice','downstream operator','downstream pinned'):
+            with self.subTest(policy=policy):
+                downstream = policy.startswith('downstream')
+                _, report, review = fixture(6 if downstream else 4)
+                order = report['tracks']
+                bpms = (94, 94, 94, 102.4 if policy=='tempo incompatible' else 94.625, 97, 97)
+                for track, bpm in zip(order, bpms):
+                    track['bpm'] = bpm
+                for transition in review['transitions']:
+                    transition['blendBeats'] = 16
+                track = order[2]
+                original = track['cueCandidates'][0]
+                track['cueCandidates'].append({
+                    **original,'id':'alternate-exit','exitBeat':112,'endBeat':128,
+                    'exitSeconds':112*60/94,'endSeconds':128*60/94,'maxBlendBeats':16,
+                    'replayVerified':policy!='unverified exit',
+                })
+                report.update(targetBpm=94, entryCadence=[30,60])
+                if policy=='explicit tempo':
+                    report['tempoTargets'] = [{'trackId':track['id'],'bpm':94.625}]
+                report['fingerprint'] = cp.fingerprint(order)
+                review = ai_mix.validate_plan(review,report,30)
+                baseline = cp.compile_plan(review,report,order,30)
+                report['frozenTempo'] = baseline['tempoSchedule'][:3 if policy=='frozen' else 2]
+                if policy=='outside short cadence':
+                    report['entryCadence'] = [30,90]
+                retained = {order[4]['id']} if downstream else set()
+                eligible = set() if policy=='operator choice' else {track['id']}
+                prefix = cp._cadence_tempo_prefix(baseline,report,order,eligible=eligible,retained=retained,anchor=0)
+                if prefix is not None:
+                    report['frozenTempo'] = prefix
+                revised = cp.compile_plan(review,report,order,30)
+                route = revised['tempoSchedule']
+                self.assertEqual(route[:2],baseline['tempoSchedule'][:2])
+                self.assertEqual(revised['selections'],baseline['selections'])
+                self.assertEqual(revised['transitions'],baseline['transitions'])
+                self.assertEqual(revised,cp.compile_plan(review,report,order,30))
+                self.assertGreater(baseline['tempoSchedule'][2]['durationBeats'],0)
+                if policy=='automatic':
+                    self.assertEqual(route[2]['toBpm'],94)
+                    self.assertEqual(route[2]['durationBeats'],0)
+                    self.assertEqual(route[3]['fromBpm'],route[2]['toBpm'])
+                    snapshot = {'analysis':report,'aiReview':review,'executionPlan':{**revised,'applied':True},
+                                'entryCadence':[30,60],'secondsPerTrack':30,'mixStyle':'phrase',
+                                'setlist':{'sourceById':{track['id']:'operator'}}}
+                    change = cp.revise_prepared_queue(snapshot,order,review['transitions'],'Operator revision',2)
+                    self.assertEqual(change['executionPlan']['tempoSchedule'],baseline['tempoSchedule'])
+                    self.assertEqual(change['analysis']['frozenTempo'],route[:2])
+                else:
+                    self.assertEqual(route,baseline['tempoSchedule'])
+
+    def test_rolling_tempo_is_fitted_once_after_the_measured_cue_search(self):
+        state, order, queued = self.rolling_tail_fixture((64,80,96,128,160,272),0)
+        tail, following = order[2:]
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        _, preview = session.fit_background_tracks(state,queued,order[:3],[],2)
+        state.update(**preview)
+        state['setlist'] = {'sourceById': {tail['id']:'planner'}}
+        queued.update(tracks=order,rollingTrackId=following['id'],sourceById={following['id']:'planner'})
+        following['bpm'] = 121
+        with patch.object(cp,'_cadence_tempo_prefix',wraps=cp._cadence_tempo_prefix) as tempo_fit:
+            updated, prepared = session.fit_background_tracks(state,queued,order,[following],2)
+        self.assertEqual(tempo_fit.call_count,1)
+        self.assertEqual(tempo_fit.call_args.args[0]['selections'],prepared['executionPlan']['selections'])
+        rebuilt = cp.compile_plan(prepared['aiReview'],prepared['analysis'],updated,30)
+        self.assertEqual(rebuilt['id'],prepared['executionPlan']['id'])
+
     def test_rolling_tail_keeps_a_verified_exit_before_successor_arrives(self):
         # Replayed native exit bands from the recorded Forrest 30/60 rehearsal.
         cases = (

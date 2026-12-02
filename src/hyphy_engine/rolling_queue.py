@@ -258,6 +258,7 @@ class ExplicitGenreTailRetry:
     job: object
     resume_page: bool = False
     attempts: set[tuple[str,int]] = field(default_factory=set)
+    completed_page_resumed: bool = False
     closed: bool = False
 
 
@@ -1187,13 +1188,12 @@ class RollingQueue:
                 and job.required_folder == folder and (job.folder or {}).get('id') == folder)
 
     @staticmethod
-    def interrupted_genre_cursor(session, scope, job):
-        unavailable = job.genre_page_unavailable
+    def confirmed_genre_cursor(session, scope, job):
         visible = job.genre_page_visible_rows
-        if (not isinstance(unavailable,tuple) or len(unavailable)!=2 or unavailable[0]!='read'
-                or not finite(unavailable[1]) or job.genre_page_index!=session.state['index']
-                or type(visible) is not int or job.examined < 1
-                or not 0<=job.genre_page_start<job.genre_page_next<min(visible,TRAJECTORY_CATALOG_MAX_OFFSET)):
+        start, next_row = job.genre_page_start, job.genre_page_next
+        if (job.genre_page_index != session.state['index'] or job.examined < 1
+                or type(visible) is not int or type(start) is not int or type(next_row) is not int
+                or not 0 <= start < next_row < min(visible,TRAJECTORY_CATALOG_MAX_OFFSET)):
             return None
         try:
             current, _ = copilot_commands.playing_pair(session.state)
@@ -1201,7 +1201,15 @@ class RollingQueue:
             return None
         if current.get('id') != scope[-1] or current.get('loaded') is not True:
             return None
-        return (job.genre_page[-1],job.genre_page_next), unavailable[1]+NATIVE_GENRE_PAGE_COOLDOWN
+        return job.genre_page[-1], next_row
+
+    def interrupted_genre_cursor(self, session, scope, job):
+        unavailable = job.genre_page_unavailable
+        if (not isinstance(unavailable,tuple) or len(unavailable)!=2 or unavailable[0]!='read'
+                or not finite(unavailable[1])):
+            return None
+        cursor = self.confirmed_genre_cursor(session,scope,job)
+        return (cursor,unavailable[1]+NATIVE_GENRE_PAGE_COOLDOWN) if cursor else None
 
     def continued_genre_retry(self, session, retry, runway):
         """Continue a partially read base page without taking every fallback slot."""
@@ -1209,7 +1217,14 @@ class RollingQueue:
         if (not retry.resume_page or not self.owned_explicit_genre_page(session,retry.scope,job)
                 or job.genre_page_exhausted or job.examined <= job.native_rejections.get('unreadRow',0)):
             return None
-        progress = self.interrupted_genre_cursor(session,retry.scope,job)
+        if job.genre_page_unavailable is not None:
+            progress = self.interrupted_genre_cursor(session,retry.scope,job)
+        elif (not retry.completed_page_resumed and job.genre_page_limit_cursor is not None
+                and job.genre_page_limit_cursor == job.genre_page_next):
+            cursor = self.confirmed_genre_cursor(session,retry.scope,job)
+            progress = (cursor,monotonic()) if cursor else None
+        else:
+            return None
         if not progress:
             return None
         (key,cursor), ready_at = progress
@@ -2114,6 +2129,10 @@ class RollingQueue:
             job.rolling = True
             if tail_retry:
                 job.timed_tail_retry_scope = tail_retry_scope
+                previous_page = tail_retry.job
+                if ((key,offset) == resumed_attempt and previous_page.genre_page_unavailable is None
+                        and previous_page.genre_page_limit_cursor == offset):
+                    tail_retry.completed_page_resumed = True
                 tail_retry.job = job
                 tail_retry.attempts.add((key,offset))
             if genres and timed_set:

@@ -149,6 +149,7 @@ class CatalogSearch:
         self.genre_page = None
         self.genre_page_next = 0
         self.genre_page_exhausted = False
+        self.genre_page_limit_cursor = None
         self.genre_page_unavailable = None
         self.genre_page_credits = set()
         self.genre_page_visible_rows = None
@@ -793,6 +794,11 @@ class CatalogSearch:
                         self.seen.clear()
                         self.matched=0
                     else:
+                        if (self.timed_tail_retry_scope and self.genre_page and scan_done
+                                and self.matched == 0 and not repeated_page_row):
+                            # The reader reached its row budget normally. A later
+                            # retry may use this cursor under the same ownership.
+                            self.genre_page_limit_cursor = self.genre_page_next
                         self.finish()
                         return
                 self.phase='begin'

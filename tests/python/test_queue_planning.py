@@ -2544,7 +2544,8 @@ class QueuePlanningTests(unittest.TestCase):
 
         for outcome in ('match','held','stale-pair','unknown-cursor','expired','repeated-timeout',
                         'continued-read','continued-cap','continued-unread','continued-expired',
-                        'continued-new-tempo','continued-new-pitch'):
+                        'continued-new-tempo','continued-new-pitch','productive-match','productive-limit',
+                        'productive-generic-finish','productive-no-runway','productive-exhausted','productive-stale'):
             with self.subTest(outcome=outcome):
                 if outcome!='match':
                     self.setUp()
@@ -2646,6 +2647,63 @@ class QueuePlanningTests(unittest.TestCase):
                         self.assertEqual(s.catalog_job.terms,['Same Service Label'])
                         self.assertEqual(roller.timed_genre_tail_retry.attempts,{('disco',10),('same service label',0)})
                         continue
+                    if outcome.startswith('productive-'):
+                        rejects = []
+                        for number in range(20,26):
+                            selection = locator_digest(f'netsearch://ap{number}')
+                            rejects.append({**native['e'],'id':f'virtualdj:{selection}',
+                                            'catalog':{'provider':'apple-music','track_id':str(number)},
+                                            'engine':{**native['e']['engine'],'selection_id':selection}})
+
+                        def spend_read_budget(job):
+                            job.phase = 'read'
+                            job.clock = lambda:clock[0]
+                            job.deadline = clock[0]+8
+                            job.genre_page_visible_rows = (
+                                35 if outcome=='productive-limit' else 18 if outcome=='productive-exhausted' else 25)
+                            self.read_timed_catalog_rows(rejects,exact=True)
+                            if outcome=='productive-generic-finish':
+                                job.finish('The window ended early.')
+                                return
+                            with (patch.object(s.catalog,'folder',return_value=s.folder),
+                                  patch.object(s.catalog,'selected',side_effect=PlaybackReadTimeout('One unread row')),
+                                  patch.object(s.catalog,'advance')):
+                                for _ in range(2):
+                                    s.service_catalog(peer,45,explicit_retry_deadline=time.monotonic()+30)
+                            self.read_timed_catalog_rows([native['f']],exact=True)
+                            self.assertEqual((job.examined,job.matched), (8,0))
+                            self.assertEqual(job.native_rejections,{'tempo':6,'unreadRow':1,'genreMismatch':1})
+                            self.assertEqual(job.genre_page_limit_cursor,job.genre_page_start+8)
+
+                        spend_read_budget(retried)
+                        self.assertTrue(retried.done)
+                        self.assertFalse(retried.genre_page_exhausted)
+                        self.assertIsNone(retried.genre_page_unavailable)
+                        refresh_pair(age=4 if outcome=='productive-stale' else 0)
+                        roller.tick(s,110,tail_runway=25.9 if outcome=='productive-no-runway' else verified)
+                        if outcome=='productive-no-runway':
+                            self.assertEqual(s.state['rollingQueue'],{'status':'held'})
+                            self.assertIs(s.catalog_job,retried)
+                            continue
+                        if outcome in ('productive-generic-finish','productive-exhausted','productive-stale'):
+                            self.assertEqual(s.catalog_job.terms,['Same Service Label'])
+                            self.assertFalse(roller.timed_genre_tail_retry.completed_page_resumed)
+                            self.assertIsNone(s.state['queuedUpdate'])
+                            continue
+                        next_page = s.catalog_job
+                        self.assertEqual((next_page.terms,next_page.genre_page_start),(['disco'],18))
+                        self.assertEqual(next_page.required_folder,retried.required_folder)
+                        self.assertEqual((next_page.bpm_min,next_page.bpm_max),(retried.bpm_min,retried.bpm_max))
+                        self.assertEqual(next_page.timed_tail_retry_scope,retried.timed_tail_retry_scope)
+                        self.assertTrue(roller.timed_genre_tail_retry.completed_page_resumed)
+                        if outcome=='productive-limit':
+                            spend_read_budget(next_page)
+                            roller.tick(s,110,tail_runway=verified)
+                            self.assertEqual(s.catalog_job.terms,['Same Service Label'])
+                            self.assertEqual(roller.timed_genre_tail_retry.attempts,
+                                             {('disco',10),('disco',18),('same service label',0)})
+                            continue
+                        next_page.phase = 'read'
                     if outcome.startswith('continued-'):
                         for _ in range(3 if outcome=='continued-cap' else 1):
                             retried.clock = lambda:clock[0]

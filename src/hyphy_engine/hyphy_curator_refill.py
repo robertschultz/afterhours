@@ -14,7 +14,7 @@ from time import monotonic
 from hyphy_engine import dj_settings, genre_redirect
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.curation_feedback import playback_feedback_scope
-from hyphy_engine.native_sources import exact_native_catalog_reference
+from hyphy_engine.native_sources import exact_native_catalog_reference, native_recording_id
 from hyphy_engine.native_sources import linked_apple_recording as linked_apple_recording
 from hyphy_engine.dj_discovery import credit, credited_names, normalized
 from hyphy_engine.recording_availability import LIFETIMES, PREVIEW_ONLY
@@ -65,6 +65,13 @@ def artist_relation_cache():
 class PlaybackConstraints:
     unavailable_recordings: frozenset[CatalogRef] = frozenset()
     public_references: tuple[tuple[str, CatalogRef], ...] = ()
+
+
+@dataclass(frozen=True)
+class ArchiveNativeLookup:
+    scope: tuple
+    requested_at: float
+    future: Future
 
 
 def recording_ref(track):
@@ -315,6 +322,7 @@ class HyphyCuratorRefill:
         self.requested_plan = None
         self.requested_exclusions = frozenset()
         self.requested_native_only = False
+        self.archive_native_lookup = None
         self.search_position = None
         self.artist_relations = artist_relations if artist_relations is not None else artist_relation_cache() if self.enabled else None
         self.relation_worker = None
@@ -404,6 +412,61 @@ class HyphyCuratorRefill:
             return ()
         # A failed browser query does not invalidate a corroborated native ID.
         return tuple(row for row in rows if isinstance(row,dict) and row.get('native_reference'))[:3]
+
+    def completed_archive_native_hints(self, scope):
+        """Poll a particular read-only lookup without starting any more work."""
+        lookup = self.archive_native_lookup
+        if (lookup and lookup.scope == scope and lookup.future.done()
+                and 0 <= self.clock()-lookup.requested_at < PENDING_LOOKUP_SECONDS):
+            return lookup.future.result()
+        return ()
+
+    def ready_archive_native_hints(self, state, order, *, scope, provider, crate, max_shift, excluded_ids):
+        """Return ranked exact archived facts only from a completed discovery worker."""
+        genres = requested_opening_genres(state)
+        if not self.enabled or not order or len(genres)!=1 or not scope:
+            return ()
+        lookup = self.archive_native_lookup
+        now = self.clock()
+        if lookup:
+            if not lookup.future.done():
+                return ()
+            if lookup.scope == scope and 0 <= now-lookup.requested_at < PENDING_LOOKUP_SECONDS:
+                return lookup.future.result()
+        folder = state['catalogFolder']['id']
+        tempo = state.get('quickTargetBpm') or order[-1]['bpm']
+        constraints = exact_playback_constraints(state,order)
+        order = tuple({**row,'catalog':dict(row.get('catalog') or {})} for row in order)
+        excluded_ids = frozenset(excluded_ids)
+        future = Future()
+        self.archive_native_lookup = ArchiveNativeLookup(scope,now,future)
+
+        def work():
+            try:
+                from hyphy_engine.curated_opening import NATIVE_DISCO_COMPOSITE
+
+                style_labels = (*genres,NATIVE_DISCO_COMPOSITE) if genres==('disco',) else genres
+                native_rows = crate.opening_style_evidence(style_labels,native_scope=(folder,provider),
+                                                          excluded_ids=excluded_ids)
+                # Catalog snapshots default to playback_verified=False. Exact
+                # availability evidence supplies exclusions for this lookup.
+                leads = propose_native_genre(order,genres,folder=folder,tempo=tempo,max_shift=max_shift,
+                                             candidates=native_rows,unavailable_ids=excluded_ids,constraints=constraints)
+                wanted = {}
+                for lead in leads:
+                    ref = lead['native_reference']
+                    identity = native_recording_id(ref)
+                    if identity and ref[0]==provider and identity not in excluded_ids:
+                        wanted.setdefault(identity,lead)
+                records = crate.read_exact_metadata(tuple(wanted))
+                rows = tuple((wanted[row['id']],row) for row in records)
+            except Exception as exc:
+                LOG.debug('Archived native metadata unavailable: %s',type(exc).__name__)
+                rows = ()
+            future.set_result(rows)
+
+        Thread(target=work,name='hyphy-engine-native-archive-refill',daemon=True).start()
+        return ()
 
     def retire_pending_hints(self):
         """Discard this result without overlapping workers that share search memory."""

@@ -3393,6 +3393,73 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_archive_supply_survives_a_working_reference_without_a_ranked_lead(self):
+        from concurrent.futures import Future
+        from hyphy_engine.hyphy_curator_refill import hint_key
+
+        for working_bpm in (155,169):
+            with self.subTest(working_bpm=working_bpm):
+                if working_bpm!=155:
+                    self.session.crate.close()
+                    self.setUp()
+                session, native, ids, _, roller = self.generic_timed_reserve(explicit=True,genre='Disco')
+                archive = native['e']
+                working = {**native['d'],'bpm':working_bpm}
+                tail = {**native['b'],'bpm':165}
+                session.crate.upsert(archive)
+                session.crate.upsert(working)
+                session.update(index=1,entryCadence=[30,60],order=[native['a'],tail],
+                               candidates=[native['a'],tail,working],telemetry={
+                    'sampledAt':time.time(),'crossfader':1,'decks':[
+                        {'deck':1,'id':ids[0],'playing':False,'loaded':True},
+                        {'deck':2,'id':ids[1],'playing':True,'loaded':True,'bpm':155}]})
+                state = session.rolling_queue_snapshot()
+                curator = HyphyCuratorRefill(enabled=True,clock=lambda:10,artist_relations=Mock())
+                curator.key = (hint_key(state,state['order'],'disco'),())
+                curator.requested_at = 9
+                curator.future = working_result = Future()
+                roller.hyphy_curator = curator
+                read_started, read_released = threading.Event(), threading.Event()
+                read_exact = session.crate.read_exact_metadata
+
+                def archive_read(recording_ids):
+                    read_started.set()
+                    if not read_released.wait(2):
+                        raise AssertionError('Fixture did not release the archive read.')
+                    return read_exact(recording_ids)
+
+                with (patch.object(roller,'search',return_value=False),
+                      patch.object(session.crate,'read_exact_metadata',side_effect=archive_read) as read,
+                      patch.object(session,'send') as send):
+                    try:
+                        if working_bpm==155:
+                            roller.tick(session,48,tail_runway=48)
+                            self.assertIsNone(curator.archive_native_lookup)
+                            working_result.set_result(())
+                        roller.tick(session,48,tail_runway=25)
+                        self.assertIsNone(curator.archive_native_lookup)
+                        roller.tick(session,48,tail_runway=48)
+                        self.assertTrue(read_started.wait(2))
+                        active = curator.archive_native_lookup
+                        roller.tick(session,48,tail_runway=48)
+                        self.assertIs(curator.archive_native_lookup,active)
+                        self.assertIsNone(session.state['queuedUpdate'])
+                    finally:
+                        read_released.set()
+                    self.assertEqual([row['id'] for _,row in active.future.result(timeout=2)],[archive['id']])
+                    read.assert_called_once_with((archive['id'],))
+                    # A new working rank can be pending when the independent
+                    # archive result arrives. Keep its already-owned result.
+                    curator.future = Future()
+                    roller.tick(session,48,tail_runway=48)
+                    send.assert_not_called()
+
+                draft = session.state['queuedUpdate']
+                self.assertEqual(draft['rollingTrackId'],archive['id'])
+                self.assertEqual(draft['timedReserveScope']['source'],'curator-reference')
+                self.assertEqual([row['id'] for row in session.state['order']],ids[:2])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_archive_lead_reaches_fresh_spare_preparation_without_browser_actions(self):
         from hyphy_engine.background_analysis import BackgroundAnalysis
         from hyphy_engine.record_crate import RecordCrate

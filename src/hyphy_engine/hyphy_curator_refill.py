@@ -398,19 +398,21 @@ class HyphyCuratorRefill:
         fresh = tuple(row for row in rows if normalized(f"{row['artist']} {row['title']}") not in excluded)
         return fresh, self.requested_at+PENDING_LOOKUP_SECONDS
 
-    def ready_native_hints(self, state, order, style, *, refresh_candidates=(), activity=None):
-        """Read exact native leads or renew an expired result from eligible metadata."""
+    def ready_native_hints(self, state, order, style, *, refresh_candidates=(), activity=None,
+                           report_pending=False):
+        """Read exact native leads, optionally using None before a current ranking completes."""
+        pending = None if report_pending else ()
         command = ((state.get('copilot') or {}).get('command') or {}).get('id')
         if (not self.enabled or not self.key or self.key[0] != hint_key(state,order,style)
                 or self.requested_command != command
                 or self.future is None or not self.future.done()):
-            return ()
+            return pending
         age = self.clock()-self.requested_at
         if not 0 <= age < PENDING_LOOKUP_SECONDS:
             if (refresh_candidates and PENDING_LOOKUP_SECONDS <= age < float('inf')
                     and state.get('entryCadence') and len(requested_opening_genres(state)) == 1):
                 self.hints(state,order,style,(),activity=activity,_native_candidates=refresh_candidates)
-            return ()
+            return pending
         try:
             rows = self.future.result()
         except Exception:

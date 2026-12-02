@@ -1299,6 +1299,8 @@ class RollingQueue:
                 or (state['index']+1 < len(order) and cued.get('loaded') is not True)):
             return [], set()
         previous = credit(order[-1].get('artist'))
+        handoff = tempo_planner.protected_handoff_tempo(state,order)
+        window = tempo_planner.native_recording_tempo_window(*handoff) if handoff else None
 
         def matches_preparation(track, reference):
             names = credit(track.get('artist'))
@@ -1309,10 +1311,11 @@ class RollingQueue:
         by_reference = {}
         for track in candidates:
             reference = exact_native_catalog_reference(track['id'],track.get('catalog'))
-            if matches_preparation(track,reference):
+            if ((window is None or window[0] <= track['bpm'] <= window[1])
+                    and matches_preparation(track,reference)):
                 by_reference[reference] = track
-        leads = (ready(state,order,style,refresh_candidates=tuple(by_reference.values()),activity=session.event)
-                 if by_reference else ())
+        leads = (ready(state,order,style,refresh_candidates=tuple(by_reference.values()),activity=session.event,
+                       report_pending=True) if by_reference else ())
         found = {}
         for lead in leads[:3] if isinstance(leads,(tuple,list)) else ():
             reference = lead.get('native_reference') if isinstance(lead,dict) else None
@@ -1333,8 +1336,9 @@ class RollingQueue:
             if rows:
                 session.event('An exact first successor is ready for muted preparation.',
                               'hyphy-curator-discovery',stage='first-successor-prefetched')
-        if not rows and not by_reference and archive_runway >= EXPLICIT_TAIL_RETRY_BUDGET:
-            rows = self.recall_archived_preparation_leads(session,state,order,provider,eligible,matches_preparation,lease)
+        if not rows and archive_runway >= EXPLICIT_TAIL_RETRY_BUDGET:
+            rows = self.recall_archived_preparation_leads(session,state,order,provider,eligible,matches_preparation,lease,
+                                                          start_lookup=leads is not None)
         return rows, {track['id'] for track in rows}
 
     @staticmethod
@@ -1362,16 +1366,22 @@ class RollingQueue:
                 tuple((deck['deck'],deck.get('id'),deck.get('loaded')) for deck in current_pair),
                 tempo_planner.protected_handoff_tempo(current))
 
-    def recall_archived_preparation_leads(self, session, state, order, provider, eligible, matches_preparation, lease):
-        ready = getattr(self.hyphy_curator,'ready_archive_native_hints',None)
-        if not callable(ready):
-            return []
+    def recall_archived_preparation_leads(self, session, state, order, provider, eligible, matches_preparation, lease, *,
+                                          start_lookup):
         failed = frozenset(self.archive_preflight_misses)
-        excluded = ({row['id'] for row in (*state['candidates'],*order)}
-                    | failed | self.missed | self.measured_fit_misses | set(state.get('draftPreparationMissIds',()))
-                    | {row['trackId'] for row in state.get('recordingAvailability',())})
-        rows = ready(state,order,scope=(lease,failed),provider=provider,crate=session.crate,
-                     max_shift=session.state.get('maxTempoShift',8),excluded_ids=excluded)
+        scope = lease,failed
+        if start_lookup:
+            ready = getattr(self.hyphy_curator,'ready_archive_native_hints',None)
+            if not callable(ready):
+                return []
+            excluded = ({row['id'] for row in (*state['candidates'],*order)}
+                        | failed | self.missed | self.measured_fit_misses | set(state.get('draftPreparationMissIds',()))
+                        | {row['trackId'] for row in state.get('recordingAvailability',())})
+            rows = ready(state,order,scope=scope,provider=provider,crate=session.crate,
+                         max_shift=session.state.get('maxTempoShift',8),excluded_ids=excluded)
+        else:
+            completed = getattr(self.hyphy_curator,'completed_archive_native_hints',None)
+            rows = completed(scope) if callable(completed) else ()
         return self.admit_archived_preparation_leads(session,rows,provider,eligible,matches_preparation,lease)
 
     def admit_archived_preparation_leads(self, session, rows, provider, eligible, matches_preparation, lease, *,

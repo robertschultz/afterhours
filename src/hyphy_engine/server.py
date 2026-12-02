@@ -287,8 +287,8 @@ class Handler(RuntimeStaticHandler):
                 return self.reply(TRACK_ARTWORK.decorate(program))
             with LOCK:
                 return self.reply(dict(STATE, connected=time.time()-OWNER['seen'] < 5))
-        read_actions = {"/api/vdj/status": "status", "/api/vdj/catalog": "catalog-status",
-                        "/api/vdj/queue": "queue-status"}
+        read_actions = {"/api/vdj/status": "status", "/api/vdj/transport": "transport-status",
+                        "/api/vdj/catalog": "catalog-status", "/api/vdj/queue": "queue-status"}
         if path.path in read_actions:
             if self.headers.get("X-DJ-Token") != TOKEN:
                 return self.reply({"error":"Missing local session token"},403)

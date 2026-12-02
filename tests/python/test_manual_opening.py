@@ -349,10 +349,13 @@ class ManualOpeningTests(unittest.TestCase):
                      "`deck 2 get_filepath` `get_var '$hyphy_manual_new'`"):
             self.assertIn(part,peer.native_script)
 
-    def test_local_occupant_cannot_authorize_a_native_identity_guard(self):
-        peer = Peer(1,0,True)
-        peer.decks[2].locator = '/path/Existing Song.wav'
-        with self.assertRaisesRegex(PlaybackError,'confirmed streaming'):
-            self.replace(peer)
-        self.assertEqual(peer.log,[])
-        self.assertIsNone(peer.native_script)
+    def test_capture_rejects_local_playing_or_paused_record_before_curation(self):
+        for deck in (1,2):
+            with self.subTest(deck=deck):
+                peer = Peer(1,0,True)
+                peer.decks[deck].locator = '/path/Existing Song.wav'
+                with self.assertRaisesRegex(PlaybackError,'confirmed streaming'):
+                    peer.capture()
+                self.assertEqual(peer.log,[])
+                self.assertEqual(peer.variables,{})
+                self.assertIsNone(peer.native_script)

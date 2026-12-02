@@ -32,6 +32,14 @@ def number(value, low, high, label):
     return float(value)
 
 
+def _confirmed_network_locator(client, deck, identifier):
+    locator = client.query(f'deck {deck} get_filepath', 'text')
+    if (not isinstance(locator, str) or catalog_reference(locator)[0] is None
+            or locator_digest(locator) != recording_digest(identifier, namespace='virtualdj')):
+        raise PlaybackError('Manual handoff needs confirmed streaming records on the two addressed decks.')
+    return locator
+
+
 def capture(session, client, expected=None):
     """Read the exact manual playing deck and bind the opposite paused occupant."""
     read = lambda field, deck=None, arg=None: session.read(client, field, deck, arg)
@@ -56,11 +64,12 @@ def capture(session, client, expected=None):
     if abs(cross - deck_rotation.crossfader_end(incoming)) <= MIXER_EPSILON:
         raise PlaybackError('The manual deck must be routed to the master before a handoff.')
     current = read('recording_id', outgoing)
-    occupant = read('recording_id', incoming) if as_bool(read('loaded', incoming)) else None
+    incoming_loaded = as_bool(read('loaded', incoming))
+    occupant = read('recording_id', incoming) if incoming_loaded else None
     if (not as_bool(read('loaded', outgoing)) or as_bool(read('load_error', outgoing))
             or as_bool(read('loop_active', outgoing))
             or not recording_digest(current, namespace='virtualdj')
-            or occupant is not None and not recording_digest(occupant, namespace='virtualdj')):
+            or incoming_loaded and not recording_digest(occupant, namespace='virtualdj')):
         raise PlaybackError('The manual deck or its paused neighbor could not be verified.')
     level = number(read('control', outgoing, 'level'), GAIN_FLOOR, 1, 'manual channel level')
     witness = {'deck': outgoing, 'id': current, 'crossfader': cross, 'incomingDeck': incoming,
@@ -70,6 +79,9 @@ def capture(session, client, expected=None):
             else witness[key] != expected[key]
             for key in witness if key in expected):
         raise PlaybackError('The manually playing deck or its paused neighbor changed. No handoff was started.')
+    _confirmed_network_locator(client, outgoing, current)
+    if incoming_loaded:
+        _confirmed_network_locator(client, incoming, occupant)
     return witness
 
 
@@ -89,10 +101,7 @@ def _stage_locators(client, pair, ids):
         for deck, identifier, slot in zip(pair, ids, SLOTS, strict=True):
             if identifier is None:
                 continue
-            locator = client.query(f'deck {deck} get_filepath', 'text')
-            if (not isinstance(locator, str) or catalog_reference(locator)[0] is None
-                    or locator_digest(locator) != recording_digest(identifier, namespace='virtualdj')):
-                raise PlaybackError('Manual handoff needs confirmed streaming records on the two addressed decks.')
+            locator = _confirmed_network_locator(client, deck, identifier)
             staged.append(slot)
             client.send_text(f"set_var '{slot}'", locator)
             if client.query(f"get_var '{slot}'", 'text') != locator:

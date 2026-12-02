@@ -151,6 +151,7 @@ class SeededSet:
         self.reserve_at_entries = {}
         self.offered_decoys = set()
         self.covered_at = None
+        self.timed_policy_samples = set()
 
     def opening(self, text, candidates, crate):
         from hyphy_curator.opening import recommend_opening
@@ -202,6 +203,10 @@ class SeededSet:
             sleep(.002)
         with self.session.lock:
             state = self.session.state
+            if (self.case.get('timedOpening') and state['phase'] in ('playing','mixing')
+                    and (state.get('startup') or {}).get('id') and state.get('startedAt')):
+                self.timed_policy_samples.add((tuple(state.get('entryCadence') or ()),
+                                               state.get('entryCadenceAnchor')))
             if state['phase']=='playing' and state['index']>=0:
                 self.reserve_at_entries.setdefault(state['index'], len(state['order'])-state['index']-1)
                 if not self.offered_decoys:
@@ -347,6 +352,8 @@ class SeededSet:
                         'uniqueRecordings':len(set(ids))==len(ids), 'genreContinued':stayed_in_genre,
                         'pausedAtStop':paused and state['phase']=='stopped' and self.stop_reason=='coverage reached',
                         'cadenceWithinTwoSeconds':bool(errors and max(errors)<=2)}
+        if self.case.get('timedOpening'):
+            scope_checks['declaredTimingPolicy'] = self.timed_policy_samples == {((self.entry_seconds,),0)}
         era_identities = {}
         if year := opener.get('startYear'):
             def expected_release(row):
@@ -372,7 +379,7 @@ class SeededSet:
         score_groups = {
             'openingFit': ('guardedOpener', 'genreContinued', 'eraContinued'),
             'queueContinuity': ('handoffHorizon', 'uniqueWorks', 'uniqueRecordings', 'adjacentArtistRotation'),
-            'mixTiming': ('cadenceWithinTwoSeconds', 'commandsHaveAdvancingReadback', 'linkedOccurrences'),
+            'mixTiming': ('cadenceWithinTwoSeconds', 'commandsHaveAdvancingReadback', 'linkedOccurrences', 'declaredTimingPolicy'),
             'mixerContinuity': ('semanticMixerSignalOutsideFault', 'recoveredExactSuccessor', 'pausedAtStop'),
         }
         scores = {}
@@ -384,6 +391,7 @@ class SeededSet:
             'case':self.case['id'], 'request':self.case['prompt'], 'status':'pass' if all(scope_checks.values()) else 'fail',
             'source': self.request_source, 'entrySeconds': self.entry_seconds,
             'timedOpening': self.case.get('timedOpening', False),
+            'observedTimedPolicies': sorted(self.timed_policy_samples),
             'receiptStatus': (self.agent.playback_request or {}).get('status'),
             'receiptDetail': (self.agent.playback_request or {}).get('message'),
             'score': score, 'scoreBreakdown': scores, 'scoreScope': EVIDENCE_SCOPE,

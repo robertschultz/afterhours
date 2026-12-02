@@ -989,6 +989,45 @@ class SessionTests(unittest.TestCase):
     def test_changed_timed_successor_is_remeasured_before_the_handoff(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='metadata-recheck')
 
+    def test_ordinary_metadata_recheck_will_not_reload_a_paused_deck_changed_by_an_operator(self):
+        from hyphy_engine.vdj_catalog import PausedTargetChanged
+
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        candidate = {'id':'candidate', 'bpm':125, 'title':'Candidate'}
+        for already_loaded in (False, True):
+            with (self.subTest(replaced_during_settle=already_loaded),
+                  patch.object(session,'read',side_effect=lambda _client, field, _deck: field=='loaded'),
+                  patch.object(session,'matches_recording',side_effect=[already_loaded, False]),
+                  patch.object(session,'wait_observed'),
+                  patch.object(session,'load') as load,
+                  patch.object(session,'execute') as execute):
+                with self.assertRaisesRegex(PausedTargetChanged,'No seek was sent' if already_loaded else 'No Load was sent'):
+                    session.analyze_deck(Mock(),candidate,2,keep_loaded=True)
+                load.assert_not_called()
+                self.assertEqual([call.args[1].kind for call in execute.call_args_list],
+                                 ['key_lock'] if already_loaded else [])
+
+    def test_ordinary_rolling_successor_metadata_changes_are_remeasured(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='ordinary-metadata-recheck')
+
+    def test_ordinary_rolling_replaces_a_successor_when_native_metadata_drifts_again(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='ordinary-metadata-repeat')
+
+    def test_ordinary_rolling_metadata_recovery_yields_to_stop_or_foreign_deck(self):
+        for mode in ('ordinary-metadata-stop','ordinary-metadata-wrong-deck'):
+            with self.subTest(mode=mode):
+                self.doCleanups()
+                self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue=mode)
+
+    def test_ordinary_rolling_preserves_an_operator_cue_loaded_during_remeasurement(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,
+                          rolling_rescue='ordinary-metadata-replacement-during-scan')
+
+    def test_ordinary_rolling_waits_for_a_missing_deck_read_during_remeasurement(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,
+                          rolling_rescue='ordinary-metadata-missing-read')
+
     def test_timed_successor_halftime_and_repeated_drift_do_not_use_stale_cues(self):
         for mode in ('metadata-halftime','metadata-repeat'):
             with self.subTest(mode=mode):
@@ -1236,6 +1275,12 @@ class SessionTests(unittest.TestCase):
         late_index = 1 if control=='short-eq-final-runway-b' else 0
         final_runway_delay = []
         ready_priority = rolling_rescue == 'ready-priority'
+        ordinary_metadata = bool(rolling_rescue and rolling_rescue.startswith('ordinary-metadata-'))
+        if ordinary_metadata:
+            rolling_rescue = rolling_rescue.removeprefix('ordinary-')
+        changed_during_rescan = rolling_rescue == 'metadata-replacement-during-scan'
+        missing_during_rescan = rolling_rescue == 'metadata-missing-read'
+        rescan_interruptions = []
         cue_recheck = bool(rolling_rescue and rolling_rescue.startswith('cue-'))
         metadata_recheck = cue_recheck or bool(rolling_rescue and rolling_rescue.startswith('metadata-'))
         metadata_fallback = rolling_rescue in ('metadata-halftime','metadata-repeat','cue-repeat')
@@ -1265,6 +1310,10 @@ class SessionTests(unittest.TestCase):
         s=DJSession(threading.Lock());pool=[{'id':str(i),'title':str(i),'bpm':155,'genre':'Drum & Bass','camelot':'2A'} for i in range(4)]
         for track in pool:
             track['engine'] = {'selection_id':identity(track['id'])}
+        if ordinary_metadata:
+            s.folder = {'id':identity('folder')}
+            for track in pool:
+                track['engine']['folder_id'] = s.folder['id']
         s.update(candidates=pool);s.plan([t['id'] for t in pool],seconds=seconds)
         from test_cue_planner import fixture
         from hyphy_engine import ai_mix, cue_planner
@@ -1568,7 +1617,9 @@ class SessionTests(unittest.TestCase):
                 if metadata_recheck:
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.revise_queue(ids[:3],source='planner')
-                    s.state['queuedUpdate'].update(rollingTrackId='2',timedScope=timed_catalog_scope(s.state,s.folder))
+                    s.state['queuedUpdate']['rollingTrackId'] = '2'
+                    if not ordinary_metadata:
+                        s.state['queuedUpdate']['timedScope'] = timed_catalog_scope(s.state,s.folder)
                     return t
                 s.revise_queue(ids,mix_transitions=[{'fromId':a,'toId':b,'technique':'short-handoff',
                     'blendBeats':blend,'reason':'Synthetic new selections.'} for a,b in zip(ids,ids[1:])])
@@ -1577,13 +1628,15 @@ class SessionTests(unittest.TestCase):
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
-        def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False,measured_rearm=False):
+        def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False,measured_rearm=False,keep_loaded=False):
             if flat_drift and target==120.4:self.assertTrue(guarded_pitch)
             if quick_insert and track['id']=='3' and checked is None:
                 from hyphy_engine.vdj_session import TrackMetadataChanged
                 raise TrackMetadataChanged({**track,'camelot':'1A'})
             rescue_load = rolling_rescue and not changed_preload and track['id']=='2' and s.state['index']==1
             if rescue_load:
+                if ordinary_metadata:
+                    self.assertEqual(keep_loaded, bool(metadata_updates))
                 self.assertEqual([row['id'] for row in s.state['order']], ['0','1'])
                 self.assertEqual(s.state['queuedUpdate']['status'], 'ready')
                 if rolling_rescue=='cue-cadence' and len(stale_cue_read)==2:
@@ -1604,6 +1657,8 @@ class SessionTests(unittest.TestCase):
             if cue:self.assertEqual(cue['trackId'],track['id'])
             else:self.assertTrue(quick_insert)
             decks[deck-1].update(id=track['id'],bpm=target,playing=False,beatPosition=cue['entryBeat'] if cue else 64)
+            if ordinary_metadata:
+                decks[deck-1].update(title=track['title'],artist=track.get('artist'))
             if overlap_failure:
                 decks[deck-1]['error'] = False
             if metadata_recheck and rescue_load and len(metadata_updates)<(2 if metadata_fallback and rolling_rescue!='metadata-halftime' else 1):
@@ -1801,6 +1856,24 @@ class SessionTests(unittest.TestCase):
             def invalidate_cached_recording(self, track_id):
                 self.cache.pop(track_id,None)
             def step(self,c,slack):
+                current = s.state.get('queuedUpdate') or {}
+                if ((changed_during_rescan or missing_during_rescan) and not rescan_interruptions
+                        and current.get('metadataRecheckId')=='2' and self.revision==current['id']):
+                    self.assert_was_remeasuring = current['status']=='analyzing'
+                    self.commands_at_interruption = len(sent)
+                    rescan_interruptions.append(self.revision)
+                    if changed_during_rescan:
+                        decks[0].update(id='operator-cue',title='Operator cue')
+                        telemetry(c, clock_only=True)
+                        return
+                    saved = s.state['telemetry']
+                    s.update(telemetry={**saved,'sampledAt':saved['sampledAt']-5})
+                    if s.retire_stale_queue_revision() is not None or s.state.get('queuedUpdate') is None:
+                        raise AssertionError('A missing read retired the active remeasurement.')
+                    if s.queue_revision_authorized(current):
+                        raise AssertionError('A missing read authorized remeasurement.')
+                    s.update(telemetry=saved)
+                    return
                 ready_beat = 121 if ready_priority else mix_at+(0 if rolling_rescue else 4)
                 self.done=(s.state['index']==1 and slack>=16
                            and (not late_background or decks[1]['beatPosition']>ready_beat))
@@ -1838,7 +1911,7 @@ class SessionTests(unittest.TestCase):
 
             roller.return_value.tick.side_effect = observe_tail_retry_budget
         if metadata_fallback:
-            def recover_alternate(session, slack, *, lookahead_seconds):
+            def recover_alternate(session, slack, *, lookahead_seconds, tail_runway=0):
                 pending = session.state.get('queuedUpdate') or {}
                 if pending.get('metadataMissId') != '2' or metadata_declines:
                     return
@@ -1851,8 +1924,9 @@ class SessionTests(unittest.TestCase):
                 self.assertGreater(slack,16)
                 metadata_declines.append(pending['error'])
                 session.revise_queue(['0','1','3'], source='planner')
-                session.state['queuedUpdate'].update(rollingTrackId='3',
-                    timedScope=timed_catalog_scope(session.state,session.folder))
+                session.state['queuedUpdate']['rollingTrackId'] = '3'
+                if not ordinary_metadata:
+                    session.state['queuedUpdate']['timedScope'] = timed_catalog_scope(session.state,session.folder)
             roller.return_value.tick.side_effect = recover_alternate
         if ready_priority:
             def track_lookup_budget(session, slack, *, lookahead_seconds):
@@ -2459,8 +2533,25 @@ class SessionTests(unittest.TestCase):
             elif ready_priority:
                 s.start(rolling_queue=True, entry_cadence=[60,30])
             elif metadata_recheck:
-                s.start(rolling_queue=True,entry_cadence=[30,60])
+                s.start(rolling_queue=True,entry_cadence=None if ordinary_metadata else [30,60])
                 state=s.snapshot()
+                if changed_during_rescan:
+                    self.assertEqual(len(scan_jobs),2,state['message'])
+                    self.assertEqual(rescan_interruptions,[scan_jobs[1].revision])
+                    self.assertTrue(scan_jobs[1].assert_was_remeasuring)
+                    self.assertEqual(state['phase'],'takeover')
+                    self.assertEqual(state['copilot']['mode'],'off')
+                    self.assertEqual([row['id'] for row in state['order']],['0','1'])
+                    after = sent[scan_jobs[1].commands_at_interruption:]
+                    self.assertTrue(all('repeat_stop' in cmd for cmd,_,_ in after), after)
+                    self.assertEqual(decks[0]['id'],'operator-cue')
+                    self.assertTrue(decks[1]['playing'])
+                    self.assertEqual(loads,[('0',1),('1',2),('2',1)])
+                    self.assertTrue(any('Your recording was kept' in event.get('reason','')
+                                        for event in state['events'] if event['kind']=='takeover'))
+                    return
+                if missing_during_rescan:
+                    self.assertEqual(rescan_interruptions,[scan_jobs[1].revision])
                 if metadata_revoked:
                     terminal, = tail_terminal
                     self.assertEqual(len(scan_jobs),1,terminal['message'])
@@ -2486,7 +2577,7 @@ class SessionTests(unittest.TestCase):
                 retried = rolling_rescue!='metadata-halftime'
                 rescanned = retried and rolling_rescue!='cue-cadence'
                 self.assertEqual(len(scan_jobs),1+int(rescanned)+int(metadata_fallback),state['message'])
-                self.assertEqual([row['id'] for row in state['order']],['0','1',next_id])
+                self.assertEqual([row['id'] for row in state['order']],['0','1',next_id],state['message'])
                 self.assertEqual(state['order'][-1]['bpm'],155 if metadata_fallback or cue_recheck else 150)
                 self.assertEqual([(row['from'],row['to']) for row in state['transitions']],[('0','1'),('1',next_id)])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd=='deck 1 play'],['deck 1 play'])

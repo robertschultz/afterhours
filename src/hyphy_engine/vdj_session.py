@@ -43,7 +43,7 @@ from hyphy_engine import playback_requests
 from hyphy_engine import genre_redirect, genre_trajectory
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
-from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis, fresh_curator_recording_ids
+from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis, fresh_queue_recording_ids
 from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
 from hyphy_engine.record_crate import EXACT_RECALL_LIMIT, RecordCrate, WORKING_LIMIT, recalled_metadata_body
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
@@ -51,10 +51,11 @@ from hyphy_engine.dj_discovery import normalized
 from hyphy_engine.hyphy_curator_refill import RelatedArtist
 from hyphy_engine.vdj_catalog import PausedTargetChanged
 from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RELATED_PREFETCH_YIELD_SECONDS, TIMED_CATALOG_RESERVE_SECONDS,
-                                        timed_catalog_scope, timed_refill_allowed, timed_reserve_scope, timed_scope_matches)
+                                        ordinary_tail_catalog_witness, timed_catalog_scope, timed_refill_allowed, timed_reserve_scope, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import (
-    automatic_measured_fit_miss, automatic_scan_miss, ordinary_tail_draft_authorized, unprotected_automatic_choice,
+    automatic_measured_fit_miss, automatic_scan_miss, ordinary_metadata_occupancy, ordinary_tail_draft_authorized,
+    ordinary_tail_scope, unprotected_automatic_choice,
     preview_tail, preview_failure,
     QueueEligibilityHeld, require_distinct_artist_additions, skipped_message,
 )
@@ -125,6 +126,10 @@ class TimedHandoffWindowExpired(RollingContinuationHeld):
         self.tracks, self.decks = tracks, decks
         self.mixer_arm = None
         super().__init__('The verified Play window ended. The current track keeps playing.')
+
+
+class PausedMetadataCueChanged(MixerControlChanged):
+    """An operator replaced a confirmed paused cue during isolated remeasurement."""
 
 
 class TrackMetadataChanged(BridgeError):
@@ -2105,7 +2110,7 @@ class DJSession:
                 self.update(phase='error',message=message,lastError=message)
                 self.event(message,'error')
             else:
-                if isinstance(exc,ShortEQInputUnverified):
+                if isinstance(exc,(ShortEQInputUnverified,PausedMetadataCueChanged)):
                     message = str(exc)+' Automatic mixing is paused.'
                 elif str(exc).startswith('Deck tempos moved'):
                     message = 'Deck tempos changed. Automatic mixing is paused; the current track keeps playing.'
@@ -2972,6 +2977,17 @@ class DJSession:
             rolling = self.state.get('rollingQueue')
             if not automatic_queue_revision(pending):
                 return
+            occupancy = None if self.cancel.is_set() else ordinary_metadata_occupancy(pending,self.state,self.folder)
+            if occupancy is not None:
+                if pending.get('metadataOperatorCue'):
+                    return pending['error']
+                if occupancy == 'foreign':
+                    message = 'The paused cue changed during remeasurement. Your recording was kept.'
+                    pending.update(status='blocked',error=message,metadataOperatorCue=True)
+                    self.update(rollingQueue={'status':'held','reason':'paused-cue-changed'})
+                    return message
+                if occupancy == 'unverified':
+                    return  # A missing deck read does not release this draft or admit another Load.
             redirect = pending.get('genreRedirectScope')
             stale_redirect = redirect and not genre_redirect.draft_authorized(redirect,self.state,self.folder)
             phase_scope = pending.get('genreTrajectoryScope')
@@ -3168,7 +3184,8 @@ class DJSession:
 
     def service_background(self,client,seconds_available):
         """One bounded analysis slice between clock reads, never during a mix."""
-        self.retire_stale_queue_revision()
+        if message := self.retire_stale_queue_revision():
+            raise PausedMetadataCueChanged(message)
         with self.lock:
             queued = self.state.get('queuedUpdate')
             q = copy.deepcopy({key: value for key, value in queued.items()
@@ -3275,7 +3292,7 @@ class DJSession:
             with self.lock:
                 if (self.state.get('queuedUpdate') or {}).get('id') != q['id'] or not self.queue_revision_authorized(q):return
                 existing = {track['id'] for track in (self.state.get('analysis') or {}).get('tracks', [])}
-                fresh_ids = fresh_curator_recording_ids(q)
+                fresh_ids = fresh_queue_recording_ids(q)
                 todo = [track for track in q['tracks'] if track['id'] not in existing or track['id'] in fresh_ids]
                 self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
                 job.draft_failure_scope=self.draft_failure_scope()
@@ -3302,7 +3319,8 @@ class DJSession:
             if automatic_queue_revision(q):self.require_queue_revision(job.revision)
         except TimedRefillRevoked:
             job.timed_scope_revoked=True
-            self.retire_stale_queue_revision()
+            if message := self.retire_stale_queue_revision():
+                raise PausedMetadataCueChanged(message)
             return  # The next slice drains this exact owned spare job before new work.
         except (BridgeError,ValueError,OSError) as exc:job.error=str(exc);job.done=True
         if getattr(job,'timed_scope_revoked',False) is True:return
@@ -4378,13 +4396,15 @@ class DJSession:
         self.update(telemetry=result)
         return result
 
-    def analyze_deck(self, client, track, deck, clock=None, *, measured_rearm=False):
+    def analyze_deck(self, client, track, deck, clock=None, *, measured_rearm=False, keep_loaded=False):
         self.require_recording_identity(track)
         self.availability.require_track(track)
         self.crate.upsert(track,source='analysis',analysis='attempted')
         clock=clock or time.monotonic
         already_loaded = as_bool(self.read(client,'loaded', deck))
         same = already_loaded and self.matches_recording(client, track, deck)
+        if keep_loaded and (not same or as_bool(self.read(client,'playing',deck))):
+            raise PausedTargetChanged('The paused recording changed during metadata recovery. No Load was sent.')
         if not same:
             options = {'measured_rearm':True} if measured_rearm else {}
             self.load(client, track, deck, **options)
@@ -4394,6 +4414,8 @@ class DJSession:
         self.wait_observed(client, .2 if track.get('engineChecked') else 5)
         if as_bool(self.read(client,'playing', deck)):
             raise BridgeError('A deck started manually. Analysis stopped without seeking.')
+        if keep_loaded and not self.matches_recording(client,track,deck):
+            raise PausedTargetChanged('The paused recording changed during metadata recovery. No seek was sent.')
         # Compare recordings at the same grid anchor on every preparation, not
         # at a previous playback position elsewhere in a variable-tempo song.
         self.execute(client, Action('seek_first_beat', deck))
@@ -4539,7 +4561,7 @@ class DJSession:
             return self.state.get('maxTempoShift', 8) / 100
 
     def prepare_deck(self, client, track, deck, target_bpm, cue=None, checked=None, *, measured_rearm=False,
-                     guarded_pitch=False):
+                     guarded_pitch=False, keep_loaded=False):
         if guarded_pitch and (self.state.get('resumeBlocked') or getattr(client,'supports_guarded_pitch',False) is not True
                               or as_bool(self.read(client,'linked_pitch'))):
             raise BridgeError('Safe unlinked pitch control is unconfirmed. No transition was sent.')
@@ -4549,6 +4571,8 @@ class DJSession:
             if as_bool(self.read(client,'playing', deck)) or not self.matches_recording(client, track, deck):
                 raise BridgeError('The checked incoming recording changed. No playback was started.')
         options = {'measured_rearm':True} if measured_rearm else {}
+        if keep_loaded:
+            options['keep_loaded'] = True
         actual=checked if checked is not None else self.analyze_deck(client,track,deck,**options)
         # A variable beat grid can refine the reported tempo as its playhead
         # moves. Small refinements do not invalidate the musical selection;
@@ -5304,12 +5328,12 @@ class DJSession:
             if checked_plan['id']!=planned['id']:
                 raise ValueError('The analyzed mix plan changed. Apply it again before starting.')
             self.verify_analysis_receipts(snapshot['analysis'])
-        def ready(client,track,deck,target,index,override=None,*,measured_rearm=False,effective_tempo=None):
+        def ready(client,track,deck,target,index,override=None,*,measured_rearm=False,effective_tempo=None,keep_loaded=False):
             nonlocal order,planned
             guarded_pitch={'guarded_pitch':True} if effective_tempo is not None else {}
             # A measured rearm can leave the browser untouched. If its exact
             # locator is absent, select() resets an active search before browsing.
-            if not measured_rearm and self.catalog_job and getattr(self.catalog_job,'rolling',False):
+            if not (measured_rearm or keep_loaded) and self.catalog_job and getattr(self.catalog_job,'rolling',False):
                 self.catalog_job.resume_search()
             selected = override or planned
             if len(self.decks)>2:self.release_preparation(client,deck)
@@ -5318,6 +5342,8 @@ class DJSession:
             try:
                 if selected:
                     options = {'measured_rearm':True} if measured_rearm else {}
+                    if keep_loaded:
+                        options['keep_loaded'] = True
                     self.prepare_deck(client,track,deck,target,cue=selected['selections'][index],**options,**guarded_pitch)
                 else:self.prepare_deck(client,track,deck,target)
             except CueGridOriginChanged as exc:
@@ -5539,6 +5565,7 @@ class DJSession:
                     if queued.get('status') != 'ready' or not self.queue_revision_authorized(queued):
                         return None
                     cadence_scope = timed_reserve_scope(self.state, self.folder)
+                    ordinary_scope = None if pending.get('entryCadence') else ordinary_tail_scope(self.state,self.folder)
                 tracks = queued.get('partialTracks') or queued['tracks']
                 prepared = queued.get('partialPrepared') or queued['prepared']
                 protected = max(index+1, len(queued['protectedIds']))
@@ -5557,6 +5584,7 @@ class DJSession:
                 reserve_scope = queued.get('timedReserveScope') or {}
                 opening_pair = reserve_scope.get('openingPair')
                 source = prepared['analysis']['tracks'][index+1]
+                keep_loaded = bool(queued.get('ordinaryTailScope') and queued.get('metadataRecheckId')==next_track['id'])
                 early_successor = (index==0 and ('openingPair' in reserve_scope
                     or source.get('cuePreparationScope')==cue_planner.FIRST_SUCCESSOR_CUE_SCOPE))
                 refined = False
@@ -5575,8 +5603,9 @@ class DJSession:
                             and not control['held'] and (control.get('command') or {}).get('status') != 'pending')
 
                 def recovery_is_current(grid_change):
-                    return revision_is_current() and (
-                        not grid_change or timed_reserve_scope(self.state, self.folder) == cadence_scope)
+                    return (revision_is_current()
+                            and (not grid_change or timed_reserve_scope(self.state, self.folder) == cadence_scope)
+                            and (not ordinary_scope or ordinary_scope == ordinary_tail_scope(self.state,self.folder)))
 
                 def prepare_current(operation,*args,first_successor=False,**kwargs):
                     scoped = (queued.get('timedScope') or
@@ -5592,6 +5621,9 @@ class DJSession:
                             if first_successor and (not self.first_successor_rearm(current,next_track,index)
                                     or current['timedReserveScope']['openingPair']!=opening_pair):
                                 raise TimedRefillRevoked('The first successor no longer owns automatic cue preparation.')
+                            if keep_loaded and (as_bool(self.read(client,'playing',incoming))
+                                                or not self.matches_recording(client,next_track,incoming)):
+                                raise PausedTargetChanged('The paused recording changed during metadata recovery.')
 
                     trace = first_successor and os.getenv('HYPHY_FIRST_SUCCESSOR_TRACE')=='1'
                     with self.preparation_authority(require_continuation_revision,trace_first_successor=trace,
@@ -5628,7 +5660,7 @@ class DJSession:
                     try:
                         prepare_current(ready,client,next_track,incoming,target,index+1,override=candidate_plan,
                                         effective_tempo=current_flat_tempo,first_successor=early_successor,
-                                        measured_rearm=early_successor)
+                                        measured_rearm=early_successor,keep_loaded=keep_loaded)
                     except (CueGridOriginChanged, TrackMetadataChanged) as correction:
                         with self.lock:
                             if not revision_is_current():
@@ -5721,7 +5753,14 @@ class DJSession:
                         failed = {**live, 'status':'blocked', 'metadataMissId':next_track['id'], 'error':str(exc)}
                         checked = exc.track
                         checked_id = (checked.get('engine') or {}).get('selection_id')
-                        eligible = (live.get('timedScope') and self.background_job is None
+                        ordinary = None
+                        if not grid_change and ordinary_scope:
+                            body = ordinary_tail_catalog_witness(next_track)
+                            stamp = {'scope':ordinary_scope,'trackId':next_track['id'],'body':body}
+                            if (ordinary_tail_catalog_witness(checked) == body
+                                    and ordinary_tail_draft_authorized({**live,'ordinaryTailScope':stamp},self.state,self.folder)):
+                                ordinary = stamp
+                        eligible = ((live.get('timedScope') or ordinary) and self.background_job is None
                                     and automatic_scan_miss({**self.state, 'queuedUpdate':failed}) == next_track['id']
                                     and checked.get('engineChecked') is True and checked.get('id') == next_track['id']
                                     and checked_id and checked_id == (next_track.get('engine') or {}).get('selection_id')
@@ -5747,6 +5786,8 @@ class DJSession:
                             live.update(id=uuid.uuid4().hex, status='needs-analysis', prepared=None,
                                         metadataRecheckId=next_track['id'],
                                         tracks=[checked if row['id']==next_track['id'] else row for row in live['tracks']])
+                            if ordinary:
+                                live['ordinaryTailScope'] = ordinary
                             for key in ('partialTracks','partialPrepared','error','failure'):
                                 live.pop(key,None)
                         if grid_change:

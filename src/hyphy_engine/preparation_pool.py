@@ -10,9 +10,12 @@ from hyphy_engine.dj_bridge import BridgeError,as_bool
 from hyphy_engine import cue_planner
 
 
-def fresh_curator_recording_ids(draft):
+def fresh_queue_recording_ids(draft):
     reserve = draft.get('timedReserveScope') or {}
-    return frozenset(reserve.get('trackIds',())) if reserve.get('source')=='curator-reference' else frozenset()
+    ids = list(reserve.get('trackIds', ())) if reserve.get('source') == 'curator-reference' else []
+    if draft.get('ordinaryTailScope') and (recheck := draft.get('metadataRecheckId')):
+        ids.append(recheck)
+    return frozenset(ids)
 
 
 class PreparationPool:
@@ -34,7 +37,7 @@ class PreparationPool:
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
         draft = state.get('queuedUpdate') or {}
-        self.fresh_decode_ids = fresh_curator_recording_ids(draft) if draft.get('id')==revision else frozenset()
+        self.fresh_decode_ids = fresh_queue_recording_ids(draft) if draft.get('id')==revision else frozenset()
         for track_id in self.fresh_decode_ids:
             self.cache.pop(track_id,None)
         self.automatic_ids = frozenset()

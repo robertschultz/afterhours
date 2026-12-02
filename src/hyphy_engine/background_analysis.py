@@ -578,8 +578,8 @@ class BackgroundAnalysis:
                 waveform_ready = timed or bool(evidence.get('energyMap')) and verified_waveform(
                     track['engine']['selection_id'],evidence['duration'],evidence['energyMap']['reportDigest'])
                 if self.require_fresh_decode or not evidence.get('energyMap') or not waveform_ready:
-                    # Timed sets need verified audio features and replayed
-                    # cues, but can skip the separate display waveform pass.
+                    # Prioritize playable cue evidence over the separate display
+                    # waveform pass when preparing against a handoff deadline.
                     end=next((p['seconds'] for p in evidence['points'] if p['label']=='realEnd'),None)
                     receipt=scan_track(client,checked,end,check=self.check,wait=self.wait,clock=self.clock,
                                        timeout=120,deck=self.deck,isolated=True)
@@ -587,7 +587,7 @@ class BackgroundAnalysis:
                     if (self.require_fresh_decode
                             and (evidence.get('energyMap') or {}).get('reportDigest') != receipt['reportDigest']):
                         raise AudioAnalysisTimeout('The fresh decoder scan could not be verified for this recording.')
-                    if not timed:
+                    if not timed and not (self.require_fresh_decode and recheck==track['id']):
                         self.message='Preparing waveform · '+track['title']
                         scan_waveform(client,checked,evidence,check=self.check,wait=self.wait,clock=self.clock,timeout=120,deck=self.deck,isolated=True)
                 if (readback := checked.get('firstBeatReadback')):

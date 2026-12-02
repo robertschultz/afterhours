@@ -538,7 +538,8 @@ class RollingQueue:
         artist_tail_runway = slack if tail_runway is None else tail_runway
         tail_runway = 0 if tail_runway is None else tail_runway
         with session.lock:
-            session.retire_stale_queue_revision()
+            if session.retire_stale_queue_revision():
+                return
             state = session.state
             self.observe_genre_redirect(session, state)
             rolling = state.get('rollingQueue') or {}

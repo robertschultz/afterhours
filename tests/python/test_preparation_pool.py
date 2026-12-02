@@ -81,19 +81,22 @@ class PoolTests(unittest.TestCase):
         self.assertIsNone(pool.exact_load_miss)
         self.assertIsNone(pool.jobs[0].exact_preparation)
 
-    def test_curator_reserve_requires_fresh_decoder_scan_even_with_verified_archived_features(self):
-        for case in ('curator-reference','changed-scan-receipt','ordinary'):
+    def test_scoped_queue_requires_fresh_decoder_scan_even_with_verified_archived_features(self):
+        for case in ('curator-reference','changed-scan-receipt','ordinary-metadata','ordinary'):
             with self.subTest(case=case):
                 session=DJSession(threading.Lock())
                 self.addCleanup(session.crate.close)
                 peer=PoolPeer()
                 selected={**self.track('netsearch://bp101','Scoped opener','beatport','101'),'bpm':125}
                 identity=selected['id']
-                session.update(active=True,phase='playing',entryCadence=[60,30],rollingQueue={'status':'preparing'},
+                session.update(active=True,phase='playing',entryCadence=None if case=='ordinary-metadata' else [60,30],
+                    rollingQueue={'status':'preparing'},
                     queuedUpdate={'id':'exact-draft','status':'analyzing','tracks':[selected],'protectedIds':[],
                                   'sourceById':{identity:'planner'},'rollingTrackIds':[identity],
                                   'timedReserveScope':({'source':'curator-reference','trackIds':[identity]}
-                                                       if case!='ordinary' else None)})
+                                                       if case in ('curator-reference','changed-scan-receipt') else None),
+                                  'ordinaryTailScope':({'trackId':identity} if case=='ordinary-metadata' else None),
+                                  'metadataRecheckId':(identity if case=='ordinary-metadata' else None)})
                 pool=PreparationPool(session,'exact-draft',[selected])
                 with patch.object(BackgroundAnalysis,'step',autospec=True):
                     pool.step(peer,35)

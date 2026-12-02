@@ -526,6 +526,25 @@ class DJSession:
             self._trim_candidates()
             return inserted
 
+    def keep_scoped_catalog_candidate(self, record, query, position, *, authorize):
+        """Commit a speculative candidate and browser position within its admission lease."""
+        with self.lock:
+            candidates = self.state['candidates']
+            track_id = record['id']
+            inserted = all(row['id'] != track_id for row in candidates)
+            if inserted:
+                candidates = [*candidates, copy.deepcopy(record)]
+            bounded = self._bounded_candidates(candidates)
+            kept = {row['id'] for row in bounded}
+            if track_id not in kept:
+                return False, False
+            positions = {tid: value for tid, value in self.positions.items() if tid in kept}
+            if query:
+                positions[track_id] = {'position':position or 0, 'query':query}
+            authorize()
+            self.state['candidates'], self.positions = bounded, positions
+            return True, inserted
+
     def hydrate_records(self, ids, keep=()):
         """Recall exact archived metadata; this never loads or plays audio.
 

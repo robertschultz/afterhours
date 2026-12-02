@@ -28,9 +28,11 @@ class NativeMixer:
         self.guards = []
         self.variables = {}
         self.before_dispatch = lambda: None
+        self.before_query = lambda _command: None
         self.lose_receipt = False
 
     def query(self, script, kind=None):
+        self.before_query(script)
         if script == 'get_decks':
             return 4
         if script == 'automix':
@@ -94,7 +96,7 @@ class NativeMixer:
 
 
 class HeldEQTests(unittest.TestCase):
-    def held(self, *, changed_before_capture=None, prior_incoming_mid=.5):
+    def held(self, *, changed_before_capture=None, prior_incoming_mid=.5, capture_read_delay=0.):
         peer = NativeMixer()
         peer.eq[(2,BANDS[1])] = prior_incoming_mid
         conn = VirtualDJConnection(peer)
@@ -107,6 +109,7 @@ class HeldEQTests(unittest.TestCase):
         session.handoff = NativeHandoff(session.q,session.send,session.sleep)
         handoff = session.handoff
         clock = [time.time()]
+        capture_delays = []
         session.update(active=True,phase='mixing',startedAt=clock[0]-3,index=0,
                        order=[{'id':tid,'title':str(i)} for i,tid in enumerate(ids)])
 
@@ -136,6 +139,14 @@ class HeldEQTests(unittest.TestCase):
             clock[0]+=.17
             mid = .171875 if changed_before_capture is None else changed_before_capture
             peer.eq.update({(1,BANDS[0]):0.,(1,BANDS[1]):mid})
+            if capture_read_delay:
+                def delay_capture_read(script):
+                    if script=='get_decks' and not capture_delays:
+                        self.assertTrue(any("repeat_stop 'hyphy_engine_out_mid'" in cmd for cmd in peer.commands))
+                        time.sleep(capture_read_delay)
+                        clock[0]+=capture_read_delay
+                        capture_delays.append(capture_read_delay)
+                peer.before_query = delay_capture_read
             mixer.tick(client,3.699,step_guard=step_guard)
 
         session.control_lock.acquire()
@@ -146,6 +157,7 @@ class HeldEQTests(unittest.TestCase):
         self.assertIsNone(session.mixer)
         self.assertFalse(peer.guards)
         self.assertTrue(any("repeat_stop 'hyphy_engine_out_mid'" in cmd for cmd in peer.commands))
+        self.assertEqual(capture_delays,[capture_read_delay] if capture_read_delay else [])
         return session,conn,peer
 
     def test_fresh_set_restores_the_exact_partly_cut_original_bands(self):
@@ -182,6 +194,17 @@ class HeldEQTests(unittest.TestCase):
         self.assertEqual(set(peer.eq.values()),{.5})
         self.assertEqual(len(peer.guards),1)
         self.assertIsNone(session._held_eq)
+
+    def test_slow_native_readback_does_not_move_the_projected_eq_step(self):
+        for value, owned in ((.171875,True),(.203125,False)):
+            with self.subTest(value=value):
+                session,conn,peer = self.held(changed_before_capture=value,capture_read_delay=.035)
+                self.assertEqual(session._held_eq is not None,owned)
+                peer.playing.clear()
+                with patch.object(session,'connect',return_value=nullcontext(conn)):
+                    session.new_set_when_clean()
+                self.assertEqual(len(peer.guards),int(owned))
+                self.assertEqual(peer.eq[(1,BANDS[1])],.5 if owned else value)
 
     def test_owned_arm_restore_uses_the_actual_prior_control_position(self):
         session,conn,peer = self.held(prior_incoming_mid=.65)

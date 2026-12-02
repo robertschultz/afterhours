@@ -1995,6 +1995,7 @@ class DJSession:
         cleanup_failed = False
         expired_window = None
         held_context = None
+        mixer_cancel_at = None
         try:
             with self.connect(timeout=.45) as client:
                 try:
@@ -2025,14 +2026,16 @@ class DJSession:
                             self.event('Loop cleanup unconfirmed. Inspect the deck.','error')
                     if self.mixer:
                         try:
+                            if held_context is not None:
+                                mixer_cancel_at = time.time()
                             self.mixer.cancel_ramps(client)
                         except (BridgeError, OSError):
                             cleanup_failed=True
                             self.remember_cleanup_failure('mixer',self.mixer)
                             self.event('Native EQ ramp cancellation unconfirmed; inspect the mixer.', 'error')
-                    if held_context is not None and not cleanup_failed:
+                    if held_context is not None and mixer_cancel_at is not None and not cleanup_failed:
                         try:
-                            self._held_eq = held_eq.capture(self,client,held_context)
+                            self._held_eq = held_eq.capture(self,client,held_context,ramp_cancelled_at=mixer_cancel_at)
                         except (BridgeError,OSError,ValueError,Cancelled):
                             pass  # An ambiguous observation never owns a mixer write.
                     if expired_window is not None and not cleanup_failed:

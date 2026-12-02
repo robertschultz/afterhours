@@ -86,10 +86,13 @@ def capture_context(session, exc):
                 arm[1],arm[2])
 
 
-def capture(session, client, context):
+def capture(session, client, context, *, ramp_cancelled_at):
     """Observe stable owned values after cancellation, without issuing a mixer write."""
     scope,pair,ids,hold,bpm,sampled_at,last,original,prior_incoming,armed = context
-    if not callable(getattr(client,'guarded_paused_eq_restore',None)):
+    # Project the last confirmed step to the cancel dispatch. Later native
+    # readbacks can only prove that this frozen value is still present.
+    age = ramp_cancelled_at-sampled_at
+    if (not 0<=age<=MAX_CAPTURE_AGE or not callable(getattr(client,'guarded_paused_eq_restore',None))):
         return None
     cutoff = time.monotonic()+.35
     deadline = getattr(client,'native_deadline',None)
@@ -109,8 +112,7 @@ def capture(session, client, context):
 
     with deadline(cutoff):
         first = observe()
-        age = time.time()-sampled_at
-        if first is None or not 0<=age<=MAX_CAPTURE_AGE:
+        if first is None:
             return None
         count,values = first
         # The supported native ramp produces quantized EQ reads. Require the

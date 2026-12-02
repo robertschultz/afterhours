@@ -15,6 +15,7 @@ RAMP_BEATS = (1, 2)
 MAX_CAPTURE_AGE = .5
 WITNESS_AGE = 300
 MATCH_TOLERANCE = .001
+VIRTUALDJ_EQ_RAMP_STEP = 1/64
 
 
 @dataclass(frozen=True)
@@ -43,15 +44,20 @@ def native_value(client, field, deck=None, argument=None):
     return value
 
 
+def quantized_eq_step(position):
+    return round(position/VIRTUALDJ_EQ_RAMP_STEP)*VIRTUALDJ_EQ_RAMP_STEP
+
+
 def capture_context(session, exc):
     """Identify the exact outgoing ramps and untouched incoming arm before cancellation."""
     proof = exc.proof
     handoff, mixer = session.handoff, session.mixer
     stage = getattr(handoff, 'short_fade', None)
+    arm = getattr(mixer,'_held_eq_arm',None)
     if (not session.native_analysis or not stage or mixer is None or stage['phase'] != 'overlap'
             or proof.get('step') != 'in_low' or proof.get('status') != 'signal-quiet'
             or mixer.lead_mode != 'frequency-eq' or mixer.done != {'out_low','out_lead'}
-            or valid_swap(mixer.recipe.get('bassSwap'),8) or not mixer.arm_readback):
+            or valid_swap(mixer.recipe.get('bassSwap'),8) or arm is None):
         return None
     with session.lock:
         state = session.state
@@ -61,10 +67,10 @@ def capture_context(session, exc):
         if (session.cancel.is_set() or not state['active'] or state['phase'] != 'mixing'
                 or control['mode'] != 'leading' or control.get('held')
                 or (control.get('command') or {}).get('status') == 'pending'
-                or pair != (mixer.outgoing,mixer.incoming) or active.get('status') != 'held'
+                or pair != (mixer.outgoing,mixer.incoming) or pair != arm[0] or active.get('status') != 'held'
                 or any(mixer.ramps.get(name)!=pair[0] for name in ('out_low','out_mid'))):
             return None
-        outgoing, incoming = pair
+        outgoing,_ = pair
         now_playing = state['order'][state['index']:state['index']+2]
         ids = tuple(track['id'] for track in now_playing)
         sample = state.get('transitionControl') or {}
@@ -77,8 +83,7 @@ def capture_context(session, exc):
         return (owner(session),pair,ids,stage['hold'],proof['outgoingBpm'],sampled_at,
                 tuple(sample['outgoing'][band] for band in BANDS),
                 tuple(mixer.armed[outgoing][band] for band in BANDS),
-                tuple(mixer.arm_readback[0][band] for band in BANDS),
-                tuple(mixer.armed[incoming][band] for band in BANDS))
+                arm[1],arm[2])
 
 
 def capture(session, client, context):
@@ -108,12 +113,14 @@ def capture(session, client, context):
         if first is None or not 0<=age<=MAX_CAPTURE_AGE:
             return None
         count,values = first
-        # Native faders use discrete steps. The last verified read and the
-        # owned ramp slope bound an intermediate value before it is frozen.
+        # The supported native ramp produces quantized EQ reads. Require the
+        # exact projected step and refuse intermediate settings off that step.
+        if any(abs(value-quantized_eq_step(value))>MATCH_TOLERANCE for value in last):
+            return None
         projected = tuple(max(0,prior-age*start*bpm/(60*beats))
                           for prior,start,beats in zip(last,original,RAMP_BEATS,strict=True))
-        if (any(not 0<=value<=1 or value>prior+.015 or abs(value-target)>.055
-                for value,prior,target in zip(values[:2],last,projected,strict=True))
+        if (any(not 0<=value<=1 or abs(value-quantized_eq_step(target))>MATCH_TOLERANCE
+                for value,target in zip(values[:2],projected,strict=True))
                 or any(abs(value-target)>MATCH_TOLERANCE for value,target in zip(values[2:],armed,strict=True))):
             return None
         session.sleep(.035)

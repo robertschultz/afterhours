@@ -1,6 +1,6 @@
 """Held EQ cleanup through the real session worker and the native guard format."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import re
 import threading
 import time
@@ -17,10 +17,13 @@ from hyphy_engine.virtualdj_playback import VirtualDJConnection
 
 class NativeMixer:
     def __init__(self):
-        self.playing = {1,2}
+        self.playing = {1}
+        self.master = 1
         self.locators = {1:'netsearch://bp17821',2:'netsearch://ap304421'}
-        self.eq = {(1,BANDS[0]):0.,(1,BANDS[1]):.171875,(2,BANDS[0]):0.,(2,BANDS[1]):0.}
-        self.crossfader = .4
+        self.eq = {(deck,band):.5 for deck in (1,2) for band in BANDS}
+        self.other = {(deck,name):1. if name=='level' else .5 for deck in (1,2)
+                      for name in ('eq_high_freq','level','stem Vocal','stem Instru')}
+        self.crossfader = 0.
         self.commands = []
         self.guards = []
         self.variables = {}
@@ -44,7 +47,13 @@ class NativeMixer:
             return deck in self.locators
         if action == 'get_filepath':
             return self.locators[deck]
-        return self.eq[(deck,action)]
+        if action == 'masterdeck':
+            return self.master==deck
+        if action.startswith('cross_assign'):
+            return action==("cross_assign 'left'" if deck%2 else "cross_assign 'right'")
+        if action.startswith('has_stems'):
+            return False
+        return self.eq[(deck,action)] if (deck,action) in self.eq else self.other[(deck,action)]
 
     def native_deadline(self, cutoff):
         return nullcontext()
@@ -75,13 +84,19 @@ class NativeMixer:
         else:
             for deck in re.findall(r'deck ([1-4]) pause',command):
                 self.playing.discard(int(deck))
+            for deck in re.findall(r'deck ([1-4]) play_sync',command):
+                self.playing.add(int(deck))
+            for action in command.split(' & '):
+                setting = re.fullmatch(r'deck ([12]) (eq_(?:low|mid|high)_freq|level) ([\d.]+)%',action)
+                if setting:
+                    deck,band,value = int(setting[1]),setting[2],float(setting[3])/100
+                    (self.eq if band in BANDS else self.other)[(deck,band)] = value
 
 
 class HeldEQTests(unittest.TestCase):
-    def held(self, *, changed_before_capture=False, prior_incoming_mid=.5):
+    def held(self, *, changed_before_capture=None, prior_incoming_mid=.5):
         peer = NativeMixer()
-        if changed_before_capture:
-            peer.eq[(1,BANDS[1])] = .44
+        peer.eq[(2,BANDS[1])] = prior_incoming_mid
         conn = VirtualDJConnection(peer)
         session = DJSession(threading.Lock())
         self.addCleanup(session.crate.close)
@@ -89,27 +104,44 @@ class HeldEQTests(unittest.TestCase):
         session.pair_decks = (1,2)
         session.mixer = TransitionMixer(session.q,session.send)
         mixer = session.mixer
-        mixer.outgoing,mixer.incoming = (1,2)
-        mixer.lead_mode = 'frequency-eq'
-        mixer.done = {'out_low','out_lead'}
-        mixer.recipe = {}
-        mixer.ramps = {'out_low':1,'out_mid':1}
-        mixer.armed = {1:dict.fromkeys(BANDS,.5),2:dict.fromkeys(BANDS,0.)}
-        mixer.arm_readback = {BANDS[0]:.5,BANDS[1]:prior_incoming_mid},dict.fromkeys(BANDS,0.)
         session.handoff = NativeHandoff(session.q,session.send,session.sleep)
-        session.handoff.short_fade = {'phase':'overlap','hold':.4}
-        session.update(active=True,phase='mixing',startedAt=time.time()-3,index=0,
-                       order=[{'id':tid,'title':str(i)} for i,tid in enumerate(ids)],
-                       activeHandoff={'from':ids[0],'to':ids[1],'status':'held'},
-                       transitionControl={'outgoingDeck':1,'incomingDeck':2,'readCompletedAt':time.time()-.17,
-                                          'outgoing':dict(zip(BANDS,(.03125,.265625),strict=True))})
+        handoff = session.handoff
+        clock = [time.time()]
+        session.update(active=True,phase='mixing',startedAt=clock[0]-3,index=0,
+                       order=[{'id':tid,'title':str(i)} for i,tid in enumerate(ids)])
 
-        def hold(_):
-            raise ShortEQInputUnverified({'status':'signal-quiet','step':'in_low','outgoingBpm':124.})
+        @contextmanager
+        def step_guard(name, cutoff):
+            if name=='in_low':
+                phase = {'playing':True,'bpm':124.,'phase':.42,'phaseClock':1.}
+                observed = mixer.signal_observation({**phase,'level':.00709},phase)
+                session.update(activeHandoff={'from':ids[0],'to':ids[1],'status':'held'})
+                raise ShortEQInputUnverified({**observed,'step':name})
+            yield
+
+        def staged_handoff(client):
+            mixer.baselines={deck:mixer.read(client,deck) for deck in (1,2)}
+            mixer.arm(client,1,2,{'fadeBeats':8,'entryLevel':.62,'label':'Short frequency-EQ handoff'})
+            handoff.prepare_transport(client,1,2,8)
+            handoff.dispatch(client,1,2,8,play_guard=lambda:nullcontext({'beat':104.,'at':clock[0]}),
+                             short_fade_guard=lambda *_:nullcontext(104.))
+            mixer.begin(client)
+            self.assertIsNone(mixer.arm_readback)
+            self.assertEqual(mixer._held_eq_arm,((1,2),(.5,prior_incoming_mid),(0.,0.)))
+            peer.crossfader=.4
+            mixer.tick(client,2.29,step_guard=step_guard)
+            self.assertEqual(mixer.done,{'out_low','out_lead'})
+            peer.eq.update({(1,BANDS[0]):.03125,(1,BANDS[1]):.265625})
+            session.update(transitionControl=mixer.tick(client,3.346,step_guard=step_guard))
+            clock[0]+=.17
+            mid = .171875 if changed_before_capture is None else changed_before_capture
+            peer.eq.update({(1,BANDS[0]):0.,(1,BANDS[1]):mid})
+            mixer.tick(client,3.699,step_guard=step_guard)
 
         session.control_lock.acquire()
-        with patch.object(session,'connect',return_value=nullcontext(conn)):
-            session._work(hold)
+        with (patch.object(session,'connect',return_value=nullcontext(conn)),
+              patch('hyphy_engine.held_eq.time.time',side_effect=lambda:clock[0])):
+            session._work(staged_handoff)
         self.assertEqual(session.state['phase'],'takeover')
         self.assertIsNone(session.mixer)
         self.assertFalse(peer.guards)
@@ -187,9 +219,11 @@ class HeldEQTests(unittest.TestCase):
         self.assertFalse(peer.guards)
 
     def test_active_manual_deck_or_changed_mixer_never_gets_restored(self):
-        for event in ('active-prepare','knob-before-capture','knob-after-capture','knob-at-dispatch','new-load','new-owner'):
+        for event in ('active-prepare','knob-before-capture','knob-after-capture','knob-at-dispatch',
+                      'new-load','new-owner'):
             with self.subTest(event=event):
-                session,conn,peer = self.held(changed_before_capture=event=='knob-before-capture')
+                mid = .203125 if event=='knob-before-capture' else None
+                session,conn,peer = self.held(changed_before_capture=mid)
                 peer.playing = {3} if event=='active-prepare' else set()
                 if event=='knob-before-capture':
                     self.assertIsNone(session._held_eq)
@@ -210,3 +244,29 @@ class HeldEQTests(unittest.TestCase):
                 self.assertNotEqual(set(peer.eq.values()),{.5})
                 self.assertEqual(len(peer.guards),1 if event=='knob-at-dispatch' else 0)
                 self.assertIsNone(session._held_eq)
+
+    def test_a_too_old_paused_witness_cannot_restore_knobs(self):
+        session,conn,peer = self.held()
+        later = session._held_eq.captured_at+301
+        peer.playing.clear()
+        with (patch.object(session,'connect',return_value=nullcontext(conn)) as connect,
+              patch('hyphy_engine.held_eq.time.monotonic',return_value=later)):
+            session.new_set_when_clean()
+        self.assertEqual(peer.eq[(1,BANDS[1])],.171875)
+        self.assertFalse(peer.guards)
+        connect.assert_not_called()
+
+    def test_a_new_arm_clears_the_previous_handoff_witness(self):
+        conn = VirtualDJConnection(NativeMixer())
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        mixer = TransitionMixer(session.q,session.send)
+        mixer.baselines={deck:mixer.read(conn,deck) for deck in (1,2)}
+        first = {'fadeBeats':8,'entryLevel':.62}
+        mixer.arm(conn,1,2,first)
+        mixer.begin(conn)
+        self.assertIsNotNone(mixer._held_eq_arm)
+        self.assertIsNone(mixer.arm_readback)
+        mixer.arm(conn,1,2,{'fadeBeats':8,'entryLevel':.62})
+        self.assertIsNone(mixer._held_eq_arm)
+        self.assertIsNotNone(mixer.arm_readback)

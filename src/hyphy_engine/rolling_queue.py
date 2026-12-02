@@ -253,7 +253,7 @@ class ExplicitGenreTailRetry:
     ready_at: float
     job: object
     resume_page: bool = False
-    terms: set[str] = field(default_factory=set)
+    attempts: set[tuple[str,int]] = field(default_factory=set)
     closed: bool = False
 
 
@@ -1121,9 +1121,13 @@ class RollingQueue:
                         and not retry.job.timed_tail_retry_revoked):
                     if tail_runway >= EXPLICIT_TAIL_RETRY_BUDGET and monotonic() < retry.ready_at:
                         return
-                    if (retry_runway >= EXPLICIT_TAIL_RETRY_BUDGET and len(retry.terms) < EXPLICIT_TAIL_RETRY_PAGES
-                            and self.search(session,state,order,style,True,low_reserve=True,tail_retry=retry)):
-                        return
+                    if retry_runway >= EXPLICIT_TAIL_RETRY_BUDGET and len(retry.attempts) < EXPLICIT_TAIL_RETRY_PAGES:
+                        resume = self.continued_genre_retry(session,retry,retry_runway)
+                        if resume and monotonic() < resume[1]:
+                            return
+                        if self.search(session,state,order,style,True,low_reserve=True,tail_retry=retry,
+                                       resumed_attempt=resume[0] if resume else None):
+                            return
                 retry.closed = True
                 if state['rollingQueue'].get('status') != 'held':
                     session.update(rollingQueue={'status':'held'})
@@ -1165,42 +1169,65 @@ class RollingQueue:
         scope = timed_reserve_scope(state,session.folder)
         return (scope,state['index'],order[-1]['id']) if scope[-1] else None
 
-    def schedule_explicit_genre_tail_retry(self, session, scope, runway):
-        """Retry an exhausted page or resume a positively observed unread slice."""
-        if not finite(runway) or runway < EXPLICIT_TAIL_RETRY_BUDGET + NATIVE_GENRE_PAGE_COOLDOWN:
-            return False
-        retry = self.timed_genre_tail_retry
-        if retry and retry.scope == scope:
-            return False
+    @staticmethod
+    def owned_explicit_genre_page(session, scope, job):
         state = session.state
         genres = requested_opening_genres(state)
         catalog_scope = scope[0][0]
         folder = catalog_scope[2]
         feedback = playback_feedback_scope({**state,'catalogFolder':session.folder})
         page = (*feedback, dj_settings.selection_epoch(state), genres, scope[0], normalized(genres[0]))
+        return (job and job.done and job.matched == 0 and job.timed_scope == catalog_scope and job.genre_page == page
+                and job.required_folder == folder and (job.folder or {}).get('id') == folder)
+
+    @staticmethod
+    def interrupted_genre_cursor(session, scope, job):
+        unavailable = job.genre_page_unavailable
+        visible = job.genre_page_visible_rows
+        if (not isinstance(unavailable,tuple) or len(unavailable)!=2 or unavailable[0]!='read'
+                or not finite(unavailable[1]) or job.genre_page_index!=session.state['index']
+                or type(visible) is not int or job.examined < 1
+                or not 0<=job.genre_page_start<job.genre_page_next<min(visible,TRAJECTORY_CATALOG_MAX_OFFSET)):
+            return None
+        try:
+            current, _ = copilot_commands.playing_pair(session.state)
+        except ValueError:
+            return None
+        if current.get('id') != scope[-1] or current.get('loaded') is not True:
+            return None
+        return (job.genre_page[-1],job.genre_page_next), unavailable[1]+NATIVE_GENRE_PAGE_COOLDOWN
+
+    def continued_genre_retry(self, session, retry, runway):
+        """Continue a partially read base page without taking every fallback slot."""
+        job = retry.job
+        if (not retry.resume_page or not self.owned_explicit_genre_page(session,retry.scope,job)
+                or job.genre_page_exhausted or job.examined <= job.native_rejections.get('unreadRow',0)):
+            return None
+        progress = self.interrupted_genre_cursor(session,retry.scope,job)
+        if not progress:
+            return None
+        (key,cursor), ready_at = progress
+        previous = [offset for term,offset in retry.attempts if term==key]
+        if (not previous or cursor <= max(previous) or len(previous) >= EXPLICIT_TAIL_RETRY_PAGES-1
+                or runway < EXPLICIT_TAIL_RETRY_BUDGET + max(0,ready_at-monotonic())):
+            return None
+        return progress
+
+    def schedule_explicit_genre_tail_retry(self, session, scope, runway):
+        """Retry an exhausted page or resume a positively observed unread slice."""
+        if not finite(runway) or runway < EXPLICIT_TAIL_RETRY_BUDGET + NATIVE_GENRE_PAGE_COOLDOWN:
+            return False
+        retry = self.timed_genre_tail_retry
         job = session.catalog_job
-        if (not job or not job.done or job.matched != 0 or job.timed_scope != catalog_scope or job.genre_page != page
-                or job.required_folder != folder or (job.folder or {}).get('id') != folder):
+        if (retry and retry.scope == scope) or not self.owned_explicit_genre_page(session,scope,job):
             return False
         resume = not job.genre_page_exhausted
         ready_at = monotonic()+NATIVE_GENRE_PAGE_COOLDOWN
         if resume:
-            # An interrupted read leaves a confirmed progress cursor.
-            # Resume only the same trailing set slot and a bounded live cursor.
-            unavailable = job.genre_page_unavailable
-            visible = job.genre_page_visible_rows
-            if (not isinstance(unavailable,tuple) or len(unavailable)!=2 or unavailable[0]!='read'
-                    or not finite(unavailable[1]) or job.genre_page_index!=state['index']
-                    or type(visible) is not int or job.examined < 1
-                    or not 0<=job.genre_page_start<job.genre_page_next<min(visible,TRAJECTORY_CATALOG_MAX_OFFSET)):
+            progress = self.interrupted_genre_cursor(session,scope,job)
+            if not progress:
                 return False
-            try:
-                current, _ = copilot_commands.playing_pair(state)
-            except ValueError:
-                return False
-            if current.get('id') != scope[-1] or current.get('loaded') is not True:
-                return False
-            ready_at = max(monotonic(),unavailable[1]+NATIVE_GENRE_PAGE_COOLDOWN)
+            ready_at = max(monotonic(),progress[1])
         self.timed_genre_tail_retry = ExplicitGenreTailRetry(scope,ready_at,job,resume_page=resume)
         session.update(rollingQueue={'status':'searching','reason':'native-genre-tail-retry'})
         if resume:
@@ -1910,7 +1937,8 @@ class RollingQueue:
     def search(self, session, state, order, style, timed_set, *, lookahead=False, relations=(), direct_neighbor=False,
                low_reserve=False, direction_limit=None, ordinary_reservation=False,
                genre_request=None, genre_window=None, early_authority=None, trajectory_only=False, only_leads=None,
-               trajectory_member=None, reserve_supply=False, inferred_genre_page=False, tail_retry=None):
+               trajectory_member=None, reserve_supply=False, inferred_genre_page=False, tail_retry=None,
+               resumed_attempt=None):
         tail = order[-1]
         handoff = tempo_planner.protected_handoff_tempo(state,order)
         low, high = discovery_tempo_window(state,order,handoff)
@@ -2055,7 +2083,8 @@ class RollingQueue:
                         and term not in identified else None)
                 offset = self.trajectory_pages.get(page,0) if page else 0
             if (not key or (key in searched and not page) or len(term)>95 or ';' in term
-                    or (tail_retry and key in tail_retry.terms)
+                    or (tail_retry and (key,offset) != resumed_attempt
+                        and any(term==key for term,_ in tail_retry.attempts))
                     or offset is None or offset>=TRAJECTORY_CATALOG_MAX_OFFSET):
                 continue
             if not genre_page:
@@ -2080,7 +2109,7 @@ class RollingQueue:
             if tail_retry:
                 job.timed_tail_retry_scope = tail_retry_scope
                 tail_retry.job = job
-                tail_retry.terms.add(key)
+                tail_retry.attempts.add((key,offset))
             if genres and timed_set:
                 self.opening_genre_exact_turn = False
             if not kind and (lead := identified.get(term)):
@@ -2265,8 +2294,9 @@ class RollingQueue:
                 reason = {'reason':'native-style-page'}
                 session.event(f'Checking the next catalog page for {style} recordings that fit this set.',
                               'hyphy-curator-discovery', stage=reason['reason'],
-                              **({'retryPage':len(tail_retry.terms),'retryPageLimit':EXPLICIT_TAIL_RETRY_PAGES}
-                                 if tail_retry else {}))
+                              **({'retryPage':len(tail_retry.attempts),'retryPageLimit':EXPLICIT_TAIL_RETRY_PAGES}
+                                 if tail_retry else {}),
+                              **({'resumedOffset':offset} if (key,offset)==resumed_attempt else {}))
             if kind:
                 self.exact_native_misses = 0
                 self.native_fallback_round += 1

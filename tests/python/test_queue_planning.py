@@ -2542,7 +2542,8 @@ class QueuePlanningTests(unittest.TestCase):
         from hyphy_engine.copilot_commands import continuation_runway
         from hyphy_engine.vdj_discovery import timed_reserve_catalog_witness
 
-        for outcome in ('match','held','stale-pair','unknown-cursor','expired','repeated-timeout'):
+        for outcome in ('match','held','stale-pair','unknown-cursor','expired','repeated-timeout',
+                        'continued-read','continued-cap','continued-unread','continued-expired'):
             with self.subTest(outcome=outcome):
                 if outcome!='match':
                     self.setUp()
@@ -2550,7 +2551,7 @@ class QueuePlanningTests(unittest.TestCase):
                 for number,(key,genre,bpm,provider,prefix) in enumerate((
                     ('a','Disco',112.414,'apple-music','ap'),('b','Disco',120,'apple-music','ap'),
                     ('c','Disco',117,'apple-music','ap'),('d','Disco',120,'beatport','bp'),
-                    ('e','Disco',125,'apple-music','ap')),1):
+                    ('e','Disco',125,'apple-music','ap'),('f','House',116,'apple-music','ap')),1):
                     rows.append({**track(key,'2A',bpm),'artist':f'Artist {key}','genre':genre,'duration':210,
                                  'catalog':{'provider':provider,'track_id':str(number)},
                                  'engine':{'selection_id':locator_digest(f'netsearch://{prefix}{number}')}})
@@ -2586,8 +2587,9 @@ class QueuePlanningTests(unittest.TestCase):
                 failed.clock = lambda:clock[0]
                 failed.deadline = 15
                 failed.phase = 'read'
-                failed.genre_page_start = 6
-                failed.genre_page_next = failed.position = 10
+                start_offset = 6 if outcome.startswith('continued-') else 10
+                failed.genre_page_start = start_offset-4
+                failed.genre_page_next = failed.position = start_offset
                 failed.genre_page_visible_rows = 25 if outcome!='unknown-cursor' else None
                 failed.genre_page_skipped_row = True
                 failed.examined = 4
@@ -2625,7 +2627,7 @@ class QueuePlanningTests(unittest.TestCase):
                     roller.tick(s,110,tail_runway=verified)
                     retried = s.catalog_job
                     self.assertIsNot(retried,failed)
-                    self.assertEqual((retried.terms,retried.genre_page_start),(['disco'],10))
+                    self.assertEqual((retried.terms,retried.genre_page_start),(['disco'],start_offset))
                     self.assertEqual(retried.required_folder,s.folder['id'])
                     self.assertFalse(retried.rolling_accepts(native['d']))
                     self.assertFalse(retried.rolling_accepts(native['e']))
@@ -2634,15 +2636,60 @@ class QueuePlanningTests(unittest.TestCase):
                           patch.object(s.catalog,'advance') as advance):
                         s.service_catalog(peer,45,explicit_retry_deadline=time.monotonic()+30)
                     advance.assert_called_once()
-                    self.assertEqual(advance.call_args.args[:2],(peer,10))
+                    self.assertEqual(advance.call_args.args[:2],(peer,start_offset))
                     self.assertEqual(retried.phase,'read')
                     if outcome=='repeated-timeout':
                         retried.finish_unavailable_genre_page(timed_out=True)
                         roller.tick(s,110,tail_runway=verified)
                         self.assertIsNot(s.catalog_job,retried)
                         self.assertEqual(s.catalog_job.terms,['Same Service Label'])
-                        self.assertEqual(roller.timed_genre_tail_retry.terms,{'disco','same service label'})
+                        self.assertEqual(roller.timed_genre_tail_retry.attempts,{('disco',10),('same service label',0)})
                         continue
+                    if outcome.startswith('continued-'):
+                        for _ in range(3 if outcome=='continued-cap' else 1):
+                            retried.clock = lambda:clock[0]
+                            retried.deadline = clock[0]+8
+                            retried.genre_page_visible_rows = 25
+                            if outcome!='continued-unread':
+                                self.read_timed_catalog_rows([native['d'],native['e'],native['f']],exact=True)
+                            with (patch.object(s.catalog,'folder',return_value=s.folder),
+                                  patch.object(s.catalog,'selected',side_effect=PlaybackReadTimeout('Synthetic outage')),
+                                  patch.object(s.catalog,'advance')):
+                                for _step in range(3):
+                                    s.service_catalog(peer,45,explicit_retry_deadline=time.monotonic()+30)
+                            self.assertTrue(retried.done)
+                            self.assertEqual(retried.genre_page_next,retried.genre_page_start+
+                                             (1 if outcome=='continued-unread' else 4))
+                            remaining = 27 if outcome=='continued-expired' else verified
+                            refresh_pair()
+                            roller.tick(s,110,tail_runway=remaining)
+                            if outcome in ('continued-unread','continued-expired') or retried.genre_page_start==14:
+                                self.assertEqual(s.catalog_job.terms,['Same Service Label'])
+                                break
+                            self.assertIs(s.catalog_job,retried)
+                            clock[0] += 7.9
+                            roller.tick(s,110,tail_runway=verified)
+                            self.assertIs(s.catalog_job,retried)
+                            clock[0] += .2
+                            roller.tick(s,110,tail_runway=verified)
+                            expected_offset = retried.genre_page_next
+                            retried = s.catalog_job
+                            self.assertEqual((retried.terms,retried.genre_page_start),(['disco'],expected_offset))
+                            self.assertTrue(any(e.get('resumedOffset')==expected_offset for e in s.state['events']))
+                            retried.phase = 'read'
+                        if outcome!='continued-read':
+                            attempts = roller.timed_genre_tail_retry.attempts
+                            if outcome=='continued-cap':
+                                self.assertEqual(attempts,{('disco',6),('disco',10),('disco',14),('same service label',0)})
+                                final = s.catalog_job
+                                final.finish()
+                                roller.tick(s,110,tail_runway=verified)
+                                self.assertIs(s.catalog_job,final)
+                                self.assertEqual(s.state['rollingQueue'],{'status':'held'})
+                            else:
+                                self.assertEqual(attempts,{('disco',6),('same service label',0)})
+                            self.assertIsNone(s.state['queuedUpdate'])
+                            continue
                     self.read_timed_catalog_rows([native['d'],native['e'],native['c']],exact=True)
                     roller.tick(s,110,tail_runway=verified)
                 draft = s.state['queuedUpdate']

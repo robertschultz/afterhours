@@ -19,6 +19,7 @@ RELATED_PREFETCH_YIELD_SECONDS = 20
 CATALOG_RETRY_DELAYS = (1, 2, 4)
 SERVICE_ROOT_NAVIGATION_SECONDS = .8
 OPENING_GENRE_RECOVERY_ROWS = 8
+GENRE_PAGE_EMPTY_RECHECK_SECONDS = .2
 
 
 class RollingCatalogRevoked(BridgeError):
@@ -123,6 +124,7 @@ class CatalogSearch:
         self.genre_page = None
         self.genre_page_next = 0
         self.genre_page_exhausted = False
+        self.genre_page_unavailable = None
         self.genre_page_credits = set()
         self.related_prefetch = None
         self.related_prefetch_running = False
@@ -166,6 +168,16 @@ class CatalogSearch:
         return (artist_matches and normalized(track.get('title')) == title
                 and (not version or normalized(track.get('remix')) == version))
 
+    def timed_opening_genre_page(self):
+        return (self.timed_scope is not None and self.genre_page is not None
+                and getattr(self, 'opening_genre_catalog', False) is True)
+
+    def finish_unavailable_genre_page(self, *, timed_out):
+        self.genre_page_unavailable = self.phase, self.clock()
+        message = ('The native catalog page timed out. Checking other scoped leads.' if timed_out else
+                   'The native catalog page is temporarily unavailable. Checking other scoped leads.')
+        self.finish(message)
+
     def publish(self,status,message):
         found = self.related_witnesses if self.related_prefetch else self.seen
         self.session.update(catalogSearch={'status':status,'query':'; '.join(self.terms),
@@ -177,6 +189,7 @@ class CatalogSearch:
             'foundIds':list(self.opening_found) if self.opening_ready else sorted(found)[:32],
             **({'firstPlayableId':self.first_playable} if self.first_playable else {}),
             **({'openingRecovery':'native-genre'} if self.recovery_rows is not None else {}),
+            **({'unavailablePagePhase':self.genre_page_unavailable[0]} if self.genre_page_unavailable else {}),
             'message':message,'updated':time.time()})
         if self.external_finish and status in ('complete','error'):
             self.external_finish('confirmed' if status=='complete' else 'blocked',
@@ -349,7 +362,7 @@ class CatalogSearch:
                 self.retry_at=None
             if (self.timed_scope is not None or self.opening_ready or self.genre_page or exact_peer) and self.examined >= self.max_rows:
                 self.finish('Search row limit reached. Keeping the recordings already found.');return
-        if self.phase=='settle' and now<self.ready_at:return
+        if self.phase in ('settle', 'confirm-page-size') and now<self.ready_at:return
         current_folder=s.catalog.folder(client)
         if self.required_folder is not None and current_folder['id']!=self.required_folder:
             if self.rolling:
@@ -384,7 +397,26 @@ class CatalogSearch:
                 source = f' in the full {self.service_roots[self.service_index]["name"]} catalog' if self.service_roots else ''
                 self.publish('searching',f'Looking for {term}{source}. Keeping the current queue.')
             return
-        if self.phase=='settle':
+        if self.phase in ('settle', 'confirm-page-size'):
+            if self.timed_opening_genre_page():
+                try:
+                    visible = s.catalog.count(client,query=s.q)
+                except (BridgeDeadlineReached, CatalogTemporarilyUnavailable):
+                    raise
+                except BridgeError:
+                    visible = None
+                if type(visible) is int and visible <= self.position:
+                    # A provider can briefly report zero before search results
+                    # appear. Confirm the result window before declaring it empty.
+                    if self.phase=='settle':
+                        self.ready_at = now + GENRE_PAGE_EMPTY_RECHECK_SECONDS
+                        self.phase = 'confirm-page-size'
+                        return
+                    with guard:
+                        authorize()
+                        self.genre_page_exhausted = True
+                        self.finish('The current catalog search has no further rows.')
+                    return
             s.catalog.reset(client,send=browser_send)
             self.phase='seek' if self.genre_page and self.position else 'read'
             return

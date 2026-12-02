@@ -11,7 +11,7 @@ from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.hyphy_curator_refill import RelatedArtist, hint_key, requested_era, requested_opening_genres
 from hyphy_engine.native_sources import SOURCES, catalog_reference, exact_native_catalog_reference
 from hyphy_engine.dj_bridge import BridgeError
-from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, normalized, rank_candidates, set_slot, style_for
+from hyphy_engine.dj_discovery import DISCOVERY, HOUSE_STYLES, credit, credited_names, normalized, rank_candidates, set_slot, style_for
 from hyphy_engine.playback_requests import matches_opening_selector, normalized_intent
 from hyphy_engine.queue_eligibility import automatic_scan_miss, ordinary_tail_scope
 from hyphy_engine.queue_planning import finite, transition_cost
@@ -28,6 +28,7 @@ LOG = logging.getLogger(__name__)
 MAX_VERIFIED_REFERENCES = 128
 NATIVE_MISSES_BEFORE_FALLBACK = 2
 EXPLICIT_GENRE_NATIVE_ANCHORS = 3
+NATIVE_GENRE_PAGE_COOLDOWN = 8
 ORDINARY_RELATED_SEARCH_SECONDS = 4
 ORDINARY_RELATED_MAX_ROWS = 4
 ORDINARY_TAIL_CATALOG_SECONDS = 8
@@ -276,6 +277,7 @@ class RollingQueue:
         self.trajectory_pages = {}
         self.opening_genre_scope = None
         self.opening_genre_pages = {}
+        self.opening_genre_page_retry = None
         self.timed_reserve_scope = None
         self.timed_reserve_matches = {}
         self.ordinary_peer_attempt = None
@@ -1388,16 +1390,22 @@ class RollingQueue:
             if ((row.get('engine') or {}).get('folder_id') == folder and reference
                     and reference[0] == provider and curated_opening.rolling_native_genre_matches(genres,row)):
                 verified.append(row)
-        return [str(row.get(field) or '').strip() for field in ('label', 'artist') for row in verified]
+        labels = [str(row.get('label') or '').strip() for row in verified]
+        artists = [name for row in verified for name in credited_names(row.get('artist')).values()]
+        return labels + artists[:EXPLICIT_GENRE_NATIVE_ANCHORS * 2]
 
     def update_opening_genre_pages(self, scope, job):
         if scope != self.opening_genre_scope:
             self.opening_genre_scope = scope
             self.opening_genre_pages.clear()
+            self.opening_genre_page_retry = None
         if not (job and job.done and job.genre_page and job.genre_page[:-1] == scope):
             return
         offset = job.genre_page_next
         backoff = None
+        if isinstance(job.genre_page_unavailable,tuple):
+            _, observed_at = job.genre_page_unavailable
+            self.opening_genre_page_retry = observed_at + NATIVE_GENRE_PAGE_COOLDOWN, job.clock
         if job.genre_page_exhausted:
             offset = None
         elif offset <= job.genre_page_start:
@@ -1569,6 +1577,10 @@ class RollingQueue:
             key = normalized(term)
             genre_page = bool(genres and term not in identified)
             if genre_page:
+                if self.opening_genre_page_retry:
+                    retry_at, clock = self.opening_genre_page_retry
+                    if clock() < retry_at:
+                        continue
                 page = (*genre_page_scope, key)
                 offset, backoff = self.opening_genre_pages.get(page, (0, None))
                 if backoff:

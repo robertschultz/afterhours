@@ -14,7 +14,7 @@ from hyphy_engine.playback import Action, PlaybackError as BridgeError, as_bool
 from hyphy_engine.vdj_mixing import TransitionMixer
 from hyphy_engine.background_analysis import SpareLoadIdentityUnconfirmed
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
-from hyphy_engine import copilot_commands, cue_planner, opening_recovery, tempo_planner
+from hyphy_engine import copilot_commands, cue_planner, deck_rotation, opening_recovery, tempo_planner
 from hyphy_engine.deck_rotation import TWO
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
@@ -23,6 +23,11 @@ from hyphy_engine.track_metadata import musical_key, repeats_work, work_history
 
 
 OPENING_VARIETY_PROBE_SECONDS = .25
+OPENING_TEMPO_GUARD_BPM = .15
+OPENING_SETTLEMENT_MAX_BPM = .35
+OPENING_SETTLEMENT_MAX_RATIO = .0025
+OPENING_SETTLEMENT_AGREEMENT_BPM = .03
+OPENING_SETTLEMENT_CLOCK_SLACK_SECONDS = .5
 ROLLING_OPENER_PREPARE = (Action('reset_pitch',1),Action('key_lock',1),Action('seek_first_beat',1),
                           Action('set_crossfader',args=(0,)))
 
@@ -201,8 +206,11 @@ def confirm_ready_alternate(session, client, candidate, plan, opener, authorize)
 
 def prepare_rolling_opener(session, client, snapshot, startup, order, observe, rolling):
     """Verify the already playing opener's exits, then release it to rolling refill."""
+    from hyphy_engine.vdj_session import number
+
     s=session
     first=order[0]
+    opening_deck=startup.get('deck',1)
     owner=(snapshot['id'],startup['id'],startup['playingAt'])
     def authorize():
         s.check()
@@ -215,6 +223,39 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
                     or (state['id'],(state.get('startup') or {}).get('id'),state.get('startedAt'))!=owner
                     or [row['id'] for row in state['order']]!=[first['id']] or state.get('queuedUpdate')):
                 raise OpeningHandoffHeld('The opening preparation lost its current playback authority.')
+
+    def settled_native_bpm():
+        authorize()
+        native = number(s.read(client,'original_bpm',opening_deck),40,300)
+        pitch = number(s.read(client,'pitch_slider',opening_deck),0,1)
+        if (abs(native - measured['bpm']) > OPENING_SETTLEMENT_AGREEMENT_BPM
+                or abs(pitch - .5) > .0001
+                or as_bool(s.read(client,'loop_active',opening_deck))
+                or s.read(client,'selection_id',opening_deck) != first['engine']['selection_id']
+                or not as_bool(s.read(client,'playing',opening_deck))):
+            raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+        return native
+
+    def verify_settled_tempo(reading, native):
+        if (reading['deck'] != opening_deck or abs(reading['bpm'] - native) > OPENING_SETTLEMENT_AGREEMENT_BPM
+                or abs(reading['bpm'] - started_bpm) > settlement_limit):
+            raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+
+    def observe_settlement(previous, previous_observation_started):
+        native = settled_native_bpm()
+        observation_started = time.monotonic()
+        reading, _ = observe()
+        verify_settled_tempo(reading, native)
+        # Bound both clocks from the earliest possible prior OSC read to the
+        # latest current one. A seek can preserve the track, pitch and Play flag.
+        elapsed = time.monotonic() - previous_observation_started
+        maximum_advance = elapsed + OPENING_SETTLEMENT_CLOCK_SLACK_SECONDS
+        position_advance = reading['position'] - previous['position']
+        beat_advance = reading['beatPosition'] - previous['beatPosition']
+        if (not 0 < position_advance <= maximum_advance
+                or not .01 < beat_advance <= maximum_advance * reading['bpm'] / 60):
+            raise OpeningHandoffHeld('The opening playhead did not advance continuously. The handoff is held.')
+        return reading, observation_started
 
     try:
         with s.lock:
@@ -249,12 +290,31 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
             raise OpeningHandoffHeld(job.error or 'The opening recording has no verified cue measurement.')
         measured=job.result[0]
         first.update(bpm=measured['bpm'],camelot=measured.get('camelot'),engineChecked=True)
+        observation_started = time.monotonic()
         current,_=observe()
-        if abs(current['bpm']-startup['targetBpm'])>.15:
-            raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+        started_bpm = startup['targetBpm']
+        delta = abs(current['bpm'] - started_bpm)
+        settlement_limit = min(OPENING_SETTLEMENT_MAX_BPM, started_bpm * OPENING_SETTLEMENT_MAX_RATIO)
+        settled = delta > OPENING_TEMPO_GUARD_BPM
+        if settled:
+            if delta > settlement_limit:
+                raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+            verify_settled_tempo(current, settled_native_bpm())
+            s.sleep(.12)
+            fresh, observation_started = observe_settlement(current, observation_started)
+            if abs(fresh['bpm'] - current['bpm']) > OPENING_SETTLEMENT_AGREEMENT_BPM:
+                raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+            current = fresh
+        fitted_bpm = current['bpm']
         prepared=measured_plan({**snapshot,'startup':startup},order,job.result,current)
         cue_planner.verify_receipts(prepared['analysis'])
-        current,_=observe()
+        if settled:
+            current, _ = observe_settlement(current, observation_started)
+        else:
+            current,_=observe()
+        tolerance = OPENING_SETTLEMENT_AGREEMENT_BPM if settled else OPENING_TEMPO_GUARD_BPM
+        if abs(current['bpm'] - fitted_bpm) > tolerance:
+            raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
         t=s.state['telemetry']
         plan=prepared['executionPlan']
         plan['applied']=True
@@ -264,8 +324,13 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         with s.lock:
             authorize()
             startup.update(status='ready',preparedAt=time.time())
+            if settled:
+                startup['targetBpm'] = fitted_bpm
             s.update(order=order,**prepared,startup=copy.deepcopy(startup),mixPlans=[],
                      backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening cue verified. Finding the next track.'})
+        if settled:
+            s.event(f'Opening recording settled at its measured native tempo of {fitted_bpm:.2f} BPM.','analysis',
+                    trackId=first['id'],initialBpm=started_bpm,settledBpm=fitted_bpm)
         s.event('Opening cue verified while music played. Searching for the next compatible recording.','queue-ready')
         return order,plan,t,window
     except (BridgeError,ValueError,OSError) as exc:
@@ -276,12 +341,69 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         raise OpeningHandoffHeld(str(exc)) from exc
 
 
+def start_manual_and_prepare(session, client, order, startup, snapshot, outgoing, authorize_request, rolling):
+    from hyphy_engine.manual_opening import replace
+    from hyphy_engine.vdj_session import number
+
+    first = order[0]
+    control = snapshot['copilot']
+    folder_id = (snapshot.get('catalogFolder') or {}).get('id')
+
+    def authorize():
+        authorize_request()
+        session.check()
+        state = session.state
+        live = state['copilot']
+        if (state['id']!=snapshot['id'] or not state['active'] or state['phase']!='loading'
+                or (state.get('startup') or {}).get('id')!=startup['id'] or state.get('resumeBlocked')
+                or (session.folder or {}).get('id')!=folder_id or [row['id'] for row in state['order']]!=[first['id']]
+                or live.get('mode')!=control.get('mode') or live.get('held')
+                or live.get('selectionEpoch')!=control.get('selectionEpoch') or live.get('command')!=control.get('command')):
+            raise BridgeError('The manual handoff lost authority. Check playback before trying again.')
+
+    session.update(startup=copy.deepcopy(startup),index=0,phase='loading',
+                   message='Loading the requested opener on the other deck.')
+    reading, deck, _, _ = replace(session,client,outgoing,first,folder_id,authorize)
+    current = reading['decks'][deck-1]
+    with session.lock:
+        authorize()
+        if rolling is not None:
+            rolling.remember_manual_program(reading['decks'][outgoing['deck']-1])
+        # The new program begins at the confirmed routing change. Earlier
+        # muted proof and fading should not shorten the first on-air interval.
+        startup.update(status='analyzing',deck=deck,entryBeat=current['beatPosition'],
+                       entrySeconds=current['position'],openingId=first['id'],
+                       playingAt=reading['sampledAt'],targetBpm=current['bpm'])
+        session.active_deck=deck
+        session.state['copilot'].update(mode='leading',held=False)
+        session.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,
+                       phase='playing',mixerBaselines=copy.deepcopy(session.mixer.baselines),
+                       message=f'Playing {first["title"]}. Preparing the next handoff.')
+    session.event('The requested opener replaced the manual recording.','playing',
+                  deck=deck,manualHandoff=True,secondsToPlayback=startup['playingAt']-startup['requestedAt'])
+
+    def observe():
+        session.check()
+        sampled = session.telemetry(client)
+        current = sampled['decks'][deck-1]
+        if (current.get('id')!=first['id'] or current.get('playing') is not True
+                or abs(sampled['crossfader']-deck_rotation.crossfader_end(deck))>.02
+                or any(row.get('playing') is not False for row in sampled['decks'] if row['deck']!=deck)):
+            raise BridgeError('Playback changed after the manual handoff. Background preparation yielded.')
+        duration = number(session.read(client,'duration_ms',deck),1000,86_400_000)/1000
+        return current, duration-current['position']
+
+    return prepare_rolling_opener(session,client,snapshot,startup,order,observe,rolling)
+
+
 def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True,single=False,
-                      replaces_rejected=None,rolling=None):
+                      replaces_rejected=None,rolling=None,manual_playing=None,authorize_request=None):
     from hyphy_engine.vdj_session import NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged,number,validate_order
     s=session;snapshot=s.snapshot();order=copy.deepcopy(requested);skipped=[]
     startup={'id':startup_id or uuid.uuid4().hex,'status':'loading','requestedIds':[t['id'] for t in order],
              'requestedAt':time.time(),'skipped':skipped}
+    if manual_playing:
+        return start_manual_and_prepare(s,client,order,startup,snapshot,manual_playing,authorize_request,rolling)
     try:
         omission=None if single else preview_tail(s.availability,snapshot,order,min(2,len(order)))
         if omission:

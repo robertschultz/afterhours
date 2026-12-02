@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import Mock, patch
 from hyphy_engine.background_analysis import BackgroundAnalysis
 from hyphy_engine.catalog import locator_digest, recording_id
-from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
+from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.preparation_pool import PreparationPool
 from hyphy_engine.vdj_discovery import CatalogSearch, timed_catalog_scope
 from hyphy_engine.vdj_session import DJSession, NativeStreamRejected, TrackMetadataChanged
@@ -16,6 +17,27 @@ from hyphy_engine import cue_planner
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_ordinary_related_prefetch_continues_after_row_timeout_but_yields_at_deadline(self):
+        session = DJSession(threading.Lock())
+        job = CatalogSearch(session, ['Related Artist'], '', '', 110, 130)
+        job.related_prefetch = True
+        job.phase = 'read'
+        client = Mock()
+        with (patch.object(session.catalog,'folder',return_value={'id':'folder'}),
+              patch.object(session.catalog,'selected',side_effect=[
+                  PlaybackReadTimeout('No OSC response'), BridgeDeadlineReached('Slice ended'),
+              ]),
+              patch.object(session.catalog,'advance') as advance):
+            job.step(client)
+            advance.assert_called_once_with(client,1,send=session.send)
+            self.assertFalse(job.done)
+            self.assertEqual(job.examined,1)
+            with self.assertRaises(BridgeDeadlineReached):
+                job.step(client)
+            advance.assert_called_once()
+            self.assertEqual(job.examined,1)
+        self.assertFalse(job.seen)
+
     def test_hyphy_curator_search_only_keeps_the_matching_native_recording(self):
         session = DJSession(threading.Lock())
         now = [0.0]

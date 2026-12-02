@@ -1315,6 +1315,122 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertNotEqual(self.session.state['queuedUpdate']['rollingTrackId'], miss)
         self.assertEqual(self.session.state['queuedUpdate']['protectedIds'], [native[key]['id'] for key in ('a','b')])
 
+    def test_timed_batch_recovers_exact_measured_tempo_rejection_during_final_record(self):
+        from test_cue_planner import fixture
+
+        session = self.session
+        rows = [{**track(label), 'artist':f'Artist {label}'} for label in ('a','b','c','d')]
+        self.timed_set(['a','b'], rows=rows)
+        roller = RollingQueue()
+        roller.tick(session, 30)
+        draft = session.state['queuedUpdate']
+        playing, rejected, sibling = draft['tracks'][1:]
+        self.assertEqual(len(draft['rollingTrackIds']), 2)
+        committed = draft['protectedIds']
+        original_plan = session.state['executionPlan']
+        _, report, review = fixture()
+        measured = [{**sample, **row} for sample, row in zip(report['tracks'],draft['tracks'])]
+        measured[2]['bpm'] = 137
+        for selection, row in zip(review['selections'], measured):
+            selection['trackId'] = row['id']
+        review['transitions'] = [{**review['transitions'][0], 'fromId':committed[0],
+                                  'toId':committed[1], 'blendBeats':8}]
+        review['secondsBetweenEntries'] = 30
+        original_plan['orderIds'] = committed[:]
+        session.update(index=1, secondsPerTrack=30, analysis={**report,'tracks':measured[:2]}, aiReview=review,
+                       rollingQueue={'status':'held'})
+        draft['status'] = 'analyzing'
+        job = Mock(revision=draft['id'], done=True, error=None, result=measured[2:], cache={})
+        job.snapshot.return_value = {'message':'Both spare recordings measured.'}
+        session.native_analysis = True
+        session.background_job = job
+        peer = Mock()
+
+        session.service_background(peer, 30)
+
+        peer.assert_not_called()
+        job.close.assert_called_once_with(peer)
+        blocked = session.state['queuedUpdate']
+        self.assertEqual(blocked['status'], 'blocked')
+        self.assertIn('cannot join the protected tempo route', blocked['error'])
+        self.assertEqual(blocked['measuredFitMissId'], rejected['id'])
+        self.assertGreater(session.final_preparation_runway(playing,1,{'position':70}), 30)
+        edition = {**rejected, 'id':'virtualdj:'+locator_digest('rejected edit'),
+                   'title':rejected['title']+' (Extended Mix)', 'remix':'Extended Mix',
+                   'engine':{**rejected['engine'],'selection_id':locator_digest('rejected edit')}}
+        session.state['candidates'].append(edition)
+        session.catalog_job.seen.add(edition['id'])
+
+        roller.tick(session, 30)
+
+        replacement = session.state['queuedUpdate']
+        self.assertEqual(replacement['protectedIds'], committed)
+        self.assertEqual(replacement['rollingTrackId'], sibling['id'])
+        self.assertEqual([row['id'] for row in replacement['tracks'][2:]], [sibling['id']])
+        self.assertEqual(roller.measured_fit_misses, {rejected['id']})
+        self.assertFalse(roller.missed)
+        self.assertEqual([row['id'] for row in session.state['order']], committed)
+        self.assertIs(session.state['executionPlan'], original_plan)
+
+        session.update(queuedUpdate=None, candidates=[*session.state['order'], rejected],
+                       executionPlan={**original_plan, 'id':'different route'})
+        roller.tick(session, 30)
+        self.assertFalse(roller.measured_fit_misses)
+        self.assertFalse(roller.measured_fit_works)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'], rejected['id'])
+
+    def test_timed_batch_keeps_a_pinned_sibling_or_an_unattributed_failure(self):
+        for reason in ('pinned sibling','protected rejection','generic error'):
+            with self.subTest(reason=reason):
+                session = self.session
+                session.update(active=False, queuedUpdate=None, setPins=[])
+                self.timed_set(['a','b'])
+                roller = RollingQueue()
+                roller.tick(session, 30)
+                pending = session.state['queuedUpdate']
+                protected, rejected, sibling = pending['tracks'][1:]
+                if reason == 'pinned sibling':
+                    session.update(setPins=[sibling['id']])
+                failure = (ValueError(reason) if reason == 'generic error' else tempo_planner.TempoRouteError(
+                    protected if reason == 'protected rejection' else rejected, reason))
+                job = Mock(revision=pending['id'], done=True, error=None, result=[rejected,sibling], cache={})
+                job.snapshot.return_value = {'message':'Both spare recordings measured.'}
+                session.native_analysis = True
+                session.background_job = job
+                with patch.object(session,'fit_background_tracks',side_effect=failure):
+                    session.service_background(Mock(), 30)
+                roller.tick(session, 30)
+                held = session.state['queuedUpdate']
+                self.assertEqual(held['id'], pending['id'])
+                self.assertEqual(held['status'], 'blocked')
+                self.assertNotIn('measuredFitMissId', held)
+
+    def test_timed_single_draft_does_not_blame_its_track_for_a_generic_fit_error(self):
+        session = self.session
+        rows = [{**track(label),'artist':f'Artist {label}'} for label in 'abc']
+        self.timed_set(['a','b'],rows=rows)
+        roller = RollingQueue()
+        roller.tick(session,30)
+        pending = session.state['queuedUpdate']
+        rejected = pending['tracks'][-1]
+        self.assertEqual(pending['rollingTrackId'],rejected['id'])
+        self.assertEqual(len(pending['tracks']),len(pending['protectedIds'])+1)
+        job = Mock(revision=pending['id'],done=True,error=None,result=[rejected],cache={})
+        job.snapshot.return_value = {'message':'Spare recording measured.'}
+        session.native_analysis = True
+        session.background_job = job
+        error = 'The protected queue changed during background preparation.'
+
+        with patch.object(session,'fit_background_tracks',side_effect=ValueError(error)):
+            session.service_background(Mock(),30)
+        roller.tick(session,30)
+
+        held = session.state['queuedUpdate']
+        self.assertEqual((held['id'],held['status'],held['error']),(pending['id'],'blocked',error))
+        self.assertNotIn('measuredFitMissId',held)
+        self.assertFalse(roller.measured_fit_misses)
+        self.assertFalse(roller.measured_fit_works)
+
     def test_ordinary_phrase_refill_replaces_only_a_measured_route_failure(self):
         self.session.plan(['a', 'b'])
         self.session.update(index=1, active=True, phase='playing', rollingQueue={'status': 'ready'},
@@ -2139,6 +2255,32 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['d']['id'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_distinct_refill_excludes_the_exact_manual_program_and_its_other_edition(self):
+        rows=[{**track(key),'title':title,'artist':artist,'genre':'Funky House','duration':300}
+              for key,title,artist in (
+                  ('a','New claimed opener','Opener'),('b','Ready follow-up','Prepared'),
+                  ('c','Manual record','Manual artist'),('d','Manual record (Extended Mix)','Manual artist'),
+                  ('e','Different work','Different artist'))]
+        for index,row in enumerate(rows,1):
+            row['catalog']={'provider':'beatport','track_id':str(index)}
+            row['engine']={'selection_id':locator_digest(f'netsearch://bp{index}')}
+        rows[3]['remix']='Extended Mix'
+        native=self.timed_set(['a','b'],rows=rows,seen=['c','d','e'],index=1)
+        self.session.update(curatorOpeningGenres=['funky house'],entryCadence=[30,60])
+        roller=RollingQueue(Mock(enabled=True,hints=Mock(return_value=()),pending_hints=Mock(return_value=False)))
+        roller.remember_manual_program(native['c'])
+        self.assertTrue(roller.repeats_manual_program({'id':'virtualdj:'+locator_digest('netsearch://ap77'),
+            'title':'Manual record','artist':'Manual artist','catalog':{'provider':'apple-music','track_id':'77'}}))
+        accepts=roller.fresh_native_supply(self.session.state,self.session.state['order'],'house',
+                                          self.session.folder['id'],self.session.loader.namespace)
+        self.assertEqual([key for key in 'cde' if accepts(native[key])],['e'])
+        order=[native[k]['id'] for k in 'ab']
+        self.session.state['executionPlan']['orderIds']=order
+        roller.tick(self.session,35,tail_runway=35)
+        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],native['e']['id'])
+        self.assertEqual([row['id'] for row in self.session.state['order']],order)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_disco_reuses_verified_composite_tags_without_artist_or_work_repeats(self):
         composite = 'Nu Disco / Disco'
         rows = []
@@ -2334,6 +2476,87 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(draft['protectedIds'],[native[key]['id'] for key in 'ab'])
         self.assertEqual(roller.native_genre_anchors(session.state['order'],session.folder['id'],
                      'beatport',('funky house',)),['', '', 'DJ Dan', 'WhiteNoize', 'Opener'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_timed_genre_page_can_pass_one_unreadable_row_and_admit_next_native_recording(self):
+        rows = [{**track(key),'artist':f'Artist {key}','genre':'Funky House','duration':300,
+                 'catalog':{'provider':'beatport','track_id':str(number)},
+                 'engine':{'selection_id':locator_digest(f'netsearch://bp{number}')}}
+                for number,key in enumerate('abc',1)]
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        session.update(curatorOpeningGenres=['funky house'])
+        roller = RollingQueue(Mock(enabled=True,hints=Mock(return_value=())))
+        roller.tick(session,35)
+        page = session.catalog_job
+        page.phase = 'settle'
+        client = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
+        selected = {'id':native['c']['engine']['selection_id'], 'artist':native['c']['artist'],
+                    'folder':session.folder, 'metadata':native['c']}
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'count',return_value=3),
+              patch.object(session.catalog,'selected',side_effect=[PlaybackReadTimeout('No OSC response'), selected]),
+              patch.object(session,'send') as send):
+            for _ in range(4):
+                session.service_catalog(client,35)
+            self.assertEqual([call.args[1] for call in send.call_args_list],
+                             ["browser_window 'songs' & browser_scroll 'top'", 'browser_scroll +1'])
+        self.assertEqual(page.seen,{native['c']['id']})
+        self.assertEqual(page.examined,2)
+        self.assertTrue(page.done)
+        self.assertIsNone(page.genre_page_unavailable)
+        roller.tick(session,35)
+        draft = session.state['queuedUpdate']
+        self.assertEqual(draft['rollingTrackId'],native['c']['id'])
+        self.assertEqual(draft['protectedIds'],[native[key]['id'] for key in 'ab'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_empty_exact_lookups_release_next_page_without_global_cooldown(self):
+        rows = [{**track(key),'artist':f'Artist {key}','genre':'Funky House','duration':300,
+                 'catalog':{'provider':'beatport','track_id':str(number)},
+                 'engine':{'selection_id':locator_digest(f'netsearch://bp{number}')}}
+                for number,key in enumerate('ab',1)]
+        rows[1]['label'] = 'Verified Label'
+        self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        session.update(curatorOpeningGenres=['funky house'])
+        lead = {'artist':'Public Artist','title':'Empty Title','genres':['Funky House']}
+        curator = Mock(enabled=True,hints=Mock(return_value=(lead,)))
+        roller = RollingQueue(curator)
+        roller.timed_scope = timed_catalog_scope(session.snapshot(),session.folder)
+        roller.exact_native_misses = 2
+        roller.tick(session,35)
+        page = session.catalog_job
+        self.assertEqual(page.terms,['funky house'])
+        page.phase = 'read'
+        client = Mock(catalog_step_budget=Mock(side_effect=lambda _:nullcontext()))
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'selected',side_effect=PlaybackReadTimeout('No OSC response'))):
+            session.service_catalog(client,35)
+        self.assertTrue(page.done)
+        self.assertEqual(session.state['events'][-1]['nativePage']['phase'],'read')
+        self.assertEqual(session.state['events'][-1]['nativePage']['offset'],0)
+        roller.tick(session,35)
+        exact = session.catalog_job
+        self.assertEqual(exact.terms,['Public Artist Empty Title'])
+        clock = [4.]
+        exact.clock = lambda:clock[0]
+        exact.deadline = 12.
+        exact.phase = 'settle'
+        with (patch.object(session.catalog,'folder',return_value=session.folder),
+              patch.object(session.catalog,'count',return_value=0) as count,
+              patch.object(session.catalog,'selected') as selected,
+              patch.object(session.catalog,'reset') as reset):
+            session.service_catalog(client,35)
+            clock[0] += .25
+            session.service_catalog(client,35)
+            self.assertEqual(count.call_count,2)
+            selected.assert_not_called()
+            reset.assert_not_called()
+        self.assertTrue(exact.exact_empty_results)
+        self.assertTrue(exact.done)
+        roller.tick(session,35)
+        self.assertEqual(session.catalog_job.terms,['Verified Label'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_timed_artist_tail_pages_verified_style_when_exact_leads_run_out(self):
@@ -3745,7 +3968,8 @@ class QueuePlanningTests(unittest.TestCase):
         job.result = [first, second]
         job.cache = {}
         job.snapshot.return_value = {'message':'Both tracks have measured cues.'}
-        with patch.object(self.session, 'fit_background_tracks', side_effect=ValueError('No protected tempo route')):
+        failure = tempo_planner.TempoRouteError(second,'No protected tempo route')
+        with patch.object(self.session,'fit_background_tracks',side_effect=failure):
             self.session.service_background(Mock(), 24)
         self.assertEqual(self.session.state['queuedUpdate']['measuredFitMissId'], second['id'])
         self.assertEqual([track['id'] for track in self.session.state['order']], [native['a']['id'],native['b']['id'],first['id']])

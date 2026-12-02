@@ -2,6 +2,7 @@
 import copy
 from contextlib import nullcontext
 import re
+from sqlite3 import Error as CrateError
 import time
 from hyphy_engine import dj_settings
 from hyphy_engine.audio_analysis import exceeds_scan_duration
@@ -10,6 +11,7 @@ from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.native_sources import exact_native_catalog_reference
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS
+from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.playback_requests import named_recording
 
 
@@ -19,6 +21,7 @@ RELATED_PREFETCH_YIELD_SECONDS = 20
 CATALOG_RETRY_DELAYS = (1, 2, 4)
 SERVICE_ROOT_NAVIGATION_SECONDS = .8
 OPENING_GENRE_RECOVERY_ROWS = 8
+CACHED_OPENING_SECONDS = 5
 GENRE_PAGE_EMPTY_RECHECK_SECONDS = .2
 
 
@@ -82,7 +85,7 @@ class CatalogSearch:
     def __init__(self, session, terms, artist, genre, bpm_min, bpm_max, clock=time.monotonic, recheck_missing=False,
                  external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
                  opening_ready=None, search_services=False, opening_match=False, opening_pick=None,
-                 opening_picks=(), opening_recovery=None):
+                 opening_picks=(), opening_recovery=None, opening_exclude_id=None, opening_previous_order=None):
         self.session=session;self.terms=terms;self.clock=clock;self.folder=None
         self.external_request_id=external_request_id;self.authorize=authorize;self.external_finish=finish
         self.opening_nonce=opening_nonce;self.required_folder=required_folder
@@ -100,6 +103,9 @@ class CatalogSearch:
         self.opening_pick=opening_pick
         self.opening_picks=opening_picks
         self.opening_recovery=opening_recovery
+        self.cached_opening_deadline=None
+        self.opening_exclude_id=opening_exclude_id
+        self.opening_previous_order=opening_previous_order
         self.recovery_rows=None
         self.first_playable=None
         self.service_opening_found=False
@@ -126,6 +132,9 @@ class CatalogSearch:
         self.genre_page_exhausted = False
         self.genre_page_unavailable = None
         self.genre_page_credits = set()
+        self.genre_page_visible_rows = None
+        self.genre_page_skipped_row = False
+        self.exact_empty_results = False
         self.related_prefetch = None
         self.related_prefetch_running = False
         self.related_witnesses = {}
@@ -168,15 +177,18 @@ class CatalogSearch:
         return (artist_matches and normalized(track.get('title')) == title
                 and (not version or normalized(track.get('remix')) == version))
 
+    def timed_opening_genre_probe(self):
+        return self.timed_scope is not None and getattr(self, 'opening_genre_catalog', False) is True
+
     def timed_opening_genre_page(self):
-        return (self.timed_scope is not None and self.genre_page is not None
-                and getattr(self, 'opening_genre_catalog', False) is True)
+        return self.genre_page is not None and self.timed_opening_genre_probe()
 
     def finish_unavailable_genre_page(self, *, timed_out):
         self.genre_page_unavailable = self.phase, self.clock()
         message = ('The native catalog page timed out. Checking other scoped leads.' if timed_out else
                    'The native catalog page is temporarily unavailable. Checking other scoped leads.')
-        self.finish(message)
+        self.finish(message, nativePage={'query':self.terms[self.term_index], 'phase':self.phase,
+                                         'offset':self.position, 'visibleRows':self.genre_page_visible_rows})
 
     def publish(self,status,message):
         found = self.related_witnesses if self.related_prefetch else self.seen
@@ -188,7 +200,8 @@ class CatalogSearch:
             'examined':self.examined,'added':self.added,'matched':self.matched,'latest':self.latest,
             'foundIds':list(self.opening_found) if self.opening_ready else sorted(found)[:32],
             **({'firstPlayableId':self.first_playable} if self.first_playable else {}),
-            **({'openingRecovery':'native-genre'} if self.recovery_rows is not None else {}),
+            **({'openingRecovery':'cached-native-genre'} if self.cached_opening_deadline is not None else
+               {'openingRecovery':'native-genre'} if self.recovery_rows is not None else {}),
             **({'unavailablePagePhase':self.genre_page_unavailable[0]} if self.genre_page_unavailable else {}),
             'message':message,'updated':time.time()})
         if self.external_finish and status in ('complete','error'):
@@ -196,12 +209,13 @@ class CatalogSearch:
                 'The engine recorded the catalog search outcome.',
                 'engine-confirmed' if status=='complete' else 'discovery-failed')
 
-    def finish(self,message=None):
+    def finish(self,message=None,**evidence):
         self.done=True
         if self.related_prefetch and message is None:
             message = f'Related-artist search verified {self.matched} exact catalog matches.'
         self.publish('complete',message or f'{self.added} new recordings added to the crate.')
-        self.session.event(message or f'Crate search finished: {self.added} new recordings. Existing queue kept.','catalog')
+        self.session.event(message or f'Crate search finished: {self.added} new recordings. Existing queue kept.',
+                           'catalog',**evidence)
 
     def resume_search(self):
         # Preloading may use a different browser search on the same engine.
@@ -209,6 +223,7 @@ class CatalogSearch:
         if not self.done:
             self.phase='begin';self.position=self.genre_page_next if self.genre_page else 0
             self.last_id=None;self.repeated=0
+            self.genre_page_visible_rows=None
 
     def retry_catalog(self):
         """Back off only for an adapter-confirmed metadata outage."""
@@ -251,10 +266,15 @@ class CatalogSearch:
 
     def next_ranked_opening_search(self):
         """Try the current lead in each service before moving to a lower rank."""
-        self.service_index += 1
-        if self.service_index == len(self.service_roots):
-            self.service_index = 0
-            self.term_index += 1
+        if self.cached_opening_deadline is not None:
+            self.cached_opening_deadline = None
+            self.terms = self.terms[1:]
+            self.opening_picks = self.opening_picks[1:]
+        else:
+            self.service_index += 1
+            if self.service_index == len(self.service_roots):
+                self.service_index = 0
+                self.term_index += 1
         if self.term_index == len(self.terms):
             if self.opening_recovery is None or self.first_verified_root is None:
                 self.finish('No proposed opening recording was verified in the available VirtualDJ services.')
@@ -268,6 +288,23 @@ class CatalogSearch:
         self.last_id = None
         if self.recovery_rows is not None:
             self.publish('searching','The opening shortlist was unavailable. Checking verified recordings in the requested genre.')
+
+    def prefer_cached_opening(self, root, now):
+        recovery = self.opening_recovery
+        if recovery is None or self.term_index!=0:
+            return False
+        session = self.session
+        try:
+            track = recovery.cached_pick(session.crate,root['id'],root['provider'],session.availability)
+            query = session.catalog.keywords(track['title'],track['artist']) if track else None
+        except (CrateError, OSError, ValueError):
+            return False  # A missing cache must not change normal discovery.
+        if not query or len(query)>160 or ';' in query:
+            return False
+        self.terms = [query,*self.terms]
+        self.opening_picks = (lambda row: row['id']==track['id'] and recovery.accepts(row,cached=True), *self.opening_picks)
+        self.cached_opening_deadline = min(self.deadline,now+CACHED_OPENING_SECONDS)
+        return True
 
     def finish_opening_recovery(self):
         self.first_playable = self.opening_recovery.pick(tuple(self.recovery_rows.values()))
@@ -287,7 +324,8 @@ class CatalogSearch:
             if self.opening_picks:
                 raise BridgeError('No supported VirtualDJ service root could be verified. Check that a music service is enabled.')
             return False
-        if self.session.state.get('order'):
+        order=tuple(track['id'] for track in self.session.state.get('order',()))
+        if order != (self.opening_previous_order or ()):
             raise BridgeError('The queue changed before the new catalog search. The prepared queue was kept.')
         root=self.service_roots[self.service_index]
         if self.service_navigation is None and current['id']!=self.service_origin:
@@ -298,6 +336,8 @@ class CatalogSearch:
             self.service_searched=True
             if self.first_verified_root is None:
                 self.first_verified_root=self.service_index
+                if self.prefer_cached_opening(root,now):
+                    return True  # Recheck the live root after the cache read.
             return False
         if self.service_navigation is None:
             catalog.go_to_root(client,root,send=send)
@@ -357,6 +397,9 @@ class CatalogSearch:
                 elif self.retry_at is None:self.finish('Search window ended. Keeping the recordings already found.')
                 else:self.catalog_unavailable()
                 return
+            if self.cached_opening_deadline is not None and now>=self.cached_opening_deadline:
+                self.next_ranked_opening_search()
+                return
             if self.retry_at is not None:
                 if now<self.retry_at:return
                 self.retry_at=None
@@ -374,6 +417,24 @@ class CatalogSearch:
                 return s.send(client, script)
 
         browser_send = send if scoped else s.send
+
+        def abandon_cached_probe():
+            if self.cached_opening_deadline is None:
+                return False
+            with guard:
+                authorize()
+                self.next_ranked_opening_search()
+            return True
+
+        def browser_step(operation, *args):
+            try:
+                operation(client,*args,send=browser_send)
+            except (CatalogTemporarilyUnavailable, BridgeDeadlineReached, PlaybackReadTimeout):
+                if not abandon_cached_probe():
+                    raise
+                return False
+            return True
+
         if self.search_services and self.folder is None and self.select_service_root(client,current_folder,now,browser_send):
             return
         if self.folder is None:
@@ -381,7 +442,8 @@ class CatalogSearch:
             # Explicit Catalog search adopts the source the operator selected.
             # Automatic set expansion keeps its existing source binding. Every
             # later load still revalidates the exact opaque recording identity.
-            if s.folder and s.folder['id']!=self.folder['id'] and s.snapshot()['order'] and not self.recheck_missing:
+            if (s.folder and s.folder['id']!=self.folder['id'] and s.snapshot()['order']
+                    and self.opening_previous_order is None and not self.recheck_missing):
                 raise BridgeError('Catalog folder changed. The playing queue was kept.')
             with guard:
                 if scoped:authorize()
@@ -391,20 +453,22 @@ class CatalogSearch:
         term=self.terms[self.term_index]
         if self.phase=='begin':
             self.latest=None
-            s.catalog.search(client, term, send=browser_send);self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
+            if not browser_step(s.catalog.search,term):return
+            self.ready_at=now+s.catalog.settle_seconds;self.phase='settle'
             with guard:
                 if scoped:authorize()
                 source = f' in the full {self.service_roots[self.service_index]["name"]} catalog' if self.service_roots else ''
                 self.publish('searching',f'Looking for {term}{source}. Keeping the current queue.')
             return
         if self.phase in ('settle', 'confirm-page-size'):
-            if self.timed_opening_genre_page():
+            if self.timed_opening_genre_probe():
                 try:
                     visible = s.catalog.count(client,query=s.q)
                 except (BridgeDeadlineReached, CatalogTemporarilyUnavailable):
                     raise
                 except BridgeError:
                     visible = None
+                self.genre_page_visible_rows = visible if type(visible) is int else None
                 if type(visible) is int and visible <= self.position:
                     # A provider can briefly report zero before search results
                     # appear. Confirm the result window before declaring it empty.
@@ -414,23 +478,46 @@ class CatalogSearch:
                         return
                     with guard:
                         authorize()
-                        self.genre_page_exhausted = True
-                        self.finish('The current catalog search has no further rows.')
+                        if self.genre_page:
+                            self.genre_page_exhausted = True
+                            self.finish('The current catalog search has no further rows.')
+                        else:
+                            self.exact_empty_results = True
+                            self.finish('The native catalog returned no rows for this exact lookup.')
                     return
-            s.catalog.reset(client,send=browser_send)
-            self.phase='seek' if self.genre_page and self.position else 'read'
+            if browser_step(s.catalog.reset):
+                self.phase='seek' if self.genre_page and self.position else 'read'
             return
         if self.phase=='seek':
-            s.catalog.advance(client,self.position,send=browser_send);self.phase='read';return
+            if browser_step(s.catalog.advance,self.position):self.phase='read'
+            return
+        if self.phase=='skip-unreadable-row':
+            s.catalog.advance(client,1,send=browser_send)
+            self.position+=1
+            self.genre_page_next=self.position
+            self.phase='read'
+            return
         with guard:
             if scoped:authorize()
         empty_row = False
         try:
             selected = s.catalog.selected(client, True)
             empty_row = selected is None
-        except CatalogTemporarilyUnavailable:raise
-        except BridgeDeadlineReached:
-            if self.related_prefetch or self.genre_page or exact_peer:
+        except CatalogTemporarilyUnavailable:
+            if abandon_cached_probe():return
+            raise
+        except (BridgeDeadlineReached, PlaybackReadTimeout) as error:
+            if abandon_cached_probe():return
+            visible = self.genre_page_visible_rows
+            if (isinstance(error,PlaybackReadTimeout) and self.timed_opening_genre_page() and not self.genre_page_skipped_row
+                    and visible is not None and self.position + 1 < visible):
+                # No track identity was verified. Spend one bounded slice on
+                # the next row only when this exact query proved one exists.
+                self.genre_page_skipped_row=True
+                self.examined+=1
+                self.phase='skip-unreadable-row'
+                return
+            if self.genre_page or exact_peer or (self.related_prefetch and isinstance(error,BridgeDeadlineReached)):
                 raise
             selected=None
         except BridgeError:
@@ -458,10 +545,14 @@ class CatalogSearch:
             if matches and self.timed_reserve_scope:
                 matches = (selected['id'] == (track.get('engine') or {}).get('selection_id')
                            and selected.get('detail_read_complete') is not False)
-            if matches and self.recovery_rows is not None:
+            if self.opening_exclude_id and track.get('id')==self.opening_exclude_id:
+                matches=False
+            if matches and (self.recovery_rows is not None or self.cached_opening_deadline is not None):
                 engine = track.get('engine') or {}
                 matches = (selected['id']==engine.get('selection_id') and engine.get('folder_id')==self.folder['id']
-                           and selected.get('detail_read_complete') is not False and self.opening_recovery.accepts(track))
+                           and selected.get('detail_read_complete') is not False
+                           and (self.opening_picks[self.term_index](track) if self.cached_opening_deadline is not None
+                                else self.opening_recovery.accepts(track)))
             elif matches and self.opening_picks:
                 matches = (exact_native_catalog_reference(track['id'], track.get('catalog'))
                            and self.opening_picks[self.term_index](track))
@@ -483,6 +574,9 @@ class CatalogSearch:
             if (self.opening_ready or self.opening_picks) and self.clock()>=self.deadline:
                 if self.recovery_rows is not None:self.finish_opening_recovery()
                 else:self.finish('Search window ended. Keeping the recordings already found.')
+                return
+            if self.cached_opening_deadline is not None and self.clock()>=self.cached_opening_deadline:
+                self.next_ranked_opening_search()
                 return
             self.examined+=1
             repeated_page_row = False
@@ -583,7 +677,7 @@ class CatalogSearch:
                         return
                 self.phase='begin'
                 return
-        s.catalog.advance(client, 1, send=browser_send)
+        browser_step(s.catalog.advance,1)
 
 
 class CrateDig:

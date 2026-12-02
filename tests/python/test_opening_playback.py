@@ -13,7 +13,9 @@ from hyphy_engine.background_analysis import BackgroundAnalysis
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.native_recording import ExactRecording
-from hyphy_engine.opening_playback import OpeningHandoffHeld,measured_plan,start_and_prepare
+from hyphy_engine.opening_playback import (
+    OpeningHandoffHeld, measured_plan, prepare_rolling_opener, start_and_prepare, start_manual_and_prepare,
+)
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.vdj_discovery import CatalogSearch
 from test_analysis_cleanup import CleanupPeer
@@ -24,6 +26,27 @@ from hyphy_engine.vdj_session import Cancelled,DJSession,TrackMetadataChanged
 
 
 class OpeningTests(unittest.TestCase):
+    def test_manual_cadence_anchors_to_the_confirmed_program_clock(self):
+        session=DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        order=[{'id':'opener','title':'Requested opener'}]
+        session.folder={'id':identity('beatport:'),'name':'Beatport'}
+        session.restore_lead_mode('off')
+        session.update(active=True,order=order,phase='loading')
+        session.mixer=Mock(baselines={2:{'level':.7}})
+        old={'deck':1,'id':'old','title':'Previously heard','artist':'Manual artist','playing':False}
+        reading={'sampledAt':102.4,'decks':[old,
+            {'deck':2,'id':'opener','playing':True,'beatPosition':8.2,'position':4.35,'bpm':120}]}
+        startup={'id':'manual-fixture','requestedAt':95}
+        rolling=Mock()
+        with (patch('hyphy_engine.manual_opening.replace',return_value=(reading,2,0,0)),
+              patch('hyphy_engine.opening_playback.prepare_rolling_opener') as prepare):
+            start_manual_and_prepare(session,object(),order,startup,session.snapshot(),{'deck':1},lambda:None,rolling)
+        self.assertEqual((session.state['startedAt'],startup['entryBeat'],startup['entrySeconds']), (102.4,8.2,4.35))
+        self.assertEqual(prepare.call_args.args[3]['entryBeat'],8.2)
+        self.assertEqual(session.active_deck,2)
+        rolling.remember_manual_program.assert_called_once_with(old)
+
     def setup_session(self):
         _,report,_=fixture(3)
         order=copy.deepcopy(report['tracks'])
@@ -1002,6 +1025,91 @@ class OpeningTests(unittest.TestCase):
                 session.start_rolling_opening(first['id'],startup_id='a'*32,**options)
         self.assertEqual(session.snapshot()['order'],[])
         self.assertEqual(trace,[])
+
+    def test_single_opening_accepts_only_a_small_measured_native_tempo_settlement(self):
+        initial_bpm = 112.63887786865234
+        settled_bpm = 112.41397094726562
+        for outcome in ('settlement','right deck settlement','operator pitch','late pitch','mismatched spare','changed recording',
+                        'operator loop','stalled playhead','large change','early forward seek',
+                        'late forward seek','late backward seek'):
+            with self.subTest(outcome=outcome):
+                _, report, _=fixture(1)
+                measured = report['tracks'][0]
+                exact = identity('netsearch://ap401961622')
+                live_bpm = 111.9 if outcome=='large change' else settled_bpm
+                measured.update(id='virtualdj:'+exact,bpm=live_bpm,engine={'selection_id':exact})
+                if outcome=='mismatched spare':
+                    measured['bpm'] += .1
+                cue = measured['cueCandidates'][0]
+                cue.update(entryBeat=0,entrySeconds=0,exitBeat=112,endBeat=144,
+                           exitSeconds=112*60/settled_bpm,endSeconds=144*60/settled_bpm)
+                order = [{**measured,'bpm':initial_bpm}]
+                session = DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                startup = {'id':'opening','status':'analyzing','playingAt':1.,'entryBeat':0.,
+                           'entrySeconds':0.,'targetBpm':initial_bpm}
+                opening_deck=2 if outcome=='right deck settlement' else 1
+                if opening_deck==2:
+                    startup['deck']=opening_deck
+                session.state['copilot'].update(mode='leading',held=False)
+                session.update(order=order,active=True,phase='playing',startedAt=1.,startup=startup.copy(),
+                               rollingQueue={'status':'ready'},entryCadence=[60,30],secondsPerTrack=30)
+                observations = []
+
+                def observe():
+                    sample = len(observations)
+                    beat_step = .25 * sample
+                    position_step = beat_step * 60 / live_bpm
+                    if outcome=='stalled playhead':
+                        beat_step = position_step = 0
+                    if (outcome=='early forward seek' and sample==1
+                            or outcome=='late forward seek' and sample==2):
+                        beat_step, position_step = 16, 16 * 60 / live_bpm
+                    if outcome=='late backward seek' and sample==2:
+                        beat_step, position_step = -9.25, -4.75
+                    reading = {'deck':opening_deck,'id':measured['id'],'playing':True,'bpm':live_bpm,
+                               'beatPosition':60.5+beat_step,'position':52.6+position_step}
+                    observations.append(reading)
+                    session.update(telemetry={'decks':[reading],'crossfader':float(opening_deck-1)})
+                    return reading, 190.
+
+                def read(_client,field,deck):
+                    self.assertEqual(deck,opening_deck)
+                    values = {'original_bpm':live_bpm,'playing':True,'loop_active':outcome=='operator loop',
+                              'selection_id':identity('different track') if outcome=='changed recording' else exact,
+                              'pitch_slider':.503 if (outcome=='operator pitch'
+                                                     or outcome=='late pitch' and len(observations)>=2) else .5}
+                    return values[field]
+
+                job = Mock(done=True,error=None,cache={},result=[measured],
+                           snapshot=Mock(return_value={'message':'Exact recording measured.'}))
+                client = Mock()
+                with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',return_value=job),
+                      patch('hyphy_engine.cue_planner.verify_receipts'),
+                      patch.object(session,'read',side_effect=read),
+                      patch.object(session,'send') as send,
+                      patch.object(session,'sleep')):
+                    if outcome in ('settlement','right deck settlement'):
+                        _, plan, _, window = prepare_rolling_opener(
+                            session,client,session.snapshot(),startup,order,observe,None)
+                        self.assertEqual(plan['targetBpm'],settled_bpm)
+                        self.assertEqual(plan['tempoSchedule'][0]['fromBpm'],settled_bpm)
+                        self.assertTrue(plan['applied'])
+                        self.assertEqual(window['entryBeat'],0)
+                        self.assertEqual(session.state['startup']['status'],'ready')
+                        self.assertEqual(session.state['startup']['targetBpm'],settled_bpm)
+                        self.assertEqual(len(observations),3)
+                    else:
+                        reason = ('opening playhead did not advance continuously'
+                                  if 'seek' in outcome or outcome=='stalled playhead' else 'Opening tempo changed')
+                        with self.assertRaisesRegex(OpeningHandoffHeld,reason):
+                            prepare_rolling_opener(session,client,session.snapshot(),startup,order,observe,None)
+                        self.assertEqual(session.state['startup']['status'],'handoff-held')
+                        self.assertEqual(session.state['startup']['targetBpm'],initial_bpm)
+                        self.assertIsNone(session.state['executionPlan'])
+                    send.assert_not_called()
+                    client.assert_not_called()
+                self.assertTrue(session.state['telemetry']['decks'][0]['playing'])
 
     def test_curated_opening_binds_optional_cadence_before_start(self):
         for value, expected in (('', None), ('30, 60', [30, 60]), ('20,60', None), ('bad', None)):

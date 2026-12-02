@@ -72,11 +72,21 @@ def automatic_scan_miss(state):
     queued = state.get('queuedUpdate') or {}
     exact_miss = queued.get('durationMissId') or queued.get('metadataMissId') or queued.get('exactLoadMissId')
     miss = exact_miss or (not state.get('entryCadence') and queued.get('endMarkerMissId'))
+    return _automatic_failure_choice(state, queued, miss, keep_siblings=bool(exact_miss))
+
+
+def automatic_measured_fit_miss(state):
+    """Return a measured rejection only when the entire draft can be reranked."""
+    queued = state.get('queuedUpdate') or {}
+    return _automatic_failure_choice(state, queued, queued.get('measuredFitMissId'), keep_siblings=True)
+
+
+def _automatic_failure_choice(state, queued, miss, *, keep_siblings):
     copilot = state.get('copilot') or {}
     if (queued.get('status') != 'blocked' or state.get('resumeBlocked') or copilot.get('held')
             or copilot.get('mode') == 'off' or (copilot.get('command') or {}).get('status') == 'pending'):
         return None
-    return miss if unprotected_automatic_choice(state, queued, miss, keep_siblings=bool(exact_miss)) else None
+    return miss if unprotected_automatic_choice(state, queued, miss, keep_siblings=keep_siblings) else None
 
 
 def ordinary_tail_scope(state, folder):

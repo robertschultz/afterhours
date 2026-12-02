@@ -53,7 +53,8 @@ from hyphy_engine.vdj_discovery import (CatalogSearch, RollingCatalogRevoked, RE
                                         timed_catalog_scope, timed_refill_allowed, timed_reserve_scope, timed_scope_matches)
 from hyphy_engine.recording_availability import RecordingAvailability, ProviderPreviewRestricted, PREVIEW_ONLY
 from hyphy_engine.queue_eligibility import (
-    automatic_scan_miss, ordinary_tail_draft_authorized, unprotected_automatic_choice, preview_tail, preview_failure,
+    automatic_measured_fit_miss, automatic_scan_miss, ordinary_tail_draft_authorized, unprotected_automatic_choice,
+    preview_tail, preview_failure,
     QueueEligibilityHeld, require_distinct_artist_additions, skipped_message,
 )
 
@@ -586,6 +587,21 @@ class DJSession:
                     raise ValueError(f'{self.backend_name} could not confirm that all decks are paused. Check the decks and try again.') from error
                 if playing:
                     raise ValueError(f'{self.backend_name} is playing under manual control. Pause playback before starting a new set.')
+        finally:
+            self.control_lock.release()
+
+    def capture_manual_opening(self, expected):
+        """Confirm the manual deck and its target before a catalog search."""
+        from hyphy_engine.manual_opening import capture
+
+        if not self.control_lock.acquire(timeout=.35):
+            raise ValueError(f'{self.backend_name} is busy. Try the set again after its current check.')
+        try:
+            with self.lock, self.connect(timeout=.45,budget_seconds=3) as client:
+                if (self.state['active'] or dj_settings.lead(self.state) not in ('off','all')
+                        or self.state.get('resumeBlocked') or self.worker and self.worker.is_alive()):
+                    raise ValueError('The booth changed before the manual handoff could be checked.')
+                return capture(self,client,expected)
         finally:
             self.control_lock.release()
 
@@ -2411,7 +2427,7 @@ class DJSession:
     def discover_more(self, query, artist='', genre='', bpm_min=40, bpm_max=300, recheck_missing=False,
                       external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
                       opening_ready=None, search_services=False, opening_match=False, opening_pick=None,
-                      opening_shortlist=(), opening_recovery=None):
+                      opening_shortlist=(), opening_recovery=None, manual_playing=None):
         # Curator may suggest exact search leads but never supplies a recording
         # handle. Keep these ordered separately from ordinary catalog requests.
         if opening_recovery is not None and (not opening_shortlist
@@ -2435,7 +2451,11 @@ class DJSession:
         if any(type(v) not in (int,float) or not math.isfinite(v) for v in (bpm_min,bpm_max)) or not 40<=bpm_min<=bpm_max<=300:
             raise ValueError('Choose a tempo range from 40 to 300 BPM.')
         with self.lock:
-            if opening_shortlist and (self.state['active'] or self.state['order']):
+            if manual_playing and (not opening_shortlist or dj_settings.lead(self.state) not in ('off','all')
+                    or self.state['active'] or self.state.get('resumeBlocked')
+                    or playback_requests.manual_playing_scope(self.state)!=manual_playing):
+                raise ValueError('The manual deck changed before the opening search. No playback was changed.')
+            if opening_shortlist and (self.state['active'] or (self.state['order'] and not manual_playing)):
                 raise ValueError('An opening shortlist needs an idle booth with no selected queue.')
             job = self.catalog_job
             if (isinstance(getattr(job,'related_prefetch',None),RelatedArtist) and not job.done
@@ -2446,9 +2466,12 @@ class DJSession:
                               external_request_id=external_request_id,authorize=authorize,finish=finish,
                               opening_nonce=opening_nonce,required_folder=required_folder,opening_ready=opening_ready,
                               search_services=(search_services and required_folder is None
-                                               and not self.state['active'] and not self.state['order']),
+                                               and not self.state['active'] and (manual_playing or not self.state['order'])),
                               opening_match=opening_match,opening_pick=opening_pick,
                               opening_picks=tuple(pick for _, pick in opening_shortlist),
+                              **({'opening_exclude_id':manual_playing['id'],
+                                  'opening_previous_order':tuple(row['id'] for row in self.state['order'])}
+                                 if manual_playing else {}),
                               **({'opening_recovery':opening_recovery} if opening_recovery else {}))
             if self.state['active']:
                 if self.state['phase'] not in ('playing','mixing','loading'):
@@ -2471,7 +2494,7 @@ class DJSession:
                         if not job.done:self.wait_observed(client,.1)
                 except (BridgeError,ValueError,OSError) as exc:
                     job.done=True;job.publish('error',str(exc));self.event(str(exc),'catalog')
-                self.update(phase=previous_phase if self.snapshot()['order'] else 'catalog-ready',
+                self.update(phase=previous_phase if manual_playing or self.snapshot()['order'] else 'catalog-ready',
                             message=self.snapshot()['catalogSearch']['message'])
             self._launch(work,'discovering')
             return self.snapshot()
@@ -3239,8 +3262,18 @@ class DJSession:
                     pending.pop('endMarkerMissId', None)
                     pending.pop('durationMissId', None)
                     pending.pop('exactLoadMissId', None)
+                    pending.pop('measuredFitMissId', None)
                     staged_ids = pending.get('rollingTrackIds') or [pending.get('rollingTrackId')]
-                    fit_miss = staged_ids[0] if fitting and isinstance(exc,ValueError) and len(staged_ids)==1 else None
+                    fit_miss = None
+                    if fitting and isinstance(exc,tempo_planner.TempoRouteError):
+                        rejected = exc.track['id']
+                        if any(row['id'] == rejected for row in job.result):
+                            fit_miss = rejected
+                    elif (fitting and not self.state.get('entryCadence') and isinstance(exc,ValueError)
+                          and len(staged_ids)==1):
+                        fit_miss = staged_ids[0]
+                    if not unprotected_automatic_choice(self.state,pending,fit_miss,keep_siblings=True):
+                        fit_miss = None
                     recheck = pending.get('metadataRecheckId')
                     if recheck:
                         for field in ('catalogMissId','analysisMissId','measuredFitMissId','metadataMissId'):
@@ -3288,6 +3321,7 @@ class DJSession:
             q.pop('endMarkerMissId', None)
             q.pop('durationMissId', None)
             q.pop('exactLoadMissId', None)
+            q.pop('measuredFitMissId', None)
             q.pop('metadataMissId', None)
             self.event('Background analysis retry requested. Playback keeps priority.','analysis')
             return self.snapshot()
@@ -3372,13 +3406,16 @@ class DJSession:
             staged=(queued.get('status') in ('needs-analysis','analyzing','ready')
                     and len(tracks)>index+1 and tracks[index]['id']==track['id']
                     and self.queue_revision_authorized(queued))
+            fit_miss = automatic_measured_fit_miss(self.state) if self.queue_revision_authorized(queued) else None
+            rolling_status = (self.state.get('rollingQueue') or {}).get('status')
             rolling=(dj_settings.lead(self.state)=='all' and self.state['setlist']['allowReorder']
-                     and (self.state.get('rollingQueue') or {}).get('status') in ('ready','preparing','searching'))
+                     and (rolling_status in ('ready','preparing','searching')
+                          or (rolling_status=='held' and fit_miss is not None)))
             quarantined = self.quarantined_preparation_decks()
             if self.state.get('resumeBlocked') and not quarantined:
                 return 0
-            replaceable = queued.get('catalogMissId') or automatic_scan_miss(self.state) or (self.state.get('entryCadence') and
-                (queued.get('measuredFitMissId') or queued.get('analysisMissId')))
+            replaceable = (queued.get('catalogMissId') or automatic_scan_miss(self.state) or fit_miss
+                           or (self.state.get('entryCadence') and queued.get('analysisMissId')))
             if recheck := queued.get('metadataRecheckId'):
                 replaceable = recheck == queued.get('metadataMissId') == automatic_scan_miss(self.state)
             elif quarantined:
@@ -4928,7 +4965,7 @@ class DJSession:
             raise
 
     def start_rolling_opening(self, recording_id, *, startup_id, expected_session_id, expected_folder,
-                              first_release=None, replaces_rejected=None):
+                              first_release=None, replaces_rejected=None, manual_playing=None, authorize_request=None):
         """Admit one exact recording for a fresh already-authorized rolling start."""
         from hyphy_engine.native_sources import exact_native_catalog_reference
         from hyphy_engine.vdj_catalog import VirtualDJCatalog
@@ -4941,29 +4978,40 @@ class DJSession:
 
         with self.lock:
             state=self.state
+            if manual_playing and (not callable(authorize_request) or replaces_rejected is not None
+                    or not (scope:=playback_requests.manual_playing_scope(state))
+                    or any(manual_playing.get(key)!=value for key,value in scope.items())
+                    or manual_playing['id']==recording_id):
+                raise ValueError('The playing manual recording cannot be replaced by this opener.')
             if (not self.native_analysis or not is_digest(expected_folder)
                     or (replaces_rejected is not None and not is_digest(replaces_rejected))
                     or (self.folder or {}).get('id')!=expected_folder or state['id']!=expected_session_id
                     or not isinstance(startup_id,str) or not re.fullmatch(r'[0-9a-f]{32}',startup_id)
-                    or state['active'] or state['order'] or state.get('queuedUpdate') or state.get('resumeBlocked')
+                    or state['active'] or (state['order'] and not manual_playing) or state.get('queuedUpdate') or state.get('resumeBlocked')
                     or state.get('setPins') or not state['setlist']['allowReorder'] or state['setlist']['lockedIds']
-                    or dj_settings.lead(state)!='all' or state['copilot'].get('held')
+                    or dj_settings.lead(state) not in (('off','all') if manual_playing else ('all',))
+                    or state['copilot'].get('held')
                     or (state['copilot'].get('command') or {}).get('status')=='pending'
-                    or any(d.get('playing') for d in (state.get('telemetry') or {}).get('decks',[]))):
+                    or (not manual_playing and any(d.get('playing') for d in (state.get('telemetry') or {}).get('decks',[])))):
                 raise ValueError('The current booth cannot start this exact rolling opening.')
             if isinstance(self.catalog,VirtualDJCatalog):
                 candidate=next((row for row in state['candidates'] if row['id']==recording_id),{})
                 if not exact_native_catalog_reference(recording_id,candidate.get('catalog')):
                     raise ValueError('This recording cannot use the guarded service opening.')
             before={**state,'events':state['events'].copy()}
-            self.plan([recording_id],state['secondsPerTrack'],0,state.get('maxTempoShift',8),'phrase',
-                      _single_rolling_opener=True,_archive_boundary=False)
-            if first_release:
-                state['order'][0]['firstRelease'] = copy.deepcopy(first_release)
             try:
+                if manual_playing:
+                    authorize_request()
+                    state['order']=[]
+                self.plan([recording_id],state['secondsPerTrack'],0,state.get('maxTempoShift',8),'phrase',
+                          _single_rolling_opener=True,_archive_boundary=False)
+                if first_release:
+                    state['order'][0]['firstRelease'] = copy.deepcopy(first_release)
                 return self.start(immediate=True,initialize_mixer=True,rolling_queue=True,startup_id=startup_id,
                                   _single_rolling_opener=True,
                                   **({'entry_cadence':entry_cadence} if entry_cadence else {}),
+                                  **({'_manual_playing':manual_playing,'_authorize_request':authorize_request}
+                                     if manual_playing else {}),
                                   **({'_replaces_rejected':replaces_rejected} if replaces_rejected else {}))
             except (BridgeError,ValueError,OSError):
                 self.state.clear()
@@ -4973,7 +5021,7 @@ class DJSession:
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
               held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
               request_id=None, expected=None, *, startup_id=None, trajectory=None, opening_variety=True,
-              _single_rolling_opener=False, _replaces_rejected=None):
+              _single_rolling_opener=False, _replaces_rejected=None, _manual_playing=None, _authorize_request=None):
         from hyphy_engine.rolling_queue import RollingQueue
 
         if ((request_id is not None or expected is not None)
@@ -5016,6 +5064,8 @@ class DJSession:
                   and snapshot['mixStyle']=='phrase' and len(snapshot['order'])==1)
         if _replaces_rejected is not None and (not single or not is_digest(_replaces_rejected)):
             raise ValueError('A replacement needs one conclusively rejected opening load.')
+        if _manual_playing and (not single or not callable(_authorize_request)):
+            raise ValueError('A manual handoff needs one guarded opening recording.')
         if ((snapshot['phase'] not in (('ready', 'completed', 'stopped', 'takeover', 'error') if immediate else ('ready', 'completed', 'stopped', 'takeover'))
              and not (resume and copilot_commands.resumable(snapshot))) or not single and len(snapshot['order']) < 2):
             raise ValueError('Build a set before starting playback.')
@@ -5152,7 +5202,7 @@ class DJSession:
                         loopStrategy=loop_strategy, timedContinuation=[])
             if not immediate and not resume:self.update(startup=None)
             before = client.status()
-            if before['automix'] or (not resume and any(d['playing'] for d in before['decks'])):
+            if before['automix'] or (not resume and not _manual_playing and any(d['playing'] for d in before['decks'])):
                 raise BridgeError('Pause both decks and turn Automix off before starting this set.')
             if planned and any(r['durationBeats'] for r in planned.get('tempoSchedule',[])) and as_bool(self.read(client,'linked_pitch')):
                 raise BridgeError('Turn off linked pitch before starting a set with tempo ramps. Playback was not started.')
@@ -5174,8 +5224,10 @@ class DJSession:
                 from hyphy_engine.opening_playback import start_and_prepare
                 order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id,
                     opening_variety=opening_variety,**({'single':True,'rolling':rolling} if single else {}),
+                    **({'manual_playing':_manual_playing,'authorize_request':_authorize_request}
+                       if _manual_playing else {}),
                     **({'replaces_rejected':_replaces_rejected} if _replaces_rejected else {}))
-                target=planned['targetBpm'];active,index=1,0
+                target=planned['targetBpm'];active,index=(3-_manual_playing['deck'] if _manual_playing else 1),0
             elif resume:
                 if not planned or not copilot_commands.resumable(snapshot):
                     raise BridgeError('Resume needs a measured set in manual takeover.')

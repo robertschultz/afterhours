@@ -160,6 +160,102 @@ class CuratedOpeningTests(unittest.TestCase):
             self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'off')
         self.resolver.assert_not_called()
 
+    def test_manual_chat_and_talk_look_up_the_opener_before_replacing_the_playing_deck(self):
+        for source in ('typed','voice'):
+            with self.subTest(source=source):
+                self.agent.disable()
+                if source=='voice':
+                    self.agent.enable(True,seconds=60,requests=5,talk=True)
+                self.session.update(telemetry=None)
+                lead='off' if source=='typed' else 'all'
+                self.session.restore_lead_mode(lead)
+                manual=self.native_opening('What I started','netsearch://bp99')
+                opener=self.native_opening()
+                self.session.update(phase='takeover',order=[manual],telemetry={'crossfader':.5,'decks':[
+                    {'deck':1,'playing':True,'id':manual['id']},{'deck':2,'playing':False}]})
+                scope={'deck':1,'id':manual['id'],'crossfader':.5}
+                witness={**scope,'incomingDeck':2,'incomingId':None,'deckCount':4}
+                with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                      patch.object(self.session,'capture_manual_opening',return_value=witness) as capture,
+                      patch.object(self.session,'discover_more') as discover,
+                      patch.object(self.session,'start_rolling_opening') as start):
+                    message_id=f'manual-active-{source}'
+                    state=self.agent.message('play a funky house set',source=source,message_id=message_id,
+                                             approved=True,approve_preparation=source=='typed')
+                    capture.assert_called_once_with(scope)
+                    request=state['playbackRequest']
+                    self.assertEqual((request['id'],request['status']),(message_id,'choosing'))
+                    self.assertEqual(self.session.snapshot()['order'],[manual])
+                    self.assertEqual(self.session.snapshot()['copilot']['leadMode'],lead)
+                    self.assertTrue(self.session.snapshot()['telemetry']['decks'][0]['playing'])
+                    self.assertEqual(discover.call_args.kwargs['manual_playing'],scope)
+                    discover.call_args.kwargs['authorize']()
+                    start.assert_not_called()
+                    folder=opener['engine']['folder_id']
+                    self.session.folder={'id':folder,'name':'Beatport'}
+                    self.session.update(candidates=[manual,opener],catalogSearch={'status':'complete','folder':folder,
+                        'openingNonce':request['firstRecordSearch'],'firstPlayableId':opener['id'],'foundIds':[opener['id']]})
+                    self.agent.tick(force=True)
+                    start.assert_called_once()
+                    self.assertEqual(start.call_args.args,(opener['id'],))
+                    self.assertEqual(start.call_args.kwargs['manual_playing'],witness)
+                    start.call_args.kwargs['authorize_request']()
+                    self.agent.generation+=1
+                    with self.assertRaisesRegex(BridgeError,'request changed'):
+                        start.call_args.kwargs['authorize_request']()
+
+    def test_manual_request_never_searches_after_the_outgoing_record_changed(self):
+        self.session.restore_lead_mode('off')
+        outgoing=self.native_opening('Operator selection','netsearch://bp101')
+        changed=self.native_opening('Operator changed selection','netsearch://bp102')
+        first={'deck':1,'id':outgoing['id'],'playing':True}
+        self.session.update(telemetry={'crossfader':0,'decks':[first]})
+        future=Future()
+        with (patch('hyphy_engine.curated_opening.begin',return_value=future),
+              patch.object(self.session,'capture_manual_opening',return_value={'id':outgoing['id']}),
+              patch.object(self.session,'discover_more') as discover,
+              patch.object(self.session,'start_rolling_opening') as start):
+            self.agent.message('play a funky house set',source='voice',message_id='manual-changing',approved=True)
+            self.session.update(telemetry={'crossfader':0,'decks':[{**first,'id':changed['id']}]})
+            future.set_result(opening())
+            self.agent.tick(force=True)
+        self.assertEqual(self.agent.snapshot()['playbackRequest']['status'],'failed')
+        self.assertEqual(self.session.snapshot()['copilot']['leadMode'],'off')
+        discover.assert_not_called()
+        start.assert_not_called()
+
+    def test_manual_shortlist_retains_the_previous_queue_and_can_leave_a_service_subfolder(self):
+        self.session.restore_lead_mode('off')
+        child='beatport:/Top 100'
+        self.session.folder={'id':identity(child),'name':'Top 100'}
+        manual=self.native_opening('Manual record','netsearch://bp99')
+        scope={'deck':1,'id':manual['id'],'crossfader':0}
+        self.session.update(phase='takeover',order=[manual],telemetry={'crossfader':0,'decks':[
+            {'deck':1,'playing':True,'id':manual['id']},{'deck':2,'playing':False}]})
+        jobs=[]
+        def make_job(*args,**kwargs):
+            job=CatalogSearch(*args,clock=lambda:self.now,**kwargs)
+            jobs.append(job)
+            return job
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'capture_manual_opening',return_value=scope),
+              patch('hyphy_engine.vdj_session.CatalogSearch',side_effect=make_job),
+              patch.object(self.session,'_launch',side_effect=lambda _,phase:self.session.update(active=True,phase=phase))):
+            self.agent.message('play a funky house set',source='voice',message_id='browse-manual',approved=True)
+        job,=jobs
+        root='beatport:'
+        peer=BrowserPeer(child,{root:(
+            ('netsearch://bp99','Exact opener (Club Mix)',300_000,'The Fixture',1998),
+            ('netsearch://bp11','Exact opener (Club Mix)',300_000,'The Fixture',1998),
+        )})
+        for _ in range(30):
+            job.step(peer)
+            if job.done:break
+            self.now+=.25
+        self.assertEqual(job.first_playable,'virtualdj:'+identity('netsearch://bp11'))
+        self.assertEqual(self.session.snapshot()['order'],[manual])
+        self.assertEqual(peer.commands[:2],[(child,'browser_gotofolder "beatport:"'),(root,'search "Exact opener"')])
+
     def test_optional_paid_session_curation_does_not_enable_manual_booth(self):
         self.session.restore_lead_mode('off')
         state=self.agent.message('play a funky house set',source='typed',message_id='paid-manual',
@@ -299,6 +395,200 @@ class CuratedOpeningTests(unittest.TestCase):
             with self.subTest(brief=brief):
                 selection = curated_opening.OpeningSelection('open',brief,opening().leads)
                 self.assertIsNone(curated_opening.native_genre_recovery(selection,self.session.catalog.keywords))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_recent_measured_discovery_is_ranked_only_after_the_current_root_is_verified(self):
+        from hyphy_curator.opening import OpeningBrief, recommend_opening
+
+        class GenrePeer(ExactSearchPeer):
+            def query(self, script, kind=None):
+                if script=='get_browsed_genre' and self.rows:
+                    return 'Nu Disco / Disco'
+                return super().query(script, kind)
+
+        selected = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        self.resolver.return_value = selected
+        root, child = 'beatport:', 'beatport:/Top 100'
+        crate = self.session.crate
+        cache_time = 200_000
+        jobs = []
+        def capture_job(*args, **kwargs):
+            job = CatalogSearch(*args,clock=lambda:self.now,**kwargs)
+            jobs.append(job)
+            return job
+
+        with patch.object(crate,'clock',side_effect=lambda:cache_time):
+            old = {**self.native_opening('Stale Disco','netsearch://bp201'),'genre':'Disco'}
+            crate.upsert(old,source='analysis',analysis='analyzed')
+            cache_time += 24*3600+1
+            expected = {**self.native_opening('Recent Disco','netsearch://bp202'),'genre':'Nu Disco / Disco'}
+            foreign_scope = {**self.native_opening('Nested Chart','netsearch://bp203'),'genre':'Disco'}
+            foreign_scope['engine']['folder_id'] = identity(child)
+            unmeasured = {**self.native_opening('Unmeasured','netsearch://bp204'),'genre':'Disco','engineChecked':True}
+            unsuitable = {**self.native_opening('Same Provider Different Genre','netsearch://bp205'),'genre':'Nu Disco'}
+            foreign_provider = {**self.native_opening('Foreign Provider','netsearch://ap206'),'genre':'Disco',
+                                'catalog':{'provider':'apple-music','track_id':'206'}}
+            for row in (expected,foreign_scope,unsuitable,foreign_provider):
+                crate.upsert(row,source='analysis',analysis='analyzed')
+            crate.upsert(unmeasured,source='discovery')
+            with (patch('hyphy_engine.vdj_session.CatalogSearch',side_effect=capture_job),
+                  patch.object(self.session,'_launch',side_effect=lambda work,phase:self.session.update(active=True,phase=phase)),
+                  patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                  patch('hyphy_curator.opening.recommend_opening',wraps=recommend_opening) as rank):
+                request = self.agent.message('Play some disco.',source='voice',message_id='cached-style',approved=True)['playbackRequest']
+                job, = jobs
+                peer = GenrePeer(child,{(root,'Recent Disco'):(
+                    ('netsearch://bp299','Recent Disco',300_000,'Different Edition',None),
+                    ('netsearch://bp202','Recent Disco',300_000,'The Fixture',None),
+                )})
+                for _ in range(32):
+                    job.step(peer)
+                    if job.done:
+                        break
+                    self.now += .25
+                rank.assert_called_once()
+                self.assertEqual([row.ref for row in rank.call_args.kwargs['evidence']],[('beatport','202')])
+                self.assertIsNone(rank.call_args.kwargs['discover'])
+
+        self.assertTrue(job.done)
+        self.assertEqual(peer.commands[:2],[(child,'browser_gotofolder "beatport:"'),(root,'search "Recent Disco"')])
+        self.assertEqual([script for _,script in peer.commands if script.startswith('search ')],['search "Recent Disco"'])
+        self.assertEqual(job.first_playable,expected['id'])
+        self.assertEqual(self.session.snapshot()['catalogSearch']['openingNonce'],request['firstRecordSearch'])
+        self.session.update(active=False,phase='catalog-ready')
+        with patch.object(self.session,'start_rolling_opening') as start:
+            self.agent.tick(force=True)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args,(expected['id'],))
+        self.assertEqual(start.call_args.kwargs['expected_folder'],identity(root))
+        self.assertEqual(self.agent.playback_request['openingRecovery'],'cached-native-genre')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cached_probe_miss_goes_back_to_normal_public_ranks_within_same_deadline(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        selected = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        root = 'beatport:'
+        cached = {**self.native_opening('Recent Disco','netsearch://bp202'),'genre':'Disco'}
+        self.session.crate.upsert(cached,source='analysis',analysis='analyzed')
+        job = CatalogSearch(self.session,['Public rank'], '', '', 40, 300, clock=lambda:self.now,
+            authorize=lambda:None,search_services=True,opening_nonce='test',opening_picks=(lambda row:True,),
+            opening_recovery=curated_opening.native_genre_recovery(selected,self.session.catalog.keywords))
+        peer = ExactSearchPeer(root,{(root,'Public rank'):(('netsearch://bp12','Public rank',300_000),)})
+        for _ in range(45):
+            job.step(peer)
+            if job.done:
+                break
+            self.now += .25
+        self.assertTrue(job.done)
+        self.assertEqual([(folder,script) for folder,script in peer.commands if script.startswith('search ')],
+                         [(root,'search "Recent Disco"'),(root,'search "Public rank"')])
+        self.assertEqual(job.deadline,35)
+        self.assertEqual(job.first_playable,'virtualdj:'+identity('netsearch://bp12'))
+        self.assertNotIn('openingRecovery',self.session.snapshot()['catalogSearch'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cached_probe_unavailable_does_not_hide_the_public_shortlist(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.catalog import CatalogTemporarilyUnavailable
+
+        chosen = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        cached = {**self.native_opening('Recent Disco','netsearch://bp202'),'genre':'Disco'}
+        self.session.crate.upsert(cached,source='analysis',analysis='analyzed')
+        job = CatalogSearch(self.session,['Public rank'], '', '', 40, 300, clock=lambda:self.now,
+            authorize=lambda:None,search_services=True,opening_nonce='test',opening_picks=(lambda row:True,),
+            opening_recovery=curated_opening.native_genre_recovery(chosen,self.session.catalog.keywords))
+        root = 'beatport:'
+        peer = ExactSearchPeer(root,{(root,'Public rank'):(('netsearch://bp12','Public rank',300_000),)})
+        native_selected = self.session.catalog.selected
+
+        def selected(*args,**kwargs):
+            if job.cached_opening_deadline is not None:
+                raise CatalogTemporarilyUnavailable()
+            return native_selected(*args,**kwargs)
+
+        with patch.object(self.session.catalog,'selected',side_effect=selected):
+            for _ in range(45):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .25
+        self.assertTrue(job.done)
+        self.assertEqual(job.first_playable,'virtualdj:'+identity('netsearch://bp12'))
+        self.assertNotIn('openingRecovery',self.session.snapshot()['catalogSearch'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cached_probe_browser_transients_leave_public_order_and_deadline_intact(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.catalog import CatalogTemporarilyUnavailable
+        from hyphy_engine.dj_bridge import BridgeDeadlineReached
+        from hyphy_engine.playback import PlaybackReadTimeout
+
+        chosen = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        recovery = curated_opening.native_genre_recovery(chosen,self.session.catalog.keywords)
+        cached = {**self.native_opening('Recent Disco','netsearch://bp202'),'genre':'Disco'}
+        self.session.crate.upsert(cached,source='analysis',analysis='analyzed')
+        root = 'beatport:'
+        public_terms = ['Public first rank','Public second rank']
+        faults = (('search',CatalogTemporarilyUnavailable),('reset',BridgeDeadlineReached),
+                  ('advance',PlaybackReadTimeout))
+
+        for method, exc in faults:
+            with self.subTest(method=method):
+                self.now = 10
+                peer = ExactSearchPeer(root,{
+                    (root,'Recent Disco'):(('netsearch://bp203','Wrong cached row',300_000),),
+                    (root,'Public second rank'):(('netsearch://bp12','Public second rank',300_000),),
+                })
+                job = CatalogSearch(self.session,public_terms[:], '', '', 40, 300, clock=lambda:self.now,
+                    authorize=lambda:None,search_services=True,opening_nonce='test',
+                    opening_picks=(lambda row:False,lambda row:row['title']=='Public second rank'),
+                    opening_recovery=recovery)
+                browser_method = getattr(self.session.catalog,method)
+                failures = []
+
+                def fail_on_cached_probe(*args, **kwargs):
+                    if job.cached_opening_deadline is not None:
+                        failures.append(job.phase)
+                        raise exc('Temporary catalog failure.')
+                    return browser_method(*args, **kwargs)
+
+                with patch.object(self.session.catalog,method,side_effect=fail_on_cached_probe):
+                    for _ in range(60):
+                        job.step(peer)
+                        if job.done:
+                            break
+                        self.now += .25
+
+                self.assertEqual(len(failures),1)
+                self.assertTrue(job.done)
+                self.assertEqual(job.first_playable,'virtualdj:'+identity('netsearch://bp12'))
+                self.assertEqual(job.deadline,35)
+                self.assertEqual(job.terms,public_terms)
+                self.assertEqual(len(job.opening_picks),len(public_terms))
+                self.assertEqual([(folder,script) for folder,script in peer.commands
+                                  if script.startswith('search "Public')],
+                    [(root,'search "Public first rank"'),('applemusic:','search "Public first rank"'),
+                     (root,'search "Public second rank"')])
+                self.assertNotIn('openingRecovery',self.session.snapshot()['catalogSearch'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cached_probe_rechecks_the_native_folder_before_sending_its_exact_search(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        selected = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        cached = {**self.native_opening('Recent Disco','netsearch://bp202'),'genre':'Disco'}
+        self.session.crate.upsert(cached,source='analysis',analysis='analyzed')
+        job = CatalogSearch(self.session,['Public rank'], '', '', 40, 300, clock=lambda:self.now,
+            authorize=lambda:None,search_services=True,opening_nonce='test',opening_picks=(lambda row:True,),
+            opening_recovery=curated_opening.native_genre_recovery(selected,self.session.catalog.keywords))
+        peer = ExactSearchPeer('beatport:',{})
+        job.step(peer)
+        self.assertIsNotNone(job.cached_opening_deadline)
+        peer.folder = 'applemusic:'
+        with self.assertRaisesRegex(BridgeError,'folder changed'):
+            job.step(peer)
+        self.assertEqual(peer.commands,[])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_disco_recovery_accepts_affirmative_native_tags_without_punctuation_expansion(self):

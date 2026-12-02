@@ -100,14 +100,101 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn('analysis needs refreshing', result['message'])
         self.assertEqual(saved['analysis'], {'cueVersion':'old'})
 
-    def long_session(self, index=24, size=28, extras=4):
+    def test_explicit_paused_long_snapshot_restores_exact_tail_and_played_history(self):
+        source = self.long_session(index=8, size=13, extras=43, rolling=True)
+        self.addCleanup(source.crate.close)
+        original = source.state['order']
+        prior = {key: source.state['candidates'][-1][key] for key in ('id','title','artist')}
+        source.update(active=False, phase='stopped', telemetry=None, recoveryHistory=[prior], mixStyle='phrase',
+                      analysis={'cueVersion':'old'}, aiReview={'appliedToPlayback':True},
+                      setlist={'allowReorder':False, 'lockedIds':[original[1]['id'],original[9]['id']],
+                               'sourceById':{track['id']:'operator' for track in original}},
+                      tempoTargets=[{'trackId':original[i]['id'], 'bpm':125} for i in (2,9)])
+        saved = source.snapshot()
+        self.assertEqual(len(saved['candidates']),56)
+        for payload in (saved, {'final':saved}):
+            with self.subTest(wrapped='final' in payload):
+                target = session()
+                self.addCleanup(target.crate.close)
+                result = restore_explicit_set(target,payload)
+                self.assertEqual(result['order'],original[8:])
+                self.assertEqual([row['id'] for row in result['recoveryHistory']],
+                                 [prior['id']] + [track['id'] for track in original[:8]])
+                self.assertEqual(result['setlist']['lockedIds'],[original[9]['id']])
+                self.assertEqual(set(result['setlist']['sourceById']),{track['id'] for track in original[8:]})
+                self.assertEqual(result['tempoTargets'],[{'trackId':original[9]['id'],'bpm':125}])
+                self.assertEqual(len(result['candidates']),48)
+                self.assertFalse({track['id'] for track in original[:8]} &
+                                 {track['id'] for track in result['candidates']})
+                self.assertEqual(result['index'],-1)
+                self.assertEqual(result['phase'],'stopped')
+                self.assertFalse(result['active'])
+                for field in ('analysis','aiReview','executionPlan','telemetry'):
+                    self.assertIsNone(result[field])
+                self.assertIn('remaining 5 records',result['message'])
+        self.assertEqual(saved['setlist']['lockedIds'],[original[1]['id'],original[9]['id']])
+
+    def test_explicit_paused_long_snapshot_rejects_ambiguous_or_invalid_boundary(self):
+        source = self.long_session(index=5, size=15)
+        target = session()
+        self.addCleanup(source.crate.close)
+        self.addCleanup(target.crate.close)
+        source.update(active=False, phase='stopped', telemetry=None)
+        valid = source.snapshot()
+        before = target.snapshot()
+        for change in ({'index':None}, {'index':True}, {'index':-1}, {'index':0}, {'index':2}, {'index':15},
+                       {'active':None}, {'active':True}, {'phase':None}, {'phase':'playing'}):
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(ValueError,'boundary'):
+                    restore_explicit_set(target,{**valid,**change})
+                self.assertEqual(target.snapshot(),before)
+        forged = copy.deepcopy(valid)
+        forged['candidates'][0]['engine']['selection_id'] = identity('unrelated')
+        with self.assertRaisesRegex(ValueError,'identity'):
+            restore_explicit_set(target,forged)
+        self.assertEqual(target.snapshot(),before)
+
+    def test_explicit_completed_long_snapshot_does_not_recover_last_played_record(self):
+        source = self.long_session(index=12, size=13, extras=0)
+        target = session()
+        self.addCleanup(source.crate.close)
+        self.addCleanup(target.crate.close)
+        source.update(active=False, phase='completed', telemetry=None)
+        before = target.snapshot()
+        with self.assertRaisesRegex(ValueError,'confirmed stopped boundary'):
+            restore_explicit_set(target,source.snapshot())
+        self.assertEqual(target.snapshot(),before)
+
+    def test_explicit_paused_long_snapshot_retains_one_final_record_in_catalog(self):
+        source = self.long_session(index=12, size=13, extras=0)
+        target = session()
+        self.addCleanup(source.crate.close)
+        self.addCleanup(target.crate.close)
+        source.update(active=False, phase='stopped', telemetry=None)
+        # Use the same input for the raw runtime and durable-window paths.
+        for saved in (source.snapshot(), recovery_state(source)):
+            with self.subTest(compacted='recoveryWindow' in saved):
+                result = restore_explicit_set(target,{'final':saved})
+                tail = source.state['order'][-1]
+                self.assertEqual(result['order'],[])
+                self.assertEqual(result['recoveryRemainder'],[{key:tail[key] for key in ('id','title','artist')}])
+                self.assertEqual(len(result['recoveryHistory']),12)
+                self.assertIn(tail['id'],[track['id'] for track in result['candidates']])
+                self.assertFalse(result['active'])
+                self.assertEqual(result['index'],-1)
+                self.assertIsNone(result['telemetry'])
+                self.assertIsNone(result['executionPlan'])
+                self.assertIn('final remaining',result['message'])
+
+    def long_session(self, index=24, size=28, extras=4, rolling=False):
         source = session()
         tracks = [{'id':'virtualdj:'+identity('long-'+str(i)), 'title':f'House record {i}',
                    'artist':'Fixture', 'bpm':125,
                    'engine':{'selection_id':identity('long-'+str(i)), 'folder_id':identity('long-folder')}}
                   for i in range(size+extras)]
         source.update(candidates=tracks, order=tracks[:size], active=True, phase='playing', index=index,
-                      telemetry={'decks':[{'playing':True}]}, executionPlan={'applied':True})
+                      telemetry={'decks':[{'playing':True}]}, executionPlan={'applied':True},
+                      rollingQueue={'status':'playing'} if rolling else None)
         return source
 
     def legacy_window(self, source):

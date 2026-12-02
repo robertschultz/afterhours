@@ -225,13 +225,48 @@ def _restore_tail(saved, tail, history, ids):
     return saved,history,remainder,True
 
 
+def _compact_explicit_snapshot(session, state, order):
+    """Project a paused runtime snapshot onto the durable recovery window."""
+    if state.get('active') is not False or state.get('phase') != 'stopped':
+        raise ValueError('A long saved set must have a confirmed stopped boundary.')
+    if 'recoveryHistoryTruncated' in state and type(state['recoveryHistoryTruncated']) is not bool:
+        raise ValueError('The recovery history retention marker is invalid.')
+    catalog = state.get('candidates')
+    if (not isinstance(catalog, list) or
+            any(not isinstance(row, dict) or not isinstance(row.get('id'), str)
+                for rows in (order, catalog) for row in rows)):
+        raise ValueError('Saved long queue catalog or order is invalid.')
+    ids = [row['id'] for row in order]
+    namespace = session.loader.namespace
+    excluded = {'order', 'candidates', 'analysis', 'aiReview'}
+    compacted = {key: copy.deepcopy(state[key])
+                 for key in (*FIELDS, 'catalogFolder', 'recordingAvailability')
+                 if key in state and key not in excluded}
+    compacted.setdefault('setlist', {'allowReorder': True, 'lockedIds': [], 'sourceById': {}})
+    _compact_window(compacted, order, ids, order, state.get('index'), catalog, namespace)
+    # Verify even catalog rows that are removed from the playable window.
+    _, folders = session._restore_catalog_bindings(catalog)
+    if compacted.get('catalogFolder') is None and len(folders) != 1:
+        raise ValueError('A saved multi-catalog crate needs a current catalog folder binding.')
+    return compacted
+
+
+def _window_message(order, remainder):
+    if remainder:
+        return SINGLE_RECOVERY_MESSAGE
+    return (f'The remaining {len(order)} records are restored, paused and awaiting fresh preparation. '
+            'Earlier played records are retained in recovery history.')
+
+
 def restore_explicit_set(session, saved):
     """Recover a manually supplied snapshot or an archive's final set without playback."""
     state = saved.get('final', saved) if isinstance(saved, dict) else None
     order = state.get('order') if isinstance(state, dict) else None
     if not isinstance(order, list):
         return session.restore(saved)
-    if len(order) != 1:
+    if len(order) > MAX_REMAINING and state.get('recoveryWindow') is None:
+        state = _compact_explicit_snapshot(session, state, order)
+    if len(order) != 1 and state.get('recoveryWindow') is None:
         if not _restore_paused_order(session, state):
             session.update(message='The saved queue is restored. Its previous mix analysis needs refreshing.')
         return session.snapshot()
@@ -239,7 +274,7 @@ def restore_explicit_set(session, saved):
     session.restore(projected)
     session.update(recoveryHistory=history, recoveryRemainder=remainder,
                    recoveryHistoryTruncated=projected.get('recoveryHistoryTruncated', False),
-                   message=SINGLE_RECOVERY_MESSAGE)
+                   message=_window_message(projected['order'], remainder))
     return session.snapshot()
 
 
@@ -350,9 +385,7 @@ class SessionRecovery:
             truncated = state.get('recoveryHistoryTruncated', False)
             session.update(recoveryHistory=history, recoveryRemainder=remainder, recoveryHistoryTruncated=truncated)
             if windowed or remainder:
-                message=(SINGLE_RECOVERY_MESSAGE if remainder else
-                    f'The remaining {len(state["order"])} records are restored, paused and awaiting fresh preparation. Earlier played records are retained in recovery history.')
-                session.update(message=message)
+                session.update(message=_window_message(state['order'], remainder))
                 return {'status':'needs-analysis' if not remainder else 'catalog-only','restored':True,'tracks':len(state['order']),
                     'playedHistoryCount':len(history),'playedHistoryTruncated':truncated,
                     'remainingInCatalog':len(remainder),'analysisPreserved':False,'autoplay':False}

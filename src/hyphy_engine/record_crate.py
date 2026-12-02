@@ -20,6 +20,7 @@ FIELDS = set(('schema id engine catalog title artist album genre remix label yea
 MAX_PAGE_SIZE = 64
 MAX_INCLUDED = 64
 WORKING_LIMIT = 48
+OPENING_ANALYSIS_AGE = 24 * 60 * 60
 
 
 def _known_duration(record):
@@ -197,7 +198,7 @@ class RecordCrate:
                 (start_year, end_year)).fetchall()
         return [json.loads(row['metadata']) for row in rows]
 
-    def opening_style_evidence(self, genres, *, limit=48):
+    def opening_style_evidence(self, genres, *, limit=48, measured_scope=None):
         """Retrieve style-tag matches separately from titles that contain genre words."""
         from hyphy_engine.genre_trajectory import genre_label
         wanted = frozenset(genre_label(genre) for genre in genres) - {''}
@@ -211,9 +212,19 @@ class RecordCrate:
             if not matches:
                 return []
             controls = ','.join('?' for _ in matches)
+            scope_sql, scope_params = '', ()
+            if measured_scope is not None:
+                folder, provider = measured_scope
+                now = self.clock()
+                scope_sql = (" AND analysis_status='analyzed' AND analyzed_at BETWEEN ? AND ?"
+                             " AND json_extract(metadata, '$.engine.folder_id') = ?"
+                             " AND json_extract(metadata, '$.catalog.provider') = ?"
+                             " AND EXISTS (SELECT 1 FROM json_each(origin, '$.sources') WHERE value = 'analysis')")
+                scope_params = (now - OPENING_ANALYSIS_AGE, now, folder, provider)
             rows = self.db.execute(
                 f"SELECT metadata FROM records WHERE json_extract(metadata, '$.genre') IN ({controls}) "
-                "ORDER BY analysis_status='analyzed' DESC, last_seen DESC LIMIT ?", (*matches, limit)
+                + scope_sql + " ORDER BY analysis_status='analyzed' DESC, last_seen DESC LIMIT ?",
+                (*matches, *scope_params, limit)
             ).fetchall()
         return [json.loads(row['metadata']) for row in rows]
 

@@ -46,7 +46,9 @@ from hyphy_engine import genre_redirect, genre_trajectory
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis, fresh_queue_recording_ids
-from hyphy_engine.background_analysis import cleanup_analysis_deck, guard_isolation, merge_cleanup_pending
+from hyphy_engine.background_analysis import (
+    OptionalCueBudgetReached, OptionalCueReadUnavailable, cleanup_analysis_deck, guard_isolation, merge_cleanup_pending,
+)
 from hyphy_engine.record_crate import EXACT_RECALL_LIMIT, RecordCrate, WORKING_LIMIT, recalled_metadata_body
 from hyphy_engine.dj_bridge import BridgeDeadlineReached
 from hyphy_engine.dj_discovery import normalized
@@ -3896,20 +3898,29 @@ class DJSession:
         return observed
 
     def measure_cues(self,client,track,evidence,target_bpm,seconds,deck=1,isolated=None, *, timed=False,
-                     first_successor_cadence=None,solo_opening_cadence=None):
+                     first_successor_cadence=None,solo_opening_cadence=None,reserve_midtrack_outros=False):
         isolated=deck in (3,4) if isolated is None else isolated is True
         if deck not in ((1,2,3,4) if isolated else (1,)):raise ValueError('Cue analysis uses paused deck A or an isolated spare deck.')
         if solo_opening_cadence is not None and (not isolated or not timed or first_successor_cadence is not None):
             raise ValueError('The live opening cadence needs its own timed analysis on a muted spare.')
-        def guard():
+        optional_budget = getattr(client,'optional_midtrack_cues',None)
+        bridge = (reserve_midtrack_outros and timed and isolated and evidence.get('variableTempo') is True
+                  and first_successor_cadence is None and solo_opening_cadence is None
+                  and callable(optional_budget))
+
+        def guard(*, optional=False):
             self.check_cue_authority()
-            if isolated:
-                from hyphy_engine.background_analysis import guard_isolation
-                guard_isolation(client,deck)
-            elif any(as_bool(self.read(client,'playing', d)) for d in (1,2)):
-                raise BridgeError('A deck started manually. Cue analysis stopped without changing playback.')
-            if not self.matches_recording(client, track, deck):
-                raise BridgeError('The recording changed during cue analysis.')
+            try:
+                if isolated:
+                    guard_isolation(client,deck)
+                elif any(as_bool(self.read(client,'playing', d)) for d in (1,2)):
+                    raise BridgeError('A deck started manually. Cue analysis stopped without changing playback.')
+                if not self.matches_recording(client, track, deck):
+                    raise BridgeError('The recording changed during cue analysis.')
+            except PlaybackReadTimeout as exc:
+                if not (optional and bridge):
+                    raise
+                raise OptionalCueReadUnavailable() from exc
         if self.analysis_backend is not None:
             rows = cue_planner.measured_rows(evidence, read_features=self.analysis_backend.read_features)
         else:
@@ -3930,9 +3941,6 @@ class DJSession:
         seek_kind = 'seek_fraction_if_paused' if calibration else 'seek_fraction'
         seek_duration = calibration['duration'] if calibration else saved
 
-        class OptionalCueReadUnavailable(Exception):
-            pass
-
         def read_cue(*, grid_anchor=False, optional=False):
             try:
                 return (number(self.read(client,'beat_position',deck),-10000,100000),
@@ -3944,7 +3952,7 @@ class DJSession:
                 raise OptionalCueReadUnavailable() from exc
 
         def at(offset, *, grid_anchor=False, optional=False):
-            guard()
+            guard(optional=optional)
             self.execute(client, Action('seek_first_beat', deck))
             self.sleep(.12)
             if offset:
@@ -3958,19 +3966,20 @@ class DJSession:
             return read_cue(grid_anchor=grid_anchor,optional=optional)
 
         def replays(beat, seconds, seek_seconds, *, optional=False):
-            guard()
+            guard(optional=optional)
             self.execute(client,Action(seek_kind,deck,(seek_seconds/seek_duration,)))
             self.sleep(.12)
             if calibration:
-                guard()
+                guard(optional=optional)
             replay_beat,replay_time=read_cue(optional=optional)
             return abs(replay_beat-beat)<=.2 and abs(replay_time-seconds)<=.2
 
-        def measure_candidate(offset, policy, *, replay_exit=False):
-            entry,entry_time=at(offset,optional=replay_exit)
-            intro,intro_time=at(offset+policy['blendBeats'],optional=replay_exit)
-            exit_beat,exit_time=at(offset+policy['spanBeats'],optional=replay_exit)
-            end,end_time=at(offset+policy['spanBeats']+policy['blendBeats'],optional=replay_exit)
+        def measure_candidate(offset, policy, *, replay_exit=False, optional=False):
+            optional = optional or replay_exit
+            entry,entry_time=at(offset,optional=optional)
+            intro,intro_time=at(offset+policy['blendBeats'],optional=optional)
+            exit_beat,exit_time=at(offset+policy['spanBeats'],optional=optional)
+            end,end_time=at(offset+policy['spanBeats']+policy['blendBeats'],optional=optional)
             # A fluid grid's absolute beat numbering can shift across tempo
             # regions. Validate the measured span, not a global offset guess.
             if (abs((intro-entry)-policy['blendBeats'])>.2 or
@@ -3986,7 +3995,7 @@ class DJSession:
             except ValueError:return None  # Native readback may invalidate an estimated window.
             # Confirm the absolute cue on the paused analysis deck. The
             # optional live opener window also replays its earlier exit.
-            if (not replays(entry,entry_time,cue['entrySeconds'],optional=replay_exit)
+            if (not replays(entry,entry_time,cue['entrySeconds'],optional=optional)
                     or replay_exit and not replays(exit_beat,exit_time,cue['exitSeconds'],optional=True)):
                 self.event('Absolute cue could not be reproduced; skipped.','analysis',trackId=track['id'])
                 return None
@@ -4016,7 +4025,8 @@ class DJSession:
             if probe_budget == 0:
                 break
             policy=cue_planner.propose_offsets(evidence,rows,anchor_time,track['bpm'],target_bpm,seconds,
-                                              limit=10 if timed else 8,timed=timed,span_beats=span)
+                                              limit=10 if timed else 8,timed=timed,span_beats=span,
+                                              reserve_midtrack_outros=bridge)
             result=[]
             if (solo_opening_cadence is not None and span==preferred_span
                     and evidence.get('variableTempo') is False):
@@ -4043,13 +4053,30 @@ class DJSession:
             for offset in offsets:
                 if probe_budget is not None:
                     probe_budget -= 1
-                cue=measure_candidate(offset,policy)
+                cue = measure_candidate(offset, policy)
                 if cue is None:
                     continue
                 result.append(cue)
                 if first_successor_cadence is not None and len(result)==cue_planner.FIRST_SUCCESSOR_CUE_LIMIT:
                     break
             if result:
+                if midtrack_offsets := policy.get('midtrackOffsets'):
+                    with optional_budget() as allowed:
+                        if allowed:
+                            try:
+                                for offset in midtrack_offsets:
+                                    if cue := measure_candidate(offset, policy, optional=True):
+                                        result.append(cue)
+                            except OptionalCueReadUnavailable:
+                                # Reconfirm the isolated recording while spare time remains.
+                                # If it still cannot respond, leave ownership verification to
+                                # the ordinary spare cleanup before the verified cues are adopted.
+                                try:
+                                    guard(optional=True)
+                                except (OptionalCueReadUnavailable, OptionalCueBudgetReached):
+                                    pass
+                            except OptionalCueBudgetReached:
+                                pass
                 if span!=preferred_span:
                     self.event(f'{track["title"]}: verified a shorter {span//4}-bar excerpt for this handoff.',
                                'analysis',trackId=track['id'])

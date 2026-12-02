@@ -59,6 +59,11 @@ class PreparationPool:
                     # on air. Skip the XML/browser lookup for its muted copy.
                     if handle := loader.automatic_preparation_handle(opener):
                         self.exact_handles = {opener['id']:handle}
+        allow_midtrack = (self.timed and state.get('active') is True and state.get('index', -1) >= 1
+                          and getattr(session,'native_analysis',False) is True
+                          and draft.get('id') == revision and draft.get('timedScope')
+                          and not (draft.get('mixTransitions') or draft.get('cueChoices')))
+        self.midtrack_outro_ids = self.automatic_ids if allow_midtrack else frozenset()
         for track in self.tracks:
             try:session.availability.require_track(track)
             except BridgeError as exc:
@@ -205,6 +210,7 @@ class PreparationPool:
                 job.require_fresh_decode=track['id'] in self.fresh_decode_ids
                 job.first_successor_cadence=self.first_successor_cadence
                 job.solo_opening_cadence=self.solo_opening_cadence
+                job.reserve_midtrack_outros=track['id'] in self.midtrack_outro_ids
                 self.jobs.append(job);active.append(job);loading=job;break
             if not active:
                 self.error='Both preparation decks are in use. Current playback keeps priority.';self.done=True;return

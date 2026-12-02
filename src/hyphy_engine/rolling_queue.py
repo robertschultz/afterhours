@@ -246,6 +246,7 @@ class ExplicitGenreTailRetry:
     scope: tuple
     ready_at: float
     job: object
+    resume_page: bool = False
     terms: set[str] = field(default_factory=set)
     closed: bool = False
 
@@ -1159,7 +1160,7 @@ class RollingQueue:
         return (scope,state['index'],order[-1]['id']) if scope[-1] else None
 
     def schedule_explicit_genre_tail_retry(self, session, scope, runway):
-        """Use a completed empty page only as evidence to search fresh in the same scope."""
+        """Retry an exhausted page or resume a positively observed unread slice."""
         if not finite(runway) or runway < EXPLICIT_TAIL_RETRY_BUDGET + NATIVE_GENRE_PAGE_COOLDOWN:
             return False
         retry = self.timed_genre_tail_retry
@@ -1172,14 +1173,36 @@ class RollingQueue:
         feedback = playback_feedback_scope({**state,'catalogFolder':session.folder})
         page = (*feedback, dj_settings.selection_epoch(state), genres, scope[0], normalized(genres[0]))
         job = session.catalog_job
-        if (not job or not job.done or getattr(job,'genre_page_exhausted',False) is not True
-                or job.matched != 0 or job.timed_scope != catalog_scope or job.genre_page != page
+        if (not job or not job.done or job.matched != 0 or job.timed_scope != catalog_scope or job.genre_page != page
                 or job.required_folder != folder or (job.folder or {}).get('id') != folder):
             return False
-        self.timed_genre_tail_retry = ExplicitGenreTailRetry(scope,monotonic()+NATIVE_GENRE_PAGE_COOLDOWN,job)
+        resume = not job.genre_page_exhausted
+        ready_at = monotonic()+NATIVE_GENRE_PAGE_COOLDOWN
+        if resume:
+            # An interrupted read leaves a confirmed progress cursor.
+            # Resume only the same trailing set slot and a bounded live cursor.
+            unavailable = job.genre_page_unavailable
+            visible = job.genre_page_visible_rows
+            if (not isinstance(unavailable,tuple) or len(unavailable)!=2 or unavailable[0]!='read'
+                    or not finite(unavailable[1]) or job.genre_page_index!=state['index']
+                    or type(visible) is not int or job.examined < 1
+                    or not 0<=job.genre_page_start<job.genre_page_next<min(visible,TRAJECTORY_CATALOG_MAX_OFFSET)):
+                return False
+            try:
+                current, _ = copilot_commands.playing_pair(state)
+            except ValueError:
+                return False
+            if current.get('id') != scope[-1] or current.get('loaded') is not True:
+                return False
+            ready_at = max(monotonic(),unavailable[1]+NATIVE_GENRE_PAGE_COOLDOWN)
+        self.timed_genre_tail_retry = ExplicitGenreTailRetry(scope,ready_at,job,resume_page=resume)
         session.update(rollingQueue={'status':'searching','reason':'native-genre-tail-retry'})
-        session.event('The catalog page is exhausted. A same-genre retry is scheduled while the current track plays.',
-                      'queue',stage='native-genre-tail-retry')
+        if resume:
+            session.event('The catalog read was interrupted. The same page will resume while the current track plays.',
+                          'queue',stage='native-genre-tail-read-resume')
+        else:
+            session.event('The catalog page is exhausted. A same-genre retry is scheduled while the current track plays.',
+                          'queue',stage='native-genre-tail-retry')
         return True
 
     def rearm_held_explicit_genre_tail(self, session, current, verified_runway):
@@ -1970,7 +1993,8 @@ class RollingQueue:
             if (genres and not ordinary_reservation and only_leads is None
                     and (timed_set or (not lookahead and not self.pending_curator(
                         state,order,style,timed_set,low_reserve)))):
-                terms = [] if tail_retry_scope else list(genres if recover_genre else genres[:1])
+                terms = ([] if tail_retry_scope and not tail_retry.resume_page
+                         else list(genres if recover_genre else genres[:1]))
                 if genre_source:
                     terms.extend(self.native_genre_anchors(order, state['catalogFolder']['id'], genre_source, genres))
         elif timed_set and not exact_subject:
@@ -2092,6 +2116,8 @@ class RollingQueue:
                         return 'adjacentArtist'
                     if repeats_work(row,used_works):
                         return 'duplicateWork'
+                    if tail_retry and self.archive_preflight_misses.get(row['id'])==timed_reserve_catalog_witness(row):
+                        return 'protectedTempoRoute'
                     if not timed_catalog_identity(row,folder,session.loader.namespace):
                         return 'recordingIdentity'
                     if (strict_reserve or recover_genre) and genre_page and genre_source:

@@ -4,6 +4,7 @@ The analysis thread has NO socket. Each of its bounded calls goes through a
 mailbox serviced only with time to spare before a handoff. Provider requests
 and audio capture are absent. Cancellation releases blocked calls promptly.
 """
+from contextlib import suppress
 from pathlib import Path
 import copy
 import math
@@ -478,7 +479,9 @@ class BackgroundAnalysis:
                             self.requested_load=None
                             raise
                         except ExactRestoreFolderChanged as error:
-                            self.record_restore_scope(arg, error)
+                            # Event diagnostics must preserve the native folder refusal.
+                            with suppress(Exception):
+                                self.record_restore_scope(arg, error)
                             raise
                     else:
                         if target is not None and loader.paused_target(client,self.deck)!=target:

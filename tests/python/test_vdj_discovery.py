@@ -30,8 +30,11 @@ class DiscoveryTests(unittest.TestCase):
         job.set_rolling_seed('John Summit','Make Me Feel (Extended Mix)',exact_credits=True,strict_edition=True)
         self.assertTrue(job.matches_rolling_seed({**base,'remix':'Extended Mix'}))
         self.assertFalse(job.matches_rolling_seed({**base,'remix':'Unrelated VIP Remix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)','remix':'Original Mix'}))
+        self.assertTrue(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)','remix':'Extended Mix'}))
         job.set_rolling_seed('John Summit','Make Me Feel',version='Extended Mix',exact_credits=True,strict_edition=True)
         self.assertTrue(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)'}))
+        self.assertTrue(job.matches_rolling_seed({**base,'title':'Make Me Feel [Extended Mix]','remix':'Extended Mix'}))
         self.assertFalse(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)','remix':'Unrelated VIP Remix'}))
         self.assertFalse(job.matches_rolling_seed({**base,'artist':'Different Artist','remix':'Extended Mix'}))
 

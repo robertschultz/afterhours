@@ -205,6 +205,66 @@ class VirtualDJConnection:
     def status(self):
         return self.client.status()
 
+    def guarded_stream_switch(self, pair, ids, deck_count, *, promote=False, dispatch):
+        """Start a paused successor, or route it after its clock is confirmed."""
+        from hyphy_engine import deck_rotation
+
+        outgoing, incoming = pair
+        if (type(deck_count) is not int or deck_count not in (2, 4)
+                or not (deck_rotation.pair(outgoing, incoming, deck_rotation.TWO)
+                        or deck_count == 4 and deck_rotation.pair(outgoing, incoming, deck_rotation.FOUR))):
+            raise PlaybackError('The stream recovery deck assignment could not be verified.')
+        client = self.client
+        locators = [client.query(f'deck {deck} get_filepath', 'text') for deck in pair]
+        if any(not isinstance(locator, str) or not catalog_reference(locator)[0]
+               or recording_id('virtualdj', locator_digest(locator)) != expected
+               for locator, expected in zip(locators, ids, strict=True)):
+            raise PlaybackError('The native streaming identifiers changed before recovery.')
+
+        marker = '$hyphy_stream'
+        ready = 3 * (secrets.randbelow(999_999) + 1)
+        accepted, rejected = ready + 1, ready + 2
+        reject = f"set_var '{marker}' {rejected}"
+        client.send(f"set_var '{marker}' {ready}")
+        if str(client.query(f"get_var '{marker}'", 'text')) not in (str(ready), f'{ready}.0'):
+            raise PlaybackError('The native stream recovery receipt could not be initialized.')
+
+        start_fader = deck_rotation.crossfader_end(outgoing)
+        action = (Action('set_crossfader', args=(deck_rotation.crossfader_end(incoming),))
+                  if promote else Action('start', incoming))
+        command = f"( {native_action(action)} & set_var '{marker}' {accepted} )"
+        forbidden = ['automix', 'fake_eq', 'fake_mixer', f'deck {incoming} deck_has_error']
+        forbidden.extend(f'deck {deck} play' for deck in range(1, deck_count + 1)
+                         if not promote or deck != incoming)
+        for condition in reversed(forbidden):
+            command = f'{condition} ? {reject} : ( {command} )'
+        required = [f"param_equal `get_var '{marker}'` {ready}", f'param_equal `get_decks` {deck_count}',
+                    'mixermode', f'param_equal `crossfader` {start_fader:.0%}', f'deck {outgoing} deck_has_error']
+        slots = '$hyphy_sto', '$hyphy_sti'
+        for deck, slot in zip(pair, slots, strict=True):
+            required.extend((f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`",
+                             f"deck {deck} cross_assign '{deck_rotation.side(deck)}'"))
+        if promote:
+            required.append(f'deck {incoming} play')
+        for condition in reversed(required):
+            command = f'{condition} ? ( {command} ) : {reject}'
+        staged = []
+        try:
+            for slot, locator in zip(slots, locators, strict=True):
+                staged.append(slot)
+                client.send_text(f"set_var '{slot}'", locator)
+                if client.query(f"get_var '{slot}'", 'text') != locator:
+                    raise PlaybackError('The native stream recovery identifiers could not be staged.')
+            dispatch(f'( {command} )')
+            result = str(client.query(f"get_var '{marker}'", 'text'))
+            if result in (str(rejected), f'{rejected}.0'):
+                raise PlaybackError('The native mixer, playback or stream changed before recovery.')
+            if result not in (str(accepted), f'{accepted}.0'):
+                raise PlaybackError('Native stream recovery dispatch could not be confirmed.')
+        finally:
+            for slot in staged:
+                client.send(f"set_var '{slot}' 0")
+
     def guarded_service_opening(self, *, selection_id, folder_id, deck_count, level, dispatch,
                                 actions=None, expected_fader=0):
         """Issue one guarded cue preparation or Play for a numeric streaming record."""

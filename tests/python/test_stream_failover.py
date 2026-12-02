@@ -1,0 +1,304 @@
+"""Exercise the playback worker with injected transport and a virtual clock."""
+
+from contextlib import contextmanager
+from threading import Lock
+import unittest
+from unittest.mock import patch
+
+from hyphy_engine import ai_mix, cue_planner, deck_rotation
+from hyphy_engine.playback import Action, PlaybackError, PlaybackReadTimeout
+from hyphy_engine.vdj_catalog import identity
+from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.virtualdj_playback import VirtualDJConnection
+from test_cue_planner import fixture
+
+
+def record_id(index):
+    return 'virtualdj:' + identity(f'netsearch://bp{index + 1}')
+
+
+class PlaybackPeer:
+    name = 'Simulated decks'
+    supports_stems = False
+
+    def __init__(self):
+        self.now = 1.0
+        self.crossfader = 0.0
+        self.master = 1
+        self.decks = {deck: dict(id=None, playing=False, beat=0, error=False) for deck in range(1, 5)}
+        self.controls = {deck: {'eq_low_freq': .5, 'eq_mid_freq': .5, 'eq_high_freq': .5, 'level': 1}
+                         for deck in self.decks}
+        for controls in self.controls.values():
+            controls['filter'] = .5
+        self.actions = []
+        self.prepared = []
+        self.switches = []
+        self.ramps = {}
+        self.inject_drop = None
+        self.failure = None
+        self.before_promote = None
+
+    @contextmanager
+    def connect(self, **_options):
+        yield self
+
+    def status(self):
+        return {'automix': False, 'decks': [{'playing': deck['playing']} for deck in self.decks.values()]}
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.now > 180:
+            raise AssertionError('Virtual set did not finish.')
+        for number, deck in self.decks.items():
+            if deck['playing'] and not (self.failure == 'stationary successor' and number == 2):
+                deck['beat'] += seconds * 155 / 60
+        for started, action in self.ramps.values():
+            _, control, deck, initial, endpoint, beats = action.args
+            progress = min(1, (self.now - started) * 155 / (60 * beats))
+            value = initial + progress * (endpoint - initial)
+            if control == 'crossfader':
+                self.crossfader = value
+            else:
+                self.controls[deck][control] = value
+        if self.inject_drop:
+            self.inject_drop()
+
+    def prepare(self, _client, track, deck, _bpm, *, cue, **_options):
+        assert not self.decks[deck]['playing']
+        self.prepared.append((deck, track['id']))
+        self.decks[deck] = dict(id=track['id'], playing=False, beat=cue['entryBeat'], error=False)
+
+    def read(self, reading):
+        field, number, argument = reading.field, reading.deck, reading.argument
+        if field == 'control':
+            return self.controls[number][argument]
+        deck = self.decks.get(number, {})
+        beat = deck.get('beat', 0)
+        return {
+            'recording_id': deck.get('id'), 'title': deck.get('id'), 'artist': 'Fixture',
+            'loaded': deck.get('id') is not None, 'load_error': deck.get('error', False),
+            'playing': deck.get('playing', False), 'beat_position': beat, 'bpm': 155,
+            'bar_phase': 0, 'position_ms': beat * 60000 / 155, 'duration_ms': 400000,
+            'synced': True, 'signal_level': .2 if deck.get('playing') else 0,
+            'crossfader': self.crossfader, 'master_deck': self.master == number,
+            'automix': False, 'internal_mixer': True, 'eq_bypassed': False, 'mixer_bypassed': False,
+            'linked_pitch': False, 'deck_count': len(self.decks), 'deck_number': number,
+            'crossfader_side': number is not None and argument == ('left' if number % 2 else 'right'),
+            'original_bpm': 155, 'stems_ready': False, 'stem_quality': False,
+        }[field]
+
+    def execute(self, *actions):
+        for action in actions:
+            self.actions.append(action)
+            kind, deck, args = action.kind, action.deck, action.args
+            if kind in ('start', 'start_synced', 'pause'):
+                self.decks[deck]['playing'] = kind != 'pause'
+            elif kind == 'unload_if_paused':
+                assert not self.decks[deck]['playing']
+                self.decks[deck]['id'] = None
+            elif kind == 'set_crossfader':
+                self.crossfader = args[0]
+            elif kind == 'set_master_deck':
+                self.master = deck
+            elif kind == 'set_control':
+                name, value = args
+                self.controls[deck][name] = value
+            elif kind == 'ramp':
+                self.ramps[args[0]] = self.now, action
+            elif kind == 'cancel_ramp':
+                self.ramps.pop(args[0], None)
+            else:
+                raise AssertionError(f'Unexpected playback action {action}.')
+
+    def console_controls(self, _deck, _loaded):
+        return {'sampledAt': self.now, 'unavailable': [], 'durationMs': 400000}
+
+    def refresh_console_controls(self, _deck, cached):
+        return cached
+
+    def guarded_stream_switch(self, pair, ids, deck_count, *, promote=False, dispatch):
+        self.switches.append((pair, ids, deck_count, promote))
+        outgoing, incoming = pair
+        if self.before_promote and promote:
+            self.before_promote()
+        if (deck_count != len(self.decks) or self.decks[outgoing]['playing']
+                or self.decks[incoming]['playing'] != promote
+                or tuple(self.decks[number]['id'] for number in pair) != tuple(ids)
+                or any(deck['playing'] for number, deck in self.decks.items() if number not in pair)):
+            raise PlaybackError('The simulated dispatch saw changed deck ownership.')
+        kind = Action('set_crossfader', args=(float(incoming % 2 == 0),)) if promote else Action('start', incoming)
+        dispatch((kind,))
+        if self.failure == 'unconfirmed dispatch' and not promote:
+            raise PlaybackReadTimeout('The simulated start acknowledgement was lost.')
+
+
+class StreamFailoverTests(unittest.TestCase):
+    def run_set(self, failure=None, *, rotation=deck_rotation.TWO):
+        peer = PlaybackPeer()
+        peer.failure = failure
+        session = DJSession(Lock(), playback=peer)
+        self.addCleanup(session.crate.close)
+        _, report, response = fixture(count=3)
+        order = report['tracks']
+        ids = {track['id']: record_id(index) for index, track in enumerate(order)}
+        for track in order:
+            track['id'] = ids[track['id']]
+            track['engine'] = {'selection_id': track['id'].removeprefix('virtualdj:')}
+        for item in response['selections']:
+            item['trackId'] = ids[item['trackId']]
+        for item in response['transitions']:
+            item['fromId'], item['toId'] = ids[item['fromId']], ids[item['toId']]
+        report['fingerprint'] = cue_planner.fingerprint(order)
+        session.update(candidates=order)
+        session.plan([track['id'] for track in order], seconds=30)
+        review = ai_mix.validate_plan(response, report, 30)
+        plan = cue_planner.compile_plan(review, report, order, 30)
+        session.update(analysis=report, aiReview=review, executionPlan={**plan, 'applied': True})
+
+        def inject_drop():
+            if session.state['phase'] != 'playing' or peer.decks[1]['beat'] < 75:
+                return
+            peer.inject_drop = None
+            peer.decks[1].update(playing=False, error=failure != 'manual pause')
+            if failure == 'stop':
+                session.stop()
+            elif failure == 'foreign deck':
+                peer.decks[3].update(id='foreign', playing=True)
+
+        if failure:
+            peer.inject_drop = inject_drop
+        if failure == 'stop before promotion':
+            peer.before_promote = session.stop
+        with (patch.object(session, 'verify_analysis_receipts'),
+              patch.object(session, 'prepare_deck', side_effect=peer.prepare),
+              patch.object(session, 'choose_rotation', return_value=rotation),
+              patch.object(session, 'sleep', side_effect=peer.sleep),
+              patch('hyphy_engine.vdj_session.time.monotonic', side_effect=lambda: peer.now),
+              patch('hyphy_engine.vdj_session.time.time', side_effect=lambda: peer.now)):
+            session.start()
+            session.worker.join(3)
+            self.assertFalse(session.worker.is_alive())
+        return session.snapshot(), peer
+
+    def test_four_deck_start_and_mix_with_empty_standby_clock_rows(self):
+        result, peer = self.run_set(rotation=deck_rotation.FOUR)
+        self.assertEqual(result['phase'], 'completed', result['message'])
+        self.assertEqual(peer.prepared, [(1, record_id(0)), (2, record_id(1)), (3, record_id(2))])
+        self.assertEqual([action for action in peer.actions if action.kind.startswith('start')],
+                         [Action('start', 1), Action('start_synced', 2), Action('start_synced', 3)])
+        self.assertEqual(len([row for row in result['transitions'] if row['verified']]), 2)
+
+    def test_operator_pause_does_not_start_the_next_record(self):
+        result, peer = self.run_set('manual pause')
+        self.assertEqual(result['index'], 0)
+        self.assertEqual([action for action in peer.actions if action.kind.startswith('start')], [Action('start', 1)])
+        self.assertEqual(peer.switches, [])
+        self.assertEqual(peer.crossfader, 0)
+
+    def test_explicit_stop_supersedes_a_failed_stream(self):
+        result, peer = self.run_set('stop')
+        self.assertEqual(result['phase'], 'stopped', result['message'])
+        self.assertEqual([action for action in peer.actions if action.kind.startswith('start')], [Action('start', 1)])
+        self.assertEqual(peer.switches, [])
+        self.assertFalse(any(deck['playing'] for deck in peer.decks.values()))
+
+    def test_failed_stream_does_not_open_the_fader_with_a_foreign_deck_playing(self):
+        result, peer = self.run_set('foreign deck')
+        self.assertEqual(result['index'], 0)
+        self.assertEqual([action for action in peer.actions if action.kind.startswith('start')], [Action('start', 1)])
+        self.assertTrue(peer.decks[3]['playing'])
+        self.assertEqual(peer.crossfader, 0)
+
+    def test_failed_audible_stream_plays_one_successor_and_continues_the_set(self):
+        result, peer = self.run_set('stream error')
+        self.assertEqual(result['phase'], 'completed', result['message'])
+        self.assertEqual(peer.prepared, [(1, record_id(0)), (2, record_id(1)), (1, record_id(2))])
+        self.assertEqual([action for action in peer.actions if action.kind.startswith('start')],
+                         [Action('start', 1), Action('start', 2), Action('start_synced', 1)])
+        self.assertIn(Action('set_crossfader', args=(1.0,)), peer.actions)
+        expected = ((1, 2), (record_id(0), record_id(1)), 4)
+        self.assertEqual(peer.switches, [(*expected, False), (*expected, True)])
+        self.assertEqual(len([event for event in result['events'] if event['kind'] == 'stream-recovered']), 1)
+        self.assertEqual([(row['from'], row['to']) for row in result['transitions'] if row['verified']],
+                         [(record_id(1), record_id(2))])
+
+    def test_never_promotes_or_repeats_a_start_without_clock_or_dispatch_proof(self):
+        for failure in ('stationary successor', 'unconfirmed dispatch'):
+            with self.subTest(failure=failure):
+                result, peer = self.run_set(failure)
+                self.assertEqual(result['index'], 0)
+                self.assertEqual(peer.actions.count(Action('start', 2)), 1)
+                self.assertEqual([switch[-1] for switch in peer.switches], [False])
+                self.assertEqual(peer.crossfader, 0)
+
+    def test_stop_revokes_the_fader_promotion_after_a_successor_starts(self):
+        result, peer = self.run_set('stop before promotion')
+        self.assertEqual(result['phase'], 'stopped', result['message'])
+        self.assertEqual(peer.actions.count(Action('start', 2)), 1)
+        self.assertEqual(peer.crossfader, 0)
+        self.assertFalse(any(deck['playing'] for deck in peer.decks.values()))
+
+
+class NativeGuardPeer:
+    def __init__(self):
+        self.locators = {1: 'netsearch://bp1', 2: 'netsearch://bp2'}
+        self.variables = {}
+        self.receipt_offset = 1
+        self.scripts = []
+
+    def send(self, script):
+        action, name, value = script.split()
+        assert action == 'set_var'
+        self.variables[name] = int(value)
+
+    def send_text(self, script, value):
+        action, name = script.split()
+        assert action == 'set_var'
+        self.variables[name] = value
+
+    def query(self, script, _kind):
+        if script.startswith('get_var '):
+            return str(self.variables[script.split()[1]])
+        _, deck, action = script.split()
+        assert action == 'get_filepath'
+        return self.locators[int(deck)]
+
+    def dispatch(self, script):
+        self.scripts.append(script)
+        name = "'$hyphy_stream'"
+        self.variables[name] += self.receipt_offset
+
+
+class VirtualDJStreamGuardTests(unittest.TestCase):
+    def test_recovery_can_cut_from_b_into_a_while_physical_spares_are_guarded(self):
+        peer = NativeGuardPeer()
+        connection = VirtualDJConnection(peer)
+        for promote in (False, True):
+            connection.guarded_stream_switch((2, 1), (record_id(1), record_id(0)), 4,
+                                             promote=promote, dispatch=peer.dispatch)
+        start, promote = peer.scripts
+        for script in peer.scripts:
+            self.assertIn('deck 2 deck_has_error', script)
+            self.assertIn('deck 3 play ?', script)
+            self.assertIn('deck 4 play ?', script)
+            self.assertIn('param_equal `crossfader` 100%', script)
+            self.assertIn('param_equal `deck 1 get_filepath` `get_var ', script)
+            self.assertIn('param_equal `deck 2 get_filepath` `get_var ', script)
+            self.assertNotIn('netsearch://', script)
+        self.assertTrue(all(not isinstance(value, str) for value in peer.variables.values()))
+        self.assertIn('deck 1 play &', start)
+        self.assertIn('crossfader 0% &', promote)
+        self.assertNotIn('deck 1 play &', promote)
+
+    def test_native_dispatch_is_never_retried_with_unknown_receipt(self):
+        peer = NativeGuardPeer()
+        peer.receipt_offset = 0
+        connection = VirtualDJConnection(peer)
+        with self.assertRaises(PlaybackError):
+            connection.guarded_stream_switch((1, 2), (record_id(0), record_id(1)), 4,
+                                             dispatch=peer.dispatch)
+        self.assertEqual(len(peer.scripts), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

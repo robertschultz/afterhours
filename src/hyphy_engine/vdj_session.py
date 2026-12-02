@@ -1665,6 +1665,72 @@ class DJSession:
                 and control['mode']!='off' and not control['held']
                 and (control.get('command') or {}).get('status')!='pending')
 
+    def recover_interrupted_stream(self, client, pair, tracks, scope):
+        """Cut to the prepared successor after a positive native stream failure."""
+        switch = getattr(client, 'guarded_stream_switch', None)
+        outgoing, incoming = pair
+        failed, successor = tracks
+        if not callable(switch) or not as_bool(self.read(client, 'load_error', outgoing)):
+            return False
+        ids = failed['id'], successor['id']
+
+        def authorize():
+            self.check()
+            if (not self.owns_timed_play_window(scope[0], pair)
+                    or scope[0][3] != ids
+                    or self._transport_generation != scope[1] or self.state.get('resumeBlocked')):
+                raise MixerControlChanged('The stream recovery lost playback ownership.')
+
+        def dispatch(script):
+            with self.lock:
+                authorize()
+                self.send(client, script)
+
+        with self.lock:
+            authorize()
+            deck_count = int(number(self.read(client, 'deck_count'), 2, 4))
+            if deck_count not in (2, 4) or max(pair) > deck_count:
+                raise BridgeError('The physical decks changed during stream recovery.')
+            if (any(as_bool(self.read(client, 'playing', deck)) for deck in range(1, deck_count + 1))
+                    or not as_bool(self.read(client, 'load_error', outgoing))
+                    or any(not self.matches_recording(client, track, deck) for deck, track in zip(pair, tracks))
+                    or abs(number(self.read(client, 'crossfader'), 0, 1)-deck_rotation.crossfader_end(outgoing))>.001):
+                raise MixerControlChanged('The paused stream and successor could not be verified for recovery.')
+            if as_bool(self.read(client, 'load_error', incoming)):
+                raise NativeStreamRejected('The paused replacement reports a streamed-track error.')
+            self.availability.require_track(successor)
+            reason = f"{failed['title']} lost its stream. Starting the next prepared track."
+            self.availability.record(failed['id'], 'native-stream-rejected', reason)
+            self.event(reason, 'stream-recovery', trackId=failed['id'], nextId=successor['id'])
+            if self.mixer:
+                self.mixer.cancel_ramps(client)
+                self.mixer.reset_paused(client, incoming)
+            if self.tempo_ramp:
+                self.tempo_ramp.cancel(client)
+            entry = number(self.read(client, 'position_ms', incoming), -3_600_000, 3_600_000)
+            switch(pair, ids, deck_count, dispatch=dispatch)
+
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            self.sleep(.08)
+            with self.lock:
+                authorize()
+                if not self.matches_recording(client, successor, incoming):
+                    raise MixerControlChanged('The recovery deck changed after Play.')
+                if as_bool(self.read(client, 'load_error', incoming)):
+                    if as_bool(self.read(client, 'playing', incoming)):
+                        raise BridgeError('The failed replacement still reports Play. No further Play was sent.')
+                    raise NativeStreamRejected('The prepared replacement also reported a streamed-track error.')
+                if (as_bool(self.read(client, 'playing', incoming))
+                        and number(self.read(client, 'position_ms', incoming), -3_600_000, 3_600_000) > entry + 15):
+                    switch(pair, ids, deck_count, promote=True, dispatch=dispatch)
+                    if abs(number(self.read(client,'crossfader'), 0, 1)-deck_rotation.crossfader_end(incoming))>.001:
+                        raise BridgeError('The stream recovery crossfader endpoint was not confirmed.')
+                    self.event(f"Playback recovered · {successor['title']}", 'stream-recovered',
+                               trackId=successor['id'], failedTrackId=failed['id'])
+                    return True
+        raise BridgeError('The replacement deck did not advance. Play was not repeated.')
+
     def observe_expired_mixer_arm(self, client, expired):
         """Read the exact missed handoff's silent channel without changing it."""
         mixer = self.mixer
@@ -4222,7 +4288,7 @@ class DJSession:
         self.verify_analysis_receipts(prepared['analysis'])
         return order,prepared
 
-    def substitute_rejected_preload(self, index, *, metadata_change=None):
+    def substitute_rejected_preload(self, index, *, metadata_change=None, interrupted=None):
         """Remove a rejected planner pick and refit the existing measured tail."""
         with self.lock:
             state = self.snapshot()
@@ -4252,7 +4318,17 @@ class DJSession:
             pending = None
             if metadata_change is None:
                 self.check()
-                if not timed:
+                if interrupted is not None:
+                    outgoing, receiving = interrupted
+                    telemetry = state['telemetry']
+                    current = deck_rotation.row(telemetry, outgoing)
+                    incoming = deck_rotation.row(telemetry, receiving)
+                    if (self.pair_decks != interrupted or current.get('id') != order[index-1]['id']
+                            or any(deck.get('playing') is not False for deck in telemetry['decks'])
+                            or not (incoming.get('id') == track_id or incoming.get('loaded') is False)
+                            or abs(telemetry['crossfader']-deck_rotation.crossfader_end(outgoing)) > .001):
+                        raise NativeStreamRejected('The paused pair changed while replacing the rejected stream.')
+                elif not timed:
                     try:
                         _, incoming = copilot_commands.playing_pair({**state,'order':order[:index]})
                     except ValueError as exc:
@@ -4260,7 +4336,8 @@ class DJSession:
                     if not (incoming.get('loaded') is False and not incoming.get('id')
                             or incoming.get('loaded') is True and incoming.get('id') == track_id):
                         raise NativeStreamRejected('The incoming deck changed while its stream was rejected.')
-                reason = f"{rejected['title']} was rejected by the playback software. Keeping the playing track and refitting the remaining queue."
+                reason = (f"{rejected['title']} was rejected by the playback software. "
+                          "Trying the next track in the queue.")
             else:
                 self.check()
                 actual = metadata_change.track
@@ -4834,7 +4911,7 @@ class DJSession:
                 self.refresh_preparing_queue(revised)
                 order,planned=revised,newplan
                 self.event(f"{track['title']}: native key refined; upcoming handoff recalculated locally.",'analysis')
-        def preload_following(client,deck,target,index,*,effective_tempo=None):
+        def preload_following(client,deck,target,index,*,effective_tempo=None,interrupted=None):
             nonlocal order,planned
             prefer_exact = (rolling is not None and bool(planned and planned.get('applied'))
                             and recording_digest(order[index]['id'],namespace=self.loader.namespace) is not None)
@@ -4846,11 +4923,11 @@ class DJSession:
                         ready(client,order[index],deck,target,index,measured_rearm=prefer_exact,
                               effective_tempo=effective_tempo)
                     except NativeStreamRejected:
-                        if not entry_cadence:
+                        if not entry_cadence or interrupted:
                             self.telemetry(client,clock_only=True)
-                        order,planned = self.substitute_rejected_preload(index)
+                        order,planned = self.substitute_rejected_preload(index,interrupted=interrupted)
                     except TrackMetadataChanged as exc:
-                        if metadata_recovered or not rolling or not entry_cadence:
+                        if interrupted or metadata_recovered or not rolling or not entry_cadence:
                             raise
                         self.telemetry(client,clock_only=True)
                         order,planned = self.substitute_rejected_preload(index,metadata_change=exc)
@@ -4931,7 +5008,7 @@ class DJSession:
                 if t['crossfader'] > .02 or [d['id'] for d in t['decks'][:2]] != [order[0]['id'], order[1]['id']]:
                     raise BridgeError('Opening deck and mixer state were not confirmed; playback was not started.')
                 active, index = 1, 0
-            entries = {d['deck']: round(d['beatPosition']) for d in t['decks']}
+            entries = {d['deck']: round(d['beatPosition']) for d in t['decks'] if 'beatPosition' in d}
             if snapshot['mixStyle']=='phrase' and not immediate:
                 self.mixer = TransitionMixer(self.q,self.send)
                 if resume:
@@ -5195,6 +5272,47 @@ class DJSession:
                 self.event('Upcoming tracks are ready. Using the verified exit on the playing recording.', 'timing')
                 return revised, fresh, next_recipe, next_window
 
+            def advance_verified_track(incoming, expected):
+                nonlocal active, index, order, planned, t
+                if len(self.decks)>2:
+                    # Its record is finished. Empty, the deck can prepare an
+                    # upcoming one until its own turn comes round again.
+                    self.execute(client, Action('unload_if_paused', active))
+                active = incoming
+                self.active_deck=active;self.pair_decks=(active,nxt(active))
+                with self.lock:
+                    self.update(phase='playing', index=index+1, transitionControl=None, activeHandoff=None, copilotTargets=None,
+                                message=f"Playing {expected['title']}")
+                    self.observe_trajectory_entry(index+1,expected)
+                revised=self.adopt_queue(index+1)
+                if revised:order,planned=revised
+                effective_tempo=None
+                if planned and planned.get('tempoSchedule'):
+                    if not self.tempo_ramp:self.tempo_ramp=tempo_planner.TempoRamp(self.q,self.send,self.event)
+                    next_row=planned['tempoSchedule'][index+1]
+                    ramp=self.tempo_ramp
+                    # A confirmed incoming deck carries the actual sync
+                    # tempo into its next flat interval. The compiled route
+                    # and previously measured cue both keep their identity.
+                    if not self.state.get('tempoTargets') and getattr(ramp,'observed_flat',False) is True:
+                        effective_tempo=ramp.observed_tempo_for_flat_row(next_row)
+                    ramp.arm(order[index+1],active,next_row,planned['selections'][index+1]['entryBeat'])
+                if index+2 < len(order):
+                    if entry_cadence:
+                        with self.timed_preload_ramp(client,elapsed_loop_seconds):
+                            preload_following(client,nxt(active),target,index+2,effective_tempo=effective_tempo)
+                    else:
+                        preload_following(client,nxt(active),target,index+2,effective_tempo=effective_tempo)
+                t = self.telemetry(client)
+                if effective_tempo is not None:
+                    continued,cued=copilot_commands.playing_pair({**self.snapshot(),'telemetry':t})
+                    aligned=(index+2>=len(order) or abs(cued['bpm']-continued['bpm'])<=.15)
+                    if aligned and abs(continued['bpm']-effective_tempo)<=.10:
+                        self.tempo_ramp.accept_observed_flat(continued)
+                if index+2 < len(order):
+                    entries[nxt(active)] = round(t['decks'][nxt(active)-1]['beatPosition'])
+                index+=1
+
             while index<len(order):
                 track=order[index]
                 self.update(index=index)
@@ -5372,6 +5490,7 @@ class DJSession:
                             return queued['id']
                     return None
 
+                recovered_stream = False
                 while True:
                     observed_at = time.monotonic()
                     timed_ready = ready_timed_continuation() if timed_rolling else None
@@ -5387,7 +5506,22 @@ class DJSession:
                             if self.timed_play_retry_scope()!=retimed_play_authority:
                                 raise MixerControlChanged('Control changed before the rescheduled handoff. No Play was sent.')
                     current = t['decks'][active-1]
-                    if current['id'] != track['id'] or not current['playing']:
+                    if not current.get('playing') or current.get('id') != track['id']:
+                        if not final and current.get('id') == track['id']:
+                            pair = active,incoming
+                            while index+1 < len(order):
+                                expected = order[index+1]
+                                scope = self.timed_play_scope(), self._transport_generation
+                                try:
+                                    recovered_stream = self.recover_interrupted_stream(client,pair,(track,expected),scope)
+                                    break
+                                except NativeStreamRejected:
+                                    self.telemetry(client,clock_only=True)
+                                    order,planned = self.substitute_rejected_preload(index+1,interrupted=pair)
+                                    if index+1 < len(order):
+                                        preload_following(client,incoming,target,index+1,interrupted=pair)
+                            if recovered_stream:
+                                break
                         raise BridgeError('A deck changed or was paused. Scheduling stopped for manual control.')
                     cadence_change = self.service_cadence(t, window, elapsed_loop_seconds)
                     if cadence_change:
@@ -5690,6 +5824,11 @@ class DJSession:
                                 self.sleep(min(.012, remaining))
                     else:
                         self.sleep(.12)
+                if recovered_stream:
+                    elapsed_loop_seconds = 0
+                    self.handoff = None
+                    advance_verified_track(incoming, expected)
+                    continue
                 if revised_final or retry_timed_play:continue
                 if final:
                     self.execute(client, Action('pause', active))
@@ -5697,7 +5836,9 @@ class DJSession:
                     t = self.telemetry(client)
                     if any(d.get('playing') for d in t['decks']):
                         raise BridgeError(f'Set finished; paused state is not confirmed. Inspect {self.backend_name}.')
-                    self.update(phase='completed', endedAt=time.time(), message=f"Set complete · {len(order)} tracks, {len(order)-1} transitions", segmentProgress=1)
+                    mixes = sum(row.get('verified') is True for row in self.state['transitions'])
+                    self.update(phase='completed', endedAt=time.time(),
+                                message=f"Set complete · {len(order)} tracks, {mixes} verified mixes", segmentProgress=1)
                     self.event('Set complete. Both decks are paused.', 'completed')
                     return
                 if t['decks'][incoming-1]['id'] != expected['id'] or t['decks'][incoming-1]['playing']:
@@ -6204,44 +6345,7 @@ class DJSession:
                             self.mixer.reset_paused(client,active)
                     else:
                         self.mixer.reset_paused(client,active)
-                if len(self.decks)>2:
-                    # Its record is finished. Empty, the deck can prepare an
-                    # upcoming one until its own turn comes round again.
-                    self.execute(client, Action('unload_if_paused', active))
-                active = incoming
-                self.active_deck=active;self.pair_decks=(active,nxt(active))
-                with self.lock:
-                    self.update(phase='playing', index=index+1, transitionControl=None, activeHandoff=None, copilotTargets=None,
-                                message=f"Playing {expected['title']}")
-                    self.observe_trajectory_entry(index+1,expected)
-                revised=self.adopt_queue(index+1)
-                if revised:order,planned=revised
-                effective_tempo=None
-                if planned and planned.get('tempoSchedule'):
-                    if not self.tempo_ramp:self.tempo_ramp=tempo_planner.TempoRamp(self.q,self.send,self.event)
-                    next_row=planned['tempoSchedule'][index+1]
-                    ramp=self.tempo_ramp
-                    # A confirmed incoming deck carries the actual sync
-                    # tempo into its next flat interval. The compiled route
-                    # and previously measured cue both keep their identity.
-                    if not self.state.get('tempoTargets') and getattr(ramp,'observed_flat',False) is True:
-                        effective_tempo=ramp.observed_tempo_for_flat_row(next_row)
-                    ramp.arm(order[index+1],active,next_row,planned['selections'][index+1]['entryBeat'])
-                if index+2 < len(order):
-                    if entry_cadence:
-                        with self.timed_preload_ramp(client,elapsed_loop_seconds):
-                            preload_following(client,nxt(active),target,index+2,effective_tempo=effective_tempo)
-                    else:
-                        preload_following(client,nxt(active),target,index+2,effective_tempo=effective_tempo)
-                t = self.telemetry(client)
-                if effective_tempo is not None:
-                    continued,cued=copilot_commands.playing_pair({**self.snapshot(),'telemetry':t})
-                    aligned=(index+2>=len(order) or abs(cued['bpm']-continued['bpm'])<=.15)
-                    if aligned and abs(continued['bpm']-effective_tempo)<=.10:
-                        self.tempo_ramp.accept_observed_flat(continued)
-                if index+2 < len(order):
-                    entries[nxt(active)] = round(t['decks'][nxt(active)-1]['beatPosition'])
-                index+=1
+                advance_verified_track(incoming, expected)
         with self.lock:
             if request_id is not None:
                 current = self.state

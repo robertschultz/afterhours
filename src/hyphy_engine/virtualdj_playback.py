@@ -451,7 +451,7 @@ class VirtualDJConnection:
                                       cutoff, dispatch):
         """Pause addressed Deck A once if its exact admitted source is still frozen and quiet."""
         from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
-        from hyphy_engine.opening_playback import OPENING_STALL_METER_LIMIT
+        from hyphy_engine.vdj_catalog import fixed_native_clock
 
         if (type(deck_count) is not int or deck_count not in (2,4)
                 or type(beat) not in (float,int) or not -10_000<=beat<=100_000
@@ -475,9 +475,9 @@ class VirtualDJConnection:
         required = [f'get_decks {deck_count}', 'mixermode','deck 1 play',"deck 1 cross_assign 'left'",
                     'param_equal `crossfader` 0%', f'param_equal `get_browsed_folder_path` "{root}"',
                     f'param_equal `deck 1 get_filepath` `{look}`',
-                    f'param_equal `deck 1 get_beatpos` {beat!r}',
-                    f'param_equal `deck 1 get_time elapsed absolute` {position_ms:.12g}']
-        required.extend(f'param_smaller `{meter}` {OPENING_STALL_METER_LIMIT:.0%}'
+                    f'param_equal `deck 1 get_beatpos` {fixed_native_clock(beat)}',
+                    f'param_equal `deck 1 get_time elapsed absolute` {fixed_native_clock(position_ms)}']
+        required.extend(f'param_equal `{meter}` 0%'
                         for meter in ('get_vu_meter','get_level','deck 1 get_level'))
         for condition in reversed(forbidden):
             command = f'{condition} ? nothing : ( {command} )'

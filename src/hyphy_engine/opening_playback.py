@@ -30,7 +30,6 @@ OPENING_SETTLEMENT_MAX_BPM = .35
 OPENING_SETTLEMENT_MAX_RATIO = .0025
 OPENING_SETTLEMENT_AGREEMENT_BPM = .03
 OPENING_SETTLEMENT_CLOCK_SLACK_SECONDS = .5
-OPENING_STALL_METER_LIMIT = .01
 OPENING_STALL_BEAT_LIMIT = .025
 OPENING_STALL_SECONDS_LIMIT = .025
 ROLLING_OPENER_PREPARE = (Action('reset_pitch',1),Action('key_lock',1),Action('seek_first_beat',1),
@@ -112,7 +111,7 @@ def quiet_opening_cue(current, entry_beat, entry_seconds):
     beat, seconds, level = (current.get(key) for key in ('beatPosition','position','level'))
     return (all(type(value) in (float,int) and math.isfinite(value) for value in (beat,seconds,level))
             and abs(beat-entry_beat)<=OPENING_STALL_BEAT_LIMIT
-            and abs(seconds-entry_seconds)<=OPENING_STALL_SECONDS_LIMIT and 0<=level<OPENING_STALL_METER_LIMIT)
+            and abs(seconds-entry_seconds)<=OPENING_STALL_SECONDS_LIMIT and level==0)
 
 
 def confirm_started(session, client, deck, track_id, entry_beat, *, stalled_entry=None):
@@ -148,8 +147,9 @@ def pause_stalled_opening(session, client, track, startup, folder_id, roster, au
                 or as_bool(session.read(client,'automix')) or number(session.read(client,'crossfader'),0,1)!=0
                 or not session.matches_recording(client,track,1)):
             return False
-        return (number(session.read(client,'signal_level'),0,1)<OPENING_STALL_METER_LIMIT
-                and number(session.read(client,'pre_fader_signal_level'),0,1)<OPENING_STALL_METER_LIMIT)
+        meters = (session.read(client,'signal_level'), session.read(client,'pre_fader_signal_level'),
+                  session.read(client,'pre_fader_signal_level',1))
+        return all(type(level) in (int,float) and level==0 for level in meters)
 
     try:
         with deadline(cutoff), session.preparation_authority(authorize):

@@ -7,6 +7,7 @@ Wire behavior is tested with a simulated peer; live validation is separate.
 import math
 import secrets
 import time
+from decimal import Decimal
 
 from hyphy_engine.catalog import LoadCleanupUnconfirmed as ExactRestoreCleanupUnconfirmed
 from hyphy_engine.catalog import is_digest, locator_digest as identity, recording_digest
@@ -283,6 +284,11 @@ def valid_stalled_opening_cue(cue, digest):
             and all(type(target[name]) in (float,int) and math.isfinite(target[name]) for name in ('volume','pitch')))
 
 
+def fixed_native_clock(value):
+    """Preserve a validated clock result without unsupported scientific notation."""
+    return format(Decimal(str(value)), 'f')
+
+
 def _cleared_native_text(value):
     return type(value) in (int, float) and value == 0 or value in ('0', '0.0')
 
@@ -368,8 +374,8 @@ def _dispatch_stalled_replacement(client, action, cue, root, dispatch):
     required = [f'get_decks {cue["deckCount"]}','mixermode','deck 1 loaded',"deck 1 cross_assign 'left'",
                 f'param_equal `get_browsed_folder_path` "{root}"',
                 f"param_equal `deck 1 get_filepath` `get_var '{owner_slot}'`",'param_equal `crossfader` 0%',
-                f"param_equal `deck 1 get_beatpos` {cue['beat']!r}",
-                f"param_equal `deck 1 get_time elapsed absolute` {cue['positionMs']!r}",
+                f"param_equal `deck 1 get_beatpos` {fixed_native_clock(cue['beat'])}",
+                f"param_equal `deck 1 get_time elapsed absolute` {fixed_native_clock(cue['positionMs'])}",
                 f"param_equal `deck 1 volume` {target['volume']*100:.8g}%",
                 f"param_equal `deck 1 pitch` {target['pitch']*100:.8g}%"]
     (required if target['pfl'] else forbidden).append('deck 1 pfl')

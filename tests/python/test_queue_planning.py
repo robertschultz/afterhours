@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
+from importlib.util import find_spec
 import threading
 import time
 import unittest
@@ -2047,6 +2048,73 @@ class QueuePlanningTests(unittest.TestCase):
                 session.service_catalog(client,30,lookahead_seconds=lookahead_seconds)
             self.assertTrue(all(call.args[1].startswith('browser_') for call in send.call_args_list))
         return client
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_explicit_timed_genre_finds_a_successor_while_the_next_track_is_cued(self):
+        rows = [{**track(key),'artist':artist,'genre':'Funky House','duration':300}
+                for key,artist in (('a','Opener'),('b','Prepared'),('c','Next Artist'))]
+        successor = catalog_track('netsearch://bp123','Next Record','Next Artist',remix='Original Mix')
+        rows[2].update({key:value for key,value in successor.items() if key not in ('id','genre')},
+                       catalog={'provider':'beatport','track_id':'123'})
+        native = self.timed_set(['a','b'],rows=rows,seen=[])
+        session = self.session
+        ids = [native[key]['id'] for key in 'abc']
+        session.state['executionPlan']['orderIds'] = ids[:2]
+        session.update(curatorOpeningGenres=['funky house'],entryCadence=[30]*2,telemetry={
+            'sampledAt':time.time(),'crossfader':0,'decks':[
+                {'deck':1,'id':ids[0],'playing':True},
+                {'deck':2,'id':ids[1],'playing':False}]})
+        curator = Mock(enabled=True)
+        curator.hints.return_value = (
+            {'artist':'Other Artist','title':'Wrong Genre','genres':('Tech House',)},
+            {'artist':'Next Artist','title':'Next Record','version':'Original Mix',
+             'genres':('Funky House',),'native_reference':('beatport','123')},
+        )
+        roller = RollingQueue(curator)
+
+        roller.tick(session,28,lookahead_seconds=28)
+        job = session.catalog_job
+        self.assertEqual((job.terms,job.target,job.max_rows,job.seconds),(['Next Record'],1,8,8))
+        self.assertEqual(job.timed_scope,timed_catalog_scope(session.snapshot(),session.folder))
+        self.assertIsInstance(job.early_native_authority,tuple)
+        self.assertEqual(roller.exact_native_misses,0)
+        self.assertIsNone(session.state['queuedUpdate'])
+        self.assertIs(curator.hints.call_args.kwargs['crate'],session.crate)
+
+        job.phase = 'read'
+        self.read_timed_catalog_rows([{**native['c'],'genre':'Tech House'},native['c']],lookahead_seconds=28)
+        self.assertEqual((job.examined,job.seen,job.done),(2,{ids[2]},True))
+        roller.tick(session,27,lookahead_seconds=27)
+        pending = session.state['queuedUpdate']
+        self.assertEqual(pending['rollingTrackId'],ids[2])
+        self.assertEqual(pending['protectedIds'],ids[:2])
+        self.assertEqual(pending['status'],'needs-analysis')
+        self.assertEqual(session.state['index'],0)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_explicit_timed_genre_pages_native_results_while_public_discovery_is_pending(self):
+        rows = [{**track(key),'artist':artist,'genre':genre,'duration':300}
+                for key,artist,genre in (('a','Opener','Funky House'),('b','Tail Artist','Funky House'),
+                                         ('c','Other Artist','Tech House'),('d','Next Artist','Funky House'))]
+        native = self.timed_set(['a','b'],rows=rows,seen=[],index=1)
+        session = self.session
+        session.update(curatorOpeningGenres=['funky house'],entryCadence=[30]*2)
+        curator = Mock(enabled=True)
+        curator.hints.return_value = ()
+        curator.pending_hints.return_value = True
+        roller = RollingQueue(curator)
+
+        roller.tick(session,30,lookahead_seconds=0)
+        job = session.catalog_job
+        self.assertEqual((job.terms,job.max_rows),(['funky house'],8))
+        self.assertGreater(job.deadline,job.clock())
+        job.phase = 'read'
+        client = self.read_timed_catalog_rows([native['c'],native['d']])
+        self.assertEqual((job.examined,job.seen,job.done),(2,{native['d']['id']},True))
+        self.assertEqual(len(client.catalog_step_budget.call_args_list),2)
+        self.assertIsNone(session.state['queuedUpdate'])
+        roller.tick(session,27)
+        self.assertEqual(session.state['queuedUpdate']['rollingTrackId'],native['d']['id'])
 
     def test_timed_tail_searches_native_performer_after_two_exact_misses_and_stages_only_exact_credit(self):
         rows = [{**track('a'),'artist':'Opening Artist'}, {**track('b'),'artist':'Tail Artist'},

@@ -2442,16 +2442,21 @@ class DJSession:
             return
         early_native = isinstance(getattr(job,'early_native_authority',None),tuple)
         genre_search = isinstance(getattr(job,'genre_redirect',None),str)
+        opening_genre_page = (getattr(job,'opening_genre_catalog',False) is True
+                              and isinstance(getattr(job,'genre_page',None),tuple))
         trajectory_search = (getattr(job,'trajectory_probe',False) is True
                                  or isinstance(getattr(job,'genre_page',None),tuple))
         tail_retry = getattr(job,'ordinary_tail_retry',False) is True
         exact_peer = getattr(job,'ordinary_curator_peer',False) is True
         if (early_native or tail_retry or genre_search or trajectory_search or exact_peer
                 or isinstance(getattr(job,'related_prefetch',None),RelatedArtist)):
-            if early_native and (self.state.get('queuedUpdate') or {}).get('status') == 'needs-analysis':
+            if ((early_native or opening_genre_page and isinstance(getattr(job,'timed_scope',None),tuple))
+                    and (self.state.get('queuedUpdate') or {}).get('status') == 'needs-analysis'):
                 job.finish('Preparation takes priority over the early catalog search.')
                 return
-            self.service_related_artist(client,job,seconds_available if tail_retry else lookahead_seconds)
+            if tail_retry or (opening_genre_page and not early_native and self.background_job is None):
+                lookahead_seconds = seconds_available
+            self.service_related_artist(client,job,lookahead_seconds)
             return
         if isinstance(getattr(job,'timed_scope',None),tuple):
             try:job.authorize()

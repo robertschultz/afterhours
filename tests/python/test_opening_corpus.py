@@ -124,8 +124,14 @@ class CuratorOpeningCorpusTests(unittest.TestCase):
         self.assertTrue(search())
         second = session.catalog_job
         self.assertEqual((second.terms,second.position,second.max_rows),(['funky house'],8,8))
-        second.genre_page_exhausted = True
         second.finish()
+        self.assertFalse(search())
+        second.deadline = second.clock() - second.seconds - 1
+        self.assertTrue(search())
+        last = session.catalog_job
+        self.assertEqual(last.position,8)
+        last.genre_page_exhausted = True
+        last.finish()
         self.assertFalse(search())
         session.state['copilot']['selectionEpoch'] += 1
         self.assertTrue(search())

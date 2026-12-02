@@ -17,9 +17,10 @@ from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis
 from hyphy_engine import copilot_commands, cue_planner, deck_rotation, opening_recovery, tempo_planner
 from hyphy_engine.deck_rotation import TWO
 from hyphy_engine.catalog import recording_digest
+from hyphy_engine.native_sources import exact_native_catalog_reference
 from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
 from hyphy_engine.recording_availability import PREVIEW_ONLY
-from hyphy_engine.track_metadata import musical_key, repeats_work, work_history
+from hyphy_engine.track_metadata import finite_number, musical_key, repeats_work, work_history
 
 
 OPENING_VARIETY_PROBE_SECONDS = .25
@@ -28,6 +29,8 @@ OPENING_SETTLEMENT_MAX_BPM = .35
 OPENING_SETTLEMENT_MAX_RATIO = .0025
 OPENING_SETTLEMENT_AGREEMENT_BPM = .03
 OPENING_SETTLEMENT_CLOCK_SLACK_SECONDS = .5
+PROVISIONAL_CLOCK_SLACK_SECONDS = 1.25
+PROVISIONAL_GRID_SLACK_BEATS = .5
 ROLLING_OPENER_PREPARE = (Action('reset_pitch',1),Action('key_lock',1),Action('seek_first_beat',1),
                           Action('set_crossfader',args=(0,)))
 
@@ -204,7 +207,23 @@ def confirm_ready_alternate(session, client, candidate, plan, opener, authorize)
         return None
 
 
-def prepare_rolling_opener(session, client, snapshot, startup, order, observe, rolling):
+def provisional_catalog_tempo(track, reading):
+    """Recognize the catalog tempo still visible immediately after a fresh stream load."""
+    controls = reading.get('controls') or {}
+    catalog = finite_number(track.get('bpm'),40,300)
+    effective = finite_number(reading.get('bpm'),40,300)
+    original = finite_number(controls.get('originalBpm'),40,300)
+    pitch = finite_number(controls.get('pitch'),-1,1)
+    return (not track.get('engineChecked') and reading.get('id') == track['id']
+            and reading.get('playing') is True and reading.get('sync') is False
+            and controls.get('loop') is False and pitch is not None and abs(pitch) <= .0001
+            and bool(exact_native_catalog_reference(track['id'],track.get('catalog')))
+            and None not in (catalog,effective,original)
+            and max(catalog,effective,original)-min(catalog,effective,original)
+                <= OPENING_SETTLEMENT_AGREEMENT_BPM)
+
+
+def prepare_rolling_opener(session, client, snapshot, startup, order, observe, rolling, *, provisional_start=None):
     """Verify the already playing opener's exits, then release it to rolling refill."""
     from hyphy_engine.vdj_session import number
 
@@ -212,6 +231,25 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
     first=order[0]
     opening_deck=startup.get('deck',1)
     owner=(snapshot['id'],startup['id'],startup['playingAt'])
+    provisional_clock_valid = provisional_start is not None
+    if provisional_start is not None:
+        launch_clock, launch_position = provisional_start
+        last_position = launch_position
+
+    def observe_opening():
+        nonlocal provisional_clock_valid, last_position
+        current, remaining = observe()
+        if provisional_clock_valid:
+            position = current['position']
+            elapsed = time.monotonic() - launch_clock
+            controls = current.get('controls') or {}
+            pitch = finite_number(controls.get('pitch'),-1,1)
+            provisional_clock_valid = (position >= last_position and current.get('sync') is False
+                and controls.get('loop') is False and pitch is not None and abs(pitch) <= .0001
+                and abs(position-launch_position-elapsed) <= PROVISIONAL_CLOCK_SLACK_SECONDS)
+            last_position = position
+        return current, remaining
+
     def authorize():
         s.check()
         with s.lock:
@@ -238,13 +276,14 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
 
     def verify_settled_tempo(reading, native):
         if (reading['deck'] != opening_deck or abs(reading['bpm'] - native) > OPENING_SETTLEMENT_AGREEMENT_BPM
-                or abs(reading['bpm'] - started_bpm) > settlement_limit):
+                or (large_settlement and not provisional_clock_valid)
+                or (not large_settlement and abs(reading['bpm'] - started_bpm) > settlement_limit)):
             raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
 
     def observe_settlement(previous, previous_observation_started):
         native = settled_native_bpm()
         observation_started = time.monotonic()
-        reading, _ = observe()
+        reading, _ = observe_opening()
         verify_settled_tempo(reading, native)
         # Bound both clocks from the earliest possible prior OSC read to the
         # latest current one. A seek can preserve the track, pitch and Play flag.
@@ -269,7 +308,7 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         previous=None
         while not job.done:
             authorize()
-            _,remaining=observe()
+            _,remaining=observe_opening()
             if remaining<12:
                 raise OpeningHandoffHeld('The opening track is nearly finished and its measured exits are unavailable.')
             job.step(client,remaining)
@@ -291,13 +330,14 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         measured=job.result[0]
         first.update(bpm=measured['bpm'],camelot=measured.get('camelot'),engineChecked=True)
         observation_started = time.monotonic()
-        current,_=observe()
+        current,_=observe_opening()
         started_bpm = startup['targetBpm']
         delta = abs(current['bpm'] - started_bpm)
         settlement_limit = min(OPENING_SETTLEMENT_MAX_BPM, started_bpm * OPENING_SETTLEMENT_MAX_RATIO)
         settled = delta > OPENING_TEMPO_GUARD_BPM
+        large_settlement = settled and delta > settlement_limit
         if settled:
-            if delta > settlement_limit:
+            if large_settlement and (not provisional_clock_valid or measured.get('variableTempo') is not False):
                 raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
             verify_settled_tempo(current, settled_native_bpm())
             s.sleep(.12)
@@ -306,7 +346,20 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
                 raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
             current = fresh
         fitted_bpm = current['bpm']
-        prepared=measured_plan({**snapshot,'startup':startup},order,job.result,current)
+        entry_beat = startup['entryBeat']
+        if large_settlement:
+            beats_per_second = fitted_bpm / 60
+            # The original counter may have used the catalog grid. The actual
+            # entry time is still valid. Match the live offset to a replayed
+            # spare-deck cue before translating that time into settled beats.
+            offset = current['beatPosition'] - current['position'] * beats_per_second
+            replayed = [cue for cue in measured['cueCandidates'] if cue.get('replayVerified') is True]
+            if not replayed or any(abs(offset - (cue[beat] - cue[seconds] * beats_per_second))
+                    > PROVISIONAL_GRID_SLACK_BEATS for cue in replayed
+                    for beat,seconds in (('entryBeat','entrySeconds'),('exitBeat','exitSeconds'))):
+                raise OpeningHandoffHeld('The settled opening grid does not match the replayed exit. The handoff is held.')
+            entry_beat = offset + startup['entrySeconds'] * beats_per_second
+        prepared=measured_plan({**snapshot,'startup':{**startup,'entryBeat':entry_beat}},order,job.result,current)
         cue_planner.verify_receipts(prepared['analysis'])
         if settled:
             current, _ = observe_settlement(current, observation_started)
@@ -315,17 +368,22 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
         tolerance = OPENING_SETTLEMENT_AGREEMENT_BPM if settled else OPENING_TEMPO_GUARD_BPM
         if abs(current['bpm'] - fitted_bpm) > tolerance:
             raise OpeningHandoffHeld('Opening tempo changed during analysis. The handoff is held.')
+        if large_settlement and abs(current['beatPosition'] - entry_beat
+                - (current['position'] - startup['entrySeconds']) * fitted_bpm / 60) > PROVISIONAL_GRID_SLACK_BEATS:
+            raise OpeningHandoffHeld('The settled opening grid moved before the handoff was prepared.')
         t=s.state['telemetry']
         plan=prepared['executionPlan']
         plan['applied']=True
         window=cue_planner.execution_window(plan['selections'][0],current['beatPosition'],0,final=True)
-        window.update(entryBeat=startup['entryBeat'],entrySeconds=startup['entrySeconds'],
-                      segmentBeats=window['endBeat']-startup['entryBeat'])
+        window.update(entryBeat=entry_beat,entrySeconds=startup['entrySeconds'],
+                      segmentBeats=window['endBeat']-entry_beat)
         with s.lock:
             authorize()
             startup.update(status='ready',preparedAt=time.time())
             if settled:
                 startup['targetBpm'] = fitted_bpm
+            if large_settlement:
+                startup['entryBeat'] = entry_beat
             s.update(order=order,**prepared,startup=copy.deepcopy(startup),mixPlans=[],
                      backgroundAnalysis={**job.snapshot(),'status':'ready','message':'Opening cue verified. Finding the next track.'})
         if settled:
@@ -546,6 +604,9 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
     except BridgeError:
         startup['status']='blocked';s.update(startup=copy.deepcopy(startup));raise
     target=number(t['decks'][0]['bpm'],40,300)
+    provisional_start = None
+    if single and not same and provisional_catalog_tempo(first,t['decks'][0]):
+        provisional_start = (time.monotonic(), t['decks'][0]['position'])
     startup.update(status='analyzing',playingAt=time.time(),targetBpm=target,skipped=copy.deepcopy(skipped))
     s.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,phase='playing',
              message=f'Playing {first["title"]}. Preparing the next handoff on muted spare decks.')
@@ -585,7 +646,8 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
         return current,duration-current['position']
 
     if single:
-        return prepare_rolling_opener(s,client,snapshot,startup,order,observe,rolling)
+        return prepare_rolling_opener(s,client,snapshot,startup,order,observe,rolling,
+                                      provisional_start=provisional_start)
 
     def require_recovery(successor_id=None):
         try:

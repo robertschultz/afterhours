@@ -1367,6 +1367,11 @@ class CuratedOpeningTests(unittest.TestCase):
                 discover.assert_not_called()
                 start.assert_not_called()
                 fresh.assert_not_called()
+                if result['clarification']:
+                    self.assertEqual(result['clarification']['kind'],'opening-timing')
+                    worker.assert_not_called()
+                    self.assertIsNone(self.agent.start_candidate)
+                    continue
                 packet, session, _, revision, generation, *_ = worker.call_args.kwargs['args']
                 self.assertFalse(packet.get('canRequestStart'))
                 with self.assertRaisesRegex(ValueError,'no longer bound'):

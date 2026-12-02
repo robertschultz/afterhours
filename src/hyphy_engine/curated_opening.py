@@ -233,6 +233,25 @@ def withholds_start(text):
     return bool((not continued and (READ_ONLY.match(first) or artifact_only)) or start_is_deferred(clauses))
 
 
+def ambiguous_scene_opening(text):
+    """Return a live brief whose clock could describe either the scene or the start."""
+    direction = playback_requests.normalized_intent(text) or ''
+    if (len(opening_clauses(direction)) != 1 or not withholds_start(direction)
+            or not (PLAY_DIRECTION.match(direction) or MUSIC_BRIEF.match(direction))):
+        return None
+    unquoted = QUOTED_RECORDING.sub('the named recording',direction)
+    clock = SCENE_CLOCK.search(unquoted)
+    if not clock:
+        return None
+    without_clock = unquoted[:clock.start('clock')]+unquoted[clock.end('clock'):]
+    if not authorizes_start(without_clock):
+        return None
+    # Retain the actual scene and music brief for a subsequent explicit
+    # immediate confirmation. The prefixed request itself must also pass.
+    confirmed = 'Start now with this set: '+direction
+    return confirmed if authorizes_start(confirmed) else None
+
+
 def read_only_interlude(text):
     """An unrelated question can leave an earlier start clarification pending."""
     direction = playback_requests.normalized_intent(text) or ''

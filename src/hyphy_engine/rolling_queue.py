@@ -269,6 +269,7 @@ TRAJECTORY_CATALOG_MAX_OFFSET = 2048
 class ExhaustedGenreArchive:
     scope: tuple
     deadline: float
+    submitted: bool = False
     finished: bool = False
 
 
@@ -1584,7 +1585,8 @@ class RollingQueue:
             scope, lease, runway = authority
             ready = getattr(self.hyphy_curator,'ready_archive_native_hints',None)
             completed = getattr(self.hyphy_curator,'completed_archive_native_hints',None)
-            if not callable(ready) or not callable(completed):
+            status = getattr(self.hyphy_curator,'archive_native_lookup_status',None)
+            if not all(map(callable,(ready,completed,status))):
                 return False
             reserve = retry.scope[0]
             catalog_scope = reserve[0]
@@ -1595,6 +1597,14 @@ class RollingQueue:
                     return False
                 cutoff = observed_at+min(EXHAUSTED_GENRE_ARCHIVE_SECONDS,available)
                 retry.archive = probe = ExhaustedGenreArchive(scope,cutoff)
+            elif (probe.scope!=scope or monotonic()>=probe.deadline
+                    or runway<EXPLICIT_TAIL_RETRY_BUDGET):
+                probe.finished = True
+                return False
+            lookup = status(scope)
+            if not probe.submitted:
+                if lookup=='busy':
+                    return False  # An older scope owns the worker. Keep the original deadline.
                 state = session.rolling_queue_snapshot()
                 order = state['order']
                 excluded = ({row['id'] for row in (*state['candidates'],*order)}
@@ -1604,19 +1614,23 @@ class RollingQueue:
                 if monotonic()>=probe.deadline:
                     probe.finished = True
                     return False
-                rows = ready(state,order,scope=scope,provider=provider,crate=session.crate,
-                             max_shift=state.get('maxTempoShift',8),excluded_ids=excluded)
+                ready(state,order,scope=scope,provider=provider,crate=session.crate,
+                      max_shift=state.get('maxTempoShift',8),excluded_ids=excluded)
+                lookup = status(scope)
+                if lookup not in ('pending','complete'):
+                    return False
+                probe.submitted = True
                 session.event('Checking verified archive recordings while the current track plays.', 'queue',
                               stage='held-genre-archive-search')
-            elif (probe.scope!=scope or monotonic()>=probe.deadline
-                    or runway<EXPLICIT_TAIL_RETRY_BUDGET):
+            if lookup=='pending':
+                return False
+            if lookup!='complete' or monotonic()>=probe.deadline:
                 probe.finished = True
                 return False
-            else:
-                rows = completed(scope)
+            rows = completed(scope)
+            probe.finished = True
             if not rows:
                 return False
-            probe.finished = True
             state = session.rolling_queue_snapshot()
             order = state['order']
 

@@ -2569,8 +2569,21 @@ class QueuePlanningTests(unittest.TestCase):
                 candidates=[native[key] for key in 'ab'])
         roller = RollingQueue(Mock(enabled=True,hints=Mock(return_value=())))
         if request:
-            roller.hyphy_curator.ready_archive_native_hints.return_value = ()
-            roller.hyphy_curator.completed_archive_native_hints.return_value = ()
+            curator = roller.hyphy_curator
+            submitted = set()
+
+            def submit(*args, scope, **kwargs):
+                submitted.add(scope)
+                return ()
+
+            def archive_status(scope):
+                if scope not in submitted:
+                    return 'available'
+                return 'complete' if curator.completed_archive_native_hints.return_value else 'pending'
+
+            curator.ready_archive_native_hints.side_effect = submit
+            curator.completed_archive_native_hints.return_value = ()
+            curator.archive_native_lookup_status.side_effect = archive_status
         roller.tick(session,45)
         page = session.catalog_job
         self.assertEqual(page.terms,['funky house'])
@@ -2665,8 +2678,10 @@ class QueuePlanningTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_exhausted_genre_uses_archive_ranker_and_resolves_exact_recording_without_a_catalog_read(self):
+        from concurrent.futures import Future
         from hyphy_engine.background_analysis import BackgroundAnalysis
         from hyphy_engine.copilot_commands import continuation_runway
+        from hyphy_engine.hyphy_curator_refill import ArchiveNativeLookup
         from hyphy_engine.record_crate import RecordCrate
         from hyphy_engine.recording_availability import RecordingAvailability
         from test_preparation_pool import PoolPeer
@@ -2682,18 +2697,31 @@ class QueuePlanningTests(unittest.TestCase):
                 session.crate.upsert({**track,'playback_verified':True},source='analysis',analysis='analyzed')
             curator = HyphyCuratorRefill(enabled=True,clock=lambda:clock[0],artist_relations=Mock())
             roller.hyphy_curator = curator
+            older = ArchiveNativeLookup(('earlier-runway',),clock[0],Future())
+            curator.archive_native_lookup = older
             with (patch.object(session,'discover_more') as search,patch.object(session,'send') as send,
                   patch.object(session.crate,'read_exact_metadata',wraps=session.crate.read_exact_metadata) as read):
                 roller.tick_explicit_genre_tail(session,current,0,lookahead_seconds=0,tail_runway=45)
+                self.assertIs(curator.archive_native_lookup,older)
+                probe = roller.timed_genre_tail_retry.archive
+                cutoff = probe.deadline
+                self.assertFalse(probe.submitted)
+                self.assertNotIn('held-genre-archive-search',[e.get('stage') for e in session.state['events']])
+                clock[0] += .2
+                older.future.set_result(())
+                roller.tick_explicit_genre_tail(session,current,0,lookahead_seconds=0,tail_runway=45)
                 lookup = curator.archive_native_lookup
+                self.assertEqual(lookup.scope,probe.scope)
+                self.assertEqual(probe.deadline,cutoff)
+                self.assertTrue(probe.submitted)
                 result = lookup.future.result(timeout=2)
                 self.assertEqual([row['id'] for _,row in result],[native['c']['id']])
-                self.assertIsNone(session.state['queuedUpdate'])
                 clock[0] += .1
                 roller.tick_explicit_genre_tail(session,current,0,lookahead_seconds=0,tail_runway=45)
                 read.assert_called_once_with((native['c']['id'],))
                 search.assert_not_called()
                 send.assert_not_called()
+            self.assertEqual(sum(e.get('stage')=='held-genre-archive-search' for e in session.state['events']),1)
             pending = session.state['queuedUpdate']
             self.assertEqual(pending['rollingTrackId'],native['c']['id'])
             self.assertEqual(pending['status'],'needs-analysis')
@@ -2737,13 +2765,41 @@ class QueuePlanningTests(unittest.TestCase):
             scopes = [call.kwargs['scope'] for call in curator.ready_archive_native_hints.call_args_list]
             scoped = roller.timed_genre_tail_retry.archive.scope
             self.assertEqual(scopes.count(scoped),1)
-            curator.completed_archive_native_hints.assert_called_once_with(scoped)
+            curator.completed_archive_native_hints.assert_not_called()
             search.assert_not_called()
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_busy_archive_worker_cannot_start_a_recovery_after_its_deadline(self):
+        from concurrent.futures import Future
+        from hyphy_engine.hyphy_curator_refill import ArchiveNativeLookup
+
+        session = self.session
+        with self.exhausted_genre_archive() as (roller,_,current,clock):
+            curator = HyphyCuratorRefill(enabled=True,clock=lambda:clock[0],artist_relations=Mock())
+            older = ArchiveNativeLookup(('still-busy',),clock[0],Future())
+            curator.archive_native_lookup = older
+            roller.hyphy_curator = curator
+            with patch.object(curator,'ready_archive_native_hints',wraps=curator.ready_archive_native_hints) as start:
+                roller.tick_explicit_genre_tail(session,current,0,lookahead_seconds=0,tail_runway=45)
+                probe = roller.timed_genre_tail_retry.archive
+                clock[0] = probe.deadline-.01
+                roller.tick_explicit_genre_tail(session,current,0,lookahead_seconds=0,tail_runway=45)
+                self.assertFalse(probe.finished)
+                self.assertFalse(probe.submitted)
+                clock[0] = probe.deadline
+                older.future.set_result(())
+                roller.tick_explicit_genre_tail(session,current,0,lookahead_seconds=0,tail_runway=45)
+                self.assertTrue(probe.finished)
+                self.assertIs(curator.archive_native_lookup,older)
+                self.assertIsNone(session.state['queuedUpdate'])
+            start.assert_not_called()
+            self.assertNotIn('held-genre-archive-search',[e.get('stage') for e in session.state['events']])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_exhausted_genre_archive_revokes_on_loss_of_runway_or_playback_scope(self):
         for condition in ('unread','remaining','physical-end','foreign-deck','stale-decks',
-                          'slow-start','stop','root-changed','tempo-plan','request','generation','expired','late-draft'):
+                          'slow-start','stop','root-changed','tempo-plan','request','generation','worker-replaced',
+                          'expired','late-draft'):
             with self.subTest(condition=condition):
                 self.setUp()
                 session = self.session
@@ -2788,6 +2844,8 @@ class QueuePlanningTests(unittest.TestCase):
                             session.state['agentDirection'] = 'Play a disco set'
                         elif condition == 'generation':
                             session._transport_generation += 1
+                        elif condition == 'worker-replaced':
+                            curator.archive_native_lookup_status.side_effect = lambda _: 'available'
                         elif condition == 'expired':
                             clock[0] += 4
                         from hyphy_engine.vdj_session import validate_order

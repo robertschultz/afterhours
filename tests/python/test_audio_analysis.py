@@ -168,6 +168,37 @@ class AudioAnalysisTests(unittest.TestCase):
             self.assertEqual(peer.attempts,1)
             self.assertIsNone(verified_energy(SID,10,root))
 
+    def test_slow_effect_read_cannot_dispatch_a_native_store_retry_after_deadline(self):
+        class SlowEffectPeer(SavingPeer):
+            lost_owner = False
+
+            def query(self,query,kind=None):
+                if query=='deck 1 get_effect_name 1' and self.attempts==1 and 1 < self.now < 1.5:
+                    self.wait(.5)
+                    self.lost_owner = True
+                return super().query(query,kind)
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); peer = SlowEffectPeer(root,1)
+            with self.assertRaisesRegex(BridgeError,'report store') as caught:
+                scan_track(peer,TRACK,9.8,root=root,clock=peer.clock,wait=peer.wait,timeout=1.5)
+            self.assertEqual(caught.exception.kind,'native-write')
+            self.assertEqual(peer.attempts,1)
+            self.assertIsNone(verified_energy(SID,10,root))
+            self.assertEqual(peer.effect,'Flanger')
+            self.assertFalse(peer.active)
+            peer = SlowEffectPeer(root,1)
+
+            def check():
+                if peer.lost_owner:
+                    raise BridgeError('The owning queue changed.')
+
+            with self.assertRaisesRegex(BridgeError,'owning queue changed'):
+                scan_track(peer,TRACK,9.8,root=root,clock=peer.clock,wait=peer.wait,check=check)
+            self.assertEqual(peer.attempts,1)
+            self.assertEqual(peer.effect,'Flanger')
+            self.assertFalse(peer.active)
+
     def test_receipt_write_retries_capacity_but_not_access_errors(self):
         for code,recovery in ((errno.ENOSPC,True),(errno.EDQUOT,False),(errno.EACCES,False)):
             with self.subTest(code=code), tempfile.TemporaryDirectory() as d:
@@ -211,6 +242,50 @@ class AudioAnalysisTests(unittest.TestCase):
             self.assertEqual(len(writes),1)
             self.assertIsNone(verified_energy(SID,10,root))
             self.assertEqual(peer.effect,'Flanger')
+
+    def test_receipt_retry_checks_deadline_after_identity_digest_and_partial_write(self):
+        for slow_boundary in ('identity','digest','partial write'):
+            with self.subTest(boundary=slow_boundary), tempfile.TemporaryDirectory() as d:
+                root = Path(d); peer = Peer(root); swaps = []; partial_writes = 0
+                original_query = peer.query
+                original_replace = Path.replace
+                original_write = Path.write_text
+
+                def query(command,kind=None):
+                    if swaps and slow_boundary=='identity' and command=='deck 1 get_filepath':
+                        peer.wait(.5)
+                    return original_query(command,kind)
+
+                def read(identity,root):
+                    if swaps and slow_boundary=='digest':
+                        peer.wait(.5)
+                    return read_scan(identity,root)
+
+                def write(path,value):
+                    nonlocal partial_writes
+                    if path.name.endswith('.verified.partial'):
+                        partial_writes += 1
+                        if partial_writes==2 and slow_boundary=='partial write':
+                            peer.wait(.5)
+                    return original_write(path,value)
+
+                def replace(path,target):
+                    if path.name.endswith('.verified.partial'):
+                        swaps.append(peer.now)
+                        if len(swaps)==1:
+                            raise OSError(errno.ENOSPC,'fixture storage failure')
+                    return original_replace(path,target)
+
+                with (patch.object(Path,'replace',replace),patch.object(Path,'write_text',write),
+                      patch.object(peer,'query',query),patch('hyphy_engine.audio_analysis.read_scan',side_effect=read)):
+                    with self.assertRaisesRegex(BridgeError,'report store') as caught:
+                        scan_track(peer,TRACK,9.8,root=root,clock=peer.clock,wait=peer.wait,timeout=2.5)
+                self.assertEqual(caught.exception.kind,'capacity')
+                self.assertEqual(partial_writes,2 if slow_boundary=='partial write' else 1)
+                self.assertEqual(len(swaps),1)
+                self.assertIsNone(verified_energy(SID,10,root))
+                self.assertEqual(peer.effect,'Flanger')
+                self.assertFalse(peer.active)
 
     def test_verified_energy_accepts_only_bounded_quiet_decoder_padding(self):
         def padded_report():

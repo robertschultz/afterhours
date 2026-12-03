@@ -616,7 +616,7 @@ class BackgroundAnalysis:
             except queue.Empty:break
             try:
                 self.check()
-                if kind in ('send','load') and not cue_budget:
+                if kind=='send' and not cue_budget:
                     self.guard_mutation(client)
                 if cue_budget:
                     value = self.service_optional_cue(client,kind,script,arg,cue_budget[0])
@@ -639,6 +639,15 @@ class BackgroundAnalysis:
                     track=arg['track']
                     playlist_owner=arg.get('playlistOwner')
                     self.session.availability.require_track(track)
+                    if playlist_owner is not None and self.playlist_retry_preflight is not None:
+                        # The playback-pair check can take time. Recheck the
+                        # spare itself after it and before the exact Load gate.
+                        self.playlist_retry_preflight(client)
+                        expected = self.playlist_retry_baseline
+                        if (not expected or client.query(f'deck {self.deck} get_effect_name 1','text')!=(expected['effect'] or PLUGIN)
+                                or as_bool(client.query(f'deck {self.deck} effect_active 1','bool'))):
+                            raise BridgeError('The playlist preparation effect changed. No repeat Load was sent.')
+                    self.guard_mutation(client)
                     def latch():
                         self.check()
                         self.session.availability.require_track(track)
@@ -658,8 +667,6 @@ class BackgroundAnalysis:
                         def dispatch_prepared(command):
                             with self.session.lock:
                                 self.session.playlist_load_handle(track,owner=playlist_owner)
-                                if self.playlist_retry_preflight is not None:
-                                    self.playlist_retry_preflight(client)
                                 return self.send(client,command,before=latch)
 
                         dispatch={'before_dispatch':None,'dispatch':dispatch_prepared}

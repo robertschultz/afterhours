@@ -37,6 +37,7 @@ class SavedPlaylistLoadPeer:
         self.loaded={}
         self.scratch={}
         self.loads=[]
+        self.controls={}
 
     def query(self, script, kind=None):
         if marker:=re.fullmatch(r"get_var '([^']+)'",script):
@@ -48,8 +49,11 @@ class SavedPlaylistLoadPeer:
         if match:=re.fullmatch(r'deck ([1-4]) (.+)',script):
             deck=int(match[1])
             loaded=self.loaded.get(deck,'')
+            if (deck,match[2]) in self.controls:
+                return self.controls[deck,match[2]]
             return {'get_deck':deck,'play':False,'loaded':bool(loaded),'get_filepath':loaded,'volume':0,'pitch':1,
-                    'pfl':False,'deck_has_error':False,'effect_active 1':False}[match[2]]
+                    'pfl':False,'deck_has_error':False,'effect_active 1':False,
+                    'get_effect_name 1':'Fixture Analyzer'}[match[2]]
         raise AssertionError('Unexpected playlist read.')
 
     def native_deadline(self, cutoff):
@@ -456,6 +460,47 @@ class PlaylistPlaybackTests(unittest.TestCase):
         with self.assertRaisesRegex(RecordingLookupIncomplete,'playlist changed'):
             job.load(helper,peer,first,3)
         helper.locate_for_load.assert_not_called()
+
+    def test_playlist_retry_rechecks_spare_controls_after_the_playback_pair_check(self):
+        session = self.session
+        owner = self.own_playlist()
+        recording = self.rows[-1]
+        session.update(phase='playing',queuedUpdate={
+            'id':'next','playlistId':owner,'tracks':self.rows,'status':'analyzing'})
+        for change in (None,('volume',.35),('pfl',True),('pitch',.85),
+                       ('get_effect_name 1','Echo'),('effect_active 1',True)):
+            with self.subTest(change=change):
+                peer = SavedPlaylistLoadPeer()
+                job = BackgroundAnalysis(session,'next',[recording],deck=3)
+                job.thread = Mock()
+                job.owned = True
+                job.playlist_retry_baseline = {'volume':1.,'pfl':False,'effect':'Fixture Analyzer'}
+                owned,handle = session.playlist_load_handle(recording)
+                target = session.loader.paused_target(peer,3)
+
+                def pair_preflight(connection):
+                    self.assertIs(connection,peer)
+                    if change:
+                        control,value = change
+                        peer.controls[3,control] = value
+
+                job.playlist_retry_preflight = Mock(side_effect=pair_preflight)
+                response = queue.Queue()
+                request = {'track':recording,'browserEpoch':job.browser_epoch,'folderId':FOLDER['id'],
+                           'located':(handle,target),'playlistOwner':owned}
+                job.pending.put(('load','',request,response))
+                job.step(peer,40)
+                result = response.get_nowait()
+                job.playlist_retry_preflight.assert_called_once_with(peer)
+                if change:
+                    self.assertIsInstance(result,BridgeError)
+                    self.assertEqual(peer.loads,[])
+                    self.assertEqual(job.load_dispatches,0)
+                    self.assertIsNone(job.requested_load)
+                else:
+                    self.assertIsNone(result)
+                    self.assertEqual(peer.loads,[(3,recording['engine']['selection_id'])])
+                    self.assertEqual(job.load_dispatches,1)
 
     def test_fixed_playlist_retries_one_conclusive_isolated_stream_failure(self):
         session = self.session

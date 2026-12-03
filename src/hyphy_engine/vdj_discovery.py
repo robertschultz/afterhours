@@ -8,6 +8,7 @@ import time
 from hyphy_engine import dj_settings
 from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.catalog import CatalogSelectionNotObserved, CatalogTemporarilyUnavailable, recording_digest
+from hyphy_engine.curated_opening import RankedOpeningMatch
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.dj_discovery import credit, normalized
 from hyphy_engine.native_sources import SOURCES, exact_native_catalog_reference
@@ -946,11 +947,14 @@ class CatalogSearch:
                     rejection = self.opening_recovery.rejection(track)
                 matches = rejection is None
             elif matches and self.opening_picks:
+                pick = self.opening_picks[self.term_index]
                 if not exact_native_catalog_reference(track['id'], track.get('catalog')):
                     rejection = 'recordingIdentity'
-                elif not self.opening_picks[self.term_index](track):
+                elif isinstance(pick,RankedOpeningMatch):
+                    rejection = pick.rejection(track)
+                elif not pick(track):
                     rejection = 'exactLead'
-                elif self.exact_native_opening:
+                if rejection is None and self.exact_native_opening:
                     engine = track.get('engine') or {}
                     if selected.get('detail_read_complete') is not True:
                         rejection = 'unreadDetails'

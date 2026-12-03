@@ -591,16 +591,18 @@ def release_receipt(lead):
             'recordingReference':list(proof.recording_reference), 'precision':proof.precision}
 
 
-def record_matches(lead, direction, track):
+def ranked_recording_rejection(lead, direction, track):
     start, end = direction.start_year, direction.end_year
     historical = start is not None or end is not None
     proof = release_receipt(lead) if historical else None
     if historical and (not proof or (start is not None and proof['year'] < start)
                        or (end is not None and proof['year'] > end)):
-        return False
+        return 'releaseEvidence'
     native = exact_native_catalog_reference(track.get('id'), track.get('catalog'))
-    if not native or short_or_overlong(track):
-        return False
+    if not native:
+        return 'recordingIdentity'
+    if short_or_overlong(track):
+        return 'duration'
     expected_artists = frozenset().union(*(credit(artist) for artist in lead.artists))
     native_title, native_version = normalized(track.get('title')), normalized(track.get('remix'))
     title, version = normalized(lead.title), normalized(lead.version)
@@ -618,41 +620,85 @@ def record_matches(lead, direction, track):
         edition_matches = ((native_title == title and (native_version in ('','original','original mix')
                                                        or native == lead.reference))
                            or bool(native_version and f'{native_title} {native_version}' == title))
-    if not edition_matches or credit(track.get('artist')) != expected_artists:
-        return False
+    if not edition_matches:
+        lead_work, _ = portable_recording_edition(lead.title, None)
+        native_work, _ = portable_recording_edition(track.get('title'), None)
+        return 'edition' if native_work==lead_work else 'title'
+    if credit(track.get('artist')) != expected_artists:
+        return 'artistCredit'
     if native[0] == lead.reference[0] and native != lead.reference:
-        return False
+        return 'providerRecording'
     if direction.genres:
         from hyphy_curator.opening import opening_genre_matches
-        if not opening_genre_matches(direction.genres,(track.get('genre') or '',)):
-            return False
+        genre = track.get('genre')
+        if not opening_genre_matches(direction.genres,(genre,)):
+            return 'genreMismatch' if isinstance(genre,str) and genre.strip() else 'genreMissing'
     if historical and native != lead.reference:
         source_length = getattr(lead, 'duration_seconds', None)
         native_length = track.get('duration')
         have_lengths = all(type(value) in (int, float) and isfinite(value) and value > 0
                            for value in (source_length, native_length))
         if have_lengths:
-            return abs(source_length - native_length) <= REISSUE_DURATION_TOLERANCE_SECONDS
+            return 'duration' if abs(source_length - native_length) > REISSUE_DURATION_TOLERANCE_SECONDS else None
         # A catalog date on its own cannot bind an undated or out-of-era
         # provider edition. Exact title, full credit and in-era tag can.
-        return (observed_year is not None and (start is None or observed_year >= start)
-                and (end is None or observed_year <= end))
-    return True
+        if not (observed_year is not None and (start is None or observed_year >= start)
+                and (end is None or observed_year <= end)):
+            return 'releaseEvidence'
+    return None
 
 
-def shortlist(selection, keywords, *, request_text=None):
+def record_matches(lead, direction, track):
+    return ranked_recording_rejection(lead, direction, track) is None
+
+
+@dataclass(frozen=True)
+class RankedOpeningMatch:
+    lead: object
+    direction: object
+    excluded_ids: frozenset[str] = frozenset()
+
+    def rejection(self, track):
+        if track.get('id') in self.excluded_ids:
+            return 'rejectedOpening'
+        return ranked_recording_rejection(self.lead, self.direction, track)
+
+    def __call__(self, track):
+        return self.rejection(track) is None
+
+
+def shortlist(selection, keywords, *, request_text=None, qualify_ranked=None):
     """Build native lookups from ranked leads or the current exact request."""
     ranked = []
+    direction = selection.direction
+    qualify = (callable(qualify_ranked) and getattr(direction, 'genres', ())
+               and not (getattr(direction, 'artist', None) or getattr(direction, 'title', None))
+               and getattr(direction, 'start_year', None) is None and getattr(direction, 'end_year', None) is None)
     for lead in selection.leads:
         query = keywords(lead.title, *lead.artists)
+        if qualify and lead.artists:
+            qualified = qualify_ranked(lead.title, lead.artists[0])
+            if isinstance(qualified,str) and qualified and len(qualified)<=160 and ';' not in qualified:
+                query = qualified
         if query and len(query) <= 160 and ';' not in query:
-            ranked.append((query, lambda track, lead=lead: record_matches(lead, selection.direction, track)))
+            ranked.append((query, RankedOpeningMatch(lead,direction)))
     if (not selection.leads and selection.native_title
             and selection.native_title==named_native_opening(request_text,selection.direction)):
         query = keywords(selection.direction.title,selection.direction.artist)
         if query and len(query)<=160 and ';' not in query:
             ranked.append((query,selection.native_title.accepts))
     return tuple(ranked)
+
+
+def exclude_rejected_openings(shortlist, rejected):
+    searches = []
+    for term, check in shortlist:
+        if isinstance(check, RankedOpeningMatch):
+            predicate = replace(check, excluded_ids=check.excluded_ids | rejected)
+        else:
+            predicate = lambda row, check=check: row.get('id') not in rejected and check(row)
+        searches.append((term, predicate))
+    return tuple(searches)
 
 
 def native_genre_tags(tag):

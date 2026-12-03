@@ -621,6 +621,14 @@ class VirtualDJCatalog:
     def keywords(self, *values):
         return catalog_keywords(*values)
 
+    def ranked_opening_keywords(self, title, artist):
+        """Qualify a ranked title at the online catalog's existing search bar."""
+        title, artist = catalog_keywords(title), catalog_keywords(artist)
+        if not title or not artist or ';' in title or ';' in artist:
+            return None
+        query = f'{title} {artist}'
+        return query if len(query) <= 160 else None
+
     def folder(self, connection):
         return folder_state(connection)
 

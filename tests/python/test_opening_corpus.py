@@ -239,7 +239,8 @@ class CuratorOpeningCorpusTests(unittest.TestCase):
 
             job = jobs[0]
             root = 'beatport:'
-            query = session.catalog.keywords(title,artist)
+            qualified_genre = shape['genres'] and not (wanted.get('artist') or wanted.get('title') or start)
+            query = f'{title} {artist}' if qualified_genre else session.catalog.keywords(title,artist)
             self.assertEqual(job.terms,[query])
             self.assertNotEqual(query.casefold(),case['prompt'].casefold())
             peer = GenreSearchPeer(root + '/Top 100', {(root, query):(

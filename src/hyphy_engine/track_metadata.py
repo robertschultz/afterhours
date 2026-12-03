@@ -23,9 +23,11 @@ SEPARATED_EDITION = re.compile(r'^(.*)\s+[-–—]\s+(.+)$')
 YEAR_EDITION = re.compile(r'^(.*\S)\s+(?:19|20)\d{2}$')
 REWORK_TYPE = re.compile(r'\b(?:remix|dub|edit|remaster(?:ed)?|rework)\b')
 KNOWN_EDITION = re.compile(r'(?:original mix|extended (?:mix|remix|edit|version)|radio (?:edit|mix)|'
+                           r'single version|'
                            r'club (?:mix|remix|edit)|remastered(?: \d{4})?|'
                            r'(?:lofi|lo fi)(?: (?:mix|remix|edit|version))?)')
 EDITION_TYPE = re.compile(r'\b(?:mix|remix|edit|version|dub|remaster|remastered)\b')
+DOTTED_INITIALISM = re.compile(r'\b(?:[A-Za-z]\.)+[A-Za-z]\.?(?!\w|\.\w)')
 
 
 def portable_recording_edition(title, annotation):
@@ -72,7 +74,7 @@ def work_credits(track):
     dated = YEAR_EDITION.fullmatch(title)
     if dated and rework:
         title, variant = dated[1], True
-    work = normalized(title)
+    work = normalized(DOTTED_INITIALISM.sub(lambda part: part[0].replace('.', ''), title))
     return {(work, artist) for artist in credit(track.get('artist')) if work}, variant
 
 

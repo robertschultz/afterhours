@@ -19,6 +19,19 @@ class TrackMetadataTests(unittest.TestCase):
         self.assertFalse(repeats_work({**remake,'artist':'Another Artist'}, work_history([first])))
         self.assertFalse(repeats_work({**remake,'remix':'Original Mix'}, work_history([first])))
 
+    def test_dotted_title_and_named_single_version_share_a_work(self):
+        album = {'title': "You're O.K.", 'artist': 'Ottawan'}
+        single = {'title': "You're OK (Single Version)", 'artist': 'Ottawan', 'remix': 'Single Version'}
+        self.assertTrue(repeats_work(single, work_history([album])))
+        self.assertTrue(repeats_work(album, work_history([single])))
+        self.assertTrue(repeats_work({**single, 'remix': None}, work_history([album])))
+        self.assertFalse(repeats_work({**single, 'artist': 'Different Artist'}, work_history([album])))
+        self.assertFalse(repeats_work({**single, 'title': "You're OK (Single Life)", 'remix': None},
+                                      work_history([album])))
+        compound = {'title': 'A.B.Cat', 'artist': 'Ottawan'}
+        self.assertFalse(repeats_work({**single, 'title': 'AB Cat (Single Version)'},
+                                      work_history([compound])))
+
     def test_all_24_keys_round_trip_through_canonical_names(self):
         for mode, codes in WHEEL.items():
             for code in codes:

@@ -76,10 +76,10 @@ class PlaybackAdapterTests(unittest.TestCase):
         from hyphy_engine.catalog import locator_digest
         from hyphy_engine.virtualdj_playback import VirtualDJConnection
 
-        locator = '/music/Exact & verified.mp3'
+        locator = 'netsearch://bp12345678'
         original = {'get_beatpos':-.008,'get_time elapsed absolute':-4,
                     'get_bpm':127.46810913085938,'get_bpm absolute':128.72154235839844,'pitch':49.5}
-        changes = {'unchanged':{},'load':{'locator':'/music/Other.mp3'},'seek':{'get_beatpos':4},
+        changes = {'unchanged':{},'load':{'locator':'netsearch://bp87654321'},'seek':{'get_beatpos':4},
                    'position':{'get_time elapsed absolute':0},'pitch':{'pitch':49.501},
                    'bpm':{'get_bpm':127.5},'source-tempo':{'get_bpm absolute':128.8},
                    'playing':{'playing':True},'linked':{'linked':True},'lost-receipt':{}}
@@ -116,7 +116,8 @@ class PlaybackAdapterTests(unittest.TestCase):
                         self.variables[marker] = str(int(ready)+2)
                         slot, = re.search(r"param_equal `deck 2 get_filepath` `get_var '([^']+)'`",script).groups()
                         values = {**original,'locator':locator,**edit}
-                        match = values['locator'] == self.variables[slot] and not (edit.get('playing') or edit.get('linked'))
+                        match = (values['locator'].casefold() == self.variables[slot].casefold()
+                                 and not (edit.get('playing') or edit.get('linked')))
                         for verb in original:
                             operand = re.search(rf'param_equal `deck 2 {re.escape(verb)}` ([-.\d]+)%? \?',script)
                             match = float(operand[1]) == values[verb] and match
@@ -148,6 +149,24 @@ class PlaybackAdapterTests(unittest.TestCase):
                 if case=='unchanged':
                     peer.dispatch(peer.attempts[0])  # A delayed duplicate cannot consume the revoked nonce.
                     self.assertEqual(peer.pitch_writes,[98.808735])
+
+    def test_native_successor_pitch_never_stages_local_or_noncanonical_paths(self):
+        from hyphy_engine.catalog import locator_digest
+        from hyphy_engine.virtualdj_playback import VirtualDJConnection
+
+        for locator in ('/music/Exact.mp3','/music/exact.mp3','netsearch://bpabc123','netsearch://AP123'):
+            with self.subTest(locator=locator):
+                peer = Mock()
+                peer.query.return_value = locator
+                dispatch = Mock()
+                with self.assertRaisesRegex(PlaybackError,'no verified streaming pitch guard'):
+                    VirtualDJConnection(peer).guarded_successor_pitch(locator_digest(locator),4,
+                        beat=-.008,position_ms=-4,bpm=127.4681,pitch=.495,original_bpm=128.7215,
+                        ratio=.98808735,dispatch=dispatch)
+                peer.query.assert_called_once_with('deck 2 get_filepath','text')
+                peer.send_text.assert_not_called()
+                peer.send.assert_not_called()
+                dispatch.assert_not_called()
 
     def test_virtualdj_pre_fader_read_is_independent_of_measured_transitions(self):
         from hyphy_engine.virtualdj_playback import VirtualDJConnection

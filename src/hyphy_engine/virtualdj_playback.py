@@ -214,7 +214,6 @@ class VirtualDJConnection:
                                 original_bpm, ratio, dispatch):
         """Apply one correction only to the unchanged, exact paused Deck B cue."""
         from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
-        from hyphy_engine.native_recording import ExactRecording
         from hyphy_engine.vdj_catalog import fixed_native_clock
 
         limits = ((beat,-10_000,100_000), (position_ms,-3_600_000,3_600_000), (bpm,40,300),
@@ -224,9 +223,11 @@ class VirtualDJConnection:
             raise PlaybackError('The exact paused tempo witness is unavailable. No pitch correction was sent.')
         client = self.client
         locator = client.query('deck 2 get_filepath','text')
-        if not isinstance(locator,str):
-            raise PlaybackError('The paused recording locator is unavailable. No pitch correction was sent.')
-        ExactRecording(selection_id,locator).value_for(selection_id)
+        # Native text equality ignores case. Only a fixed provider token and
+        # a numeric identifier can identify the exact recording in this guard.
+        if (not isinstance(locator,str) or catalog_reference(locator)[0] is None
+                or locator_digest(locator) != selection_id):
+            raise PlaybackError('The paused recording has no verified streaming pitch guard. No correction was sent.')
 
         marker,slot = '$hpt','$hpl'
         lookup = f"get_var '{marker}'"

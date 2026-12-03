@@ -2249,6 +2249,47 @@ class CuratedOpeningTests(unittest.TestCase):
                     self.assertEqual(self.session.state['id'],previous_id)
                     self.assertEqual([x['id'] for x in self.session.state['order']],[prior['id']])
 
+    def test_semantic_replacement_does_not_erase_a_new_operator_plan(self):
+        for source in ('typed','voice'):
+            for change in ('during-shortlist','during-reset'):
+                with self.subTest(source=source,change=change):
+                    self.setUp()
+                    if source=='typed':
+                        self.agent.disable()
+                    prior = self.native_opening()
+                    planned = [self.native_opening('New first','netsearch://bp35'),
+                               self.native_opening('New second','netsearch://bp36')]
+                    planned_ids = [row['id'] for row in planned]
+                    self.session.update(active=False,phase='stopped',order=[prior],candidates=[prior,*planned])
+                    previous_id = self.session.state['id']
+                    future = Future()
+                    prepare = self.session.prepare_fresh_set
+
+                    def prepare_then_plan(*args, **kwargs):
+                        result = prepare(*args, **kwargs)
+                        self.session.plan(planned_ids,source='operator')
+                        return result
+
+                    with (patch('hyphy_engine.curated_opening.begin',return_value=future),
+                          patch('hyphy_engine.dj_agent.threading.Thread'),
+                          patch.object(self.session,'discover_more') as discover):
+                        self.agent.message('Give me Afro house and lean into live hand percussion.',
+                                           source=source,message_id='pending-brief',approved=True,
+                                           approve_preparation=source=='typed')
+                        self.assertIs(self.agent.curated_job['future'],future)
+                        if change=='during-shortlist':
+                            self.session.plan(planned_ids,source='operator')
+                        future.set_result(opening())
+                        with patch.object(self.session,'prepare_fresh_set',
+                                          side_effect=prepare_then_plan if change=='during-reset' else prepare):
+                            self.agent.tick(force=True)
+                    discover.assert_not_called()
+                    self.assertEqual(self.session.state['id'],previous_id)
+                    self.assertEqual(self.session.state['phase'],'ready')
+                    self.assertEqual([row['id'] for row in self.session.state['order']],planned_ids)
+                    self.assertEqual(self.agent.playback_request['status'],'failed')
+                    self.assertIn('queue was kept',self.agent.playback_request['message'])
+
     def test_release_range_constraint_uses_curator_through_talk(self):
         prompt = 'Start mixing house. Stick to tracks first released between 2005 and 2014.'
         with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),

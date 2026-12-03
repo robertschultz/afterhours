@@ -1105,7 +1105,7 @@ class DJSession:
             self._copilot_result('unconfirmed', 'The replacement could not be confirmed. Scheduling stopped; no retry was sent.', command['id'])
             raise
 
-    def prepare_fresh_set(self, expected_session_id=None):
+    def prepare_fresh_set(self, expected_session_id=None, *, expected_terminal=None):
         """Retry one owned idle cleanup before admitting a fresh playback scope."""
         with self.lock:
             state = self.state
@@ -1113,6 +1113,8 @@ class DJSession:
             scope = session_id,self._transport_generation
             if expected_session_id is not None and session_id != expected_session_id:
                 raise playback_requests.FreshSetBlocked('The queue changed. Ask again to start a new set.')
+            if expected_terminal is not None and playback_requests.terminal_queue_context(state)!=expected_terminal:
+                raise playback_requests.FreshSetBlocked('The previous queue changed. The queue was kept.')
             if not playback_requests.idle_decks(state) or self.worker and self.worker.is_alive():
                 raise playback_requests.FreshSetBlocked('Pause playback and finish preparation before starting a fresh set.')
             if not state.get('resumeBlocked'):
@@ -1150,8 +1152,8 @@ class DJSession:
         finally:
             self.control_lock.release()
 
-    def new_set(self, *, verify_cleanup=False):
-        expected = self.prepare_fresh_set() if verify_cleanup else None
+    def new_set(self, *, verify_cleanup=False, expected_terminal=None):
+        expected = self.prepare_fresh_set(expected_terminal=expected_terminal) if verify_cleanup else None
         with self.lock:
             if (self.state['active'] or self.worker and self.worker.is_alive()
                     or any(d.get('playing') for d in (self.state.get('telemetry') or {}).get('decks',[]))):
@@ -1159,6 +1161,8 @@ class DJSession:
             if verify_cleanup and ((self.state['id'],self._transport_generation)!=expected or self.state.get('resumeBlocked')):
                 raise playback_requests.FreshSetBlocked(playback_requests.native_start_block(self.state) or
                     'The queue changed. Ask again to start a new set.')
+            if expected_terminal is not None and playback_requests.terminal_queue_context(self.state)!=expected_terminal:
+                raise playback_requests.FreshSetBlocked('The previous queue changed. The queue was kept.')
             catalog=copy.deepcopy(self.state['candidates'])
             self.archive_call('boundary')
             cleanup={key:copy.deepcopy(self.state.get(key)) for key in ('resumeBlocked','cleanupPending')}
@@ -1181,8 +1185,8 @@ class DJSession:
             self.state['message']='Fresh set. Tell the DJ what you want to hear.'
             return self.snapshot()
 
-    def new_set_when_clean(self):
-        return self.new_set(verify_cleanup=True)
+    def new_set_when_clean(self, *, expected_terminal=None):
+        return self.new_set(verify_cleanup=True,expected_terminal=expected_terminal)
 
     def verify_analysis_receipts(self, report):
         if self.analysis_backend is not None:

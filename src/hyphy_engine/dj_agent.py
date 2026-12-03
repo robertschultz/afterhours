@@ -1637,12 +1637,16 @@ class DJAgent:
                 result.append(copy.deepcopy(item));size+=length
             return result
 
-    def fresh(self,preserve_voice=False):
+    def fresh(self,preserve_voice=False, *, expected_terminal=None):
         with self.lock:
             if self.worker and self.worker.is_alive():raise ValueError('Wait for the current decision before starting a fresh set.')
             previous=self.session.snapshot()
             new_set=getattr(self.session,'new_set_when_clean',None)
-            if callable(new_set):
+            if expected_terminal is not None:
+                if not callable(new_set):
+                    raise playback_requests.FreshSetBlocked('The playback adapter cannot verify the previous queue.')
+                new_set(expected_terminal=expected_terminal)
+            elif callable(new_set):
                 new_set()
             elif blocked:=playback_requests.native_start_block(previous):
                 raise playback_requests.FreshSetBlocked(blocked)
@@ -3075,9 +3079,9 @@ class DJAgent:
         literal = curated_opening.bound_named_opening(text)
         explicit = curated_opening.may_start(text)
         candidate = self.start_candidate or {}
-        stopped_replacement = (snapshot.get('phase') in ('stopped','completed')
-                               and candidate.get('transportRequested') is True)
-        semantic = (not explicit and not manual and (not snapshot.get('order') or stopped_replacement)
+        terminal = (playback_requests.terminal_queue_context(snapshot)
+                    if snapshot.get('order') and candidate.get('transportRequested') is True else None)
+        semantic = (not explicit and not manual and (not snapshot.get('order') or terminal is not None)
                     and not snapshot.get('resumeBlocked')
                     and candidate.get('id')==message_id and candidate.get('source')==source
                     and candidate.get('text')==text.strip() and candidate.get('sessionId')==snapshot['id']
@@ -3115,6 +3119,7 @@ class DJAgent:
             'transportRequested':bool(literal or curated_opening.authorizes_start(text)),
             'manualOrderIds':tuple(row['id'] for row in snapshot.get('order',())) if manual_playing else (),
             'controlContext':copilot_commands.context(snapshot) if manual else None,
+            'expectedTerminal':terminal if semantic else None,
             'id':message_id, 'source':source, 'revision':self.state['revision'], 'generation':self.generation,
             'selectionEpoch':dj_settings.selection_epoch(snapshot), 'sessionId':snapshot['id'],
             'expiresAt':min(self.deadline,self.clock()+curated_opening.OPENING_TIMEOUT),
@@ -3131,6 +3136,11 @@ class DJAgent:
             return False
         manual=job.get('manual',False)
         manual_playing=job.get('manualPlaying')
+        terminal=job.get('expectedTerminal')
+        if terminal is not None and playback_requests.terminal_queue_context(snapshot)!=terminal:
+            self.curated_job=None
+            self.fail_curated_opening(job['id'],'The previous queue changed while choosing the opener. The queue was kept.')
+            return True
         if (job['sessionId']!=snapshot['id'] or job['selectionEpoch']!=dj_settings.selection_epoch(snapshot)
                 or snapshot.get('active') or dj_settings.lead(snapshot)!=job['lead']
                 or (playback_requests.manual_playing_scope(snapshot)!=manual_playing if manual_playing
@@ -3195,7 +3205,7 @@ class DJAgent:
             try:
                 if manual:
                     self.session.verify_manual_opening(job['controlContext'],job['selectionEpoch'])
-                self.fresh(preserve_voice=True)
+                self.fresh(preserve_voice=True,expected_terminal=terminal)
                 if manual:
                     self.session.restore_lead_mode('all')
             except (OSError,ValueError,BridgeError) as error:

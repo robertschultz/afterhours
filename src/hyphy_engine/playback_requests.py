@@ -202,6 +202,21 @@ def idle_decks(snapshot):
             and not any(deck.get('playing') for deck in (snapshot.get('telemetry') or {}).get('decks', [])))
 
 
+def terminal_queue_context(snapshot):
+    """Identify the ended queue that a new semantic request may replace."""
+    if (snapshot.get('phase') not in ('stopped', 'completed') or snapshot.get('resumeBlocked')
+            or not idle_decks(snapshot)):
+        return None
+    control = snapshot.get('copilot') or {}
+    setlist = snapshot.get('setlist') or {}
+    return (snapshot['id'], snapshot['phase'], snapshot.get('startedAt'), snapshot.get('endedAt'),
+            snapshot.get('index'), (snapshot.get('executionPlan') or {}).get('id'),
+            control.get('mode', 'leading'), control.get('selectionEpoch', 0),
+            tuple(row['id'] for row in snapshot.get('order', ())),
+            tuple(setlist.get('lockedIds', ())), setlist.get('allowReorder'),
+            tuple(sorted((setlist.get('sourceById') or {}).items())))
+
+
 def manual_playing_scope(snapshot):
     """Capture a single manual program deck for a request-scoped replacement."""
     telemetry = snapshot.get('telemetry') or {}

@@ -144,7 +144,7 @@ class CatalogSearch:
         self.local_genre_attempted=False
         self.deferred_cached_opening=None
         self.recovery_rows=None
-        self.genre_opening_header_roots=set()
+        self.genre_opening_header_attempts=set()
         self.first_playable=None
         self.opening_attempts = [] if opening_nonce and opening_picks else None
         self.opening_started = None
@@ -410,9 +410,11 @@ class CatalogSearch:
             return False
         session = self.session
         root = self.service_roots[self.service_index]['id']
-        if root in self.genre_opening_header_roots:
+        # An empty early page says nothing about a new search at that root.
+        attempt = root, self.local_genre_deadline is not None
+        if attempt in self.genre_opening_header_attempts:
             return False
-        self.genre_opening_header_roots.add(root)
+        self.genre_opening_header_attempts.add(attempt)
 
         def require_scope():
             with session.lock:

@@ -1193,6 +1193,67 @@ class CuratedOpeningTests(unittest.TestCase):
                 self.assertFalse(recovery and recovery.try_local_first)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_fallback_genre_search_rechecks_its_own_header_on_the_same_provider(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.playback import PlaybackReadTimeout
+
+        root = 'beatport:'
+        locator = 'netsearch://bp525'
+        selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        recovery = curated_opening.native_genre_recovery(selection,self.session.catalog.keywords,
+                                                        request_text='Play disco.')
+        job = CatalogSearch(self.session,['Public rank'],'','',40,300,clock=lambda:self.now,
+            authorize=lambda:None,search_services=True,opening_nonce='header-scope',
+            opening_picks=(lambda _:False,),opening_recovery=recovery)
+        self.session.catalog_job=job
+        header_counts = []
+        header_scrolls = []
+
+        class HeaderPeer(ExactSearchPeer):
+            genre_searches = 0
+            at_header = False
+
+            def native_deadline(self, cutoff):
+                return nullcontext()
+
+            def send(self, script):
+                if self.folder==root and script=='search "disco"':
+                    self.genre_searches += 1
+                if script.startswith('browser_window ') and self.rows:
+                    self.at_header=True
+                if script=='browser_scroll +1' and self.at_header:
+                    header_scrolls.append(self.genre_searches)
+                    self.at_header=False
+                    self.commands.append((self.folder,script))
+                    return
+                if script.startswith('search '):
+                    self.at_header=False
+                super().send(script)
+
+            def query(self, script, kind=None):
+                if self.at_header and script=='get_browsed_filepath':
+                    raise PlaybackReadTimeout('No native row is selected')
+                if self.at_header and script=='file_count':
+                    count = 0 if self.genre_searches==1 else len(self.rows)
+                    header_counts.append(count)
+                    return count
+                if script=='get_browsed_genre' and self.rows:
+                    return 'Disco'
+                return super().query(script,kind)
+
+        peer = HeaderPeer(root,{(root,'disco'):((locator,'Verified Disco',300_000,'Opener Artist'),)})
+        for _ in range(90):
+            job.step(peer)
+            if job.done:
+                break
+            self.now += .2
+        self.assertEqual(peer.genre_searches,2)
+        self.assertEqual(header_counts,[0,1])
+        self.assertEqual(header_scrolls,[2])
+        self.assertEqual(job.first_playable,'virtualdj:'+identity(locator))
+        self.assertEqual(self.session.state['catalogSearch']['openingRecovery'],'native-genre')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_slow_ranked_opening_keeps_time_to_try_genre_in_both_services(self):
         from hyphy_curator.opening import OpeningBrief
         from hyphy_engine.dj_bridge import BridgeDeadlineReached

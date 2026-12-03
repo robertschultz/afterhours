@@ -5584,19 +5584,23 @@ class DJSession:
         advanced = current['beatPosition']-previous['beatPosition']
         return expected >= 0 and advanced >= -.05 and abs(advanced-expected)<=.30
 
+    def require_band_spares_paused(self, client, pair, decks):
+        if not self.native_analysis:
+            return
+        if self.read(client, 'deck_count') != len(decks):
+            raise MixerControlChanged('The physical deck layout changed during the measured handoff.')
+        if any(as_bool(self.read(client, 'playing', deck)) for deck in decks if deck not in pair):
+            raise MixerControlChanged('Another physical deck started during the measured handoff.')
+
     def prove_band_fade_route(self, client, pair, ids, decks, fader, *, endpoint=False, previous=None):
         """Read the addressed pair's routed meter, internal mixer, and native bar clocks."""
         outgoing, incoming = pair
-        if self.native_analysis and self.read(client, 'deck_count') != len(decks):
-            raise MixerControlChanged('The physical deck layout changed during the measured overlap. No outgoing Pause was sent.')
         if (not as_bool(self.read(client, 'internal_mixer'))
                 or as_bool(self.read(client, 'mixer_bypassed')) or as_bool(self.read(client, 'eq_bypassed'))
                 or (not endpoint and not as_bool(self.read(client, 'master_deck', outgoing)))
                 or any(as_bool(self.read(client, 'load_error', deck)) for deck in pair)
                 or not all(as_bool(self.read(client, 'crossfader_side', deck, deck_rotation.side(deck))) for deck in pair)):
             raise MixerControlChanged('The measured overlap routing changed. No final fade or outgoing Pause was sent.')
-        if self.native_analysis and any(as_bool(self.read(client, 'playing', deck)) for deck in decks if deck not in pair):
-            raise MixerControlChanged('Another physical deck started during the measured overlap. No outgoing Pause was sent.')
         observed = self.telemetry(client, clock_only=True)
         out, inc = (observed['decks'][deck-1] for deck in pair)
         if ((out.get('id'), inc.get('id')) != ids or not all(d.get('playing') for d in (out, inc))
@@ -5608,6 +5612,8 @@ class DJSession:
                 or (previous is not None and not all(self.continuous_band_clock(old,new)
                                                      for old,new in zip(previous,(out,inc),strict=True)))):
             raise MixerControlChanged('Routed playback or bar alignment was not confirmed. No final fade or outgoing Pause was sent.')
+        if not endpoint:
+            self.require_band_spares_paused(client,pair,decks)
         return {**proof, 'meter':'signal_level', 'outgoingLevel':out['level'], 'crossfader':observed['crossfader']}, out
 
     @staticmethod
@@ -7298,24 +7304,16 @@ class DJSession:
                     raise BridgeError('Tempo ramp was not confirmed before the handoff. No transition was started.')
                 self.verify_preparation_quarantine(client)
                 fade_beats = window['fadeBeats']
-                if self.mixer and not entry_cadence and prepared_handoff is None:
+                band_meter = band_meter_for_window()
+                guarded_band_start = band_meter is not None and self.native_analysis and prepared_handoff is None
+                if self.mixer and (not entry_cadence or guarded_band_start) and prepared_handoff is None:
                     self.mixer.validate_armed(client)
+                    beat_sampled_at = time.monotonic()
                     observed=number(self.read(client,'beat_position', active),-10000,100000)
                     if observed-goal>1:
                         raise BridgeError('Mixer checks missed the transition window. No late transition was started.')
                     current={**current,'beatPosition':observed}
                 self.availability.require_track(expected)
-                band_meter = band_meter_for_window()
-                if band_meter is not None and self.native_analysis and prepared_handoff is None:
-                    # A finite measured set can rotate A/B on a four-deck skin.
-                    # Physical C/D still matter for route proof and safe release.
-                    count = number(self.read(client, 'deck_count'), 2, 4)
-                    if count not in (2, 4) or max(self.decks) > count:
-                        raise MixerControlChanged('The native deck layout changed. No Play was sent.')
-                    physical_decks = tuple(range(1, int(count) + 1))
-                    if any(as_bool(self.read(client, 'playing', deck)) for deck in physical_decks
-                           if deck not in (active, incoming)):
-                        raise MixerControlChanged('Another physical deck is playing. No measured handoff Play was sent.')
                 dispatch_at = time.time()
                 observed_start_beat = current['beatPosition']
                 self.handoff=prepared_handoff or NativeHandoff(self.q,self.send,self.sleep)
@@ -7391,7 +7389,7 @@ class DJSession:
                                 yield {'at':time.time(), 'beat':last}
 
                     handoff_options['play_guard'] = play_guard
-                else:
+                elif not guarded_band_start:
                     self.update(phase='mixing', message=f"Mixing {track['title']} → {expected['title']}")
                     self.event(f"{fade_beats//4}-bar blend · {track['title']} → {expected['title']}", 'mix')
                 gate = None
@@ -7428,6 +7426,36 @@ class DJSession:
                                 or (self.timed_play_retry_scope(),self._transport_generation) != band_scope
                                 or self.pair_decks != band_pair or self.state.get('resumeBlocked')):
                             raise MixerControlChanged('The measured crossfade lost its playback authority.')
+
+                    if guarded_band_start:
+                        play_cutoff = beat_sampled_at+(goal+1-current['beatPosition'])*60/current['bpm']
+
+                        def require_band_play_window():
+                            if time.monotonic()>=play_cutoff:
+                                raise MixerControlChanged('The measured Play window expired. No Play was sent.')
+
+                        @contextmanager
+                        def band_play_guard():
+                            with self.lock, self.availability.lock, band_budget(play_cutoff):
+                                require_band_mix()
+                                if (not self.matches_recording(client,track,active)
+                                        or not self.matches_recording(client,expected,incoming)
+                                        or not as_bool(self.read(client,'master_deck',active))
+                                        or not as_bool(self.read(client,'playing',active))
+                                        or as_bool(self.read(client,'playing',incoming))
+                                        or abs(number(self.read(client,'crossfader'),0,1)
+                                               -deck_rotation.crossfader_end(active))>.02):
+                                    raise MixerControlChanged('The measured playing pair changed. No Play was sent.')
+                                self.require_band_spares_paused(client,band_pair,physical_decks)
+                                beat = number(self.read(client,'beat_position',active),-10000,100000)
+                                if not goal-.1<=beat<=goal+1:
+                                    raise MixerControlChanged('The measured Play window expired. No Play was sent.')
+                                require_band_mix()
+                                self.availability.require_track(expected)
+                                require_band_play_window()
+                                yield {'at':time.time(), 'beat':beat}
+
+                        handoff_options['play_guard'] = band_play_guard
 
                     @contextmanager
                     def band_fade_guard(fader, duration, leg):
@@ -7832,8 +7860,28 @@ class DJSession:
 
                     handoff_options['short_fade_guard'] = short_fade_guard
                 try:
+                    if guarded_band_start:
+                        # Keep logical A/B rotation on a four-deck skin. Count
+                        # and read all physical spares inside the Play deadline.
+                        with band_budget(play_cutoff):
+                            require_band_play_window()
+                            count = number(self.read(client,'deck_count'),2,4)
+                            require_band_play_window()
+                            if count not in (2,4) or max(self.decks)>count:
+                                raise MixerControlChanged('The native deck layout changed. No Play was sent.')
+                            physical_decks = tuple(range(1,int(count)+1))
+                            if any(as_bool(self.read(client,'playing',deck)) for deck in physical_decks if deck not in band_pair):
+                                raise MixerControlChanged('Another physical deck is playing. No measured handoff Play was sent.')
+                            require_band_play_window()
+                            with self.lock:
+                                require_band_mix()
+                                self.handoff.prepare_transport(client,active,incoming,fade_beats,self.decks)
                     loop_state = self.handoff.dispatch(client,active,incoming,fade_beats,**handoff_options)
                 except (BridgeError,OSError,ValueError) as exc:
+                    if guarded_band_start and isinstance(exc,BridgeDeadlineReached) and not self.handoff.dispatched:
+                        missed = MixerControlChanged('The measured Play window expired. No Play was sent.')
+                        record_band_hold(missed)
+                        raise missed from exc
                     if isinstance(exc,TimedHandoffWindowExpired) and reserve_timed_retry(exc):
                         continue
                     if isinstance(exc,BridgeDeadlineReached) and prepared_handoff is not None and not prepared_handoff.dispatched:
@@ -8247,9 +8295,12 @@ class DJSession:
                                 require_band_mix()
                                 if (not self.matches_recording(client,track,active)
                                         or not self.matches_recording(client,expected,incoming)
-                                        or abs(number(self.read(client,'crossfader'),0,1)-stage['end'])>.001
-                                        or time.monotonic()>=cutoff):
+                                        or abs(number(self.read(client,'crossfader'),0,1)-stage['end'])>.001):
                                     raise MixerControlChanged('The measured endpoint proof changed. No outgoing Pause was sent.')
+                                self.require_band_spares_paused(client,band_pair,physical_decks)
+                                require_band_mix()
+                                if time.monotonic()>=cutoff:
+                                    raise MixerControlChanged('The measured endpoint proof expired. No outgoing Pause was sent.')
                                 evidence['completedAt'] = time.time()
                                 self.execute(client, Action('pause', active))
                             evidence['bandFade'] = {**stage, 'endpointSignalProof':proof}
@@ -8313,6 +8364,24 @@ class DJSession:
                             failure = BridgeError('Outgoing Pause readback expired before handoff confirmation.')
                             record_short_hold(failure,evidence['mixerSamples'])
                             raise failure
+                    if staged_band and self.native_analysis:
+                        publish_cutoff = time.monotonic()+.25
+                        try:
+                            with band_budget(publish_cutoff):
+                                require_band_mix()
+                                if (as_bool(self.read(client,'playing',active))
+                                        or not as_bool(self.read(client,'playing',incoming))
+                                        or not self.matches_recording(client,track,active)
+                                        or not self.matches_recording(client,expected,incoming)
+                                        or abs(number(self.read(client,'crossfader'),0,1)-stage['end'])>.001):
+                                    raise MixerControlChanged('The measured playing pair changed after outgoing Pause.')
+                                self.require_band_spares_paused(client,band_pair,physical_decks)
+                                require_band_mix()
+                                if time.monotonic()>=publish_cutoff:
+                                    raise MixerControlChanged('The measured handoff proof expired before confirmation.')
+                        except (BridgeError,OSError,ValueError) as exc:
+                            record_band_hold(exc)
+                            raise
                     self.state['transitions'].append(evidence)
                 self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])
                 self.archive_verified_transition(evidence, archive_owner, t, (active, incoming), (track, expected), rolling)

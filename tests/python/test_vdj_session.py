@@ -1265,6 +1265,16 @@ class SessionTests(unittest.TestCase):
             with self.subTest(boundary=boundary):
                 self.simulate_run(30,16,128,bpms=[120]*4,control=f'band-fade-spare-{boundary}')
 
+    def test_measured_ab_band_fade_counts_the_roster_against_the_play_window(self):
+        for delay in ('slow', 'expired', 'clock-jump'):
+            with self.subTest(delay=delay):
+                self.simulate_run(30,16,128,bpms=[120]*4,control=f'band-fade-roster-{delay}')
+
+    def test_measured_ab_band_fade_checks_spares_after_the_last_route_read(self):
+        for boundary in ('release-route', 'endpoint-route', 'pause-readback'):
+            with self.subTest(boundary=boundary):
+                self.simulate_run(30,16,128,bpms=[120]*4,control=f'band-fade-spare-{boundary}')
+
     def test_paused_cleanup_cancels_retained_incoming_treble_ramp(self):
         session = DJSession(threading.Lock())
         session.update(resumeBlocked=True,cleanupPending={'ramps':['2:hyphy_engine_in_high']})
@@ -1573,7 +1583,12 @@ class SessionTests(unittest.TestCase):
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
         band_spare = control.removeprefix('band-fade-spare-') if control and control.startswith('band-fade-spare-') else None
-        physical_band_layout = control=='band-fade-physical-four' or band_spare is not None
+        band_roster = control.removeprefix('band-fade-roster-') if control and control.startswith('band-fade-roster-') else None
+        band_roster_reads = []
+        band_spare_started = []
+        in_band_release_proof = False
+        band_play_beats = []
+        physical_band_layout = control=='band-fade-physical-four' or band_spare is not None or band_roster is not None
         band_fade = physical_band_layout or control in ('band-fade','band-fade-silent')
         overlap_failure = control in ('short-eq-stream-rejected','short-eq-stream-rejected-foreign')
         overlap_foreign = control=='short-eq-stream-rejected-foreign'
@@ -1997,6 +2012,9 @@ class SessionTests(unittest.TestCase):
                     s.update(setPins=['2'])
             t={'decks':copy.deepcopy(decks[:4 if four else 2]),'crossfader':cross[0],'sampledAt':now[0]}
             if band_fade:
+                if in_band_release_proof and not band_spare_started:
+                    decks[3]['playing'] = True
+                    band_spare_started.append(True)
                 for deck in t['decks']:
                     beat = deck['beatPosition']
                     deck.update(phaseClock=now[0],phase=beat%1,barPhase=(beat%4)/4)
@@ -2253,6 +2271,8 @@ class SessionTests(unittest.TestCase):
                 master[0]=int(script.split()[1])
             elif script.endswith(' play_sync'):
                 incoming=int(script.split()[1]);sync_sources.append((incoming,master[0]))
+                if band_roster:
+                    band_play_beats.append(decks[master[0]-1]['beatPosition'])
                 decks[incoming-1].update(playing=True,bpm=decks[master[0]-1]['bpm'])
                 if band_fade:
                     target, reference = decks[incoming-1], decks[master[0]-1]
@@ -2306,6 +2326,13 @@ class SessionTests(unittest.TestCase):
                 self.assertLessEqual(len(solo_proof_reads),12,'Solo tempo checks starved the rolling queue')
                 return False
             if script=='get_decks':
+                if (band_roster and not band_roster_reads and not decks[1]['playing'] and s.state['index']==0
+                        and decks[0]['beatPosition']>=s.state['timing']['mixAtBeat']):
+                    band_roster_reads.append(native_deadlines[-1] if native_deadlines else None)
+                    if band_roster=='clock-jump':
+                        decks[0]['beatPosition'] += 8
+                    else:
+                        sleep(.08 if band_roster=='slow' else .85)
                 if rolling_rescue=='moved-cue-seek-during-adoption-read' and final_cue_frames and not physical_claims:
                     seek_prepared_cue(1)
                 return 4 if physical_takeover else len(decks)
@@ -2313,7 +2340,17 @@ class SessionTests(unittest.TestCase):
                 return bool(physical_claims) and rolling_rescue=='moved-cue-automix-during-scan'
             if script in ('deck 3 play','deck 4 play') and physical_takeover:
                 return script=='deck 3 play' and bool(physical_claims) and 'spare' in rolling_rescue
+            if (band_spare=='pause-readback' and script=='deck 1 play' and not band_spare_started
+                    and s.state['index']==0 and s.handoff and s.handoff.band_fade
+                    and s.handoff.band_fade['phase']=='finishing' and not decks[0]['playing']):
+                decks[3]['playing'] = True
+                band_spare_started.append(True)
             if script=='crossfader':
+                if (band_spare=='endpoint-route' and not band_spare_started and s.state['index']==0
+                        and s.handoff and (stage := s.handoff.band_fade)
+                        and stage['phase']=='finishing' and cross[0]>=.999):
+                    decks[3]['playing'] = True
+                    band_spare_started.append(True)
                 if lead_late_mutation and len(lead_retry_reads)==2 and not lead_probe_routed:
                     lead_probe_routed.append(True)
                     if lead_retry=='identity':
@@ -2595,6 +2632,18 @@ class SessionTests(unittest.TestCase):
                     failed_scan_beat.append(decks[1]['beatPosition'])
             def close(self,c):pass
             def snapshot(self):return {'status':'analyzing','message':'Synthetic preparation','completed':0,'total':2}
+        if band_spare=='release-route':
+            prove_route = s.prove_band_fade_route
+
+            def change_spare_during_release(*args, **kwargs):
+                nonlocal in_band_release_proof
+                in_band_release_proof = not kwargs.get('endpoint', False)
+                try:
+                    return prove_route(*args, **kwargs)
+                finally:
+                    in_band_release_proof = False
+
+            self.enterContext(patch.object(s,'prove_band_fade_route',side_effect=change_spare_during_release))
         from hyphy_engine.background_analysis import BackgroundAnalysis
         def launch(fn,phase):
             s.update(active=True)
@@ -3701,17 +3750,29 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(stale_cue_read[1:], ['returned','kept'])
                 return
             elif band_fade:
+                if band_roster in ('expired','clock-jump'):
+                    with self.assertRaisesRegex(BridgeError,'measured Play window expired'):
+                        s.start()
+                    self.assertTrue(all(deadline is not None for deadline in band_roster_reads))
+                    self.assertEqual(len(band_roster_reads),1)
+                    self.assertEqual(sync_sources,[])
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertEqual(s.state['transitions'],[])
+                    return
                 if band_spare:
                     from hyphy_engine.vdj_mixing import MixerControlChanged
                     expected = 'deck is playing' if band_spare=='before-play' else 'deck started'
                     with self.assertRaisesRegex(MixerControlChanged,expected):
                         s.start()
                     fades = [cmd for cmd,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in cmd]
-                    self.assertEqual(len(fades),{'before-play':0,'release':1,'endpoint':2}[band_spare])
+                    self.assertEqual(len(fades),{'before-play':0,'release':1,'endpoint':2,
+                                               'release-route':1,'endpoint-route':2,'pause-readback':2}[band_spare])
                     self.assertEqual(sync_sources,[] if band_spare=='before-play' else [(2,1)])
-                    self.assertTrue(decks[0]['playing'])
+                    self.assertEqual(decks[0]['playing'],band_spare!='pause-readback')
                     self.assertTrue(decks[2 if band_spare=='before-play' else 3]['playing'])
-                    self.assertFalse(any(cmd.endswith(' pause') for cmd,_,_ in sent))
+                    self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],
+                                     ['deck 1 pause'] if band_spare=='pause-readback' else [])
+                    self.assertEqual(s.state['transitions'],[])
                     if band_spare!='before-play':
                         self.assertEqual(s.state['activeHandoff']['bandFade']['status'],'held')
                     return
@@ -3743,6 +3804,11 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(stage['endpointSignalProof']['meter'],'signal_level')
                 self.assertLess(stage['routedReleaseProof']['barErrorBeats'],.2)
             self.assertEqual([row['bandFade']['hold'] for row in transitions],[.35,.65,.35])
+            if band_roster=='slow':
+                self.assertEqual(len(band_roster_reads),1)
+                self.assertIsNotNone(band_roster_reads[0])
+                self.assertEqual(transitions[0]['observedStartBeat'],band_play_beats[0])
+                self.assertLessEqual(transitions[0]['observedStartBeat'],transitions[0]['timing']['mixAtBeat']+1)
             if physical_band_layout:
                 self.assertEqual(s.decks,deck_rotation.TWO)
                 self.assertEqual(sync_sources,[(2,1),(1,2),(2,1)])

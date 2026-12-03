@@ -3029,6 +3029,10 @@ class DJSession:
         with self.lock:
             if self.state['active']:
                 raise ValueError('Wait for the current session operation to finish.')
+            if self.active_playlist_id is not None or _playlist is not None:
+                if (_playlist is None or _playlist is not self.fixed_playlist or not _playlist.owns(self.state)
+                        or ids != list(_playlist.ids[:2])):
+                    raise ValueError('Start a fresh set before replacing the saved playlist with another queue.')
             if use_mix_cadence:
                 if mix_style != 'phrase':raise ValueError('Mix cadence needs measured phrase mixing.')
                 seconds=dj_settings.MIX_CADENCE_SECONDS.get(self.standing_mix_cadence,seconds)

@@ -191,6 +191,41 @@ class NightSettingsTests(unittest.TestCase):
                 provider.assert_not_called()
                 session.factory.assert_not_called()
 
+    def test_ordinary_plan_must_wait_for_a_fresh_set_after_a_saved_playlist(self):
+        session, agent, provider = self.make()
+        self.addCleanup(session.crate.close)
+        session.active_playlist_id = 'saved-order'
+        session.update(playlist={'id':'saved-order','status':'ready'}, phase='stopped',
+                       setlist={**session.state['setlist'], 'allowReorder':False})
+        before = session.snapshot()
+        ids = [row['id'] for row in before['order']]
+        with self.assertRaisesRegex(ValueError, 'Start a fresh set'):
+            session.plan(ids)
+        self.assertEqual(session.snapshot(), before)
+        agent.save()
+        self.assertTrue(agent.settings.state['allowReorder'])
+
+        replacement = FixedPlaylist.create(playlist_id='replacement', folder={'id':'fixture','name':'Test'},
+                                           records=session.records[:2], session_id=session.state['id'],
+                                           loaded_scope=loaded_scope(session.state))
+        session.fixed_playlist = replacement
+        session.update(playlist=replacement.status())
+        with patch.object(session, 'start', return_value={'phase':'loading'}) as start:
+            agent.start_playlist({'sessionId':session.state['id'],'playlistId':replacement.id})
+        start.assert_called_once()
+        self.assertEqual(session.active_playlist_id, replacement.id)
+        self.assertFalse(session.state['setlist']['allowReorder'])
+
+        with patch.object(session, 'prepare_fresh_set',
+                          return_value=(session.state['id'], session._transport_generation)):
+            agent.fresh()
+        result = session.plan(ids)
+        self.assertTrue(result['setlist']['allowReorder'])
+        self.assertEqual([row['id'] for row in result['order']], ids)
+        self.assertFalse(result['playlistOwnsQueue'])
+        provider.assert_not_called()
+        session.factory.assert_not_called()
+
     def test_planner_receives_the_clocked_intention_and_queue_policy(self):
         s,a,p=self.make()
         self.change(a,'plan',self.plan())

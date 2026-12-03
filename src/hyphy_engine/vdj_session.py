@@ -455,6 +455,7 @@ class DJSession:
                     source['queuedUpdate'] = {key: queued.get(key) for key in ('id','tracks','status','reason')}
             result = copy.deepcopy(source)
             result['playlistAvailable'] = self.native_analysis and callable(getattr(self.catalog, 'read_playlist', None))
+            result['playlistOwnsQueue'] = self.active_playlist_id is not None
             playlist = result.get('playlist')
             if playlist:
                 playlist['ownsQueue'] = playlist['id']==self.active_playlist_id
@@ -3159,6 +3160,7 @@ class DJSession:
                 raise ValueError('Enable automatic mixing before starting the saved playlist.')
             before={**state,'events':state['events'].copy()}
             previous_assets=self.catalog_job,self.dig_job,self.folder
+            previous_playlist_id=self.active_playlist_id
             try:
                 self.add_playlist_candidates(playlist.tracks[:2])
                 self.require_available(playlist.ids[:2])
@@ -3172,7 +3174,7 @@ class DJSession:
                 return self.start(immediate=True,initialize_mixer=True,opening_variety=False,_fixed_playlist=playlist)
             except (BridgeError,OSError,ValueError):
                 self.catalog_job,self.dig_job,self.folder=previous_assets
-                self.active_playlist_id=None
+                self.active_playlist_id=previous_playlist_id
                 self.state.clear()
                 self.state.update(before)
                 raise
@@ -3490,9 +3492,9 @@ class DJSession:
         """Stage a future revision without touching the playing/cued prefix."""
         with self.lock:
             s=self.state
-            playing_playlist=self.fixed_playlist if self.active_playlist_id else None
-            if playing_playlist and playing_playlist.owns(s) and s['active']:
-                if (_playlist is not playing_playlist or not isinstance(ids,list)
+            if self.active_playlist_id is not None:
+                if (_playlist is None or _playlist is not self.fixed_playlist or not self.has_running_playlist()
+                        or not isinstance(ids,list)
                         or tuple(ids)!=_playlist.ids[:len(ids)] or len(ids)!=len(s['order'])+1
                         or preserve_prefix!=len(s['order']) or source!='operator'
                         or mix_transitions or tempo_targets or cue_choices):
@@ -6328,13 +6330,12 @@ class DJSession:
                                        or not re.fullmatch(r'[0-9a-f]{32}', startup_id)):
             raise ValueError('An opening receipt requires one immediate start. No control was sent.')
         snapshot = self.snapshot()
-        if self.active_playlist_id is not None:
+        if snapshot['playlistOwnsQueue']:
             owned=self.fixed_playlist
-            if owned and owned.owns(snapshot):
-                if resume:
-                    _fixed_playlist=owned
-                elif _fixed_playlist is not owned:
-                    raise ValueError('Use the saved playlist play control for this ordered set.')
+            if (owned is None or owned.id!=self.active_playlist_id or not owned.owns(snapshot)
+                    or not resume and _fixed_playlist is not owned):
+                raise ValueError('Use the saved playlist play control for this ordered set.')
+            _fixed_playlist=owned
         for track in snapshot['order']:
             self.require_recording_identity(track)
         self.dig_restart()

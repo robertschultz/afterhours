@@ -54,6 +54,7 @@ class PlaylistPlaybackTests(unittest.TestCase):
         self.assertEqual(result['playlist'],{'id':result['playlist']['id'],'name':'Winter Test','count':3,
                                             'status':'ready','position':0,'ownsQueue':False,
                                             'message':'Ready to mix the saved playlist in order.'})
+        self.assertFalse(result['playlistOwnsQueue'])
         self.assertEqual(result['order'],[self.prior])
         self.assertEqual(result['phase'],'stopped')
         self.native.send.assert_not_called()
@@ -105,6 +106,58 @@ class PlaylistPlaybackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'matching paused playlist'):
             session.start_playlist(expected)
         self.assertEqual(session.state['order'],[recording(92)])
+
+    def test_new_previews_and_failed_start_preserve_previous_playlist_ownership(self):
+        session=self.session
+        original=self.load(lambda *args,**kwargs:(FOLDER,self.rows))
+        with patch.object(session,'start',return_value={'phase':'loading'}):
+            session.start_playlist({'sessionId':original['id'],'playlistId':original['playlist']['id']})
+        session.state.update(phase='completed',index=1)
+        previous_order=copy.deepcopy(session.state['order'])
+        self.assertTrue(session.snapshot()['playlistOwnsQueue'])
+
+        def unreadable(*args,**kwargs):
+            loading=session.snapshot(compact=True)
+            self.assertEqual(loading['playlist']['status'],'loading')
+            self.assertFalse(loading['playlist']['ownsQueue'])
+            self.assertTrue(loading['playlistOwnsQueue'])
+            raise BridgeError('Only part of the source could be read.')
+
+        result=self.load(unreadable)
+        self.assertEqual(result['playlist']['status'],'error')
+        self.assertFalse(result['playlist']['ownsQueue'])
+        self.assertTrue(result['playlistOwnsQueue'])
+        self.assertEqual(result['order'],previous_order)
+        with self.assertRaisesRegex(ValueError,'saved playlist play control'):
+            session.start()
+
+        replacement=[recording(6),recording(7),recording(8)]
+        result=self.load(lambda *args,**kwargs:(FOLDER,replacement))
+        self.assertEqual(result['playlist']['status'],'ready')
+        self.assertFalse(result['playlist']['ownsQueue'])
+        self.assertTrue(result['playlistOwnsQueue'])
+        self.assertEqual(result['order'],previous_order)
+        with self.assertRaisesRegex(ValueError,'saved playlist play control'):
+            session.start()
+        with self.assertRaisesRegex(ValueError,'owns the running queue'):
+            session.revise_queue([row['id'] for row in previous_order],source='operator')
+
+        expected={'sessionId':result['id'],'playlistId':result['playlist']['id']}
+        with patch.object(session,'start',side_effect=BridgeError('Control unavailable.')):
+            with self.assertRaisesRegex(BridgeError,'Control unavailable'):
+                session.start_playlist(expected)
+        after_failure=session.snapshot()
+        self.assertFalse(after_failure['playlist']['ownsQueue'])
+        self.assertTrue(after_failure['playlistOwnsQueue'])
+        self.assertEqual(after_failure['order'],previous_order)
+
+        with patch.object(session,'start',return_value={'phase':'loading'}):
+            session.start_playlist(expected)
+        current=session.snapshot()
+        self.assertTrue(current['playlistOwnsQueue'])
+        self.assertTrue(current['playlist']['ownsQueue'])
+        self.assertEqual(current['order'],replacement[:2])
+        self.assertFalse(session.new_set()['playlistOwnsQueue'])
 
     def test_exact_prefix_extends_past_twelve_through_measured_queue_adoption(self):
         session=self.session

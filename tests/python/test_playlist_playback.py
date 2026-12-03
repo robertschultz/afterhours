@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import queue
 import re
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -37,6 +38,7 @@ class SavedPlaylistLoadPeer:
         self.loaded={}
         self.scratch={}
         self.loads=[]
+        self.controls={}
 
     def query(self, script, kind=None):
         if marker:=re.fullmatch(r"get_var '([^']+)'",script):
@@ -48,9 +50,15 @@ class SavedPlaylistLoadPeer:
         if match:=re.fullmatch(r'deck ([1-4]) (.+)',script):
             deck=int(match[1])
             loaded=self.loaded.get(deck,'')
+            if (deck,match[2]) in self.controls:
+                return self.controls[deck,match[2]]
             return {'get_deck':deck,'play':False,'loaded':bool(loaded),'get_filepath':loaded,'volume':0,'pitch':1,
-                    'pfl':False,'deck_has_error':False}[match[2]]
+                    'pfl':False,'deck_has_error':False,'effect_active 1':False,
+                    'get_effect_name 1':'Fixture Analyzer'}[match[2]]
         raise AssertionError('Unexpected playlist read.')
+
+    def native_deadline(self, cutoff):
+        return nullcontext()
 
     def send_text(self, script, value):
         marker=re.fullmatch(r"set_var '([^']+)'",script)
@@ -433,6 +441,14 @@ class PlaylistPlaybackTests(unittest.TestCase):
         self.assertEqual(peer.loads,[(3,first['engine']['selection_id']),(3,third['engine']['selection_id'])])
         self.assertEqual(job.requested_load,third['engine']['selection_id'])
 
+        job.playlist_retry_preflight = Mock(side_effect=BridgeError('The native retry scope changed.'))
+        with (patch.object(job,'request',side_effect=exchange),patch.object(job,'wait'),
+              self.assertRaisesRegex(BridgeError,'native retry scope changed')):
+            job.load(helper,peer,third,3)
+        job.playlist_retry_preflight.assert_called_once_with(peer)
+        self.assertEqual(len(peer.loads),2)
+        job.playlist_retry_preflight = None
+
         response=queue.Queue()
         peer.loaded.clear()
         job.loaded=None
@@ -445,6 +461,197 @@ class PlaylistPlaybackTests(unittest.TestCase):
         with self.assertRaisesRegex(RecordingLookupIncomplete,'playlist changed'):
             job.load(helper,peer,first,3)
         helper.locate_for_load.assert_not_called()
+
+    def test_playlist_retry_rechecks_spare_controls_after_the_playback_pair_check(self):
+        session = self.session
+        owner = self.own_playlist()
+        recording = self.rows[-1]
+        session.update(phase='playing',queuedUpdate={
+            'id':'next','playlistId':owner,'tracks':self.rows,'status':'analyzing'})
+        for change in (None,('volume',.35),('pfl',True),('pitch',.85),
+                       ('get_effect_name 1','Echo'),('effect_active 1',True)):
+            with self.subTest(change=change):
+                peer = SavedPlaylistLoadPeer()
+                job = BackgroundAnalysis(session,'next',[recording],deck=3)
+                job.thread = Mock()
+                job.owned = True
+                job.playlist_retry_baseline = {'volume':1.,'pfl':False,'effect':'Fixture Analyzer'}
+                job.playlist_retry_cutoff = time.monotonic()+5
+                owned,handle = session.playlist_load_handle(recording)
+                target = session.loader.paused_target(peer,3)
+
+                def pair_preflight(connection):
+                    self.assertIs(connection,peer)
+                    if change:
+                        control,value = change
+                        peer.controls[3,control] = value
+
+                job.playlist_retry_preflight = Mock(side_effect=pair_preflight)
+                response = queue.Queue()
+                request = {'track':recording,'browserEpoch':job.browser_epoch,'folderId':FOLDER['id'],
+                           'located':(handle,target),'playlistOwner':owned}
+                job.pending.put(('load','',request,response))
+                job.step(peer,40)
+                result = response.get_nowait()
+                job.playlist_retry_preflight.assert_called_once_with(peer)
+                if change:
+                    self.assertIsInstance(result,BridgeError)
+                    self.assertEqual(peer.loads,[])
+                    self.assertEqual(job.load_dispatches,0)
+                    self.assertIsNone(job.requested_load)
+                else:
+                    self.assertIsNone(result)
+                    self.assertEqual(peer.loads,[(3,recording['engine']['selection_id'])])
+                    self.assertEqual(job.load_dispatches,1)
+
+    def test_playlist_retry_refuses_effect_or_time_change_while_staging_the_locator(self):
+        session = self.session
+        owner = self.own_playlist()
+        recording = self.rows[-1]
+        session.update(phase='playing',queuedUpdate={
+            'id':'next','playlistId':owner,'tracks':self.rows,'status':'analyzing'})
+        for changed in (None,'effect','active-effect','deadline'):
+            with self.subTest(changed=changed):
+                peer = SavedPlaylistLoadPeer()
+                clock = [100.]
+                send_text = peer.send_text
+
+                def stage_locator(command,value):
+                    send_text(command,value)
+                    if changed=='effect':
+                        peer.controls[3,'get_effect_name 1']='Echo'
+                    elif changed=='active-effect':
+                        peer.controls[3,'effect_active 1']=True
+                    elif changed=='deadline':
+                        clock[0]=105.
+
+                with (patch.object(peer,'send_text',side_effect=stage_locator) as staging,
+                      patch('hyphy_engine.background_analysis.time.monotonic',side_effect=lambda:clock[0])):
+                    job = BackgroundAnalysis(session,'next',[recording],deck=3)
+                    job.thread = Mock()
+                    job.owned = True
+                    job.playlist_retry_baseline = {'volume':1.,'pfl':False,'effect':'Fixture Analyzer'}
+                    job.playlist_retry_preflight = Mock()
+                    job.playlist_retry_cutoff = 104.
+                    owned,handle = session.playlist_load_handle(recording)
+                    target = session.loader.paused_target(peer,3)
+                    request = {'track':recording,'browserEpoch':job.browser_epoch,'folderId':FOLDER['id'],
+                               'located':(handle,target),'playlistOwner':owned}
+                    response = queue.Queue()
+                    job.pending.put(('load','',request,response))
+                    job.step(peer,40)
+                    result = response.get_nowait()
+                    staging.assert_called_once()
+                    self.assertEqual(peer.scratch['$hyphy_engine_restore_3'],0)
+                    if changed:
+                        self.assertIsInstance(result,BridgeError)
+                        self.assertEqual(peer.loads,[])
+                        self.assertEqual(job.load_dispatches,0)
+                        self.assertIsNone(job.requested_load)
+                        if changed=='deadline':
+                            self.assertIn('ran out of preparation time',str(result))
+                            with self.assertRaisesRegex(BridgeError,'ran out of preparation time'):
+                                job.check()  # Thread-side authorization also rejects the expired lease.
+                        else:
+                            self.assertIn('preparation effect changed',str(result))
+                    else:
+                        self.assertIsNone(result)
+                        self.assertEqual(peer.loads,[(3,recording['engine']['selection_id'])])
+                        self.assertEqual(job.load_dispatches,1)
+                        clock[0] = 105.
+                        job.check()  # A dispatched Load keeps the ordinary decoder budget.
+
+    def test_fixed_playlist_retries_one_conclusive_isolated_stream_failure(self):
+        session = self.session
+        owner = self.own_playlist()
+        first,second,third = self.rows
+        session.pair_decks = (1,2)
+        frame = {'crossfader':0.,'decks':[
+            {'deck':1,'id':first['id'],'loaded':True,'playing':True,'position':30.,'beatPosition':77.5},
+            {'deck':2,'id':second['id'],'loaded':True,'playing':False,'position':20.,'beatPosition':51.6}]}
+        read = self.read.side_effect
+        self.read.side_effect = lambda peer,verb,deck=None: deck==1 if verb=='playing' else read(peer,verb,deck)
+        self.enterContext(patch.object(session,'telemetry',return_value=frame))
+        peer = SavedPlaylistLoadPeer()
+        planned = {'id':'measured-playlist-plan','applied':True}
+        for mode in ('saved-success','shuffle-success','second-rejection','ambiguous-load','preview-only',
+                     'cleanup-custody-changed','fingerprint-changed','operator-changed','physical-layout-changed',
+                     'native-browser-changed','paused-cue-changed','short-runway'):
+            with self.subTest(mode=mode):
+                playlist = session.fixed_playlist
+                if mode in ('saved-success','shuffle-success'):
+                    playlist = FixedPlaylist.create(playlist_id=owner,folder=FOLDER,records=self.rows,
+                        session_id=session.state['id'],loaded_scope=loaded_scope(session.state))
+                    if mode=='shuffle-success':
+                        playlist = playlist.shuffled(tuple(self.rows),timing=(30,(30,60)))
+                    session.fixed_playlist = playlist
+                session.update(phase='playing',active=True,startedAt=10.,index=0,telemetry=copy.deepcopy(frame),
+                               rollingQueue={'status':'ready'},queuedUpdate=None,playlist=playlist.status(),
+                               executionPlan=planned,analysis={'tracks':[first,second],'fingerprint':'measured-prefix'})
+                playlist.tick(session,40)
+                revision = session.state['queuedUpdate']['id']
+                self.assertEqual(session.state['queuedUpdate']['tracks'][-1]['id'],third['id'])
+                attempts,cleanups = [],[]
+                selection = third['engine']['selection_id']
+
+                def step(child,_peer,_slack):
+                    attempts.append((child.deck,child.tracks[0]['id']))
+                    child.owned = True
+                    child.load_dispatches = 1
+                    child.requested_load = selection
+                    child.baseline = {'volume':1.,'pfl':False,'effect':'Analyzer'}
+                    if len(attempts)==1 or mode=='second-rejection':
+                        child.error = 'Stream could not be prepared on the analysis deck.'
+                        code = 'limited-decoded-audio' if mode=='preview-only' else 'native-stream-rejected'
+                        child.exact_track_failure = None if mode=='ambiguous-load' else (third['id'],code)
+                    else:
+                        self.assertIsNotNone(child.playlist_retry_preflight)
+                        child.playlist_retry_preflight(peer)
+                        child.result = [third]
+                    child.done = True
+
+                def close(child,_peer):
+                    if child.owned:
+                        cleanups.append(child.deck)
+                        child.owned = False
+                        child.cleanup_state = {'selectionId':selection,'loadPending':False,'deck':child.deck,
+                                               'ownerId':'foreign' if mode=='cleanup-custody-changed' else child.owner_id}
+
+                succeeded = mode.endswith('-success')
+                retried = succeeded or mode=='second-rejection'
+                fit = Mock(return_value=(self.rows,{'analysis':{'tracks':self.rows}}))
+                with (patch.object(BackgroundAnalysis,'step',autospec=True,side_effect=step),
+                      patch.object(BackgroundAnalysis,'close',autospec=True,side_effect=close),
+                      patch.object(session,'fit_background_tracks',fit),
+                      patch.object(session,'verify_analysis_receipts')):
+                    session.service_background(peer,40)
+                    if mode=='fingerprint-changed':
+                        session.state['analysis']['fingerprint']='replaced-analysis'
+                    if mode=='operator-changed':
+                        session.state['copilot']['selectionEpoch']+=1
+                    if mode=='physical-layout-changed':
+                        self.statuses['deck_count']=2
+                    if mode=='native-browser-changed':
+                        peer.folder='beatport:/Other fixture'
+                    if mode=='paused-cue-changed':
+                        frame['decks'][1]['position']=21.
+                    session.service_background(peer,17 if mode=='short-runway' else 40)
+                    self.statuses['deck_count']=4
+                    peer.folder=PATH
+                    frame['decks'][1]['position']=20.
+                    if retried:
+                        session.service_background(peer,40)
+                        session.service_background(peer,40)
+                    session.service_background(peer,40)  # A blocked second failure never authorizes a third attempt.
+                self.assertEqual(attempts,[(3,third['id'])]*(2 if retried else 1))
+                self.assertEqual(cleanups,[3]*(2 if retried else 1))
+                pending = session.state['queuedUpdate']
+                self.assertEqual(pending['id'],revision)
+                self.assertEqual(pending['status'],'ready' if succeeded else 'blocked')
+                self.assertEqual(pending.get('playlistStreamRetried',False),retried)
+                self.assertEqual(session.state['order'],self.rows[:2])
+                self.assertEqual(fit.call_count,int(succeeded))
+                self.assertFalse(peer.loads)
 
     def test_missing_future_provider_handle_blocks_explicit_play_before_any_deck_changes(self):
         session=self.session

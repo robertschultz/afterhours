@@ -4047,6 +4047,93 @@ class DJSession:
         if callable(suspend):
             suspend()
 
+    def playlist_spare_retry_guard(self, pending, todo):
+        """Bind one possible decoder retry to this exact saved slot and live pair."""
+        state = self.state
+        playlist = self.fixed_playlist
+        order = tuple(row['id'] for row in state['order'])
+        pair = self.pair_decks
+        if (not pending.get('playlistId') or pending.get('playlistStreamRetried') or len(todo)!=1
+                or playlist is None or not playlist.owns(state) or not self.native_analysis
+                or pair not in ((1,2),(2,1)) or not 0<=state['index']<len(order)
+                or len(order)>=len(playlist.tracks) or pending['protectedIds']!=list(order)
+                or tuple(row['id'] for row in pending['tracks'])!=playlist.ids[:len(order)+1]
+                or not playlist.order_matches(state['order']) or not (state.get('executionPlan') or {}).get('applied')
+                or not (state.get('analysis') or {}).get('fingerprint')):
+            return None
+        track = todo[0]
+        saved = playlist.tracks[len(order)]
+        selection = (saved.get('engine') or {}).get('selection_id')
+        if (saved['id']!=track['id'] or not is_digest(selection)
+                or (track.get('engine') or {}).get('selection_id')!=selection):
+            return None
+        active,incoming = pair
+        reading = state.get('telemetry') or {}
+        frames = {row['deck']:row for row in reading.get('decks',())}
+        original = frames.get(incoming,{})
+        if (frames.get(active,{}).get('id')!=order[state['index']] or frames[active].get('playing') is not True
+                or original.get('playing') is not False or type(original.get('loaded')) is not bool):
+            return None
+        paused_clock = {'beat':original.get('beatPosition'),'position':original.get('position')}
+        if original['loaded'] and not paused_cue_clock_matches(paused_clock['beat'],paused_clock['position'],paused_clock):
+            return None
+        track_id = track['id']
+
+        def fingerprint():
+            return (self.timed_play_retry_scope(),self._transport_generation,
+                    (state.get('analysis') or {}).get('fingerprint'))
+
+        scope = fingerprint()
+        outgoing_id = order[state['index']]
+
+        def authorize(*, reserve):
+            current = state.get('queuedUpdate') or {}
+            tracks = current.get('tracks') or ()
+            retry_consumed = current.get('playlistStreamRetried') is True
+            if (self.fixed_playlist is not playlist or not self.owns_timed_play_window(scope[0][0],pair)
+                    or fingerprint()!=scope or current.get('id')!=pending['id']
+                    or not self.queue_revision_authorized(current)
+                    or not state.get('rollingQueue') or state.get('resumeBlocked') or state.get('cleanupPending')
+                    or (state.get('cadenceControl') or {}).get('status')=='pending'
+                    or (retry_consumed if reserve else not retry_consumed)
+                    or tuple(row['id'] for row in state['order'])!=order
+                    or current.get('protectedIds')!=list(order) or len(tracks)!=len(order)+1
+                    or tracks[-1]['id']!=track_id or (tracks[-1].get('engine') or {}).get('selection_id')!=selection
+                    or self.availability.blocked(track_id)):
+                raise BridgeError('The saved playlist stream retry lost its exact playback authority. No repeat Load was sent.')
+
+        def check(client=None, *, reserve=False, cutoff=None):
+            with self.lock:authorize(reserve=reserve)
+            if cutoff is not None and time.monotonic()>=cutoff:
+                raise BridgeError('The saved playlist stream retry ran out of preparation time. No repeat Load was sent.')
+            if client is None:
+                return
+            deadline = getattr(client,'native_deadline',None)
+            if not callable(deadline) or cutoff is None:
+                raise BridgeError('The saved playlist stream retry ran out of preparation time. No repeat Load was sent.')
+            with deadline(min(cutoff,time.monotonic()+1.5)):
+                self.require_paused_playlist_decks(client,prepare=True,playing_deck=active)
+                if self.catalog.folder(client).get('id')!=playlist.folder['id']:
+                    raise BridgeError('The saved playlist browser folder changed. No repeat Load was sent.')
+                fresh = self.telemetry(client,clock_only=True)
+                outgoing,cued = fresh['decks'][active-1],fresh['decks'][incoming-1]
+                if (outgoing.get('id')!=outgoing_id or outgoing.get('playing') is not True
+                        or cued.get('playing') is not False or cued.get('loaded') is not original['loaded']
+                        or cued.get('id')!=original.get('id')
+                        or original['loaded'] and not paused_cue_clock_matches(cued.get('beatPosition'),cued.get('position'),paused_clock)
+                        or abs(number(fresh.get('crossfader'),0,1)-deck_rotation.crossfader_end(active))>.02):
+                    raise BridgeError('The playlist playback decks or cue changed. No repeat Load was sent.')
+                if self.recording_preparation_runway(outgoing['id'],outgoing)<16 or time.monotonic()>=cutoff:
+                    raise BridgeError('The saved playlist stream retry ran out of preparation time. No repeat Load was sent.')
+            with self.lock:
+                authorize(reserve=reserve)
+                if reserve:
+                    state['queuedUpdate']['playlistStreamRetried']=True
+                    self.analysis_cache.pop(track_id,None)
+                    self.event('Retrying the same saved playlist recording after the isolated deck cleared.','analysis',
+                               stage='playlist-stream-retry',trackId=track_id,playlistPosition=len(order)+1)
+        return check
+
     def service_background(self,client,seconds_available):
         """One bounded analysis slice between clock reads, never during a mix."""
         if message := self.retire_stale_queue_revision():
@@ -4164,6 +4251,8 @@ class DJSession:
                 opening_decode = self._first_successor_decode
                 self._first_successor_decode = None
                 self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
+                if q.get('playlistId'):
+                    job.playlist_retry_guard=self.playlist_spare_retry_guard(q,todo)
                 if (opening_decode is not None and len(todo)==1 and todo[0]['id'] in fresh_ids
                         and opening_decode.authorized(self,q['id'],todo[0])):
                     job.opening_decode_reuse = opening_decode

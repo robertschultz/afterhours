@@ -1561,6 +1561,140 @@ class SessionTests(unittest.TestCase):
                 self.simulate_run(30,8,128,bpms=[120]*4,control='flat-drift-'+evidence,
                                   background=evidence=='matched-background')
 
+    def test_fixed_playlist_flat_tempo_confirmation_requires_two_coherent_exact_pair_witnesses(self):
+        from hyphy_engine.playlists import FixedPlaylist, loaded_scope
+        from hyphy_engine.tempo_planner import FlatTempoChanged, TempoRamp
+        from hyphy_engine.vdj_mixing import MixerControlChanged
+
+        cases = {
+            'transient': (2,None), 'trigger-identity': (0,'pair-or-cue'), 'trigger-cue': (0,'pair-or-cue'),
+            'persistent-drift': (1,'tempo-unconfirmed'), 'late-identity': (2,'pair-or-cue'),
+            'late-native-identity': (2,'native-route-or-controls'),
+            'late-cue': (2,'pair-or-cue'), 'late-native-cue': (2,'native-route-or-controls'),
+            'late-drift': (2,'tempo-unconfirmed'), 'late-seek': (2,'clock-unconfirmed'),
+            'late-native-seek': (2,'clock-unconfirmed'), 'changed-roster': (0,'native-route-or-controls'),
+            'late-controls': (2,'native-route-or-controls'), 'late-pitch': (2,'native-route-or-controls'),
+            'late-spare': (2,'native-route-or-controls'), 'late-arm': (2,'authority'), 'late-retime': (2,'authority'),
+            'operator': (2,'authority'), 'timed-out': (2,'authority'), 'runway': (0,'runway'),
+            'recording-tail': (2,'runway'),
+        }
+        for mode in ('saved','smart-shuffle'):
+            for case,(sample_count,reason) in cases.items():
+                with self.subTest(mode=mode,case=case):
+                    session = DJSession(threading.Lock())
+                    self.addCleanup(session.crate.close)
+                    session.native_analysis = True
+                    active, incoming = session.pair_decks = (1,2) if mode=='saved' else (2,1)
+                    session.folder = {'id':identity('folder'), 'name':'Fixture playlist'}
+                    target = 121.9850769
+                    order = [{'id':name,'bpm':target,'engine':{'selection_id':identity(name)}}
+                             for name in ('exact-outgoing','exact-incoming','later-exact-slot')]
+                    playlist = FixedPlaylist.create(playlist_id='fixture-playlist',folder=session.folder,
+                        records=order,session_id=session.state['id'],loaded_scope=loaded_scope(session.state))
+                    if mode=='smart-shuffle':
+                        playlist = playlist.shuffled(tuple(reversed(playlist.tracks)),timing=(60,(30,60)))
+                        order = list(playlist.tracks)
+                    session.fixed_playlist,session.active_playlist_id = playlist,playlist.id
+                    cue = {'trackId':order[1]['id'],'entryBeat':32.,'entrySeconds':15.963,'replayVerified':True}
+                    row = {'toBpm':target,'fromBpm':target,'startOffsetBeats':0,'durationBeats':0}
+                    plan = {'id':'verified-fixed-plan','applied':True,'selections':[{},cue], 'tempoSchedule':[row]}
+                    window = {'mixAtBeat':117. if case=='runway' else 128.,'endBeat':136.}
+                    session.update(active=True,phase='playing',index=0,startedAt=46.,order=order,executionPlan=plan,
+                                   playlist=playlist.status('playing',position=1),entryCadence=[60],timing=window)
+                    session.state['setlist']['allowReorder'] = False
+                    ramp = session.tempo_ramp = TempoRamp(Mock(),Mock())
+                    ramp.arm(order[0],active,row,0.)
+                    mixer = session.mixer = Mock(outgoing=active,incoming=incoming,ramps={},armed={active:{},incoming:{}})
+                    now,observations = [100.],[]
+                    cross = 0. if active==1 else 1.
+
+                    def frame(bpm, *, wrong_id=False, cue_shift=0., seek=0.):
+                        elapsed = now[0]-100.
+                        playing = {'deck':active,'id':order[0]['id'],'loaded':True,'playing':True,
+                                   'bpm':bpm,'beatPosition':110+elapsed*target/60,
+                                   'position':54+elapsed+seek,'phaseClock':now[0]}
+                        paused = {'deck':incoming,'id':'wrong' if wrong_id else order[1]['id'],
+                                  'loaded':True,'playing':False,'bpm':121.98509979,
+                                  'beatPosition':cue['entryBeat'],'position':cue['entrySeconds']+cue_shift}
+                        return {'decks':sorted((playing,paused),key=lambda deck:deck['deck']),
+                                'sampledAt':now[0],'crossfader':cross}
+
+                    def telemetry(_client, *, clock_only):
+                        self.assertTrue(clock_only)
+                        now[0] += .07
+                        observations.append(now[0])
+                        late = len(observations)==2
+                        if late and case=='operator':session._transport_generation += 1
+                        if late and case=='timed-out':now[0] += .65
+                        if late and case=='late-arm':mixer.ramps['in_level'] = incoming
+                        if late and case=='late-retime':session.update(timing={**window,'mixAtBeat':132.})
+                        bpm = 121.74 if case=='persistent-drift' or late and case=='late-drift' else 121.9609375
+                        return frame(bpm,wrong_id=late and case=='late-identity',
+                                     cue_shift=.006 if late and case=='late-cue' else 0.,
+                                     seek=.3 if late and case=='late-seek' else 0.)
+
+                    def read(_client, field, deck=None, argument=None):
+                        late = len(observations)==2
+                        elapsed = now[0]-100.
+                        last_seek = 1 if late and case=='late-native-seek' else 0
+                        return {'deck_count':2. if case=='changed-roster' else 4.,
+                                'automix':False,'linked_pitch':False,'internal_mixer':True,
+                                'mixer_bypassed':False,'eq_bypassed':False,'load_error':False,'loop_active':False,
+                                'pitch_slider':.52 if late and case=='late-pitch' and deck==incoming else .5,
+                                'master_deck':deck==active,'playing':deck==active or late and case=='late-spare' and deck==3,
+                                'crossfader_side':True,'crossfader':cross,'loaded':True,
+                                'beat_position':110+elapsed*target/60 if deck==active else cue['entryBeat'],
+                                'duration_ms':60_000 if case=='recording-tail' else 200_000,
+                                'position_ms':1000*(54+elapsed+last_seek) if deck==active else
+                                    1000*cue['entrySeconds']+(6 if late and case=='late-native-cue' else 0)}[field]
+
+                    def validate(_client, *, check_stems):
+                        self.assertFalse(check_stems)
+                        if len(observations)==2 and case=='late-controls':
+                            raise MixerControlChanged('Fixture armed control movement.')
+
+                    def wait(seconds):
+                        now[0] += seconds
+
+                    def selection_matches(_client, _track, deck):
+                        return not (case=='late-native-identity' and len(observations)==2 and deck==incoming)
+
+                    client = Mock()
+                    client.native_deadline.side_effect = lambda _:nullcontext()
+                    mixer.validate_armed.side_effect = validate
+                    with (patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:now[0]),
+                          patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:now[0]),
+                          patch.object(session,'telemetry',side_effect=telemetry),patch.object(session,'read',side_effect=read),
+                          patch.object(session,'matches_recording',side_effect=selection_matches),
+                          patch.object(session,'execute') as execute,patch.object(session,'send') as send,
+                          patch.object(session,'sleep',side_effect=wait)):
+                        initial = frame(121.74,wrong_id=case=='trigger-identity',
+                                        cue_shift=.25 if case=='trigger-cue' else 0.)
+                        with self.assertRaises(FlatTempoChanged):
+                            ramp.tick(client,initial['decks'][active-1],initial['decks'][incoming-1])
+                        args = client,playlist,ramp,initial,99.99,window,session.pair_decks,tuple(order[:2])
+                        if reason:
+                            with self.assertRaises(FlatTempoChanged):
+                                session.confirm_fixed_playlist_flat_tempo(*args)
+                        else:
+                            session.confirm_fixed_playlist_flat_tempo(*args)
+                            observed = frame(121.9609375)['decks']
+                            self.assertEqual(ramp.tick(client,observed[active-1],observed[incoming-1])['targetBpm'],target)
+                        execute.assert_not_called()
+                        send.assert_not_called()
+                    self.assertEqual(len(observations),sample_count)
+                    self.assertEqual(ramp.row,row)
+                    self.assertFalse(ramp.observed_flat)
+                    self.assertEqual(session.state['executionPlan'],plan)
+                    self.assertEqual(session.state['order'],order)
+                    event = session.state['events'][-1]
+                    self.assertEqual(event['stage'],'fixed-playlist-flat-tempo-check')
+                    self.assertEqual((event['outcome'],event.get('reason')),('held',reason) if reason else ('transient',None))
+                    if reason is None:
+                        self.assertEqual((event['triggerBpm'],event['firstBpm'],event['secondBpm']),
+                                         (121.74,121.9609375,121.9609375))
+                        self.assertEqual(session.state['timing'],window)
+
     def test_solo_opening_tempo_recovery_requires_native_settlement_and_current_authority(self):
         from hyphy_engine.tempo_planner import FlatTempoChanged, TempoRamp
 

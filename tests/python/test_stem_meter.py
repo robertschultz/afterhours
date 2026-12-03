@@ -133,7 +133,7 @@ class StemMeterTests(unittest.TestCase):
 
     def test_worker_probe_requires_a_current_job_owned_spare_and_optional_cue_lease(self):
         session=SimpleNamespace(lock=threading.RLock(),background_job=None,worker=threading.current_thread(),
-                                pair_decks=(1,2))
+                                pair_decks=(1,2),has_running_playlist=lambda:False)
         job=BackgroundAnalysis(session,'fixture',[],deck=3)
         job.clock(suspended=False,seconds_available=25)
         lease=job.begin_midtrack_cues()

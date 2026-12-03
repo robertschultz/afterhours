@@ -1,6 +1,6 @@
 import json
 import unittest
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from datetime import date
 from importlib.util import find_spec
@@ -966,6 +966,75 @@ class CuratedOpeningTests(unittest.TestCase):
                          ('genre-recovery',8,4))
         self.assertEqual(recovery['rejections'],{'genreMismatch':1,'providerScope':1,'duration':2})
         self.planner.assert_not_called()
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_slow_ranked_opening_keeps_time_to_try_genre_in_both_services(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.dj_bridge import BridgeDeadlineReached
+        from hyphy_engine.playback import PlaybackReadTimeout
+
+        apple, beatport = 'applemusic:', 'beatport:'
+        wrong, match = 'netsearch://ap521', 'netsearch://bp523'
+        terms = ['Rank one', 'Rank two', 'Rank three']
+        selection = curated_opening.OpeningSelection('open', OpeningBrief(genres=('soulful house',)), ())
+        recovery = curated_opening.native_genre_recovery(selection,self.session.catalog.keywords)
+
+        class GenrePeer(ExactSearchPeer):
+            cutoff = None
+
+            @contextmanager
+            def native_deadline(self, cutoff):
+                self.cutoff = cutoff
+                try:
+                    yield
+                finally:
+                    self.cutoff = None
+
+            def query(self, script, kind=None):
+                if script == 'get_browsed_genre' and self.rows:
+                    return self.rows[self.index][4]
+                return super().query(script,kind)
+
+        peer = GenrePeer(apple, {
+            (apple,'soulful house'): ((wrong,'Unrelated',300_000,'Other Artist','Techno'),),
+            (beatport,'soulful house'): ((match,'Warm Opener',300_000,'Match Artist','Soulful House'),),
+        })
+        job = CatalogSearch(self.session,terms, '', '',40,300,clock=lambda:self.now,
+            authorize=lambda:None,search_services=True,opening_nonce='runway',
+            opening_picks=tuple(lambda row:False for _ in terms),opening_recovery=recovery)
+        native_selected = self.session.catalog.selected
+
+        def selected(*args, **kwargs):
+            if job.recovery_rows is None:
+                if peer.cutoff is not None and self.now + 3.2 >= peer.cutoff:
+                    self.now = peer.cutoff
+                    raise BridgeDeadlineReached('The reserved genre window began')
+                self.now += 3.2
+                return None
+            if peer.folder == apple and job.position == 1:
+                self.now = peer.cutoff if peer.cutoff is not None else job.deadline
+                raise PlaybackReadTimeout('Apple result read reached its native deadline')
+            return native_selected(*args, **kwargs)
+
+        with patch.object(self.session.catalog,'selected',side_effect=selected):
+            for _ in range(80):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .2
+
+        self.assertTrue(job.done)
+        receipt = self.session.snapshot()['catalogSearch']
+        self.assertEqual(job.first_playable,'virtualdj:'+identity(match),(receipt,peer.commands,self.now))
+        self.assertEqual(job.deadline,35)
+        self.assertLess(self.now,job.deadline)
+        queries = [(folder,cmd) for folder,cmd in peer.commands if cmd.startswith('search ')]
+        self.assertEqual(queries[:2],[(apple,'search "Rank one"'),(beatport,'search "Rank one"')])
+        self.assertEqual(queries[-2:],[(apple,'search "soulful house"'),(beatport,'search "soulful house"')])
+        self.assertTrue(all('Rank three' not in cmd for _,cmd in queries))
+        self.assertEqual(receipt['folder'],identity(beatport))
+        self.assertEqual(receipt['openingDiagnostics']['attempts'][-2]['rejections'],{'genreMismatch':1})
+        self.assertEqual(receipt['openingDiagnostics']['attempts'][-1]['outcome'],'verified')
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_failed_genre_opener_retains_scoped_native_attempt_causes(self):

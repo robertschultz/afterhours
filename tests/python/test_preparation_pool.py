@@ -1,8 +1,10 @@
 """C/D isolation, queue priority and catalog ownership without live audio."""
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from hyphy_engine import copilot_commands
 from hyphy_engine.preparation_pool import PreparationPool
 from hyphy_engine.background_analysis import BackgroundAnalysis,VerifiedOpeningDecode,allowed
 from hyphy_engine.catalog import locator_digest
@@ -290,6 +292,37 @@ class PoolTests(unittest.TestCase):
                 self.assertEqual(cleanup.call_count,int(mode=='failed'))
                 self.assertIsNone(successor.decode_reuse)
                 self.assertIsNone(session._first_successor_decode)
+
+    def test_stale_playing_pair_during_decode_retention_keeps_ordinary_preparation(self):
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        folder = locator_digest('applemusic:')
+        session.folder = {'id':folder}
+        opener = self.track('netsearch://ap101','Opener','apple-music','101')
+        track = self.track('netsearch://ap102','Successor','apple-music','102')
+        opener['engine']['folder_id'] = folder
+        opener.update(bpm=120,genre='Disco')
+        opened = time.time()
+        startup = {'id':'start','status':'ready','openingId':opener['id'],'playingAt':opened,
+                   'requestedIds':[opener['id']],'deck':1,'targetBpm':120}
+        session.update(active=True,phase='playing',order=[opener],index=0,startedAt=opened,
+                       rollingQueue={'status':'ready'},entryCadence=[30,60],curatorOpeningGenres=['disco'],
+                       startup=startup,telemetry={'sampledAt':opened,'crossfader':0,'decks':[
+                           {'id':opener['id'],'deck':1,'loaded':True,'playing':True,'bpm':120,
+                            'position':25,'beatPosition':50,'phaseClock':5},
+                           {'id':None,'deck':2,'loaded':False,'playing':False}]})
+        successor = OpeningSuccessor(session,RollingQueue(),startup,Mock())
+        successor.scope = RollingQueue.opening_archive_scope(session)
+        self.assertIsNotNone(successor.scope)
+        proof = VerifiedOpeningDecode(track['engine']['selection_id'],'4'*64,239,240,opened,2)
+        successor.decode_reuse = OpeningDecodeReuse(successor.scope,proof,track['id'],4,time.monotonic()+12)
+
+        boundary = SimpleNamespace(time=Mock(side_effect=(opened+2.999,opened+3.001)))
+        with patch.object(copilot_commands,'time',boundary):
+            successor.retain_decode()
+        self.assertIsNone(session._first_successor_decode)
+        self.assertEqual(session.state['phase'],'playing')
+        self.assertIsNone(session.state['queuedUpdate'])
 
     def test_confirmed_single_opener_uses_its_exact_muted_spare_handle(self):
         for provider, locator in (('beatport','netsearch://bp101'), ('apple-music','netsearch://ap101')):

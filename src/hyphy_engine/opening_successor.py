@@ -280,14 +280,18 @@ class OpeningSuccessor:
                                                        self.cutoff+DECODE_REUSE_SECONDS)
 
     def retain_decode(self):
-        if self.decode_reuse is None or time.monotonic()>=self.decode_reuse.expires:
+        if self.decode_reuse is None:
             return
         s = self.session
         with s.lock:
-            if (self.rolling.opening_archive_scope(s)!=self.scope
+            if (time.monotonic()>=self.decode_reuse.expires
+                    or self.rolling.opening_archive_scope(s)!=self.scope
                     or s.state['startup']['status']!='ready' or s.state.get('timedContinuation')):
                 return
-            current, _ = copilot_commands.playing_pair(s.state)
+            try:
+                current, _ = copilot_commands.playing_pair(s.state)
+            except ValueError:
+                return
             if self.observe_program_clock(current):
                 s._first_successor_decode = self.decode_reuse
 

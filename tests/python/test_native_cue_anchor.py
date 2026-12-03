@@ -372,11 +372,11 @@ class NativeCueAnchorTests(unittest.TestCase):
         self.assertTrue(all(command.startswith('deck 3 goto') for command in peer.commands))
         self.assertFalse(peer.playing)
 
-    def test_short_recording_uses_replay_verified_shorter_phrase(self):
+    def test_short_recording_keeps_the_longest_replay_verified_phrase_that_fits_the_fade(self):
         peer = PausedGridPeer(anchor=.25, duration=123)
         cues = self.measure(peer, seconds=120)
         self.assertTrue(cues)
-        self.assertTrue(all(cue['spanBeats']==128 for cue in cues))
+        self.assertTrue(all(cue['spanBeats']==240 and cue['maxBlendBeats']==64 for cue in cues))
         self.assertTrue(all(cue['endSeconds']<peer.duration and cue['replayVerified'] for cue in cues))
 
     def test_anchor_outside_native_bounds_or_nonfinite_stops_before_candidate_seek(self):

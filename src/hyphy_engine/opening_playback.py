@@ -74,8 +74,11 @@ def measured_plan(snapshot, order, measured, current, lead_seconds=28):
         # Keep the measured windows in the plan. Their final feasibility is
         # established after the incoming deck and mixer are actually ready.
         target = entry['entryBeat'] + cadence[0] * current['bpm'] / 60
+        media_window = (copilot_commands.playlist_opening_media_window(current,entry,cadence[0])
+                        if 'playlistOpeningNativeBpm' in entry else None)
         opening = copilot_commands.verified_outro(first['cueCandidates'],
-            current['beatPosition']+copilot_commands.HANDOFF_LEAD_BEATS, target, 8, allow_bar_shift=True)
+            current['beatPosition']+copilot_commands.HANDOFF_LEAD_BEATS, target, 8, allow_bar_shift=True,
+            media_window=media_window)
         reason = 'Measured exit near the requested first entry interval, pending the incoming deck and mixer readback.'
     else:
         earliest=current['beatPosition']+lead_seconds*current['bpm']/60
@@ -1033,6 +1036,13 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                     row=measured[track['id']];track.update(bpm=row['bpm'],camelot=row.get('camelot'),engineChecked=True)
                 current,_=observe()
                 if abs(current['bpm']-target)>.15:raise BridgeError('Opening tempo changed during analysis. Music keeps playing; the handoff is held.')
+                if playlist and snapshot.get('entryCadence'):
+                    # Native speed was requested before Play. Check it only
+                    # after the running deck and its scan have been confirmed.
+                    native_bpm = number(s.read(client,'original_bpm',1),40,300)
+                    if abs(native_bpm-current['bpm'])>.15:
+                        raise OpeningHandoffHeld('The playlist opening is no longer at native speed. The current track keeps playing.')
+                    startup['playlistOpeningNativeBpm'] = native_bpm
                 if needs_successor:
                     require_recovery()
                     try:

@@ -3168,7 +3168,9 @@ class DJAgent:
             return False
         if literal := job.get('literalOpening'):
             opening = curated_opening.restrict_literal_opening(opening,literal)
-        searches=curated_opening.shortlist(opening,self.session.catalog.keywords,request_text=latest['text'])
+        catalog = self.session.catalog
+        qualify = getattr(catalog,'ranked_opening_keywords',None) if not manual and not literal else None
+        searches=curated_opening.shortlist(opening,catalog.keywords,request_text=latest['text'],qualify_ranked=qualify)
         genre_seed = () if searches or literal else curated_opening.native_genre_shortlist(
             opening,self.session.catalog.keywords,request_text=latest['text'])
         searches = searches or genre_seed

@@ -108,6 +108,95 @@ class CuratedOpeningTests(unittest.TestCase):
         peer.query.assert_called_once_with('automix','bool')
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_ranked_genre_search_qualifies_the_title_and_reports_exact_row_rejections(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        root = 'beatport:'
+        artist = 'D.J. Producer'
+        featured = 'Featured Artist'
+        title = 'Signal / Fire?'
+        version = 'Club Mix'
+        genre = 'Soulful House'
+        opener = 'netsearch://bp880904'
+        lead = SimpleNamespace(title=title, artists=(artist,featured), version=version,
+                               reference=('musicbrainz','fixture-recording'))
+        direction = OpeningBrief(genres=(genre,))
+        self.resolver.return_value = curated_opening.OpeningSelection('open',direction,(lead,))
+        jobs = []
+
+        def make_job(*args, **kwargs):
+            job = CatalogSearch(*args,clock=lambda:self.now,**kwargs)
+            jobs.append(job)
+            return job
+
+        with (patch('hyphy_engine.vdj_session.CatalogSearch',side_effect=make_job),
+              patch.object(self.session,'_launch',side_effect=lambda _,phase:self.session.update(active=True,phase=phase)),
+              patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work()))):
+            self.agent.message('Play a soulful house set.',source='voice',message_id='qualified-genre',approved=True)
+
+        class GenrePeer(ExactSearchPeer):
+            def query(self, script, kind=None):
+                if self.rows and script=='get_browsed_genre':
+                    return self.rows[self.index][5]
+                if self.rows and script=="get_browsed_song 'remix'":
+                    return self.rows[self.index][4]
+                return super().query(script,kind)
+
+        credit = f'{artist} & {featured}'
+        peer = GenrePeer(root,{
+            (root,'Signal Fire'):(('netsearch://bp880899',title,300_000,'Unrelated Studio',version,genre),),
+            (root,'Signal Fire D.J. Producer'):(
+                ('netsearch://ap880905',title,300_000,credit,version,genre),
+                ('netsearch://bp880905',title,30_000,credit,version,genre),
+                ('netsearch://bp880906',title,300_000,credit,'Radio Edit',genre),
+                ('netsearch://bp880907',title,300_000,artist,version,genre),
+                ('netsearch://bp880908',title,300_000,credit,version,'House'),
+                (opener,title,300_000,credit,version,genre),
+            ),
+        })
+        job, = jobs
+        for _ in range(80):
+            job.step(peer)
+            if job.done:
+                break
+            self.now += .25
+        match = 'virtualdj:'+identity(opener)
+        self.assertEqual(job.first_playable,match,(job.opening_attempts,peer.commands))
+        self.assertEqual([cmd for _,cmd in peer.commands if cmd.startswith('search ')],
+                         ['search "Signal Fire D.J. Producer"'])
+        self.assertEqual(job.opening_attempts[0]['rejections'],
+                         dict(providerScope=1,duration=1,edition=1,artistCredit=1,genreMismatch=1))
+        self.assertEqual([row['id'] for row in self.session.state['candidates']],[match])
+        self.assertEqual(self.session.snapshot()['catalogSearch']['openingDiagnostics']['outcome'],'verified')
+        exact_lead = SimpleNamespace(**{**vars(lead),'reference':('beatport','880908')})
+        self.assertEqual(curated_opening.ranked_recording_rejection(
+            exact_lead,direction,self.session.state['candidates'][0]),'providerRecording')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_ranked_genre_qualification_preserves_bounded_and_named_queries(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        catalog = self.session.catalog
+        title = 'A' * 150
+        artist = 'A long artist credit'
+        long_lead = SimpleNamespace(title=title, artists=(artist,))
+        no_artist = SimpleNamespace(title='Without metadata', artists=())
+        semicolon = SimpleNamespace(title='Safe title', artists=('Unsafe; separator',))
+        genre = OpeningBrief(genres=('house',))
+
+        def terms(direction, leads, qualify=catalog.ranked_opening_keywords):
+            selection = curated_opening.OpeningSelection('open',direction,leads)
+            return tuple(query for query,_ in curated_opening.shortlist(
+                selection,catalog.keywords,qualify_ranked=qualify))
+
+        self.assertEqual(terms(genre,(long_lead,no_artist,semicolon)),(title,'Without metadata','Safe title'))
+        lead = SimpleNamespace(title='Public title', artists=('Primary Artist','Second Artist'))
+        self.assertEqual(terms(genre,(lead,)),('Public title Primary Artist',))
+        self.assertEqual(terms(genre,(lead,),None),('Public title',))
+        self.assertEqual(terms(OpeningBrief(artist='Primary Artist',genres=('house',)),(lead,)),('Public title',))
+        self.assertEqual(terms(OpeningBrief(genres=('house',),start_year=1990,end_year=1999),(lead,)),('Public title',))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_outage_opens_only_the_exact_named_recording_from_verified_service_root(self):
         from hyphy_curator.musicbrainz import MusicBrainzDeferred
 
@@ -945,8 +1034,10 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual([row.title for row in curator.call_args.kwargs['evidence']],
                          ['A family tag','A direct tag','The next rank','Another match'])
         queries = [(folder,cmd) for folder,cmd in peer.commands if cmd.startswith('search ')]
-        self.assertEqual(queries,[(root,'search "Exact opener"'),('applemusic:','search "Exact opener"'),
-                                 (root,'search "An alternate"'),('applemusic:','search "An alternate"'),
+        self.assertEqual(queries,[(root,'search "Exact opener The Fixture"'),
+                                 ('applemusic:','search "Exact opener The Fixture"'),
+                                 (root,'search "An alternate Another Artist"'),
+                                 ('applemusic:','search "An alternate Another Artist"'),
                                  (root,'search "house"')])
         catalog = self.session.snapshot()['catalogSearch']
         self.assertEqual(catalog['openingNonce'],request['firstRecordSearch'])
@@ -1247,14 +1338,14 @@ class CuratedOpeningTests(unittest.TestCase):
                 return super().query(script, kind)
 
         peer = Peer(root, {
-            (apple, 'Exact opener'): (('netsearch://ap12', 'Private unrelated title', 300_000),),
+            (apple, 'Exact opener The Fixture'): (('netsearch://ap12', 'Private unrelated title', 300_000),),
             (root, 'disco'): (('netsearch://bp13', 'Private matching genre', 300_000),),
         })
         job, = jobs
         original_read = self.session.catalog.selected
 
         def read(client, details, **options):
-            if peer.folder == root and job.terms[job.term_index] == 'An alternate':
+            if peer.folder == root and job.terms[job.term_index] == 'An alternate Another Artist':
                 raise PlaybackReadTimeout('Private native failure text')
             return original_read(client, details, **options)
 
@@ -1285,6 +1376,7 @@ class CuratedOpeningTests(unittest.TestCase):
             ('beatport', 'rank-no-match'),
         ])
         self.assertEqual(diagnosis['native']['attempts'][-1]['eligibleRows'], 1)
+        self.assertEqual(diagnosis['native']['attempts'][1]['rejections'], {'title':1})
         self.assertGreater(diagnosis['native']['elapsedSeconds'], 0)
         self.assertEqual(diagnosis['native']['firstQueryAttemptSeconds'], 0)
         for private in ('Private', 'netsearch:', 'Exact opener', 'An alternate', request['firstRecordSearch']):

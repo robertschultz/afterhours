@@ -52,6 +52,13 @@ class OpeningClockStalled(BridgeError):
     """The confirmed Play stayed at the exact cue and produced no signal."""
 
 
+class OpeningClockFrozenWithMeter(BridgeError):
+    """The native cue and its positive deck meter repeated without advancing."""
+    def __init__(self, evidence, message):
+        self.evidence = evidence
+        super().__init__(message)
+
+
 def measured_plan(snapshot, order, measured, current, lead_seconds=28):
     """Fit a future verified exit while leaving the already playing audio alone."""
     evidence={row['id']:copy.deepcopy(row) for row in measured}
@@ -110,11 +117,16 @@ def timed_opening_window(prepared, current, actual_entry, interval, fade_beats):
         raise OpeningHandoffHeld(str(exc)) from exc
 
 
-def quiet_opening_cue(current, entry_beat, entry_seconds):
-    beat, seconds, level = (current.get(key) for key in ('beatPosition','position','level'))
-    return (all(type(value) in (float,int) and math.isfinite(value) for value in (beat,seconds,level))
+def opening_cue_at_entry(beat, seconds, entry_beat, entry_seconds):
+    return (all(type(value) in (float,int) and math.isfinite(value) for value in (beat,seconds))
             and abs(beat-entry_beat)<=OPENING_STALL_BEAT_LIMIT
-            and abs(seconds-entry_seconds)<=OPENING_STALL_SECONDS_LIMIT and level==0)
+            and abs(seconds-entry_seconds)<=OPENING_STALL_SECONDS_LIMIT)
+
+
+def quiet_opening_cue(current, entry_beat, entry_seconds):
+    level = current.get('level')
+    return (type(level) in (float,int) and level==0
+            and opening_cue_at_entry(current.get('beatPosition'),current.get('position'),entry_beat,entry_seconds))
 
 
 def require_solo_opening_route(session, client, deck, track_id, roster, reading):
@@ -134,6 +146,8 @@ def confirm_started(session, client, deck, track_id, entry_beat, *, stalled_entr
                     solo_roster=()):
     """A Play flag alone does not confirm that the native audio clock is running."""
     stayed_quiet = stalled_entry is not None
+    could_be_frozen = stayed_quiet and bool(solo_roster) and play_requested_at is not None
+    frozen = None
     previous = (entry_beat,stalled_entry,None,play_requested_at,play_requested_at) if stayed_quiet else None
     sampled_after_play = False
     for _ in range(12):
@@ -172,16 +186,27 @@ def confirm_started(session, client, deck, track_id, entry_beat, *, stalled_entr
                 and elapsed_advance>OPENING_STALL_SECONDS_LIMIT and seconds>stalled_entry+OPENING_STALL_SECONDS_LIMIT
                 and beat_advance>OPENING_CONFIRM_BEAT_ADVANCE and beat>entry_beat+OPENING_CONFIRM_BEAT_ADVANCE):
             return reading
+        if could_be_frozen:
+            level = current.get('level')
+            evidence = (beat,seconds,level)
+            could_be_frozen = (before_read>previous_end and type(level) in (int,float) and 0<level<=1
+                               and opening_cue_at_entry(beat,seconds,entry_beat,stalled_entry)
+                               and (frozen is None or evidence==frozen))
+            if could_be_frozen:
+                frozen = evidence
         previous = (beat,seconds,bpm,before_read,after_read)
         sampled_after_play = True
         if stayed_quiet:
             stayed_quiet = (reading.get('crossfader')==0 and quiet_opening_cue(current,entry_beat,stalled_entry)
                             and all(row.get('playing') is False for row in reading['decks'] if row is not current))
+    message = 'Playback was reported but the playhead did not advance. Check the audio output. No second Play was sent.'
+    if could_be_frozen and frozen is not None:
+        raise OpeningClockFrozenWithMeter(frozen,message)
     failure = OpeningClockStalled if stayed_quiet else BridgeError
-    raise failure('Playback was reported but the playhead did not advance. Check the audio output. No second Play was sent.')
+    raise failure(message)
 
 
-def pause_stalled_opening(session, client, track, startup, folder_id, roster, authorize):
+def pause_stalled_opening(session, client, track, startup, folder_id, roster, authorize, *, frozen=None):
     from hyphy_engine.vdj_catalog import valid_stalled_opening_cue
     from hyphy_engine.vdj_session import number
     from hyphy_engine.virtualdj_playback import StalledOpeningCleanupUnconfirmed
@@ -197,31 +222,61 @@ def pause_stalled_opening(session, client, track, startup, folder_id, roster, au
                 or as_bool(session.read(client,'automix')) or number(session.read(client,'crossfader'),0,1)!=0
                 or not session.matches_recording(client,track,1)):
             return False
+        if frozen is not None:
+            if (session.read(client,'deck_count')!=len(roster) or as_bool(session.read(client,'loop_active',1))
+                    or not as_bool(session.read(client,'crossfader_side',1,'left'))):
+                return False
+            if not playing:
+                return True
+            level = session.read(client,'signal_level',1)
+            return type(level) in (int,float) and level==frozen[2]
         meters = (session.read(client,'signal_level'), session.read(client,'pre_fader_signal_level'),
                   session.read(client,'pre_fader_signal_level',1))
         return all(type(level) in (int,float) and level==0 for level in meters)
+
+    def raw_clock():
+        return (number(session.read(client,'beat_position',1),-10_000,100_000),
+                number(session.read(client,'position_ms',1),-3_600_000,3_600_000))
 
     try:
         with deadline(cutoff), session.preparation_authority(authorize):
             if not exact_route(True):
                 return False
             latest = session.telemetry(client,clock_only=True)['decks'][0]
-            if (latest.get('id')!=track['id'] or latest.get('playing') is not True
-                    or not quiet_opening_cue(latest,startup['entryBeat'],startup['entrySeconds'])):
+            if latest.get('id')!=track['id'] or latest.get('playing') is not True:
                 return False
+            options = {}
+            if frozen is not None:
+                beat, position_ms = raw_clock()
+                if ((latest.get('beatPosition'),latest.get('position'),latest.get('level'))!=frozen
+                        or (beat,position_ms/1000)!=frozen[:2]):
+                    return False
+                options['frozen_level'] = frozen[2]
+            else:
+                if not quiet_opening_cue(latest,startup['entryBeat'],startup['entrySeconds']):
+                    return False
+                beat, position_ms = latest['beatPosition'],round(latest['position']*1000,6)
             if not pause(selection_id=track['engine']['selection_id'],folder_id=folder_id,deck_count=len(roster),
-                         beat=latest['beatPosition'],position_ms=round(latest['position']*1000,6),cutoff=cutoff,
-                         dispatch=lambda command:session.send(client,command)):
+                         beat=beat,position_ms=position_ms,cutoff=cutoff,
+                         dispatch=lambda command:session.send(client,command),**options):
                 return False
             paused = session.telemetry(client,clock_only=True)
             after = paused['decks'][0]
             if (after.get('id')!=track['id'] or paused['crossfader']!=0
-                    or any(row.get('playing') is not False for row in paused['decks']) or not exact_route(False)
-                    or not quiet_opening_cue(after,startup['entryBeat'],startup['entrySeconds'])):
+                    or any(row.get('playing') is not False for row in paused['decks']) or not exact_route(False)):
+                return False
+            if frozen is not None:
+                if ((after.get('beatPosition'),after.get('position'))!=frozen[:2]
+                        or raw_clock()!=(beat,position_ms) or not exact_route(False)):
+                    return False
+                with session.lock:
+                    authorize()
+                    return time.monotonic()<cutoff
+            if not quiet_opening_cue(after,startup['entryBeat'],startup['entrySeconds']):
                 return False
             target = session.loader.paused_target(client,1)
-            cue={'beat':number(session.read(client,'beat_position',1),-10_000,100_000),
-                 'positionMs':number(session.read(client,'position_ms',1),-3_600_000,3_600_000),
+            paused_beat, paused_ms = raw_clock()
+            cue={'beat':paused_beat,'positionMs':paused_ms,
                  'crossfader':0,'deckCount':len(roster),'target':target}
             if (cue['beat']!=after['beatPosition'] or abs(cue['positionMs']-after['position']*1000)>.000001
                     or not as_bool(session.read(client,'crossfader_side',1,'left')) or not exact_route(False)
@@ -742,6 +797,19 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                           **({'stalled_entry':startup['entrySeconds'],'play_requested_at':play_requested_at,
                               'solo_roster':single_roster}
                              if single else {}))
+    except OpeningClockFrozenWithMeter as exc:
+        startup['status']='blocked'
+        if pause_stalled_opening(s,client,first,startup,folder_id,single_roster,authorize_solo_opening,
+                                 frozen=exc.evidence):
+            with s.lock:
+                authorize_solo_opening()
+                startup['frozenOpeningPause']={'trackId':first['id'],'pauseVerified':True}
+                s.update(startup=copy.deepcopy(startup))
+                message = 'The opening playhead froze. VirtualDJ confirmed Deck A paused.'
+                s.event(message,'opening',deck=1,trackId=first['id'],status='paused',basis='frozen-native-clock-with-meter')
+            raise BridgeError(message) from exc
+        s.update(startup=copy.deepcopy(startup))
+        raise
     except OpeningClockStalled:
         startup['status']='blocked'
         paused_cue = pause_stalled_opening(s,client,first,startup,folder_id,single_roster,authorize_solo_opening)

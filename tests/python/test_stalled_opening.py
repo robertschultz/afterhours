@@ -19,6 +19,8 @@ from test_exact_recording_restore import Peer as LoadPeer
 
 SUB_MICROBEAT = -1.2436053111741785e-06
 SUB_MICROBEAT_LITERAL = '-0.0000012436053111741785'
+FROZEN_BEAT = -4.616114165401086e-05
+FROZEN_LEVEL = 0.20404931902885437
 
 
 class OpeningPeer:
@@ -32,6 +34,10 @@ class OpeningPeer:
         self.beat = -.008
         if case=='sub-microbeat stall':
             self.position_ms,self.beat = 31_526,SUB_MICROBEAT
+        self.frozen_positive = case.startswith('positive frozen')
+        self.deck_level = FROZEN_LEVEL if self.frozen_positive else 0
+        if self.frozen_positive:
+            self.position_ms,self.beat = 318,FROZEN_BEAT
         self.fader = 0
         self.left = True
         self.automix = False
@@ -69,6 +75,8 @@ class OpeningPeer:
                 raise PlaybackError('Opening dispatch is unconfirmed.')
             if self.case=='another deck playing':
                 self.playing[3] = True
+            if self.case=='positive frozen away from opening cue':
+                self.position_ms += 35
 
     def guarded_stalled_opening_pause(self, **options):
         return self.connection.guarded_stalled_opening_pause(**options)
@@ -89,10 +97,14 @@ class OpeningPeer:
             return {'get_deck':int(deck), 'play':self.playing[int(deck)-1], 'loaded':deck=='1',
                     'get_filepath':self.locator,'deck_has_error':False,'get_time total absolute':400_000,
                     'get_time elapsed absolute':self.position_ms,'get_beatpos':self.beat,
-                    "cross_assign 'left'":self.left,'pfl':False,'pitch':.5,'volume':.7,
-                    'get_level':.0003 if self.starts and self.case=='residual deck signal' else 0,
+                    "cross_assign 'left'":self.left,'loop':False,'pfl':False,'pitch':.5,'volume':.7,
+                    'get_level':.2174261212348938 if self.frozen_positive and self.starts else
+                                .0003 if self.starts and self.case=='residual deck signal' else 0,
+                    'get_vu_meter':(str(self.deck_level) if self.case=='positive frozen unknown raw meter' else
+                                    self.deck_level) if self.starts else 0,
                     'eq_low_freq':.5,'eq_mid_freq':.5,'eq_high_freq':.5,'level':.7}.get(command,.5)
-        master_level = {'signal on master':.2,'residual master signal':.0003,'unknown meter':'0'}.get(self.case,0)
+        master_level = (.20404928922653198 if self.frozen_positive else
+                        {'signal on master':.2,'residual master signal':.0003,'unknown meter':'0'}.get(self.case,0))
         return {'get_decks':4,'automix':self.automix,'crossfader':self.fader,'mixermode':True,'fake_eq':False,'fake_mixer':False,
                 'get_vu_meter':0,'get_level':master_level if self.starts else 0}[script]
 
@@ -105,12 +117,13 @@ class OpeningPeer:
         self.check_budget()
         if command.startswith('set_var '):
             _, slot, value = command.split()
-            if self.case=='unclear guard cleanup' and slot=="'$hop'" and value=='0':
+            if self.case in ('unclear guard cleanup','positive frozen unclear cleanup') and slot=="'$hop'" and value=='0':
                 raise OSError('Synthetic guard cleanup failure.')
             self.scratch[slot] = int(value)
             return
         self.guards.append(command)
-        if self.case in ('delayed native packet','unclear guard cleanup'):
+        if self.case in ('delayed native packet','unclear guard cleanup','positive frozen delayed packet',
+                         'positive frozen unclear cleanup'):
             self.now = self.deadline+.01
             self.in_flight = command
             return
@@ -120,22 +133,33 @@ class OpeningPeer:
         ready = int(re.search(r"param_equal `get_var '\$hop'` (\d+)",command)[1])
         position = float(re.search(r'param_equal `deck 1 get_time elapsed absolute` ([\d.-]+)',command)[1])
         beat = float(re.search(r'param_equal `deck 1 get_beatpos` ([\d.-]+)',command)[1])
-        assert all(f'param_equal `{meter}` 0%' in command for meter in ('get_vu_meter','get_level','deck 1 get_level'))
-        if self.case=='clock recovers at dispatch':
+        if self.frozen_positive:
+            positive = re.search(r'param_equal `deck 1 get_vu_meter` ([\d.]+)%',command)
+            assert positive and float(positive[1])/100==FROZEN_LEVEL,command
+        else:
+            assert all(f'param_equal `{meter}` 0%' in command for meter in ('get_vu_meter','get_level','deck 1 get_level'))
+        if self.case in ('clock recovers at dispatch','positive frozen clock moves at dispatch'):
             self.position_ms = 140
             self.beat = .3
         elif self.case=='foreign deck at dispatch':
             self.locator = 'netsearch://ap54321'
+        elif self.case=='positive frozen meter changes at dispatch':
+            self.deck_level = .3
         marker = "'$hop'"
         if self.scratch[marker]!=ready:
             return
         if (self.locator!=self.scratch["'$hor'"] or self.position_ms!=position or self.beat!=beat
-                or not self.playing[0] or any(self.playing[1:]) or self.case=='signal resumes at dispatch'):
+                or not self.playing[0] or any(self.playing[1:]) or self.case=='signal resumes at dispatch'
+                or self.frozen_positive and self.deck_level!=FROZEN_LEVEL):
             self.scratch[marker] = ready+2
             return
         self.pauses += 1
         self.playing[0] = False
-        if self.case!='lost Pause receipt':
+        if self.case=='positive frozen clock moves after Pause':
+            self.position_ms += 1
+        if self.case=='positive frozen meters drop after Pause':
+            self.deck_level = 0
+        if self.case not in ('lost Pause receipt','positive frozen lost Pause receipt'):
             self.scratch[marker] = ready+1
 
 
@@ -181,6 +205,14 @@ class StalledOpeningTests(unittest.TestCase):
                         position_ms += 5000+200*(sample-1)
                 elif case=='recording changes while confirming' and sample==2:
                     peer.locator = 'netsearch://ap99999'
+                elif case=='positive frozen still advances slightly' and sample==3:
+                    position_ms += 1
+                elif case=='positive frozen meter varies' and sample==3:
+                    peer.deck_level = .3
+                elif case=='positive frozen other physical deck starts' and sample==3:
+                    peer.playing[3] = True
+                elif case=='positive frozen request replaced' and sample==12:
+                    session.state['copilot']['selectionEpoch'] = 1
                 elif case in ('beat rate jumps','fader moves when confirming','routing moves when confirming',
                               'another program deck starts','spare deck starts outside frame','automix starts',
                               'opening request loses its epoch','recording changes after frame'):
@@ -198,7 +230,8 @@ class StalledOpeningTests(unittest.TestCase):
                 position_ms += 125
             exact = {'deck':1,'id':recording_id('virtualdj',locator_digest(peer.locator)),
                      'bpm':121,'playing':peer.playing[0],'beatPosition':beat,'position':position_ms/1000,
-                     'level':.2 if peer.starts and case in ('signal on deck','open clock advances with signal') else 0}
+                     'level':peer.deck_level if peer.starts and peer.frozen_positive else
+                             .2 if peer.starts and case in ('signal on deck','open clock advances with signal') else 0}
             state = {'decks':[exact,{'deck':2,'playing':peer.playing[1]}],'crossfader':peer.fader}
             session.update(telemetry=state)
             if case=='recording changes after frame' and peer.opening_reads==2:
@@ -210,6 +243,10 @@ class StalledOpeningTests(unittest.TestCase):
         session.load = Mock(side_effect=AssertionError('The exact preloaded recording is already owned.'))
         if case=='approval changes during staging':
             peer.stage_hook = lambda:session.state['copilot'].update(selectionEpoch=1)
+        if case=='positive frozen foreign deck during staging':
+            def replace_recording():
+                peer.locator = 'netsearch://ap99999'
+            peer.stage_hook = replace_recording
         run_rolling = Mock()
         with (patch('hyphy_engine.opening_playback.prepare_rolling_opener',run_rolling),
               patch('hyphy_engine.opening_playback.time.monotonic',side_effect=lambda:peer.now)):
@@ -238,6 +275,49 @@ class StalledOpeningTests(unittest.TestCase):
         self.assertIn('param_equal `get_level` 0%',script)
         self.assertIn('deck 4 play ?',script)
         self.assertNotIn('netsearch://',script)
+
+    def test_frozen_positive_native_meters_allow_only_verified_cleanup(self):
+        for case in ('positive frozen stable','positive frozen meters drop after Pause'):
+            with self.subTest(case=case):
+                state,peer,rolling = self.run_opening(case)
+                self.assertEqual(peer.opening_reads,12)
+                self.assertEqual(peer.pauses,1)
+                self.assertEqual(state['phase'],'error')
+                self.assertTrue(state['startup']['frozenOpeningPause']['pauseVerified'])
+                self.assertNotIn('stalledOpening',state['startup'])
+                self.assertNotIn('rejectedLoad',state['startup'])
+                self.assertIsNone(state['startedAt'])
+                self.assertFalse(any(peer.playing))
+                self.assertFalse(state.get('resumeBlocked'))
+                self.assertEqual(state['recordingAvailability'],[])
+                rolling.assert_not_called()
+                script, = peer.guards
+                self.assertLessEqual(len(script.encode('ascii'))+len('/vdj/'),NATIVE_SCRIPT_LIMIT)
+                self.assertIn('param_equal `deck 1 get_time elapsed absolute` 318.0',script)
+                self.assertIn('param_equal `deck 1 get_beatpos` -0.00004616114165401086',script)
+                self.assertNotIn('netsearch://',script)
+
+    def test_positive_stall_needs_frozen_clocks_signal_route_and_receipt(self):
+        for stage in ('still advances slightly','away from opening cue','meter varies','unknown raw meter','other physical deck starts',
+                      'request replaced','foreign deck during staging','clock moves at dispatch','meter changes at dispatch',
+                      'clock moves after Pause','lost Pause receipt','delayed packet','unclear cleanup'):
+            with self.subTest(stage=stage):
+                state,peer,rolling = self.run_opening('positive frozen '+stage)
+                self.assertNotIn('frozenOpeningPause',state['startup'])
+                self.assertNotIn('stalledOpening',state['startup'])
+                self.assertNotIn('rejectedLoad',state['startup'])
+                self.assertEqual(state['recordingAvailability'],[])
+                self.assertEqual(peer.pauses,int(stage in ('clock moves after Pause','lost Pause receipt')))
+                sends = stage in ('clock moves at dispatch','meter changes at dispatch','clock moves after Pause',
+                                  'lost Pause receipt','delayed packet','unclear cleanup')
+                self.assertEqual(len(peer.guards),int(sends))
+                self.assertEqual(bool(state.get('resumeBlocked')),stage=='unclear cleanup')
+                rolling.assert_not_called()
+                if stage=='delayed packet':
+                    self.assertTrue(all(value==0 for value in peer.scratch.values()))
+                    peer.apply_guard(peer.in_flight)
+                    self.assertTrue(peer.playing[0])
+                    self.assertEqual(peer.pauses,0)
 
     def test_merely_active_or_ambiguous_opening_gets_no_recovery_pause(self):
         for case in ('lost Play receipt','another deck playing','signal on master','signal on deck',

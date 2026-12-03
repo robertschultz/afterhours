@@ -6023,6 +6023,32 @@ class QueuePlanningTests(unittest.TestCase):
         proof=next(event['musicEvidence'] for event in self.session.state['events'] if 'musicEvidence' in event)
         self.assertEqual(proof['recentCreditOverlap'],[])
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_timed_native_refill_prefers_less_exposed_artist_without_requiring_it(self):
+        labels = 'abcdefghij'
+        frequent = 'Familiar Artist'
+        rows = [{**track(key),'artist':frequent if key in 'ace' else f'Artist {key}'} for key in labels]
+        rows.extend(({**track('popular'),'artist':frequent}, {**track('fresh'),'artist':'Independent Artist'}))
+        native = self.timed_set(labels,rows=rows,seen=('popular','fresh'),index=len(labels)-1)
+        prefix = [native[key]['id'] for key in labels]
+        popular, fresh = native['popular'], native['fresh']
+        roller = RollingQueue(HyphyCuratorRefill(enabled=True))
+        if roller.artist_concentration is None:
+            self.skipTest('installed Curator predates the whole-set signal')
+
+        for candidates, expected in (([popular,fresh],fresh), ([popular],popular)):
+            with self.subTest(available=len(candidates)):
+                self.session.update(queuedUpdate=None)
+                with patch('hyphy_engine.rolling_queue.rank_candidates',
+                           return_value=(candidates,{row['id']:{} for row in candidates})):
+                    roller.tick(self.session,20)
+                draft = self.session.state['queuedUpdate']
+                self.assertEqual(draft['rollingTrackId'],expected['id'])
+                self.assertEqual(draft['protectedIds'],prefix)
+                proof = next(event['musicEvidence'] for event in reversed(self.session.state['events']) if 'musicEvidence' in event)
+                self.assertEqual(proof['recentCreditOverlap'],[])
+                self.assertEqual(proof['wholeSetArtistPenalty']>0,expected is popular)
+
     def test_timed_alternating_artists_give_exact_related_supply_one_bounded_opportunity(self):
         for outcome in ('exact','related','expired','existing-exact','owned-recent-exact','owned-recent-related','owned-recent-unresolved',
                         'owned-recent-invalid-exact','owned-recent-invalid-related','foreground-recent-exact',

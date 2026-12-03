@@ -38,6 +38,25 @@ class HyphyCuratorRefillTests(unittest.TestCase):
                 observed(3,'Second Peer'), observed(4,'Another Artist')]
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_native_genre_hint_keeps_lower_exposure_exact_recording_in_contest(self):
+        from hyphy_curator import curation
+
+        if not hasattr(curation,'artist_concentration_penalty'):
+            self.skipTest('installed Curator predates the whole-set signal')
+
+        def row(number, artist, bpm):
+            found = exact_track('a',artist,'beatport',str(number))
+            identifier = native_recording_id(('beatport',str(number)))
+            return {**found,'id':identifier,'title':f'Catalog recording {number}','genre':'House','bpm':bpm,
+                    'camelot':'8A','duration':290,
+                    'engine':{**found['engine'],'selection_id':identifier.split(':')[1]}}
+
+        history = [row(n,'Familiar Artist' if n in (1,3,5) else f'Artist {n}',124) for n in range(1,11)]
+        catalog = [row(11,'Familiar Artist',124),row(12,'New Credit',125)]
+        native = propose_native_genre(history,('house',),folder='active',tempo=124,max_shift=8,candidates=catalog)
+        self.assertEqual([lead['native_reference'] for lead in native],[('beatport','12'),('beatport','11')])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
     def test_timed_house_refill_can_recover_a_cached_subgenre_without_displacing_a_lead(self):
         from hyphy_curator.catalog import Recording
 

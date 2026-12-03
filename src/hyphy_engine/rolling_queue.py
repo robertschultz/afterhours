@@ -1,4 +1,5 @@
 """Append compatible recordings within the running set's native worker."""
+from collections import Counter
 from dataclasses import dataclass, field
 from itertools import combinations
 from time import monotonic
@@ -9,7 +10,7 @@ from hyphy_engine import copilot_commands, curated_opening, deck_rotation, dj_se
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, locator_digest, recording_id
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.hyphy_curator_refill import (CHRISTIAN_GENRES, DIRECTED_GENRES, EXPLICIT_ROTATION_LIMIT, GENRE_REDIRECT,
-    RelatedArtist, curated_artist_name, hint_key, opening_style_hints, requested_era, requested_opening_genres,
+    RelatedArtist, curated_artist_name, curator_artist_concentration, hint_key, opening_style_hints, requested_era, requested_opening_genres,
     unqualified_artist)
 from hyphy_engine.native_sources import SOURCES, catalog_reference, exact_native_catalog_reference
 from hyphy_engine.dj_bridge import BridgeError
@@ -318,6 +319,7 @@ def alternates_recent_artists(order, incoming):
 class RollingQueue:
     def __init__(self, discovery: DiscoveryHints | None = None):
         self.hyphy_curator = discovery if discovery is not None else NoDiscovery()
+        self.artist_concentration = curator_artist_concentration() if self.hyphy_curator.enabled else None
         self.manual_program_id = None
         self.manual_program_work = set()
         self.searched = set()
@@ -1088,6 +1090,8 @@ class RollingQueue:
             has_catalog_supply = len(reserve_matches & {row['id'] for row in candidates}) >= 2
             batch_slack = 16 if upcoming >= 2 or has_catalog_supply else 23
             batch = 2 if timed_set and upcoming > 0 and slack >= batch_slack else 1
+            concentration = self.artist_concentration if rotate_artists and candidates else None
+            appearances = Counter(name for row in order for name in credit(row.get('artist'))) if concentration else None
             for _ in range(batch):
                 ranked = candidates
                 prefix = [*order[-RECENT_ARTIST_TRACKS:],*picked]
@@ -1097,16 +1101,20 @@ class RollingQueue:
 
                     def adjacency(row):
                         if row['id'] in operator_deferred or not previous:
-                            return (0,0)
+                            return (0,0,0,0)
                         names = credit(row.get('artist'))
                         # Rank distinct credits ahead of an allowed repeat.
                         priority = 1 if names and previous.isdisjoint(names) else 2
+                        relevance = row['id'] not in live_matches if concentration else 0
                         if not rotate_artists or row['id'] in pins:
-                            return priority,0
+                            return priority,0,relevance,0
                         rotation = 0 if names and names.isdisjoint(recent) else 1
                         if alternates_recent_artists(prefix,names):
                             rotation = 2
-                        return priority,rotation
+                        penalty = concentration(appearances,names,len(order)+len(picked)) if concentration else 0
+                        if concentration:
+                            facts[row['id']]['wholeSetArtistPenalty'] = round(penalty,3)
+                        return priority,rotation,relevance,penalty
 
                     ranked = sorted(candidates, key=adjacency)
                 for track in ranked:
@@ -1184,6 +1192,7 @@ class RollingQueue:
                                               'queue',trackId=track['id'],stage='refill-tempo-preflight-rejected')
                         continue
                     picked.append(track)
+                    if appearances is not None:appearances.update(credit(track.get('artist')))
                     candidates = [row for row in candidates if row['id'] != track['id']]
                     break
                 else:

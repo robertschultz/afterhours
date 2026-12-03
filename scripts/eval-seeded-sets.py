@@ -180,6 +180,7 @@ class SeededSet:
         self.session.native_analysis = True
         self.session.sleep = self.advance
         self.opening_decisions = 0
+        self.opening_inputs = []
         self.opening_timing = None
         self.opening_timing_reply = None
         self.agent = DJAgent(self.session, evaluator=self.empty_planner,
@@ -198,6 +199,7 @@ class SeededSet:
         from hyphy_curator.opening import recommend_opening
         from hyphy_engine import curated_opening
 
+        self.opening_inputs.append(text)
         opener = self.case['opener']
         year = opener.get('startYear')
         genre = self.rows[0]['genre']
@@ -374,10 +376,11 @@ class SeededSet:
         answer = self.case.get('openingTimingAnswer')
         if not has_question and answer is None:
             return
-        no_work = not (first.get('playbackRequest') or self.opening_decisions or self.agent.curated_job
+        no_work = not (first.get('playbackRequest') or self.opening_inputs or self.agent.curated_job
                        or self.agent.awaiting_catalog or self.session.active or self.decks.audit)
         self.opening_timing = {'question':question['question'] if has_question else None,
-                               'heldBeforeAnswer':has_question and no_work, 'answer':None, 'confirmed':False}
+                               'heldBeforeAnswer':has_question and no_work, 'answer':None, 'confirmed':False,
+                               'resolverCallsBeforeAnswer':len(self.opening_inputs)}
         if not (has_question and no_work and answer is not None):
             return
         self.opening_timing_reply = uuid5(NAMESPACE_OID, f'{case_id}/opening-timing-answer').hex
@@ -403,9 +406,15 @@ class SeededSet:
 
         state = self.session.snapshot()
         request = self.agent.playback_request or {}
-        if self.opening_timing_reply is not None:
-            self.opening_timing['confirmed'] = (request.get('id')==self.opening_timing_reply
-                                               and request.get('curatedOpening') is True)
+        if self.opening_timing is not None:
+            from seeded_journal import retains_opening_brief
+
+            brief = self.opening_inputs[0] if len(self.opening_inputs)==1 else None
+            self.opening_timing.update(resolverCalls=len(self.opening_inputs), resolvedBrief=brief)
+            self.opening_timing['confirmed'] = (self.opening_timing_reply is not None
+                                               and request.get('id')==self.opening_timing_reply
+                                               and request.get('curatedOpening') is True
+                                               and retains_opening_brief(self.case['prompt'],brief))
         commands = [entry for entry in self.decks.audit if entry['kind'] in ('start', 'start_synced')]
         started = self.decks.advancing_starts
         recovering = [entry for entry in self.decks.audit if entry['kind']=='fixture-stream-promoted']

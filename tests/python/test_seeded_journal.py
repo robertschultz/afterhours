@@ -99,9 +99,11 @@ class SeededJournalTests(unittest.TestCase):
         result = self.result(0)
         result['checks']['openingTimingConfirmed'] = True
         timing = {'question':'Play this now or plan for later?', 'heldBeforeAnswer':True,
-                  'answer':'Play it now.', 'confirmed':True}
+                  'answer':'Play it now.', 'confirmed':True, 'resolverCallsBeforeAnswer':0,
+                  'resolverCalls':1, 'resolvedBrief':'Start now with this set: first artist'}
         journal.validate({**result,'openingTiming':timing},0)
-        for detail in ({'question':None}, {'heldBeforeAnswer':False}, {'answer':'Not now.'}, {'confirmed':False}):
+        for detail in ({'question':None}, {'heldBeforeAnswer':False}, {'answer':'Not now.'}, {'confirmed':False},
+                       {'resolverCallsBeforeAnswer':1}, {'resolverCalls':2}, {'resolvedBrief':'Play it now.'}):
             with self.subTest(detail=detail), self.assertRaisesRegex(ValueError,'opening timing confirmation'):
                 journal.validate({**result,'openingTiming':{**timing,**detail}},0)
 

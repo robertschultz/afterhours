@@ -45,6 +45,7 @@ class OpeningPeer:
         self.starts = 0
         self.pauses = 0
         self.guards = []
+        self.unscoped = []
         self.opening_reads = 0
         self.stage_hook = None
         self.now = 0
@@ -120,6 +121,11 @@ class OpeningPeer:
     def send(self, command):
         self.check_budget()
         if command=='fixture Play':
+            return
+        if command.startswith(('deck 1 ','deck 2 ','deck 3 ','deck 4 ')):
+            self.unscoped.append(command)
+            for deck in re.findall(r'deck ([1-4]) pause',command):
+                self.playing[int(deck)-1]=False
             return
         if command.startswith('set_var '):
             _, slot, value = command.split()
@@ -211,6 +217,9 @@ class StalledOpeningTests(unittest.TestCase):
                         position_ms += 5000+200*(sample-1)
                 elif case=='recording changes while confirming' and sample==2:
                     peer.locator = 'netsearch://ap99999'
+                elif case=='Stop before confirmation with a foreign Deck B' and sample==1:
+                    session.stop()
+                    peer.playing[1] = True
                 elif case=='positive frozen still advances slightly' and sample==3:
                     position_ms += 1
                 elif case=='positive frozen meter varies' and sample==3:
@@ -465,6 +474,20 @@ class StalledOpeningTests(unittest.TestCase):
         self.assertFalse(after['resumeBlocked'])
         self.assertTrue(after['startup']['pauseVerified'])
         self.assertEqual(peer.pauses,0)
+
+    def test_stop_during_opening_verification_does_not_pause_a_foreign_deck(self):
+        state, peer, rolling = self.run_opening('Stop before confirmation with a foreign Deck B')
+        self.assertEqual(state['phase'],'takeover')
+        self.assertEqual(state['startup']['status'],'playback-unconfirmed')
+        self.assertTrue(state['startup']['playAcknowledged'])
+        self.assertIsNotNone(state['startup']['playDispatchedAt'])
+        self.assertTrue(state['resumeBlocked'])
+        self.assertIsNone(state['startedAt'])
+        self.assertTrue(peer.playing[1])
+        self.assertEqual(peer.starts,1)
+        self.assertEqual(peer.pauses,0)
+        self.assertEqual(peer.unscoped,[])
+        rolling.assert_not_called()
 
     def test_unacknowledged_play_cannot_execute_after_its_native_nonce_is_revoked(self):
         peer = OpeningPeer('staged but unacknowledged Play')

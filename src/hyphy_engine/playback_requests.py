@@ -247,6 +247,12 @@ def solo_opening_held(snapshot):
     return (snapshot.get('cleanupPending') or {}).get('soloOpening') is True
 
 
+def solo_play_unverified(snapshot):
+    startup = snapshot.get('startup') or {}
+    return (startup.get('status')=='starting' and startup.get('deck')==1
+            and startup.get('playDispatchedAt') is not None)
+
+
 def named_recording(query):
     if not isinstance(query,str):return None,None
     title, separator, artist = query.rpartition(' by ')

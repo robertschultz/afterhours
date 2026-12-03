@@ -2578,10 +2578,23 @@ class DJSession:
                         self.update(backgroundAnalysis={**self.background_job.snapshot(),'status':'paused'})
                         self.background_job=None
         except Cancelled:
-            self.update(phase='stopped' if self.stop_audio else 'takeover',
-                        message='Stopping the set.' if self.stop_audio else
-                        'You have control. EQ automation stopped at its current values; an active crossfade may finish.')
-            self.event('Operator stopped the set.' if self.stop_audio else 'Operator took control.', 'takeover')
+            with self.lock:
+                if playback_requests.solo_play_unverified(self.state):
+                    self.stop_audio=False
+                    self.state['startup']['status']='playback-unconfirmed'
+                    self.remember_cleanup_failure('solo-opening',None)
+                    self.state['copilot'].update(mode='off',held=False)
+                    message='Opening verification was interrupted after Play. Check VirtualDJ; no additional Pause was sent.'
+                    self.state.update(phase='takeover',message=message,lastError=None)
+                    scoped=self.state.get('scopedStop')
+                    if scoped and scoped.get('status')=='pending':
+                        scoped['status']='unconfirmed'
+                    self.event(message,'opening',status='held')
+                else:
+                    self.update(phase='stopped' if self.stop_audio else 'takeover',
+                                message='Stopping the set.' if self.stop_audio else
+                                'You have control. EQ automation stopped at its current values; an active crossfade may finish.')
+                    self.event('Operator stopped the set.' if self.stop_audio else 'Operator took control.', 'takeover')
         except MixerControlChanged as exc:
             if cleanup_failed:
                 message=(str(exc)+' Automation cancellation is unconfirmed. Inspect the mixer before resuming.'
@@ -2603,7 +2616,7 @@ class DJSession:
                     self.state.update(phase='takeover',message=message,lastError=None)
                 self.event(message,'takeover',reason=str(exc))
         except SoloOpeningUnconfirmed as exc:
-            message=str(exc)+' No second Play or Pause was sent.'
+            message=str(exc)+' No command was repeated.'
             with self.lock:
                 self.state['copilot'].update(mode='off',held=False)
                 self.state.update(phase='takeover',message=message,lastError=None)
@@ -2650,7 +2663,8 @@ class DJSession:
             voice_pause = None
             # A lost connection never justifies replaying Start/Load/Mix. An
             # explicit Stop sends the idempotent pause command once, separately.
-            if self.stop_audio:
+            if self.stop_audio and not (playback_requests.solo_play_unverified(self.state)
+                                        or playback_requests.solo_opening_held(self.state)):
                 try:
                     stopped_crossfader=None
                     cleanup_error = None
@@ -2805,6 +2819,11 @@ class DJSession:
                 state['scopedStop'] = {**expected,'status':'pending'}
             elif not pause or not self.state['active'] or not self.cancel.is_set():
                 self.state.pop('scopedStop',None)
+            if pause and playback_requests.solo_play_unverified(state):
+                self.stop_audio=False
+                self.cancel.set()
+                state['message']='Checking the interrupted opening before changing any deck.'
+                return self.snapshot()
             if pause and playback_requests.solo_opening_held(state) and state['active']:
                 return self.snapshot()  # A hold check never escalates to an all-deck Pause.
             voice = (getattr(self._voice_stop_request, 'intent', None)

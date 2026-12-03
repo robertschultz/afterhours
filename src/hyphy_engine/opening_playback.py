@@ -778,6 +778,8 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                 authorize_solo_opening()
                 if not options.get('actions'):
                     play_dispatch = time.time()
+                    startup.update(deck=1,playDispatchedAt=play_dispatch,playAcknowledged=False)
+                    s.update(startup=copy.deepcopy(startup))
                 return s.send(client,command)
 
         with s.preparation_authority(authorize_solo_opening):
@@ -815,6 +817,11 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
         if single:
             guarded_opening()
             play_acknowledged = True
+            with s.lock:
+                if (s.state['id']==snapshot['id'] and s._transport_generation==transport_generation
+                        and (s.state.get('startup') or {}).get('id')==startup['id']):
+                    startup['playAcknowledged']=True
+                    s.update(startup=copy.deepcopy(startup))
         else:
             s.execute(client, Action('start', 1))
         try:

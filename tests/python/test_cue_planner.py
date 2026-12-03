@@ -310,6 +310,64 @@ class CueTests(unittest.TestCase):
                 else:
                     self.assertEqual(route,baseline['tempoSchedule'])
 
+    def test_paused_key_refinement_retains_the_verified_cadence_fit(self):
+        _, report, review = fixture()
+        order = report['tracks']
+        for track, bpm, entry, body, blend in zip(order, (128, 129, 123, 124),
+                                                  (0, 80, 48, 0), (128, 64, 64, 128), (32, 32, 8, 32)):
+            track['bpm'] = bpm
+            track['cueCandidates'][0].update(entryBeat=entry, entrySeconds=entry/2,
+                exitBeat=entry+body, exitSeconds=(entry+body)/2,
+                endBeat=entry+body+blend, endSeconds=(entry+body+blend)/2, maxBlendBeats=blend)
+        for transition, fade in zip(review['transitions'], (16, 8, 8)):
+            transition['blendBeats'] = fade
+        report.update(targetBpm=124.5, entryCadence=[60, 30], fingerprint=cp.fingerprint(order))
+        report['frozenTempo'] = [{'trackId': order[0]['id'], 'fromBpm': 124.5, 'toBpm': 124.5,
+                                  'durationBeats': 0, 'startOffsetBeats': 4, 'settleBeats': 8,
+                                  'maxPitchPercent': 8, 'reason': 'Keep the audible opener’s measured tempo.'}]
+        review = ai_mix.validate_plan(review, report, 30)
+        draft = cp.compile_plan(review, report, order, 30)
+        eligible = {track['id'] for track in order}
+        report['frozenTempo'] = cp._cadence_tempo_prefix(draft, report, order, eligible=eligible,
+                                                        retained=set(), anchor=0)
+        compiled = {**cp.compile_plan(review, report, order, 30), 'applied': True}
+        self.assertEqual(compiled['tempoSchedule'][1]['durationBeats'], 32)
+        state = {'active': True, 'index': 0, 'entryCadence': [60, 30], 'secondsPerTrack': 30,
+                 'rollingQueue': {'status': 'ready'}, 'mixStyle': 'phrase', 'order': order,
+                 'analysis': report, 'aiReview': review, 'executionPlan': compiled,
+                 'setlist': {'sourceById': {track_id: 'planner' for track_id in eligible}}}
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        for policy in ('automatic', 'different BPM', 'changed blend', 'operator', 'pinned', 'playlist'):
+            with self.subTest(policy=policy):
+                current = copy.deepcopy(state)
+                actual = {**order[1], 'camelot': '3A', 'key': 'Bbm'}
+                if policy == 'different BPM':
+                    actual['bpm'] += .1
+                if policy == 'changed blend':
+                    actual.update(camelot='7A', key='Dm')
+                if policy == 'operator':
+                    current['queuedUpdate'] = {'sourceById': {order[1]['id']: 'operator'}}
+                if policy == 'pinned':
+                    current['setPins'] = [order[1]['id']]
+                if policy == 'playlist':
+                    current['playlistOwnsQueue'] = True
+                with patch('hyphy_engine.cue_planner.verify_receipts'):
+                    _, prepared = session.refresh_key_plan(current, actual, 1)
+                fitted = prepared['executionPlan']
+                self.assertEqual(fitted['tempoSchedule'][0], compiled['tempoSchedule'][0])
+                self.assertEqual(fitted['selections'], compiled['selections'])
+                self.assertEqual(prepared['analysis']['tracks'][1]['camelot'], actual['camelot'])
+                self.assertNotEqual(fitted['analysisFingerprint'], compiled['analysisFingerprint'])
+                self.assertEqual(fitted['tempoSchedule'][1]['durationBeats'],
+                                 {'automatic': 32, 'changed blend': 44}.get(policy, 36))
+                if policy == 'automatic':
+                    self.assertEqual(fitted['tempoSchedule'], compiled['tempoSchedule'])
+                    self.assertEqual(prepared['analysis']['frozenTempo'], report['frozenTempo'])
+                elif policy == 'changed blend':
+                    self.assertNotEqual(fitted['transitions'][0]['fadeBeats'], compiled['transitions'][0]['fadeBeats'])
+                    self.assertFalse(fitted['transitions'][0]['harmonicCompatible'])
+
     def test_wall_clock_preview_prefers_one_bar_shorter_when_it_fits(self):
         _, report, review = fixture(5, seconds=60)
         order = report['tracks']

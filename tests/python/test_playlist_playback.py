@@ -1,5 +1,6 @@
 """Playlist fixtures preserve the operator's order and issue no real transport."""
 import copy
+from contextlib import nullcontext
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -33,20 +34,29 @@ class PlaylistPlaybackTests(unittest.TestCase):
         self.session.state['order']=[self.prior]
         self.rows=[recording(1),recording(2),recording(3)]
         self.native=Mock()
-        statuses={'deck_count':4,'automix':False,'playing':False}
+        self.statuses={'deck_count':4,'automix':False,'playing':False}
         self.read=self.enterContext(patch.object(self.session,'read',side_effect=lambda peer,verb,deck=None:
-                                                deck if verb=='deck_number' else statuses[verb]))
+                                                deck if verb=='deck_number' else self.statuses[verb]))
 
     def load(self, reader):
         session=self.session
-        def inline(work, phase):
+        def inline(work, phase, *, on_read_exit):
             session.state.update(active=True,phase=phase)
             try:work(self.native)
-            finally:session.state['active']=False
+            finally:
+                on_read_exit()
+                session.state['active']=False
         with (patch.object(session.catalog,'read_playlist',side_effect=reader) as catalog,
               patch.object(session,'_launch',side_effect=inline)):
             result=session.load_playlist(PATH,playlist_context(session.state))
             catalog.assert_called_once()
+        return result
+
+    def finish_worker(self):
+        self.session.worker.join(2)
+        self.assertFalse(self.session.worker.is_alive())
+        result=self.session.snapshot()
+        self.assertFalse(result['active'])
         return result
 
     def test_load_verifies_all_native_decks_and_preserves_prior_queue_without_play(self):
@@ -158,6 +168,72 @@ class PlaylistPlaybackTests(unittest.TestCase):
         self.assertTrue(current['playlist']['ownsQueue'])
         self.assertEqual(current['order'],replacement[:2])
         self.assertFalse(session.new_set()['playlistOwnsQueue'])
+
+    def test_read_worker_connect_or_lock_failure_allows_retry_without_changing_retained_queue(self):
+        session=self.session
+        original=self.load(lambda *args,**kwargs:(FOLDER,self.rows))
+        with patch.object(session,'start',return_value={'phase':'loading'}):
+            session.start_playlist({'sessionId':original['id'],'playlistId':original['playlist']['id']})
+        session.state.update(phase='stopped',index=1,startedAt=10,endedAt=20)
+        previous_order=copy.deepcopy(session.state['order'])
+
+        with patch.object(session.catalog,'read_playlist',return_value=(FOLDER,self.rows)) as catalog:
+            with session.control_lock:
+                with self.assertRaisesRegex(ValueError,'busy'):
+                    session.load_playlist(PATH,playlist_context(session.state))
+            self.assertTrue(session.snapshot()['playlist']['ownsQueue'])
+            with patch.object(session,'connect',side_effect=BridgeError('Native interface unavailable.')) as connect:
+                session.load_playlist(PATH,playlist_context(session.state))
+                refused=self.finish_worker()
+            connect.assert_called_once()
+            self.assertEqual(refused['playlist']['status'],'error')
+            self.assertIn('verification did not finish',refused['playlist']['message'])
+            self.assertTrue(refused['playlistOwnsQueue'])
+            self.assertFalse(refused['playlist']['ownsQueue'])
+            self.assertEqual((refused['phase'],refused['endedAt'],refused['order']),('stopped',20,previous_order))
+
+            contested=Mock()
+            contested.acquire.side_effect=[False,False]
+            with (patch.object(session,'observing',True),
+                  patch.object(session,'control_lock',contested),
+                  patch.object(session,'connect') as connect):
+                session.load_playlist(PATH,playlist_context(session.state))
+                refused=self.finish_worker()
+            connect.assert_not_called()
+            self.assertEqual([args.kwargs for args in contested.acquire.call_args_list],
+                             [{'blocking':False},{'timeout':3}])
+            self.assertEqual(refused['playlist']['status'],'error')
+            self.assertTrue(refused['playlistOwnsQueue'])
+            self.assertEqual((refused['phase'],refused['endedAt'],refused['order']),('stopped',20,previous_order))
+            catalog.assert_not_called()
+
+            with patch.object(session,'connect',return_value=nullcontext(self.native)):
+                session.load_playlist(PATH,playlist_context(session.state))
+                ready=self.finish_worker()
+            catalog.assert_called_once()
+        self.assertEqual(ready['playlist']['status'],'ready')
+        self.assertEqual((ready['phase'],ready['endedAt'],ready['order']),('stopped',20,previous_order))
+        with patch.object(session,'start',return_value={'phase':'loading'}):
+            session.start_playlist({'sessionId':ready['id'],'playlistId':ready['playlist']['id']})
+        self.assertTrue(session.snapshot()['playlist']['ownsQueue'])
+
+    def test_two_deck_playlist_preview_is_readable_but_start_never_touches_transport(self):
+        session=self.session
+        self.statuses['deck_count']=2
+        preview=self.load(lambda *args,**kwargs:(FOLDER,self.rows))
+        self.assertEqual(preview['playlist']['status'],'ready')
+        expected={'sessionId':preview['id'],'playlistId':preview['playlist']['id']}
+        with (patch.object(session,'connect',return_value=nullcontext(self.native)),
+              patch.object(session,'prepare_deck') as prepare, patch.object(session,'execute') as execute):
+            session.start_playlist(expected)
+            refused=self.finish_worker()
+        self.assertEqual(refused['playlist']['status'],'error')
+        self.assertIn('needs four VirtualDJ decks',refused['playlist']['message'])
+        self.assertIn('silent cue analysis',refused['playlist']['message'])
+        prepare.assert_not_called()
+        execute.assert_not_called()
+        self.native.send.assert_not_called()
+        self.native.status.assert_not_called()
 
     def test_exact_prefix_extends_past_twelve_through_measured_queue_adoption(self):
         session=self.session

@@ -471,7 +471,8 @@ class DJSession:
             result['catalogFolder'] = copy.deepcopy(self.folder)
             result['cadenceContext'] = copilot_commands.cadence_context(self.state)
         result['copilotContext'] = copilot_commands.context(result)
-        result['copilot']['supportedCommands'] = ['hold', 'go', 'skip', 'off', 'on', 'mix', 'resume']
+        result['copilot']['supportedCommands'] = ['hold', 'go', 'off', 'on', 'mix', 'resume']
+        if not result['playlistOwnsQueue']:result['copilot']['supportedCommands'].insert(2,'skip')
         result['copilot']['leadMode'] = {'leading':'all','mix':'mix','off':'off'}[result['copilot']['mode']]
         self._project_recording_availability(result)
         result['crateSummary'] = self.crate.summary()
@@ -925,6 +926,8 @@ class DJSession:
                 return self.snapshot()
             s = self.snapshot()
             copilot_commands.check_context(s, expected)
+            if action=='skip' and s['playlistOwnsQueue']:
+                raise ValueError('Skip would change the saved playlist order.')
             if held_recording is not None and (action != 'resume' or held_recording != copilot_commands.held_recording(s)):
                 raise ValueError('The held recording changed before Resume arrived. No playback was started.')
             state = self.state['copilot']
@@ -1051,6 +1054,8 @@ class DJSession:
             s = self.snapshot()
         command = s['copilot'].get('command') or {}
         try:
+            if command['action']=='skip' and s['playlistOwnsQueue']:
+                raise ValueError('Skip would change the saved playlist order.')
             copilot_commands.check_context(s, command['context'])
             active, cued = copilot_commands.playing_pair(s)
             if active['deck'] != current['deck'] or cued['deck'] != incoming:
@@ -2128,7 +2133,7 @@ class DJSession:
     def backend_name(self):
         return self.playback.name if self.playback is not None else 'VirtualDJ'
 
-    def _launch(self, fn, phase, wait_for_control=False):
+    def _launch(self, fn, phase, wait_for_control=False, *, on_read_exit=None):
         with self.lock:
             if self.state['active']:
                 raise ValueError("A session operation is already running.")
@@ -2145,10 +2150,12 @@ class DJSession:
             self._voice_stop_confirmation = None
             self.state.pop('voiceStop', None)
             self.state.update(active=True, phase=phase, lastError=None)
-            self.worker = threading.Thread(target=self._work if acquired else self._wait_for_control, args=(fn,), daemon=True)
+            self.worker = threading.Thread(target=self._work if acquired else self._wait_for_control, args=(fn,),
+                                           kwargs={'on_read_exit':on_read_exit} if on_read_exit is not None else {},
+                                           daemon=True)
             self.worker.start()
 
-    def _wait_for_control(self, fn):
+    def _wait_for_control(self, fn, *, on_read_exit=None):
         # Reserve the single worker before waiting for a read-only observation.
         # Wait outside the state lock so its telemetry update can finish. This
         # is one dispatch, never a retry of an uncertain engine command.
@@ -2157,10 +2164,12 @@ class DJSession:
                      f'{self.backend_name} readings did not finish. No command was sent.')
             with self.lock:
                 self.update(active=False,phase='error',message=message,lastError=message)
+                if on_read_exit is not None:on_read_exit()
                 if (self.state['copilot'].get('command') or {}).get('status')=='pending':
                     self._copilot_result('failed',message)
             return
-        self._work(fn)
+        if on_read_exit is None:self._work(fn)
+        else:self._work(fn,on_read_exit=on_read_exit)
 
     def remember_cleanup_failure(self, kind, owner):
         """Retain bounded owned ramps and exact analysis-deck cleanup evidence."""
@@ -2547,7 +2556,7 @@ class DJSession:
             return None
         return None
 
-    def _work(self, fn):
+    def _work(self, fn, *, on_read_exit=None):
         client = None
         cleanup_failed = False
         expired_window = None
@@ -2746,8 +2755,10 @@ class DJSession:
                     self.update(phase='takeover', message='You have control. No pause was sent.')
                 except (BridgeError, OSError):
                     self.update(message=f'Stop could not be confirmed. Pause the decks in {self.backend_name}.')
+            if on_read_exit is not None:on_read_exit()
             terminal=self.snapshot()
-            if terminal['phase'] in ('stopped','error') and terminal.get('startedAt'):
+            if ((on_read_exit is None or self.stop_audio) and terminal['phase'] in ('stopped','error')
+                    and terminal.get('startedAt')):
                 # Stop may be repeated after completion to verify paused decks
                 # or retry owned cleanup. That does not extend a finished set.
                 if not (self.stop_audio and terminal.get('endedAt') is not None):
@@ -3080,8 +3091,10 @@ class DJSession:
         return bool(state['active'] and self.active_playlist_id and
                     (state.get('playlist') or {}).get('id')==self.active_playlist_id)
 
-    def require_paused_playlist_decks(self,client):
+    def require_paused_playlist_decks(self,client,*,prepare=False):
         count = number(self.read(client,'deck_count'),2,4)
+        if prepare and count!=4:
+            raise BridgeError('Playlist playback needs four VirtualDJ decks. Decks C and D are for silent cue analysis.')
         if (count not in (2,4) or as_bool(self.read(client,'automix'))
                 or any(number(self.read(client,'deck_number',deck),1,4)!=deck
                        or as_bool(self.read(client,'playing',deck)) for deck in range(1,int(count)+1))):
@@ -3103,8 +3116,26 @@ class DJSession:
             scope=loaded_scope(state)
             request_id=uuid.uuid4().hex
             previous=state.get('playlist')
+            prior_message=state['message']
+            prior_error=state.get('lastError')
             self.update(playlist={'id':request_id,'name':'','count':0,'status':'loading','position':0,
                                   'message':'Reading the saved playlist in its original order.'})
+
+            def reading_receipt():
+                receipt=state.get('playlist') or {}
+                return receipt if (self.state is state and receipt.get('id')==request_id
+                                   and receipt.get('status')=='loading') else None
+
+            def record_failure(status,message):
+                with self.lock:
+                    if receipt:=reading_receipt():
+                        unchanged=loaded_scope({**state,'phase':phase})==scope
+                        prior=({'phase':phase,'message':prior_message,'lastError':prior_error}
+                               if unchanged and not self.stop_audio else {})
+                        self.update(playlist={**receipt,'status':status,'message':message},**prior)
+
+            def finish_read():
+                record_failure('error','Playlist verification did not finish. Check the VirtualDJ connection and try again.')
 
             def work(client):
                 try:
@@ -3118,21 +3149,19 @@ class DJSession:
                     for track in playlist.tracks:self.require_recording_identity(track)
                     with self.lock:
                         self.check()
-                        if self.state is not state or loaded_scope({**state,'phase':phase})!=scope:
+                        if not reading_receipt() or loaded_scope({**state,'phase':phase})!=scope:
                             raise BridgeError('The booth changed while the playlist was read.')
                         self.fixed_playlist=playlist
                         self.update(phase=phase,playlist=playlist.status(message='Ready to mix the saved playlist in order.'))
                         self.event(f'Saved playlist verified · {len(records)} recordings in order.','playlist')
                 except Cancelled:
-                    self.update(playlist={**state['playlist'],'status':'stopped','message':'The playlist read was stopped.'})
+                    record_failure('stopped','The playlist read was stopped.')
                     raise
                 except (BridgeError,OSError,ValueError) as exc:
-                    with self.lock:
-                        if self.state is state:
-                            self.update(phase=phase,playlist={**state['playlist'],'status':'error','message':str(exc)})
+                    record_failure('error',str(exc))
 
             try:
-                self._launch(work,'discovering')
+                self._launch(work,'discovering',on_read_exit=finish_read)
             except (BridgeError,OSError,ValueError):
                 self.state['playlist']=previous
                 raise
@@ -4372,6 +4401,8 @@ class DJSession:
         with self.lock:
             if self.state['active'] or any(d.get('playing') for d in (self.state.get('telemetry') or {}).get('decks',[])):
                 raise ValueError('Stop the set before editing its order or locks.')
+            if self.active_playlist_id is not None:
+                raise ValueError('Start a fresh set to edit the saved playlist order or locks.')
             policy=copy.deepcopy(self.state.get('setlist',{'allowReorder':True,'lockedIds':[],'sourceById':{}}))
             current=[t['id'] for t in self.state['order']]
             if operation=='allow-reorder':
@@ -4398,6 +4429,7 @@ class DJSession:
         """Future planner policy only. Never rewrite an accepted audio plan."""
         if type(value) is not bool:raise ValueError('Reorder preference must be on or off.')
         with self.lock:
+            if self.active_playlist_id is not None:return self.snapshot()
             policy=copy.deepcopy(self.state.get('setlist',{'allowReorder':True,'lockedIds':[],'sourceById':{}}))
             policy['allowReorder']=value
             self.update(setlist=policy)
@@ -6513,7 +6545,7 @@ class DJSession:
         def work(client):
             nonlocal order,planned,entry_cadence,cadence_anchor
             if _fixed_playlist is not None and not resume:
-                self.require_paused_playlist_decks(client)
+                self.require_paused_playlist_decks(client,prepare=True)
             self.update(rollingQueue={'status': 'ready'} if rolling else None,
                         secondsPerTrack=snapshot['secondsPerTrack'],entryCadence=entry_cadence,
                         entryCadenceAnchor=cadence_anchor,entryCadenceRevision=snapshot.get('entryCadenceRevision') if resume else None,

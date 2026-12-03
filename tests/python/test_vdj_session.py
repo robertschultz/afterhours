@@ -2260,6 +2260,25 @@ class SessionTests(unittest.TestCase):
                 elif control=='hold-go' and steered==['hold'] and decks[0]['beatPosition']>=140:
                     self.assertFalse(any('play_sync' in command or command.startswith('mix_now') for command,_,_ in sent))
                     s.copilot_command('go','go',context(s.snapshot()));steered.append('go')
+            if fixed_playlist and not steered and s.state['phase']=='playing' and s.state['index']==0:
+                from hyphy_engine.copilot_commands import context
+
+                steered.append('reject fixed skip')
+                changed=s.set_reorder_preference(True)
+                self.assertFalse(changed['setlist']['allowReorder'])
+                self.assertNotIn('skip',changed['copilot']['supportedCommands'])
+                expected=context(changed)
+                with self.assertRaisesRegex(ValueError,'saved playlist order'):
+                    s.copilot_command('skip','playlist-skip',expected)
+                self.assertNotIn('playlist-skip',s.copilot_requests)
+                # A stale pending command still cannot replace the prepared deck.
+                s.state['copilot']['command']={
+                    'action':'skip','id':'pending-playlist-skip','context':expected,'status':'pending',
+                }
+                replacement=Mock()
+                self.assertIsNone(s.service_copilot(c,decks[0],2,replacement,128,{}))
+                replacement.assert_not_called()
+                self.assertEqual(s.state['copilot']['command']['status'],'failed')
             if revise and not revised[0] and s.state['phase']=='playing':
                 revised[0]=True;ids=['0','1','3','2']
                 s.revise_queue(ids,mix_transitions=[{'fromId':a,'toId':b,'technique':'short-handoff',
@@ -3261,6 +3280,7 @@ class SessionTests(unittest.TestCase):
                 result=s.snapshot()
                 self.assertEqual(result['phase'],'completed')
                 self.assertEqual(result['playlist']['status'],'completed')
+                self.assertEqual(steered,['reject fixed skip'])
                 self.assertEqual(result['deckRotation'],[1,2])
                 self.assertEqual([row['id'] for row in result['order']],['0','1','2','3'])
                 self.assertEqual([(r['from'],r['to'],r['verified']) for r in result['transitions']],

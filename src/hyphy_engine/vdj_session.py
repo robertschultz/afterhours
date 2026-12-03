@@ -7183,6 +7183,13 @@ class DJSession:
                         command.get('id'),command.get('status'),state.get('entryCadenceRevision'),
                         cadence.get('id'),cadence.get('status'))
 
+            def arm_session_mixer(mixer_client, outgoing, incoming, recipe, *, analyzed):
+                timed_rolling = (self.native_analysis and analyzed and rolling is not None
+                                 and _fixed_playlist is None and bool(entry_cadence)
+                                 and loop_strategy == 'none'
+                                 and callable(getattr(mixer_client,'native_deadline',None)))
+                return self.mixer.arm(mixer_client,outgoing,incoming,recipe,timed_rolling=timed_rolling)
+
             def prepare_rolling_continuation(reading, actual_entry, timing):
                 nonlocal opening_successor_owner
                 with self.lock:
@@ -7503,7 +7510,7 @@ class DJSession:
                         if cue_witness:
                             require_recovered_cue(cued)
                         with timing.span('mixerArm'):
-                            prepare_current(self.mixer.arm,client,active,incoming,next_recipe)
+                            prepare_current(arm_session_mixer,client,active,incoming,next_recipe,analyzed=True)
                     observed_at = time.monotonic()
                     fresh = read_deck_clocks()
                     outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
@@ -7773,7 +7780,7 @@ class DJSession:
                                          **({'guarded_pitch':True} if guarded_pitch else {}))
                         t=self.telemetry(client)
                     if self.mixer and not already_armed:
-                        self.mixer.arm(client,active,incoming,recipe)
+                        arm_session_mixer(client,active,incoming,recipe,analyzed=bool(planned))
                         self.update(copilotTargets=self.mixer.targets())
                         self.event(f"{recipe['label']} prepared · {recipe['reason']}", 'technique')
                         self.event(recipe['leadControlNote'], 'technique')
@@ -8060,7 +8067,7 @@ class DJSession:
                             recipe = copy.deepcopy(planned['transitions'][index])
                             entries[incoming] = round(t['decks'][incoming-1]['beatPosition'])
                             if self.mixer:
-                                self.mixer.arm(client,active,incoming,recipe)
+                                arm_session_mixer(client,active,incoming,recipe,analyzed=True)
                                 self.update(copilotTargets=self.mixer.targets())
                         self.update(targetBeat=goal, timing=dict(window), segmentBeats=window['segmentBeats'], fadeBeats=window['fadeBeats'])
                         continue  # fresh observation after preparation or retiming
@@ -9421,7 +9428,7 @@ class DJSession:
                             with self.preparation_authority(authorize_replacement,failed_occupant=target):
                                 ready(client,next_track,incoming,current['bpm'],index+1,measured_rearm=True)
                             with self.preparation_authority(authorize_replacement):
-                                self.mixer.arm(client,active,incoming,next_recipe)
+                                arm_session_mixer(client,active,incoming,next_recipe,analyzed=True)
                             t = self.telemetry(client,clock_only=True)
                             current,cued = copilot_commands.playing_pair({**self.snapshot(),'telemetry':t})
                             entries[incoming] = round(cued['beatPosition'])

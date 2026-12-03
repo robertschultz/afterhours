@@ -1215,6 +1215,9 @@ class SessionTests(unittest.TestCase):
     def test_ordinary_rolling_short_blend_reports_staged_meter(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-final-meter-verified',ordinary_mixer=True)
 
+    def test_timed_rolling_proves_routed_overlap_with_ready_stems(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-prefader-rolling',ordinary_mixer=True)
+
     def test_later_timed_rolling_successor_uses_exact_handle_or_one_browser_lookup(self):
         for route in ('exact', 'browser', 'lost', 'changed-target'):
             with self.subTest(route=route):
@@ -1796,6 +1799,7 @@ class SessionTests(unittest.TestCase):
         successor_tail_revisions = []
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
+        short_eq_with_ready_stems = control=='short-eq-prefader-rolling'
         fixed_playlist = bool(fixed_later or control and control.startswith('fixed-playlist'))
         playlist_resume = control.removeprefix('fixed-playlist-resume-') if control and control.startswith('fixed-playlist-resume-') else None
         band_spare = control.removeprefix('band-fade-spare-') if control and control.startswith('band-fade-spare-') else None
@@ -2766,6 +2770,8 @@ class SessionTests(unittest.TestCase):
             if key.startswith('cross_assign'):
                 return deck not in changed_assignments and key==("cross_assign 'left'" if deck%2 else "cross_assign 'right'")
             if key.startswith('has_stems'):
+                if short_eq_with_ready_stems:
+                    return True
                 return not (short_eq or arm_expiry or uncertain_play or
                             (control=='stems-drop' and s.state['index']==0 and deck==2
                              and decks[0]['beatPosition']>=mix_at-9))
@@ -3595,12 +3601,13 @@ class SessionTests(unittest.TestCase):
                     self.assertFalse(decks[1]['playing'])
                     return
                 with self.assertRaisesRegex(RollingContinuationHeld,'No verified handoff'):
-                    s.start(rolling_queue=True,loop_strategy='none')
+                    s.start(rolling_queue=True,loop_strategy='none',
+                            entry_cadence=[30,60] if short_eq_with_ready_stems else None)
                 state = s.snapshot()
                 handoffs = state['transitions']
                 self.assertEqual(len(handoffs), 3)
                 self.assertEqual(sync_sources, [(2,1),(1,2),(2,1)])
-                self.assertIsNone(state['entryCadence'])
+                self.assertEqual(state['entryCadence'],[30,60] if short_eq_with_ready_stems else None)
                 self.assertTrue(all(row['verified'] and
                     0<=row['observedStartBeat']-row['timing']['mixAtBeat']<=1 for row in handoffs))
                 short_blend = {
@@ -3610,8 +3617,15 @@ class SessionTests(unittest.TestCase):
                     'preFadeSignalGate': None,
                 }
                 if short_eq:
-                    short_blend['earlyInputMeter'] = 'signal_level'
+                    short_blend['earlyInputMeter'] = 'pre_fader_signal_level' if pre_fader else 'signal_level'
                 self.assertEqual([row['shortBlend'] for row in handoffs], [short_blend]*3)
+                if short_eq_with_ready_stems:
+                    for row in handoffs:
+                        fade = row['shortFade']
+                        self.assertEqual(fade['incomingSignalProof']['meter'],'signal_level')
+                        self.assertGreater(fade['finalDispatchedAt'],fade['firstDispatchedAt'])
+                    self.assertFalse(any('hyphy_engine_in_vocal' in cmd or 'hyphy_engine_in_instru' in cmd
+                                         for cmd,_,_ in sent))
                 self.assertTrue(any(deck['playing'] for deck in decks))
                 return
             elif control=='slow-mixer-takeover':

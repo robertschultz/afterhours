@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo
 
 
 LEADS = ('all', 'mix', 'off')
+MIX_CADENCE_LABELS = {'measured':'Measured mix', 'test-30':'30-second test', 'test-60':'60-second test'}
+MIX_CADENCE_SECONDS = {'measured':120, 'test-30':30, 'test-60':60}
 DEFAULT_STYLE = {'energy': 1, 'adv': 1, 'vocals': 3, 'blend': 3}
 STYLE_LABELS = {
     'energy': ('Very patient', 'Patient', 'Steady', 'Quick', 'Driving'),
@@ -21,6 +23,15 @@ STYLE_LABELS = {
     'vocals': ('Almost none', 'Few', 'Spaced out', 'Lots', 'All night'),
     'blend': ('Cuts', 'Short', '16 bars', 'Long', 'Layered'),
 }
+
+
+def mix_entry_timing(snapshot, *, allow_timed=True):
+    mode=snapshot.get('mixCadence')
+    if not snapshot.get('useMixCadence') or mode is None:
+        return snapshot['secondsPerTrack'],None
+    if not allow_timed:mode='measured'
+    seconds=MIX_CADENCE_SECONDS[mode]
+    return seconds,None if mode=='measured' else [seconds]
 
 
 def validate_style(value):
@@ -222,6 +233,9 @@ def validate_change(change):
         value=copy.deepcopy(value)
     elif kind=='discover':
         if type(value) is not bool:raise ValueError('Discover new music must be on or off.')
+    elif kind=='mixCadence':
+        if not isinstance(value,str) or value not in MIX_CADENCE_LABELS:
+            raise ValueError('Choose Measured mix, 30-second test or 60-second test.')
     else:
         raise ValueError('This settings change is not supported.')
     return {'kind': kind, 'value': value}
@@ -240,6 +254,8 @@ class Settings:
             self.state['lead'] = saved['lead']
         if type(saved.get('allowReorder')) is bool:self.state['allowReorder']=saved['allowReorder']
         if type(saved.get('discover')) is bool:self.state['discover']=saved['discover']
+        mode=saved.get('mixCadence')
+        if isinstance(mode,str) and mode in MIX_CADENCE_LABELS:self.state['mixCadence']=mode
         try:self.state['style']=validate_style(saved.get('style'))
         except ValueError:pass
         try:self.state['plan']=validate_plan(saved.get('plan'))
@@ -361,9 +377,9 @@ class Settings:
     def snapshot(self, session, direction, direction_revision, supported, library=None, set_supported=False):
         return {'version': 1, 'revision': self.state['revision'], 'lead': lead(session),
                 'brief': direction, 'expected': self.expected(session, direction_revision),
-                'capabilities': ['brief','plan','prompt-plan','style','discover','peakShift','warmLength'] + (['pin'] if set_supported else []) + (['lead','rules'] if supported else []) + (['librarySummary'] if library is not None else []),
+                'capabilities': ['brief','plan','prompt-plan','style','discover','mixCadence','peakShift','warmLength'] + (['pin'] if set_supported else []) + (['lead','rules'] if supported else []) + (['librarySummary'] if library is not None else []),
                 'interpretedPlan':prompt_plan.readback(self.state),
-                'style':copy.deepcopy(self.state['style']),'discover':self.state['discover'],
+                'style':copy.deepcopy(self.state['style']),'discover':self.state['discover'],'mixCadence':self.state.get('mixCadence','measured'),
                 'houseRules':([r for r in self.rules(session) if r['id']=='reorder']+learned_preferences.rules(self.state)) if supported else [],
                 **({'library':copy.deepcopy(library)} if library is not None else {}),
                 'rules':self.rules(session) if supported else [],'plan':copy.deepcopy(self.state['plan']),

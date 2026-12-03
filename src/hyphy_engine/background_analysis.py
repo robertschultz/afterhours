@@ -695,7 +695,9 @@ class BackgroundAnalysis:
                 if (not self.require_fresh_decode and self.solo_opening_cadence is None
                         and cue_planner.cached_cue_preparation(cached,s['secondsPerTrack'],timed)):
                     try:
-                        cue_planner.measured_rows(cached);self.result.append(cached);continue
+                        rows = cue_planner.measured_rows(cached)
+                        self.result.append(cue_planner.with_band_evidence(cached,rows))
+                        continue
                     except (ValueError,OSError):pass
                 checked=helper.analyze_deck(client,track,self.deck,clock=self.clock)
                 evidence=track_analysis([checked])['tracks'][0]

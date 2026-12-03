@@ -11,6 +11,7 @@ from hyphy_engine import catalog_browser
 from hyphy_engine import copilot_commands as cc
 from hyphy_engine import dj_settings
 from hyphy_engine.dj_agent import DJAgent, context_key
+from hyphy_engine.vdj_session import DJSession
 from test_agent_scenarios import ScenarioSession
 from test_copilot_commands import running
 from test_dj_agent import decision, settled
@@ -28,6 +29,114 @@ class SettingsTests(unittest.TestCase):
     def change(self, agent, kind, value, request_id='edit', expected=None):
         return agent.settings_action(request_id, {'kind': kind, 'value': value},
             expected if expected is not None else agent.snapshot()['settings']['expected'])
+
+    def test_mix_cadence_is_durable_and_independent_of_active_cues(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'agent.json'
+            session,agent,provider=self.make(path=path)
+            session.update(active=True,phase='playing',entryCadence=[30],
+                           executionPlan={'id':'current-cues','applied':True})
+            revision=agent.state['revision']
+            before=session.snapshot()
+            expected=agent.snapshot()['settings']['expected']
+            changed=self.change(agent,'mixCadence','test-60',expected=expected)
+            again=self.change(agent,'mixCadence','test-60',expected=expected)
+            self.assertEqual(changed['settings'],again['settings'])
+            self.assertEqual(again['settings']['mixCadence'],'test-60')
+            self.assertEqual(agent.state['revision'],revision)
+            self.assertEqual(session.snapshot(),{**before,'mixCadence':'test-60'})
+            self.assertEqual(session.calls,[])
+            provider.assert_not_called()
+            with self.assertRaisesRegex(ValueError,'Settings changed'):
+                self.change(agent,'mixCadence','measured','stale',expected)
+            with self.assertRaisesRegex(ValueError,'Choose Measured mix'):
+                self.change(agent,'mixCadence','15')
+            restored_session,restored,_=self.make(path=path)
+            restored.restore_settings()
+            self.assertEqual(restored_session.snapshot(compact=True)['mixCadence'],'test-60')
+            restored_session.new_set()
+            self.assertEqual(restored.snapshot()['settings']['mixCadence'],'test-60')
+            self.assertFalse(restored_session.active)
+
+    def test_fresh_phrase_start_uses_saved_cadence_without_losing_explicit_timing(self):
+        class StopBeforeLoad(Exception):
+            pass
+
+        for mode,span,intervals in (
+            ('measured',120,None), ('test-30',30,[30]), ('test-60',60,[60])
+        ):
+            with self.subTest(mode=mode):
+                s=DJSession(threading.Lock(),client_factory=Mock(side_effect=AssertionError('No live connection')))
+                self.addCleanup(s.crate.close)
+                s.update(candidates=[{'id':'a','title':'A','bpm':125},
+                                     {'id':'b','title':'B','bpm':125}])
+                a=DJAgent(s,evaluator=Mock())
+                self.change(a,'mixCadence',mode)
+                self.assertEqual(s.plan(['a','b'],use_mix_cadence=True)['secondsPerTrack'],span)
+                client=Mock()
+                client.status.side_effect=StopBeforeLoad
+                with patch.object(s,'_launch',side_effect=lambda work,*args,**kwargs:work(client)):
+                    s.native_analysis=True
+                    with self.assertRaises(StopBeforeLoad):
+                        s.start(immediate=True,rolling_queue=True)
+                    self.assertEqual(s.state['entryCadence'],intervals)
+                    self.assertEqual(s.state['secondsPerTrack'],span)
+                    s.plan(['a','b'],seconds=90)
+                    with self.assertRaises(StopBeforeLoad):
+                        s.start(immediate=True,entry_cadence=[45])
+                    self.assertEqual(s.state['entryCadence'],[45])
+                    self.assertEqual(s.state['secondsPerTrack'],90)
+                s.factory.assert_not_called()
+
+    def test_paused_preparation_uses_saved_cadence_only_for_omitted_values(self):
+        class CheckMeasuredPlan(Exception):
+            pass
+
+        s=DJSession(threading.Lock(),client_factory=Mock(side_effect=AssertionError('No live connection')))
+        self.addCleanup(s.crate.close)
+        s.native_analysis=True
+        s.update(candidates=[{'id':tid,'title':tid.upper(),'bpm':125,'engine':{'selection_id':tid*64}} for tid in ('a','b')])
+        a=DJAgent(s,evaluator=Mock())
+        self.change(a,'mixCadence','test-30','first')
+        s.plan(['a','b'],use_mix_cadence=True)
+        self.change(a,'mixCadence','test-60','second')
+        client=Mock()
+        client.status.return_value={'automix':False,'decks':[]}
+        report=lambda tracks:{'tracks':[{**row,'energyMap':{'verified':True}} for row in tracks]}
+        with (patch.object(s,'_launch',side_effect=lambda work,*args,**kwargs:work(client)),
+              patch.object(s,'analyze_deck',side_effect=lambda _client,row,_deck:row),
+              patch.object(s,'_analysis_report',side_effect=report),
+              patch.object(s,'_waveform',return_value=True),
+              patch.object(s,'measure_cues',return_value=[]) as measure,
+              patch.object(s,'prepare_deck',side_effect=CheckMeasuredPlan) as prepare,
+              patch('hyphy_engine.cue_planner.attach_candidates',return_value={'targetBpm':125}),
+              patch('hyphy_engine.cue_planner.complete_background_queue',side_effect=CheckMeasuredPlan) as fit):
+            with self.assertRaises(CheckMeasuredPlan):s.prepare_analysis()
+            self.assertEqual(measure.call_args.args[4],60)
+            self.assertTrue(measure.call_args.kwargs['timed'])
+            self.assertEqual(fit.call_args.args[0]['entryCadence'],[60])
+
+            with self.assertRaises(CheckMeasuredPlan):s.prepare_analysis(entry_cadence=[45])
+            self.assertEqual(fit.call_args.args[0]['entryCadence'],[45])
+            fit.reset_mock()
+
+            with self.assertRaises(CheckMeasuredPlan):s.prepare_analysis(entry_cadence=None)
+            self.assertNotIn('timed',measure.call_args.kwargs)
+            fit.assert_not_called()
+            prepare.assert_called_once()
+        s.factory.assert_not_called()
+
+    def test_preparation_pipeline_keeps_the_native_timed_plan_without_a_review(self):
+        s,a,provider=self.make()
+        a.prepare_set(True,'prepare')
+        plan={'id':'timed-plan','applied':True}
+        s.update(entryCadence=[60],executionPlan=plan)
+        self.assertTrue(a.advance_preparation())
+        self.assertIsNone(a.pipeline)
+        self.assertEqual(a.snapshot()['status'],'ready')
+        self.assertEqual(s.snapshot()['executionPlan'],plan)
+        self.assertEqual(s.calls,[('analyze',)])
+        provider.assert_not_called()
 
     def test_mode_and_brief_are_revision_bound_idempotent_and_provider_free(self):
         s, a, provider = self.make()

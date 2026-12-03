@@ -1167,6 +1167,28 @@ class OpeningTests(unittest.TestCase):
                             **({'entry_cadence':expected} if expected else {}))
                     self.assertFalse(trace)
 
+    def test_restored_booth_preference_overrides_curator_environment_after_an_explicit_save(self):
+        for mode,intervals,seconds in ((None,[30,60],75),('measured',None,120),('test-60',None,60)):
+            with self.subTest(mode=mode):
+                session,report,trace,*_=self.forrest_opening()
+                selection_id=identity('netsearch://bp101')
+                first={**report['tracks'][0],'id':'virtualdj:'+selection_id,
+                       'catalog':{'provider':'beatport','track_id':'101'},
+                       'engine':{'selection_id':selection_id,'folder_id':session.folder['id']}}
+                session.update(order=[],candidates=[first],phase='catalog-ready',secondsPerTrack=75)
+                agent=dj_agent.DJAgent(session,evaluator=Mock())
+                agent.restore_settings()
+                if mode is not None:
+                    expected=agent.snapshot()['settings']['expected']
+                    agent.settings_action('pacing',{'kind':'mixCadence','value':mode},expected)
+                with (patch.dict(os.environ,HYPHY_ENGINE_ROLLING_ENTRY_CADENCE='30,60'),
+                      patch.object(session,'start') as start):
+                    session.start_rolling_opening(first['id'],startup_id='a'*32,
+                        expected_session_id=session.state['id'],expected_folder=session.folder['id'])
+                    self.assertEqual(start.call_args.kwargs.get('entry_cadence'),intervals)
+                self.assertEqual(session.snapshot()['secondsPerTrack'],seconds)
+                self.assertFalse(trace)
+
     def test_a_new_unscoped_set_drops_the_previous_curated_artist(self):
         session, _, _, _, _ = self.setup_session()
         session.update(curatorOpeningArtist='Dom Dolla')

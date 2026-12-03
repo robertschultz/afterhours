@@ -153,6 +153,26 @@ class SessionTests(unittest.TestCase):
         peer.query,peer.send = query,send
         return peer
 
+    def test_all_mix_cadences_use_bounded_native_cues_and_measured_keeps_a_longer_phrase(self):
+        from hyphy_engine.dj_settings import MIX_CADENCE_SECONDS
+
+        session,track,evidence,locator=self.padded_cue_fixture()
+        spans={}
+        for mode,seconds in MIX_CADENCE_SECONDS.items():
+            with self.subTest(mode=mode):
+                peer=self.fraction_peer(track,locator)
+                cues=session.measure_cues(peer,track,evidence,track['bpm'],seconds,timed=mode!='measured')
+                self.assertTrue(cues)
+                for cue in cues:
+                    self.assertTrue(cue['replayVerified'])
+                    self.assertLess(cue['entrySeconds'],cue['exitSeconds'])
+                    self.assertLess(cue['exitSeconds'],cue['endSeconds'])
+                    self.assertLessEqual(cue['endSeconds'],evidence['points'][0]['seconds'])
+                spans[mode]=max(cue['exitSeconds']-cue['entrySeconds'] for cue in cues)
+        self.assertAlmostEqual(spans['test-30'],30,delta=4)
+        self.assertAlmostEqual(spans['test-60'],60,delta=4)
+        self.assertGreater(spans['measured'],spans['test-60']+20)
+
     def test_quiet_padding_replays_later_cues_with_native_fraction_duration(self):
         from hyphy_engine import copilot_commands
 
@@ -1200,6 +1220,12 @@ class SessionTests(unittest.TestCase):
     def test_short_eq_fade_waits_for_confirmed_frequency_controls(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq')
 
+    def test_measured_band_fade_can_release_and_pause_both_ways(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade')
+
+    def test_measured_band_fade_holds_on_a_silent_route_before_any_outgoing_cut_or_pause(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade-silent')
+
     def test_short_eq_confirms_treble_with_native_ramp_lag(self):
         self.simulate_run(30,8,128,bpms=[125]*4,control='short-eq-treble-lag')
 
@@ -1375,6 +1401,7 @@ class SessionTests(unittest.TestCase):
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
+        band_fade = control in ('band-fade','band-fade-silent')
         overlap_failure = control in ('short-eq-stream-rejected','short-eq-stream-rejected-foreign')
         overlap_foreign = control=='short-eq-stream-rejected-foreign'
         overlap_failed = []
@@ -1396,7 +1423,7 @@ class SessionTests(unittest.TestCase):
         bass_read_cutoffs = []
         first_bass_cutoffs = []
         native_deadlines = []
-        pre_fader = short_eq and (control.startswith('short-eq-prefader-') or bass_retry is not None)
+        pre_fader = band_fade or short_eq and (control.startswith('short-eq-prefader-') or bass_retry is not None)
         final_runway = short_eq and control.startswith('short-eq-final-runway-')
         late_index = 1 if control=='short-eq-final-runway-b' else 0
         final_runway_delay = []
@@ -1519,6 +1546,13 @@ class SessionTests(unittest.TestCase):
             if blend==8:row['technique']='short-handoff'
         review=ai_mix.validate_plan(response,report,seconds)
         plan=cue_planner.compile_plan(review,report,pool,seconds);plan['applied']=True
+        if band_fade:
+            from test_vdj_mixing import measured_recipe
+            for recipe,outgoing,incoming in zip(plan['transitions'],plan['selections'],plan['selections'][1:]):
+                profile = measured_recipe()['bandProfile']
+                profile['binding'] = {'outCueId':outgoing['id'],'inCueId':incoming['id'],
+                                      'outBeat':outgoing['exitBeat'],'inBeat':incoming['entryBeat']}
+                recipe['bandProfile'] = profile
         s.update(analysis=report,aiReview=review,executionPlan=plan)
         if overlap_failure:
             s.update(order=pool,candidates=pool)
@@ -1731,6 +1765,13 @@ class SessionTests(unittest.TestCase):
                 elif rolling_rescue=='shorter-exit-pinned':
                     s.update(setPins=['2'])
             t={'decks':copy.deepcopy(decks[:4 if four else 2]),'crossfader':cross[0],'sampledAt':now[0]}
+            if band_fade:
+                for deck in t['decks']:
+                    beat = deck['beatPosition']
+                    deck.update(phaseClock=now[0],phase=beat%1,barPhase=(beat%4)/4)
+                    if (control=='band-fade-silent' and s.state['phase']=='mixing'
+                            and deck['deck']==s.mixer.incoming):
+                        deck['level'] = 0
             s.update(telemetry=t);reads.append(now[0])
             if tail and s.state['index']==1 and s.state['phase']=='playing' and s.state['fadeBeats']==0:
                 current = decks[1]
@@ -1976,6 +2017,10 @@ class SessionTests(unittest.TestCase):
             elif script.endswith(' play_sync'):
                 incoming=int(script.split()[1]);sync_sources.append((incoming,master[0]))
                 decks[incoming-1].update(playing=True,bpm=decks[master[0]-1]['bpm'])
+                if band_fade:
+                    target, reference = decks[incoming-1], decks[master[0]-1]
+                    delta = (reference['beatPosition']-target['beatPosition']+.5)%1-.5
+                    target['beatPosition'] += delta
                 if uncertain_play:
                     from hyphy_engine.dj_bridge import BridgeDeadlineReached
                     raise BridgeDeadlineReached('Response lost after Play.')
@@ -3172,12 +3217,36 @@ class SessionTests(unittest.TestCase):
                 if cue_cadence_changed:
                     self.assertEqual(stale_cue_read[1:], ['returned','kept'])
                 return
+            elif band_fade:
+                if control=='band-fade-silent':
+                    from hyphy_engine.vdj_mixing import MixerControlChanged
+                    with self.assertRaisesRegex(MixerControlChanged,'Routed incoming playback was not confirmed'):
+                        s.start()
+                    fades = [cmd for cmd,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in cmd]
+                    self.assertEqual(len(fades),1)
+                    self.assertIn(' 0.350000 2bt & crossfader',fades[0])
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertFalse(any(cmd.endswith(' pause') or 'hyphy_engine_out_' in cmd for cmd,_,_ in sent))
+                    self.assertEqual(s.state['activeHandoff']['bandFade']['status'],'held')
+                    return
+                s.start()
             elif changed_preload:
                 s.start(rolling_queue=True, entry_cadence=[30,60])
             elif ramp_reserved:
                 s.start(entry_cadence=[30])
             else:s.start(resume=control=='resume', rolling_queue=bool(rolling_rescue))
         result=s.snapshot();self.assertEqual(result['phase'],'takeover' if rolling_rescue else 'completed')
+        if band_fade:
+            transitions = result['transitions']
+            self.assertEqual(len(transitions),3)
+            for row in transitions:
+                self.assertTrue(row['verified'])
+                stage = row['bandFade']
+                self.assertEqual(stage['routedReleaseProof']['meter'],'signal_level')
+                self.assertEqual(stage['endpointSignalProof']['meter'],'signal_level')
+                self.assertLess(stage['routedReleaseProof']['barErrorBeats'],.2)
+            self.assertEqual([row['bandFade']['hold'] for row in transitions],[.35,.65,.35])
+            return
         if short_eq:
             transitions=result['transitions']
             fades=[cmd.rsplit(' & ',1)[0] for cmd,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in cmd]

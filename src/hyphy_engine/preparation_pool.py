@@ -71,7 +71,10 @@ class PreparationPool:
             cached=self.cache.get(track['id'])
             if (cue_planner.cached_cue_preparation(cached,state['secondsPerTrack'],self.timed)
                     and (solo_opening_cadence is None or cue_planner.cached_solo_opening_exit(cached,solo_opening_cadence))):
-                try:cue_planner.measured_rows(cached);self.result.append(cached);continue
+                try:
+                    rows = cue_planner.measured_rows(cached)
+                    self.result.append(cue_planner.with_band_evidence(cached,rows))
+                    continue
                 except (ValueError,OSError):pass
             self.pending.append(track)
 

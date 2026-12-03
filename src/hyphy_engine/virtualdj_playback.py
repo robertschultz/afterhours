@@ -494,7 +494,8 @@ class VirtualDJConnection:
         marker,*slots = LANDED_EQ_SCRATCH
         ready=3*(next(LANDED_EQ_NONCES)%4_000_000+1)
         accepted,rejected = ready+1,ready+2
-        require = [f'get_decks {proof.count}','mixermode',f'param_equal `crossfader` {proof.fader:.0%}']
+        require = [f'param_equal `get_decks` {proof.count}','mixermode',
+                   f'param_equal `crossfader` {proof.fader:.0%}']
         for deck,slot,position in zip(pair,slots,proof.positions,strict=True):
             require.extend((f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`",
                             f"deck {deck} cross_assign '{deck_rotation.side(deck)}'",

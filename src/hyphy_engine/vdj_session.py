@@ -359,6 +359,7 @@ class DJSession:
         self.worker = None
         self.mixer = None
         self._landed_eq = None
+        self.landed_eq_recovery = None
         self.handoff = None
         self.positions = {}
         self.folder = None
@@ -1211,7 +1212,9 @@ class DJSession:
         guarded=getattr(client,'guarded_landed_eq_restore',None)
         deadline=getattr(client,'native_deadline',None)
         cutoff=time.monotonic()+1.2
-        if prior is not None and owner==scope and not self.state['active'] and callable(guarded) and callable(deadline):
+        recovery=self.landed_eq_recovery
+        if (prior is not None and owner==scope and not self.state['active']
+                and recovery is not None and callable(guarded) and callable(deadline)):
             try:
                 with deadline(cutoff):
                     current=landed_short_eq.paused_cuts(client,prior)
@@ -1220,12 +1223,25 @@ class DJSession:
                             if self.landed_eq_scope()!=scope or self.state['active']:
                                 raise BridgeError('The held mixer owner changed. No mixer control was sent.')
                             client.send(command)
-                        if guarded(current,cutoff=cutoff,dispatch=dispatch):
+                        try:
+                            recovery.arm_landed_eq()
+                        except (OSError,ValueError):
+                            raise LandedEQCleanupUnconfirmed('The EQ safety marker could not be saved. No mixer control was sent.') from None
+                        try:
+                            restored=guarded(current,cutoff=cutoff,dispatch=dispatch)
+                        except LandedEQCleanupUnconfirmed:
+                            raise
+                        except (BridgeError,OSError,ValueError):
+                            self.clear_landed_eq_marker()
+                            raise
+                        self.clear_landed_eq_marker()
+                        if restored:
                             self.event('Restored the owned outgoing bass and midrange on the paused decks.','mixer-cleanup')
             except LandedEQCleanupUnconfirmed:
                 self.remember_cleanup_failure('landed-eq-guard',None)
                 raise
-        # A refusal or an unowned incoming band must surface before Load.
+        # The witness only owns the outgoing cuts. A remaining incoming
+        # difference must pass ordinary preflight before any Load.
         TransitionMixer(None,None).preflight(client)
         count=read_playback(client,Reading('deck_count'))
         if (type(count) not in (int,float) or count not in (2,4)
@@ -1235,6 +1251,15 @@ class DJSession:
         if self.landed_eq_scope()!=scope or self.state['active']:
             raise BridgeError('The held mixer owner changed. No recording was loaded.')
         self._landed_eq=None
+
+    def clear_landed_eq_marker(self):
+        from hyphy_engine.virtualdj_playback import LandedEQCleanupUnconfirmed
+
+        if self.landed_eq_recovery is not None:
+            try:
+                self.landed_eq_recovery.clear_landed_eq()
+            except (OSError,ValueError):
+                raise LandedEQCleanupUnconfirmed('The paused EQ safety marker could not be cleared.') from None
 
     def new_set_when_clean(self):
         return self.new_set(verify_cleanup=True)
@@ -2164,7 +2189,8 @@ class DJSession:
         with self.lock:
             if self.state['active']:
                 raise ValueError("A session operation is already running.")
-            if phase!='stopping' and playback_requests.solo_opening_held(self.state):
+            if phase!='stopping' and (playback_requests.solo_opening_held(self.state)
+                                      or playback_requests.landed_eq_cleanup_pending(self.state)):
                 raise ValueError(playback_requests.native_start_block(self.state))
             acquired=self.control_lock.acquire(blocking=False)
             if not acquired and not (wait_for_control or self.observing):
@@ -2289,6 +2315,7 @@ class DJSession:
                 clear()
                 if not paused_roster():
                     raise BridgeError('The physical decks changed during EQ guard cleanup.')
+                self.clear_landed_eq_marker()
                 landed_eq_scratch=False
             except (BridgeError,OSError,ValueError) as exc:
                 errors.append(str(exc))
@@ -3301,7 +3328,8 @@ class DJSession:
             pending = self.state.get('cleanupPending') or {}
             analysis = pending.get('analysis') or []
             if (self.decks != deck_rotation.TWO or not self.state.get('resumeBlocked')
-                    or any(pending.get(key) for key in ('unknown','ramps','loops','openingPauseScratch','successorPitchScratch'))
+                    or any(pending.get(key) for key in ('unknown','ramps','loops','openingPauseScratch',
+                                                       'successorPitchScratch','soloOpening','landedEqScratch'))
                     or not all(row.get('deck') in (3, 4) and (row.get('identityChanged') or
                                ((row.get('identityUnconfirmed')
                                  or (row.get('isolatedPendingLoad') and row.get('loadPending')))

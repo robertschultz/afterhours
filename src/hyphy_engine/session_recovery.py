@@ -26,6 +26,7 @@ AUDIT_HISTORY_ROWS = 1024
 SINGLE_RECOVERY_MESSAGE = ('The final remaining recording is retained in Catalog. '
                            'Add another recording to prepare a new queue. Playback remains off.')
 SOLO_OPENING_CLEANUP = {'resumeBlocked':True,'cleanupPending':{'soloOpening':True}}
+LANDED_EQ_CLEANUP = {'resumeBlocked':True,'cleanupPending':{'landedEqScratch':True}}
 
 
 def _operator_draft(session, state, committed):
@@ -326,11 +327,13 @@ def _restore_cleanup_metadata(session, saved):
             *(source.get('cleanupPending') for source in sources)))
 
 
-def _without_solo_projection(saved):
-    if not isinstance(saved,dict) or not solo_opening_held(saved):
+def _without_guard_projection(saved,key):
+    if not isinstance(saved,dict) or not isinstance(saved.get('cleanupPending'),dict):
+        return saved
+    if saved['cleanupPending'].get(key) is not True:
         return saved
     pending = merge_cleanup_pending(saved['cleanupPending'])
-    pending.pop('soloOpening')
+    pending.pop(key)
     blocked = any(pending.values())
     return {**saved,'resumeBlocked':blocked,'cleanupPending':pending if blocked else None}
 
@@ -340,6 +343,7 @@ class SessionRecovery:
         self.path=Path(path);self.digest=None;self.cancel=threading.Event();self.thread=None
         self.last_error=None
         self.solo_opening_path=self.path.with_name(self.path.name+'.solo-opening')
+        self.landed_eq_path=self.path.with_name(self.path.name+'.landed-eq')
 
     def _sync_directory(self):
         directory=os.open(self.path.parent,os.O_RDONLY)
@@ -348,19 +352,30 @@ class SessionRecovery:
 
     def arm_solo_opening(self):
         """Persist a metadata-only hold before any guarded opening Play."""
-        path=self.solo_opening_path
+        self._arm_marker(self.solo_opening_path,b'{"soloOpening":true}\n')
+
+    def arm_landed_eq(self):
+        """Persist only the need to revoke the fixed EQ scratch slots."""
+        self._arm_marker(self.landed_eq_path,b'{"landedEqScratch":true}\n')
+
+    def _arm_marker(self,path,body):
         path.parent.mkdir(parents=True,exist_ok=True)
         fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
         with os.fdopen(fd,'wb') as mark:
-            mark.write(b'{"soloOpening":true}\n')
+            mark.write(body)
             mark.flush()
             os.fsync(mark.fileno())
         self._sync_directory()
 
     def clear_solo_opening(self):
-        path=self.solo_opening_path
+        self._clear_marker(self.solo_opening_path)
+
+    def clear_landed_eq(self):
+        self._clear_marker(self.landed_eq_path)
+
+    def _clear_marker(self,path):
         if path.is_symlink():
-            raise ValueError('The solo opening checkpoint must be a regular local file.')
+            raise ValueError('The native guard checkpoint must be a regular local file.')
         if path.exists():
             path.unlink()
             self._sync_directory()
@@ -372,6 +387,12 @@ class SessionRecovery:
             # An interrupted marker write still requires verification. No
             # path, identity, clock or playback authority is ever decoded.
             _restore_cleanup_metadata(session,SOLO_OPENING_CLEANUP)
+
+    def restore_landed_eq(self,session):
+        session.landed_eq_recovery=self
+        path=self.landed_eq_path
+        if path.exists() or path.is_symlink():
+            _restore_cleanup_metadata(session,LANDED_EQ_CLEANUP)
 
     def save(self,session):
         with session.lock:
@@ -385,7 +406,8 @@ class SessionRecovery:
                 pending=SOLO_OPENING_CLEANUP['cleanupPending']
                 earlier=(cleanup['cleanupPending'],) if cleanup else ()
                 cleanup={'resumeBlocked':True,'cleanupPending':merge_cleanup_pending(*earlier,pending)}
-        record={'version':VERSION,'session':state,'cleanup':cleanup,'soloOpeningMarker':True}
+        record={'version':VERSION,'session':state,'cleanup':cleanup,
+                'soloOpeningMarker':True,'landedEqMarker':True}
         body=json.dumps(record,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
         if len(body)>MAX_BYTES and state is not None and (state.get('analysis') is not None or state.get('aiReview') is not None):
             state['analysis']=None;state['aiReview']=None
@@ -408,9 +430,13 @@ class SessionRecovery:
 
     def restore(self,session):
         self.restore_solo_opening(session)
+        self.restore_landed_eq(session)
         if not self.path.exists() and not self.path.is_symlink():
             if solo_opening_held(session.state):
                 session.update(message='Native opening verification is unresolved. Check the decks before starting another set.')
+                return {'status':'cleanup-required','restored':False,'cleanupRequired':True,'autoplay':False}
+            if (session.state.get('cleanupPending') or {}).get('landedEqScratch') is True:
+                session.update(message='Paused EQ cleanup is unresolved. Stop explicitly before starting another set.')
                 return {'status':'cleanup-required','restored':False,'cleanupRequired':True,'autoplay':False}
             return {'status':'empty','restored':False}
         if self.path.is_symlink() or not self.path.is_file() or self.path.stat().st_size>MAX_BYTES:
@@ -421,11 +447,12 @@ class SessionRecovery:
             raise ValueError('The queue recovery record has an unsupported format.')
         cleanup=record.get('cleanup')
         state=record['session']
-        if record.get('soloOpeningMarker') is True:
-            # A periodic save can finish after the dedicated hold was cleared.
-            # The file's presence, checked above, governs the solo latch.
-            cleanup=_without_solo_projection(cleanup)
-            state=_without_solo_projection(state)
+        # A periodic save can finish after a dedicated marker was cleared.
+        # Only each marker's current presence governs its corresponding latch.
+        for marker,key in (('soloOpeningMarker','soloOpening'),('landedEqMarker','landedEqScratch')):
+            if record.get(marker) is True:
+                cleanup=_without_guard_projection(cleanup,key)
+                state=_without_guard_projection(state,key)
         _restore_cleanup_metadata(session,cleanup)
         if state is None:
             if session.state.get('resumeBlocked'):
@@ -467,6 +494,7 @@ class SessionRecovery:
     def start(self,session,interval=1):
         if self.thread and self.thread.is_alive():return
         session.solo_opening_recovery=self
+        session.landed_eq_recovery=self
         def save():
             try:self.save(session)
             except (OSError,ValueError,TypeError,KeyError):

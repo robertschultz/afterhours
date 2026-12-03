@@ -224,11 +224,11 @@ def native_start_block(snapshot):
     """Describe the same cleanup guard that prevents a fresh native start."""
     if solo_opening_held(snapshot):
         return 'Opening verification is unresolved. Pause any playing decks in VirtualDJ, then use Stop to verify before starting a new set.'
+    if landed_eq_cleanup_pending(snapshot):
+        return 'Stop explicitly with every physical deck paused to verify the retained EQ guard.'
     if snapshot.get('resumeBlocked') is not True or not idle_decks(snapshot):
         return None
     cleanup = snapshot.get('cleanupPending')
-    if isinstance(cleanup,dict) and cleanup.get('landedEqScratch') is True:
-        return 'Stop explicitly with every physical deck paused to verify the retained EQ guard.'
     if isinstance(cleanup, dict) and cleanup.get('successorPitchScratch') is True:
         return 'Stop explicitly with all physical decks paused to verify the retained pitch guard before restarting.'
     rows = cleanup.get('analysis') if isinstance(cleanup, dict) else None
@@ -248,6 +248,11 @@ def native_start_block(snapshot):
 def solo_opening_held(snapshot):
     cleanup = snapshot.get('cleanupPending')
     return isinstance(cleanup,dict) and cleanup.get('soloOpening') is True
+
+
+def landed_eq_cleanup_pending(snapshot):
+    cleanup = snapshot.get('cleanupPending')
+    return isinstance(cleanup,dict) and cleanup.get('landedEqScratch') is True
 
 
 def solo_play_unverified(snapshot):

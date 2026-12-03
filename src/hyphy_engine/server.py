@@ -596,6 +596,7 @@ def main():
     recovery=None if args.no_recovery else native_recovery
     if args.no_recovery or args.restore_set:
         native_recovery.restore_solo_opening(DJ_SESSION)
+        native_recovery.restore_landed_eq(DJ_SESSION)
     if args.restore_set:
         try:
             if args.restore_set.stat().st_size > 2_000_000:

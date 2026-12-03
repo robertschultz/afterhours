@@ -1827,6 +1827,8 @@ class DJSession:
         scoped = self._preparation_authority
         previous = getattr(scoped,'preload_stream_loss',None)
         previous_confirmed = getattr(scoped,'preload_stream_confirmed',False)
+        previous_guard = getattr(scoped,'preload_stream_guard',None)
+        previous_authorize = getattr(scoped,'authorize',None)
         with self.lock:
             scope = self.timed_play_retry_scope(),self._transport_generation
         outgoing,incoming = pair
@@ -1837,6 +1839,8 @@ class DJSession:
 
         def authorize():
             self.check()
+            if previous_authorize is not None:
+                previous_authorize()
             state = self.state
             current_plan = state.get('executionPlan') or {}
             if ((self.timed_play_retry_scope(),self._transport_generation) != scope
@@ -1845,6 +1849,25 @@ class DJSession:
                     or not state.get('rollingQueue') or state.get('activeHandoff') or state.get('resumeBlocked')
                     or dj_settings.lead(state) != 'all' or not state['setlist']['allowReorder']):
                 raise MixerControlChanged('The stream recovery lost playback ownership.')
+
+        def physical_witness(cutoff, *, expected_count=None):
+            deadline = getattr(client,'native_deadline',None)
+            with deadline(cutoff) if callable(deadline) else nullcontext():
+                if not as_bool(self.read(client,'load_error',outgoing)):
+                    return None
+                expected = deck_rotation.crossfader_end(outgoing)
+                count = number(self.read(client,'deck_count'),2,4)
+                if (count not in (2,4) or max(pair)>count or (expected_count is not None and count!=expected_count)
+                        or as_bool(self.read(client,'automix'))
+                        or abs(number(self.read(client,'crossfader'),0,1)-expected)>.001
+                        or not all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck))) for deck in pair)
+                        or any(as_bool(self.read(client,'playing',deck)) for deck in range(1,int(count)+1))
+                        or not all(self.matches_recording(client,row,deck) for row,deck in zip(tracks,pair))
+                        or not as_bool(self.read(client,'loaded',incoming))
+                        or as_bool(self.read(client,'load_error',incoming))
+                        or time.monotonic()>=cutoff):
+                    return None
+                return count
 
         with ExitStack() as authority:
             def observed(reading):
@@ -1859,22 +1882,10 @@ class DJSession:
                     return False
                 attempted = True
                 cutoff = time.monotonic()+STREAM_PRELOAD_PROBE_SECONDS
-                deadline = getattr(client,'native_deadline',None)
                 try:
-                    with deadline(cutoff) if callable(deadline) else nullcontext():
-                        if not as_bool(self.read(client,'load_error',outgoing)):
-                            return False
-                        expected = deck_rotation.crossfader_end(outgoing)
-                        count = number(self.read(client,'deck_count'),2,4)
-                        if (count not in (2,4) or max(pair)>count or as_bool(self.read(client,'automix'))
-                                or abs(number(self.read(client,'crossfader'),0,1)-expected)>.001
-                                or not all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck))) for deck in pair)
-                                or any(as_bool(self.read(client,'playing',deck)) for deck in range(1,int(count)+1))
-                                or not all(self.matches_recording(client,row,deck) for row,deck in zip(tracks,pair))
-                                or not as_bool(self.read(client,'loaded',incoming))
-                                or as_bool(self.read(client,'load_error',incoming))
-                                or time.monotonic()>=cutoff):
-                            return False
+                    count = physical_witness(cutoff)
+                    if count is None:
+                        return False
                     with self.lock:
                         authorize()
                         if time.monotonic()>=cutoff:
@@ -1890,6 +1901,14 @@ class DJSession:
                             return False
                         authority.enter_context(self.preparation_authority(authorize))
                         scoped.preload_stream_confirmed = True
+
+                        def require_physical():
+                            self.check_cue_authority()
+                            if physical_witness(time.monotonic()+STREAM_PRELOAD_PROBE_SECONDS,
+                                                expected_count=count) is None:
+                                raise MixerControlChanged('The native decks or route changed during stream recovery.')
+
+                        scoped.preload_stream_guard = require_physical
                 except (BridgeError,OSError,ValueError):
                     return False
                 return True
@@ -1900,6 +1919,7 @@ class DJSession:
             finally:
                 scoped.preload_stream_loss = previous
                 scoped.preload_stream_confirmed = previous_confirmed
+                scoped.preload_stream_guard = previous_guard
 
     def wait_observed(self, client, seconds, *, interruption=None):
         with self.lock:
@@ -1927,6 +1947,9 @@ class DJSession:
             return client.execute(*script) if isinstance(script, tuple) else client.send(script)
 
         authorize = getattr(self._preparation_authority, 'authorize', None)
+        stream_guard = getattr(self._preparation_authority, 'preload_stream_guard', None)
+        if stream_guard is not None:
+            stream_guard()
         observed_tempo=(getattr(self.tempo_ramp,'observed_flat',False) is True
                         or getattr(self._preparation_authority,'observed_tempo',False))
         if authorize is None and not observed_tempo:
@@ -5023,6 +5046,11 @@ class DJSession:
                     if self.wait_observed(client,min(.6,remaining),interruption=observe_loss):
                         observe_loss = None
                         accelerated_until = time.monotonic()+STREAM_PRELOAD_SETTLE_SECONDS
+                        # The wake can happen before any sleep. Never count
+                        # two observations of the same metadata instant.
+                        remaining = deadline - clock()
+                        if remaining > 0:
+                            self.wait_observed(client,min(STREAM_PRELOAD_SETTLE_POLL,remaining))
                 else:
                     self.wait_observed(client,min(.6,remaining))
         else:

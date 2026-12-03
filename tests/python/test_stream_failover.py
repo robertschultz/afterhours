@@ -373,9 +373,55 @@ class StreamFailoverTests(unittest.TestCase):
                         elapsed = timestamps[-1]-timestamps[0]
                         if state=='new-load':
                             self.assertLess(elapsed,1)
+                            for first,second in zip(timestamps,timestamps[1:]):
+                                self.assertGreaterEqual(second-first+.000001,.2)
                         else:
                             self.assertAlmostEqual(elapsed,1.8)
                 self.assertEqual(peer.actions,[])
+                self.assertEqual(peer.switches,[])
+
+    def test_preload_rechecks_the_physical_pair_before_each_cue_write(self):
+        for change in ('spare-play','fader','resumed','error-cleared','second-write','unchanged'):
+            with self.subTest(change=change):
+                peer = PlaybackPeer()
+                session,tracks,plan = self.preload_fixture(peer)
+                reading = session.telemetry(peer,clock_only=True)
+
+                def dispatch(*actions):
+                    peer.actions.extend(actions)
+                    if change=='second-write':
+                        peer.crossfader = .2
+
+                with (session.observe_preload_stream_loss(peer,(1,2),tracks,plan,1),
+                      patch.object(peer,'execute',side_effect=dispatch),
+                      patch.object(session,'match_tempo') as match):
+                    self.assertTrue(session._preparation_authority.preload_stream_loss(reading))
+                    if change=='spare-play':
+                        peer.decks[3]['playing'] = True
+                    elif change=='fader':
+                        peer.crossfader = .2
+                    elif change=='resumed':
+                        peer.decks[1].update(playing=True,error=False)
+                    elif change=='error-cleared':
+                        peer.decks[1]['error'] = False
+                    else:
+                        peer.decks[2]['beat'] = plan['selections'][1]['entryBeat']
+                    args = peer,tracks[1],2,155
+                    options = dict(cue=plan['selections'][1],checked=tracks[1])
+                    if change=='unchanged':
+                        session.prepare_deck(*args,**options)
+                        match.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(PlaybackError,'native decks or route changed'):
+                            session.prepare_deck(*args,**options)
+                        match.assert_not_called()
+                expected = [Action('key_lock',2),Action('seek_first_beat',2)]
+                if change=='unchanged':
+                    cue = plan['selections'][1]
+                    expected.append(Action('seek_fraction',2,(cue['entrySeconds']/cue['recordingDuration'],)))
+                elif change!='second-write':
+                    expected = []
+                self.assertEqual(peer.actions,expected)
                 self.assertEqual(peer.switches,[])
 
     def test_stream_drop_at_tail_uses_an_existing_measured_queue_revision(self):

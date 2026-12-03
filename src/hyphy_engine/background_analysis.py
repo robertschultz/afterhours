@@ -397,6 +397,9 @@ class BackgroundAnalysis:
         self.duration_miss=None
         self.exact_track_failure=None
         self.exact_preparation=None
+        self.playlist_retry_baseline=None
+        self.playlist_retry_preflight=None
+        self.playlist_retry_cutoff=None
         self.require_fresh_decode=False
         self.fresh_decode_receipt=None
         self.verified_opening_decode=None
@@ -460,6 +463,10 @@ class BackgroundAnalysis:
     def check(self):
         if self.cancelled.is_set():raise AnalysisCancelled()
         if time.monotonic()-self.started>900:raise BridgeError('Background preparation exceeded its time limit; the active set was kept.')
+        # Only the repeat Load has this short deadline. Once dispatched, the
+        # ordinary guarded decoder and cue preparation own their usual budget.
+        if self.playlist_retry_cutoff is not None and not self.load_dispatches and time.monotonic()>=self.playlist_retry_cutoff:
+            raise BridgeError('The saved playlist stream retry ran out of preparation time. No repeat Load was sent.')
         if self.authorize:self.authorize()
 
     def send(self,client,script,*,before=None):
@@ -504,9 +511,14 @@ class BackgroundAnalysis:
                 as_bool(client.query(f'deck {self.deck} effect_active 1','bool'))):
             raise BridgeError(f'Deck {self.deck} needs an inactive effect slot for background analysis.')
         self.baseline={'volume':float(client.query(f'deck {self.deck} volume')),'pfl':as_bool(client.query(f'deck {self.deck} pfl','bool')),'effect':previous}
+        if expected := self.playlist_retry_baseline:
+            if (abs(self.baseline['volume']-expected['volume'])>=.00001 or self.baseline['pfl']!=expected['pfl']
+                    or self.baseline['effect']!=(expected['effect'] or PLUGIN)):
+                raise BridgeError('The cleared playlist preparation deck controls changed. No repeat Load was sent.')
         def own():self.owned=True
         action = f'deck {self.deck} volume 0% & deck {self.deck} pfl off'
-        if self.exact_preparation:
+        exact_claim = self.exact_preparation is not None or self.playlist_retry_baseline is not None
+        if exact_claim:
             _, claimed = dispatch_empty_spare(client,self.deck,action,
                                                dispatch=lambda script:self.send(client,script,before=own))
             if not claimed:
@@ -520,7 +532,7 @@ class BackgroundAnalysis:
             # does not restore an empty selection, so initialize only this
             # empty, owned slot with our inactive pass-through analyzer.
             action = f'deck {self.deck} effect_select 1 "{PLUGIN}"'
-            if self.exact_preparation:
+            if exact_claim:
                 _, selected = dispatch_empty_spare(client,self.deck,action,
                                                     dispatch=lambda script:self.send(client,script))
                 if not selected:
@@ -609,7 +621,7 @@ class BackgroundAnalysis:
             except queue.Empty:break
             try:
                 self.check()
-                if kind in ('send','load') and not cue_budget:
+                if kind=='send' and not cue_budget:
                     self.guard_mutation(client)
                 if cue_budget:
                     value = self.service_optional_cue(client,kind,script,arg,cue_budget[0])
@@ -632,6 +644,11 @@ class BackgroundAnalysis:
                     track=arg['track']
                     playlist_owner=arg.get('playlistOwner')
                     self.session.availability.require_track(track)
+                    if playlist_owner is not None and self.playlist_retry_preflight is not None:
+                        # The playback-pair check can take time. Recheck the
+                        # spare itself after it and before the exact Load gate.
+                        self.playlist_retry_preflight(client)
+                    self.guard_mutation(client)
                     def latch():
                         self.check()
                         self.session.availability.require_track(track)
@@ -651,7 +668,22 @@ class BackgroundAnalysis:
                         def dispatch_prepared(command):
                             with self.session.lock:
                                 self.session.playlist_load_handle(track,owner=playlist_owner)
-                                return self.send(client,command,before=latch)
+                                if self.playlist_retry_preflight is None:
+                                    return self.send(client,command,before=latch)
+                                # Exact restoration has staged and verified its
+                                # locator and paused target. The effect and
+                                # remaining retry time still need a final check.
+                                self.check()
+                                cutoff = self.playlist_retry_cutoff
+                                deadline = getattr(client,'native_deadline',None)
+                                if cutoff is None or not callable(deadline):
+                                    raise BridgeError('The saved playlist retry time could not be verified. No repeat Load was sent.')
+                                with deadline(cutoff):
+                                    expected = self.playlist_retry_baseline
+                                    if (not expected or client.query(f'deck {self.deck} get_effect_name 1','text')!=(expected['effect'] or PLUGIN)
+                                            or as_bool(client.query(f'deck {self.deck} effect_active 1','bool'))):
+                                        raise BridgeError('The playlist preparation effect changed. No repeat Load was sent.')
+                                    return self.send(client,command,before=latch)
 
                         dispatch={'before_dispatch':None,'dispatch':dispatch_prepared}
                     recording,target=arg.get('located') or (None,None)

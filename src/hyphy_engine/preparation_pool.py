@@ -5,6 +5,7 @@ its exact recording is confirmed; afterward C/D share slices, weighted toward
 the earliest queued recording. No audio output or model request is created.
 """
 import copy
+import time
 from hyphy_engine.background_analysis import BackgroundAnalysis,SpareLoadIdentityUnconfirmed,guard_deck
 from hyphy_engine.dj_bridge import BridgeError,as_bool
 from hyphy_engine import cue_planner
@@ -32,6 +33,8 @@ class PreparationPool:
         self.authorize=None
         self.timed_scope_revoked=False
         self.opening_spare_fallback = None
+        self.playlist_retry_guard = None
+        self.playlist_retry = None
         self.only_deck = None
         self.first_successor_cadence = None
         self.opening_decode_reuse = None
@@ -82,6 +85,8 @@ class PreparationPool:
     def decks(self):
         choose=getattr(self.session,'preparation_decks',None)
         decks = choose() if choose else (3,4)
+        if self.playlist_retry is not None:
+            return tuple(deck for deck in decks if deck==self.playlist_retry['deck'])
         return tuple(deck for deck in decks if deck==self.only_deck) if self.only_deck else decks
 
     @classmethod
@@ -140,6 +145,32 @@ class PreparationPool:
         self.exact_track_failure=getattr(job,'exact_track_failure',None)
         self.done=True
 
+    def retry_rejected_playlist_stream(self,client,job,remaining):
+        """Rearm one settled native rejection with the same guarded spare and track."""
+        if (self.playlist_retry_guard is None or self.playlist_retry is not None or remaining<20
+                or len(self.tracks)!=1 or len(self.jobs)!=1 or self.result or self.pending
+                or job.deck not in (3,4) or job.owned or not job.pool_closed or job.load_dispatches!=1):
+            return False
+        track = self.tracks[0]
+        selection = track.get('engine',{}).get('selection_id')
+        cleanup = job.cleanup_state
+        if (not selection or not job.playlist_owner or job.exact_track_failure != (track['id'],'native-stream-rejected')
+                or job.requested_load!=selection or cleanup.get('selectionId')!=selection
+                or cleanup.get('ownerId')!=job.owner_id or cleanup.get('deck')!=job.deck or cleanup.get('loadPending') is not False
+                or any(cleanup.get(key) for key in ('error','identityChanged','identityUnconfirmed','isolatedPendingLoad'))
+                or not job.baseline):
+            return False
+        cutoff = time.monotonic()+remaining-12
+        try:
+            self.playlist_retry_guard(client,reserve=True,cutoff=cutoff)
+        except (BridgeError,OSError,ValueError):
+            return False
+        self.playlist_retry = {'deck':job.deck,'baseline':copy.deepcopy(job.baseline),'cutoff':cutoff}
+        self.cache.pop(track['id'],None)
+        job.cache.pop(track['id'],None)
+        self.pending.append(copy.deepcopy(track))
+        return True
+
     def step(self,client,seconds_available):
         if seconds_available<12:
             self.suspend()
@@ -169,6 +200,7 @@ class PreparationPool:
                 self.exact_handles[track['id']] = handle
         for job in list(self.jobs):
             if job.done and not getattr(job,'pool_closed',False):
+                closing_at = time.monotonic() if self.playlist_retry_guard is not None else None
                 self.cache.update(job.cache)
                 if self.only_deck is not None:
                     # The optional opening lane owns a separate native cleanup
@@ -193,7 +225,11 @@ class PreparationPool:
                     for other in self.jobs:other.authorize = self.authorize
                     self.pending[:0] = copy.deepcopy(job.tracks)
                     continue
-                if job.error:self.remember_failure(job);return
+                if job.error:
+                    if closing_at is not None and self.retry_rejected_playlist_stream(
+                            client,job,seconds_available-(time.monotonic()-closing_at)):
+                        return  # The next bounded playback slice checks the retry again.
+                    self.remember_failure(job);return
                 self.result.extend(job.result)
         active=[j for j in self.jobs if not j.done]
         # A loading child owns the shared catalog. Its measured scan can share
@@ -210,6 +246,17 @@ class PreparationPool:
                 track=self.pending.pop(0)
                 job=BackgroundAnalysis(self.session,self.revision,[track],self.cache,deck=deck)
                 job.authorize=self.authorize
+                if self.playlist_retry is not None:
+                    def preflight(connection):
+                        self.playlist_retry_guard(connection,cutoff=self.playlist_retry['cutoff'])
+
+                    try:preflight(client)
+                    except (BridgeError,OSError,ValueError) as exc:
+                        self.error=str(exc);self.done=True;return
+                    job.authorize=self.playlist_retry_guard
+                    job.playlist_retry_preflight=preflight
+                    job.playlist_retry_baseline=self.playlist_retry['baseline']
+                    job.playlist_retry_cutoff=self.playlist_retry['cutoff']
                 job.exact_preparation=self.exact_handles.get(track['id'])
                 job.require_fresh_decode=track['id'] in self.fresh_decode_ids
                 job.first_successor_cadence=self.first_successor_cadence

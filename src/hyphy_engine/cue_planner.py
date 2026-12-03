@@ -475,9 +475,12 @@ def compile_plan(review, report, order, seconds, style='phrase'):
     for selected,track,source in zip(selections,order,report['tracks']):
         if selected.get('trackId')!=track['id']:
             raise ValueError('The AI plan changed a recording identity.')
-        cue=next((c for c in source.get('cueCandidates',[]) if c['id']==selected.get('candidateId')),None)
+        cue=next((c for c in (source.get('cueCandidates') or ())
+                  if isinstance(c,dict) and c.get('id')==selected.get('candidateId')),None)
         if not cue:
             raise ValueError('The AI plan cited a cue absent from this recording.')
+        if cue.get('trackId',track['id'])!=track['id']:
+            raise ValueError('The selected cue belongs to a different recording.')
         if cue.get('replayVerified') is not True:
             raise ValueError('The selected cue has not passed native replay verification.')
         if not source.get('energyMap') or source['energyMap'].get('coverage')!=1:
@@ -527,7 +530,26 @@ def compile_plan(review, report, order, seconds, style='phrase'):
             'model':review.get('model'),'summary':review.get('summary',''),
             'musicalAcceptance':'not-auditioned','applied':False}
     if report.get('tempoVersion')==tempo_planner.VERSION:
-        result['tempoSchedule']=tempo_planner.schedule(order,cues,recipes,report['targetBpm'],
+        tempo_cues = cues
+        if exits := report.get('playlistDepartureExits'):
+            from hyphy_engine.playlists import usable_departure_exit
+
+            tempo_cues = cues.copy()
+            frozen = report.get('frozenTempo') or ()
+            for i,cue in enumerate(cues):
+                if not (exit_id:=exits.get(cue['trackId'])):
+                    continue
+                source = report['tracks'][i]
+                exit_cue = next((c for c in (source.get('cueCandidates') or ())
+                                 if isinstance(c,dict) and c.get('id')==exit_id),None)
+                if (i>=len(recipes) or i>=len(frozen) or not frozen[i]['durationBeats'] or exit_cue is None
+                        or not usable_departure_exit(source['id'],exit_cue,cue,recipes[i]['fadeBeats'],cue['exitBeat'])):
+                    raise ValueError('The measured later playlist exit is no longer verified.')
+                # Only the tempo planner gets the extra verified space. The
+                # incoming selection and both mix bindings retain their cues.
+                tempo_cues[i] = {**cue,'exitBeat':exit_cue['exitBeat']}
+            result['playlistDepartureExits'] = copy.deepcopy(exits)
+        result['tempoSchedule']=tempo_planner.schedule(order,tempo_cues,recipes,report['targetBpm'],
             report.get('maxPitchPercent',8),report.get('tempoTargets'),report.get('frozenTempo'),
             shared_tempo_seconds=seconds if report.get('entryCadence') else None)
         if report.get('entryCadence') and not report.get('tempoTargets') and not report.get('frozenTempo'):
@@ -626,10 +648,11 @@ def revise_prepared_queue(snapshot, order, transitions, reason, protected, tempo
 
 
 def complete_background_queue(snapshot, order, measured, reason, protected, transitions=None, tempo_targets=None,
-                              standing_style=None, cue_choices=None, *, fit_provisional_tail=False):
+                              standing_style=None, cue_choices=None, *, fit_provisional_tail=False, playlist_departure=False):
     """Fit the queue with the planner's window choices; without them if they cannot be fitted."""
     arguments=(snapshot,order,measured,reason,protected,transitions,tempo_targets,standing_style)
-    if not cue_choices:return _background_fit(*arguments,fit_provisional_tail=fit_provisional_tail)
+    if not cue_choices:return _background_fit(*arguments,fit_provisional_tail=fit_provisional_tail,
+                                              playlist_departure=playlist_departure)
     try:return _background_fit(*arguments,cue_choices=cue_choices,fit_provisional_tail=fit_provisional_tail)
     except (ValueError,KeyError,TypeError,ArithmeticError):
         # The engine's own windows are always the fallback; a failure that is
@@ -770,7 +793,7 @@ def _supported_short_entries(outgoing, current, entries):
 
 
 def _background_fit(snapshot, order, measured, reason, protected, transitions=None, tempo_targets=None,
-                    standing_style=None, cue_choices=None, *, fit_provisional_tail=False):
+                    standing_style=None, cue_choices=None, *, fit_provisional_tail=False, playlist_departure=False):
     """Keep the agent's selection; fit verified cues locally without a paid call.
 
     This transparent fallback is signal-based, not another model decision or
@@ -904,6 +927,8 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
         {'trackId':t,'fromBpm':old['targetBpm'],'toBpm':old['targetBpm'],'startOffsetBeats':4,
          'durationBeats':0,'settleBeats':8,'maxPitchPercent':snapshot.get('maxTempoShift',8),'reason':'Protected fixed-tempo handoff.'}
         for t in old['orderIds']])[:protected]
+    playlist_exits = dict(report.get('playlistDepartureExits') or {})
+
     def build(cues, chosen):
         pairs=[]
         for i,(a,b) in enumerate(zip(order,order[1:])):
@@ -928,6 +953,21 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                 'reason':'Local measured transition. '+recipe['reason']+reason_detail})
         source = ('Saved playlist; local measured cue and transition planning' if snapshot.get('playlist')
                   else 'AI queue selection; local measured cue and transition planning')
+        if playlist_departure:
+            from hyphy_engine.playlists import fit_terminal_departure
+
+            edge = pairs[protected-1]
+            try:
+                row, later_exit = fit_terminal_departure(snapshot,order[protected],edge['blendBeats'])
+            except ValueError:
+                if edge['blendBeats']<=8:
+                    raise
+                row, later_exit = fit_terminal_departure(snapshot,order[protected],8)
+                edge.update(blendBeats=8,reason=edge['reason']+' The verified exit supports an eight-beat overlap.')
+            report['frozenTempo'][protected-1] = row
+            if row['durationBeats']:
+                report['playlistDepartureExits'] = {**playlist_exits,
+                    row['trackId']:later_exit or cues[protected-1]['id']}
         next_review = {**review, 'selections':chosen, 'transitions':pairs, 'analysisFingerprint':report['fingerprint'],
                        'missingEvidence':[], 'summary':reason, 'source':source}
         return next_review, compile_plan(next_review, report, order, snapshot['secondsPerTrack'], snapshot['mixStyle'])

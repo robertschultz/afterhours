@@ -204,6 +204,14 @@ def paused_cue_clock_matches(beat, position, witness, *, replay=False):
     return abs(beat-witness['beat']) <= max_beats and abs(position-witness['position']) <= max_seconds
 
 
+def guarded_incoming_cue(recording_id, deck, beat, position, cue, read_started_at):
+    """The exact paused readback accepted by the existing native Play guard."""
+    return {'recordingId':recording_id,'deck':deck,'paused':True,
+            'observedBeat':beat,'observedPositionSeconds':position,
+            'intendedBeat':cue['entryBeat'],'intendedPositionSeconds':cue['entrySeconds'],
+            'readStartedAt':read_started_at,'checkedAt':time.time()}
+
+
 def number(value, low, high):
     if isinstance(value, bool):
         raise BridgeError("Invalid numeric engine reading")
@@ -3592,6 +3600,45 @@ class DJSession:
             with self.lock:
                 job.related_prefetch_running=False
 
+    def playlist_departure_scope(self, tracks, *, solo=False):
+        """The old terminal arrival is protected until this future-only revision adopts."""
+        state = self.state
+        playlist = self.fixed_playlist
+        order = state['order']
+        plan = state.get('executionPlan') or {}
+        analysis = state.get('analysis') or {}
+        rows = plan.get('tempoSchedule') or ()
+        control = state['copilot']
+        command = control.get('command') or {}
+        scope = self.draft_playback_scope()
+        if (playlist is None or not self.has_running_playlist() or not scope or self.cancel.is_set()
+                or state['phase'] not in ('playing','mixing') or (solo and state['phase']!='playing')
+                or state.get('resumeBlocked') or state.get('cleanupPending')
+                or control['held'] or control['mode']=='off' or command.get('status')=='pending'
+                or (state.get('cadenceControl') or {}).get('status')=='pending'
+                or not 0<=state['index']<len(order)-1 or len(tracks)!=len(order)+1
+                or not playlist.order_matches(tracks) or not plan.get('applied') or not analysis.get('fingerprint')
+                or plan.get('orderIds')!=[row['id'] for row in order]
+                or len(rows)!=len(order) or rows[-1]['trackId']!=order[-1]['id']
+                or rows[-1]['durationBeats'] or rows[-1]['fromBpm']!=rows[-1]['toBpm']):
+            return None
+        tail, successor = order[-1],tracks[-1]
+        frames = (state.get('telemetry') or {}).get('decks') or ()
+        playing = {d.get('id') for d in frames if d.get('playing') is True}
+        if state['phase']=='playing':
+            correct_pair = playing=={order[state['index']]['id']}
+        else:
+            correct_pair = bool(playing) and playing.issubset(row['id'] for row in order[state['index']:state['index']+2])
+        if not correct_pair or any(d.get('playing') is not False for d in frames if d.get('id')==tail['id']):
+            return None
+        exact = playlist.tracks[len(order)]
+        handles = tuple((track.get('engine') or {}).get('selection_id') for track in (tail,successor,exact))
+        if not all(is_digest(value) for value in handles) or handles[1]!=handles[2]:
+            return None
+        return (scope,playlist.id,plan['id'],analysis['fingerprint'],dj_settings.selection_epoch(state),
+                control['mode'],command.get('id'),command.get('status'),tuple(state.get('entryCadence') or ()),
+                state.get('entryCadenceRevision'),state.get('entryCadenceAnchor',0),tail['id'],successor['id'],handles)
+
     def revise_queue(self,ids,reason='',mix_transitions=None,tempo_targets=None,preserve_prefix=0,cue_choices=None, *,
                      source=None, announce=True, authorize_stage=None, _playlist=None):
         """Stage a future revision without touching the playing/cued prefix."""
@@ -3620,11 +3667,29 @@ class DJSession:
             quick=s['mixStyle']=='quick'
             opening=old_plan.get('targetBpm')
             if quick and s['order']:opening=s.get('quickTargetBpm') or s['order'][0]['bpm']
-            order=validate_order(ids,s['candidates'],s.get('maxTempoShift',8),s['secondsPerTrack'],tempo_targets,
-                                 frozen or None,opening if audible else None,fixed=quick,
-                                 history_prefix=[t['id'] for t in s['order'][:max(0,s['index'])]] if audible else [],
-                                 committed_prefix=s['order'][:protected] if audible else (),
-                                 playlist_order=_playlist is not None)
+            def validate(rows):
+                return validate_order(ids,s['candidates'],s.get('maxTempoShift',8),s['secondsPerTrack'],tempo_targets,
+                                      rows or None,opening if audible else None,fixed=quick,
+                                      history_prefix=[t['id'] for t in s['order'][:max(0,s['index'])]] if audible else [],
+                                      committed_prefix=s['order'][:protected] if audible else (),
+                                      playlist_order=_playlist is not None)
+
+            departure = None
+            try:
+                order = validate(frozen)
+            except TempoFitError as exc:
+                if _playlist is None or not frozen or [track['id'] for track in exc.tracks]!=ids[-1:]:
+                    raise
+                successor = exc.tracks[0]
+                departure = self.playlist_departure_scope([*s['order'],successor],solo=True)
+                if departure is None:
+                    raise
+                from hyphy_engine.playlists import fit_terminal_departure
+
+                row,_ = fit_terminal_departure(s,successor,8)
+                if row==frozen[-1]:
+                    raise
+                order = validate([*frozen[:-1],row])
             keep_prepared=preserve_prefix>0 and old_plan.get('applied')
             if not audible and not keep_prepared:
                 return self.plan(ids,s['secondsPerTrack'],s['excerptBars'],s.get('maxTempoShift',8),s['mixStyle'],source=source or 'planner',tempo_targets=tempo_targets,quick_blend_seconds=s.get('quickBlendSeconds'),use_mix_cadence=s.get('useMixCadence',False))
@@ -3681,6 +3746,8 @@ class DJSession:
                 'standingStyle':copy.deepcopy(getattr(self,'standing_style',None))}
             if _playlist is not None:
                 pending['playlistId']=_playlist.id
+            if departure is not None:
+                pending['playlistDeparture']=departure
             if authorize_stage is not None and authorize_stage() is not True:
                 raise TimedRefillRevoked('The archive preparation window closed. The playing queue was kept.')
             self.state['queuedUpdate']=pending
@@ -3709,9 +3776,14 @@ class DJSession:
             if reading.get('duration') is not None:
                 track['duration'] = reading['duration']
         fit_provisional_tail = bool(state.get('active') and queued.get('timedScope') and queued.get('rollingTrackId'))
+        playlist_departure = bool(queued.get('playlistDeparture'))
+        if playlist_departure and (self.playlist_departure_scope(tracks,solo=True)!=queued['playlistDeparture']
+                                   or protected!=len(tracks)-1):
+            raise BridgeError('The future playlist departure is no longer available for preparation.')
         prepared = cue_planner.complete_background_queue(state, tracks, measured, queued['reason'], protected,
             queued.get('mixTransitions'), queued.get('tempoTargets'), standing_style=queued.get('standingStyle'),
-            cue_choices=queued.get('cueChoices'), fit_provisional_tail=fit_provisional_tail)
+            cue_choices=queued.get('cueChoices'), fit_provisional_tail=fit_provisional_tail,
+            **({'playlist_departure':True} if playlist_departure else {}))
         return tracks, prepared
 
     def publish_prepared_prefix(self, job):
@@ -3792,6 +3864,8 @@ class DJSession:
                     or not self.has_running_playlist() or self.cancel.is_set()
                     or dj_settings.lead(self.state)=='off' or self.state['copilot']['held']
                     or not playlist.order_matches(pending['tracks'])):
+                return False
+            if (departure:=pending.get('playlistDeparture')) and self.playlist_departure_scope(pending['tracks'])!=departure:
                 return False
         if automatic_queue_revision(pending) and not self.state.get('rollingQueue'):
             return False
@@ -4042,6 +4116,93 @@ class DJSession:
         if callable(suspend):
             suspend()
 
+    def playlist_spare_retry_guard(self, pending, todo):
+        """Bind one possible decoder retry to this exact saved slot and live pair."""
+        state = self.state
+        playlist = self.fixed_playlist
+        order = tuple(row['id'] for row in state['order'])
+        pair = self.pair_decks
+        if (not pending.get('playlistId') or pending.get('playlistStreamRetried') or len(todo)!=1
+                or playlist is None or not playlist.owns(state) or not self.native_analysis
+                or pair not in ((1,2),(2,1)) or not 0<=state['index']<len(order)
+                or len(order)>=len(playlist.tracks) or pending['protectedIds']!=list(order)
+                or tuple(row['id'] for row in pending['tracks'])!=playlist.ids[:len(order)+1]
+                or not playlist.order_matches(state['order']) or not (state.get('executionPlan') or {}).get('applied')
+                or not (state.get('analysis') or {}).get('fingerprint')):
+            return None
+        track = todo[0]
+        saved = playlist.tracks[len(order)]
+        selection = (saved.get('engine') or {}).get('selection_id')
+        if (saved['id']!=track['id'] or not is_digest(selection)
+                or (track.get('engine') or {}).get('selection_id')!=selection):
+            return None
+        active,incoming = pair
+        reading = state.get('telemetry') or {}
+        frames = {row['deck']:row for row in reading.get('decks',())}
+        original = frames.get(incoming,{})
+        if (frames.get(active,{}).get('id')!=order[state['index']] or frames[active].get('playing') is not True
+                or original.get('playing') is not False or type(original.get('loaded')) is not bool):
+            return None
+        paused_clock = {'beat':original.get('beatPosition'),'position':original.get('position')}
+        if original['loaded'] and not paused_cue_clock_matches(paused_clock['beat'],paused_clock['position'],paused_clock):
+            return None
+        track_id = track['id']
+
+        def fingerprint():
+            return (self.timed_play_retry_scope(),self._transport_generation,
+                    (state.get('analysis') or {}).get('fingerprint'))
+
+        scope = fingerprint()
+        outgoing_id = order[state['index']]
+
+        def authorize(*, reserve):
+            current = state.get('queuedUpdate') or {}
+            tracks = current.get('tracks') or ()
+            retry_consumed = current.get('playlistStreamRetried') is True
+            if (self.fixed_playlist is not playlist or not self.owns_timed_play_window(scope[0][0],pair)
+                    or fingerprint()!=scope or current.get('id')!=pending['id']
+                    or not self.queue_revision_authorized(current)
+                    or not state.get('rollingQueue') or state.get('resumeBlocked') or state.get('cleanupPending')
+                    or (state.get('cadenceControl') or {}).get('status')=='pending'
+                    or (retry_consumed if reserve else not retry_consumed)
+                    or tuple(row['id'] for row in state['order'])!=order
+                    or current.get('protectedIds')!=list(order) or len(tracks)!=len(order)+1
+                    or tracks[-1]['id']!=track_id or (tracks[-1].get('engine') or {}).get('selection_id')!=selection
+                    or self.availability.blocked(track_id)):
+                raise BridgeError('The saved playlist stream retry lost its exact playback authority. No repeat Load was sent.')
+
+        def check(client=None, *, reserve=False, cutoff=None):
+            with self.lock:authorize(reserve=reserve)
+            if cutoff is not None and time.monotonic()>=cutoff:
+                raise BridgeError('The saved playlist stream retry ran out of preparation time. No repeat Load was sent.')
+            if client is None:
+                return
+            deadline = getattr(client,'native_deadline',None)
+            if not callable(deadline) or cutoff is None:
+                raise BridgeError('The saved playlist stream retry ran out of preparation time. No repeat Load was sent.')
+            with deadline(min(cutoff,time.monotonic()+1.5)):
+                self.require_paused_playlist_decks(client,prepare=True,playing_deck=active)
+                if self.catalog.folder(client).get('id')!=playlist.folder['id']:
+                    raise BridgeError('The saved playlist browser folder changed. No repeat Load was sent.')
+                fresh = self.telemetry(client,clock_only=True)
+                outgoing,cued = fresh['decks'][active-1],fresh['decks'][incoming-1]
+                if (outgoing.get('id')!=outgoing_id or outgoing.get('playing') is not True
+                        or cued.get('playing') is not False or cued.get('loaded') is not original['loaded']
+                        or cued.get('id')!=original.get('id')
+                        or original['loaded'] and not paused_cue_clock_matches(cued.get('beatPosition'),cued.get('position'),paused_clock)
+                        or abs(number(fresh.get('crossfader'),0,1)-deck_rotation.crossfader_end(active))>.02):
+                    raise BridgeError('The playlist playback decks or cue changed. No repeat Load was sent.')
+                if self.recording_preparation_runway(outgoing['id'],outgoing)<16 or time.monotonic()>=cutoff:
+                    raise BridgeError('The saved playlist stream retry ran out of preparation time. No repeat Load was sent.')
+            with self.lock:
+                authorize(reserve=reserve)
+                if reserve:
+                    state['queuedUpdate']['playlistStreamRetried']=True
+                    self.analysis_cache.pop(track_id,None)
+                    self.event('Retrying the same saved playlist recording after the isolated deck cleared.','analysis',
+                               stage='playlist-stream-retry',trackId=track_id,playlistPosition=len(order)+1)
+        return check
+
     def service_background(self,client,seconds_available):
         """One bounded analysis slice between clock reads, never during a mix."""
         if message := self.retire_stale_queue_revision():
@@ -4159,6 +4320,8 @@ class DJSession:
                 opening_decode = self._first_successor_decode
                 self._first_successor_decode = None
                 self.background_job=job=BackgroundAnalysis(self,q['id'],todo,self.analysis_cache)
+                if q.get('playlistId'):
+                    job.playlist_retry_guard=self.playlist_spare_retry_guard(q,todo)
                 if (opening_decode is not None and len(todo)==1 and todo[0]['id'] in fresh_ids
                         and opening_decode.authorized(self,q['id'],todo[0])):
                     job.opening_decode_reuse = opening_decode
@@ -4350,6 +4513,18 @@ class DJSession:
                 self.event('Quick queue revision adopted. Playing cue preserved.','queue-applied')
                 return copy.deepcopy(order),None
             prepared=copy.deepcopy(q.get('partialPrepared') or q['prepared']);self.verify_analysis_receipts(prepared['analysis'])
+            if q.get('playlistDeparture'):
+                current_plan = self.state['executionPlan']
+                fitted = prepared['executionPlan']
+                boundary = len(old)-1
+                if (index>=boundary or self.playlist_departure_scope(order,solo=True)!=q['playlistDeparture']
+                        or fitted['orderIds']!=track_ids or fitted['selections'][:len(old)]!=current_plan['selections']
+                        or fitted['transitions'][:boundary]!=current_plan['transitions']
+                        or fitted['tempoSchedule'][:boundary]!=current_plan['tempoSchedule'][:boundary]
+                        or fitted['tempoSchedule'][boundary]['trackId']!=current_plan['tempoSchedule'][boundary]['trackId']
+                        or fitted['tempoSchedule'][boundary]['fromBpm']!=current_plan['tempoSchedule'][boundary]['fromBpm']):
+                    q.update(status='blocked',error='The protected playlist arrival or earlier mix changed. Its tempo was kept.')
+                    return None
             if q.get('timedReserveScope') and not self.queue_revision_authorized(q):
                 return None
             remaining = None
@@ -6266,6 +6441,7 @@ class DJSession:
                 if control['held'] or (control.get('command') or {}).get('status') == 'pending':
                     return None
             began = time.monotonic()
+            read_started_at = time.time() if prepared_handoff is not None else None
             reading = self.telemetry(client, clock_only=True)
             outgoing, cued = reading['decks'][active-1], reading['decks'][incoming-1]
             if (outgoing['id'] != current['id'] or outgoing['playing'] is not True
@@ -6282,7 +6458,7 @@ class DJSession:
                 cued_tempo = number(read_launch('bpm',incoming),40,300)
                 if (not self.matches_recording(client,tracks[0],active)
                         or not self.matches_recording(client,tracks[1],incoming)
-                        or abs(number(read_launch('beat_position',incoming),-10000,100000)-cue['entryBeat'])>.2
+                        or abs((paused_beat:=number(read_launch('beat_position',incoming),-10000,100000))-cue['entryBeat'])>.2
                         or (position is not None and abs(position-cue['entrySeconds'])>.2)
                         or abs(native_tempo-cued_tempo)>.15
                         or not self.timed_handoff_route_matches(read_launch,active,incoming,physical_decks)):
@@ -6298,6 +6474,8 @@ class DJSession:
             if observed < beat-.2:
                 raise MixerControlChanged('The outgoing beat clock moved before the handoff. No transition was sent.')
             if observed >= goal or attempt == 2:
+                if prepared_handoff is not None and type(position) in (int,float) and math.isfinite(position):
+                    reading['incomingCueProof'] = guarded_incoming_cue(expected_id,incoming,paused_beat,position,cue,read_started_at)
                 return observed, duration, reading, sampled_at
             # Aim just inside the one-beat window using the cost of this
             # connection's last read group. The next group is fully re-read.
@@ -6308,6 +6486,32 @@ class DJSession:
                 else:
                     self.sleep(delay)
             beat = observed
+
+    def require_playlist_opening_exit(self, window, outgoing, readback_duration):
+        """Cross-check the first handoff against the exact startup media receipt."""
+        startup = self.state.get('startup') or {}
+        native_bpm = startup.get('playlistOpeningNativeBpm')
+        if (native_bpm is None or window.get('playlistOpeningNativeBpm') != native_bpm
+                or window.get('entrySeconds') != startup.get('entrySeconds')
+                or startup.get('openingId') != outgoing.get('id')):
+            raise MixerControlChanged('The playlist opening clock was lost before the handoff. No Play was sent.')
+        # The elapsed read precedes the final beat read in this group. Verify
+        # the same measured region without another native query on the beat.
+        position = number(outgoing.get('position'),-3600,86_400)
+        exit_seconds = window['exitSeconds']
+        if (abs(outgoing['bpm']-native_bpm)>.15
+                or position < exit_seconds-readback_duration-CUE_REPLAY_TOLERANCE
+                or position > exit_seconds+60/native_bpm+CUE_REPLAY_TOLERANCE):
+            raise MixerControlChanged('The playlist opening position changed before the handoff. No Play was sent.')
+
+    def retime_after_stems_loss(self, current, window, fade_beats, interval, elapsed_loop_seconds):
+        state = self.snapshot()
+        if 'playlistOpeningNativeBpm' in window:
+            return copilot_commands.retime(state,current,fade_beats,actual_entry=window,entry_interval=interval,
+                                          elapsed_loop_seconds=elapsed_loop_seconds,cadence_stage='opening-stems-fallback')
+        changed = copilot_commands.retime(state,current,fade_beats)
+        changed['basis']='measured-continuation-exit'
+        return changed
 
     def later_exit_physical_runway(self, client, pair, outgoing):
         """Use current native duration and elapsed playhead for a late handoff."""
@@ -6323,12 +6527,36 @@ class DJSession:
         state = self.state
         return timed_refill_allowed(state) and not (state.get('resumeBlocked') or state.get('cleanupPending'))
 
-    def retry_timed_exit(self, client, expired, pair, authority, current, window, cue, interval, elapsed_loop):
+    def playlist_later_exit_allowed(self, playlist, scope, pair, tracks):
+        """A fixed playlist can retime its exact pair without giving it queue edit authority."""
+        state = self.state
+        receipt = state.get('playlist') or {}
+        index = state['index']
+        if (index < 0 or playlist is not self.fixed_playlist or playlist.id != self.active_playlist_id or not playlist.owns(state)
+                or receipt.get('status') not in ('ready','playing') or receipt.get('orderMode') != playlist.order_mode
+                or not self.native_analysis or self.decks != deck_rotation.TWO or not state.get('entryCadence')
+                or state.get('resumeBlocked') or state.get('cleanupPending') or state['setlist']['allowReorder']
+                or dj_settings.lead(state) != 'all' or not self.owns_timed_play_window(scope,pair)
+                or (self.folder or {}).get('id') != playlist.folder['id'] or not playlist.order_matches(state['order'])):
+            return False
+        selected = state['order'][index:index+2]
+        originals = playlist.tracks[index:index+2]
+        if not (len(selected) == len(originals) == len(tracks) == 2):
+            return False
+        for planned, current, original in zip(tracks,selected,originals,strict=True):
+            selection = (original.get('engine') or {}).get('selection_id')
+            if (not is_digest(selection) or planned['id'] != current['id'] or current['id'] != original['id']
+                    or any((row.get('engine') or {}).get('selection_id') != selection for row in (planned,current))):
+                return False
+        return True
+
+    def retry_timed_exit(self, client, expired, pair, authority, current, window, cue, interval, elapsed_loop,
+                         *, fixed_later_playlist=None):
         """Find one new verified exit after a measured deadline with no Play sent."""
         missed = expired.handoff
         deadline = getattr(client, 'native_deadline', None)
         if (not callable(deadline) or missed is None or missed.dispatched or missed.play_receipt is not None
-                or missed.loop or missed.ramps):
+                or missed.loop or missed.ramps or (fixed_later_playlist is not None and expired.decks != deck_rotation.FOUR)):
             return None
 
         def owns_retry():
@@ -6336,8 +6564,13 @@ class DJSession:
                     and (self.state.get('cadenceControl') or {}).get('status')!='pending'
                     and self.timed_play_retry_scope()==authority)
 
+        def allows_later_exit():
+            if fixed_later_playlist is None:
+                return self.later_exit_allowed()
+            return self.playlist_later_exit_allowed(fixed_later_playlist,expired.scope,pair,expired.tracks)
+
         with self.lock:
-            if not owns_retry():
+            if not owns_retry() or (fixed_later_playlist is not None and not allows_later_exit()):
                 return None
         active,incoming = pair
         goal = window['mixAtBeat']
@@ -6359,21 +6592,24 @@ class DJSession:
             with self.lock:
                 if not owns_retry():
                     return None
-                try:
-                    replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
-                        latest_beat=goal+min(16,outgoing['bpm']*8/60),cadence_stage='play-window-retry',**options)
-                except copilot_commands.NoVerifiedHandoff:
-                    if interval is None or not self.later_exit_allowed():
-                        return None
-                    replacement = None
+                replacement = None
+                if fixed_later_playlist is None:
+                    try:
+                        replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
+                            latest_beat=goal+min(16,outgoing['bpm']*8/60),cadence_stage='play-window-retry',**options)
+                    except copilot_commands.NoVerifiedHandoff:
+                        pass
             later = replacement is None
             if later:
+                with self.lock:
+                    if interval is None or not allows_later_exit():
+                        return None
                 # The timing target already failed. Keep the exact prepared
                 # pair and look for one later replayed window before the record ends.
                 with deadline(cutoff):
                     runway = self.later_exit_physical_runway(client,pair,outgoing)
                 with self.lock:
-                    if not owns_retry() or not self.later_exit_allowed():
+                    if not owns_retry() or not allows_later_exit():
                         return None
                     age = max(0,time.monotonic()-sampled_at)
                     physical = runway-age
@@ -6387,7 +6623,7 @@ class DJSession:
                         minimum_exit_beat=observed+age*rate+copilot_commands.HANDOFF_LEAD_BEATS,
                         cadence_stage='later-play-window-retry',**options)
             with self.lock:
-                if not owns_retry() or (later and not self.later_exit_allowed()):
+                if not owns_retry() or (later and not allows_later_exit()):
                     return None
                 if time.monotonic()>=cutoff:
                     return None
@@ -7516,6 +7752,8 @@ class DJSession:
                             if resume_window is None:
                                 raise BridgeError(str(exc)) from exc
                 return_to_verified_exit=False
+                if (resume_window is None and planned and track['id'] in (planned.get('playlistDepartureExits') or {})):
+                    resume_window = copilot_commands.retime(self.snapshot(),current,0 if final else recipe['fadeBeats'],final)
                 window = resume_window or (cue_planner.execution_window(planned['selections'][index],current['beatPosition'],0 if final else recipe['fadeBeats'],final)
                           if planned else segment_window(entries[active], t['decks'][active-1]['beatPosition'],
                                         snapshot['secondsPerTrack'], target, snapshot['mixStyle'], final, recipe))
@@ -7569,11 +7807,14 @@ class DJSession:
 
                 def reserve_timed_retry(expired):
                     nonlocal t, rolling_continuation, retimed_play_index, retimed_play_authority, retimed_play_later, retry_timed_play
-                    if retimed_play_index == index or retried_mixer_window:
+                    after_nearby_retry = retimed_play_index == index
+                    if (retried_mixer_window or (after_nearby_retry and (_fixed_playlist is None or retimed_play_later
+                            or launch_authority != retimed_play_authority))):
                         return False
                     interval = cue_planner.cadence_interval(entry_cadence,index,cadence_anchor)
                     recovered = self.retry_timed_exit(client,expired,(active,incoming),launch_authority,current,
-                        window,planned['selections'][index+1],interval,elapsed_loop_seconds)
+                        window,planned['selections'][index+1],interval,elapsed_loop_seconds,
+                        **({'fixed_later_playlist':_fixed_playlist} if after_nearby_retry else {}))
                     if recovered is None:
                         return False
                     t,new_window,retimed_play_later = recovered
@@ -7590,8 +7831,12 @@ class DJSession:
                 def require_retimed_play_authority():
                     if retimed_play_index == index:
                         with self.lock:
-                            if (self.timed_play_retry_scope()!=retimed_play_authority
-                                    or (retimed_play_later and not self.later_exit_allowed())):
+                            same_authority = self.timed_play_retry_scope() == retimed_play_authority
+                            if same_authority and retimed_play_later:
+                                same_authority = (self.later_exit_allowed() if _fixed_playlist is None else
+                                    self.playlist_later_exit_allowed(_fixed_playlist,retimed_play_authority[0],
+                                                                    (active,incoming),(track,expected)))
+                            if not same_authority:
                                 raise MixerControlChanged('Control changed before the rescheduled handoff. No Play was sent.')
 
                 def require_launch_scope(scope, phase):
@@ -7773,8 +8018,8 @@ class DJSession:
                             self.event(recipe['leadControlNote'],'technique')
                             current=self.telemetry(client)['decks'][active-1]
                             if current['beatPosition']>=goal-4:
-                                window=copilot_commands.retime(self.snapshot(),current,recipe['fadeBeats'])
-                                window['basis']='measured-continuation-exit'
+                                interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor)
+                                window=self.retime_after_stems_loss(current,window,recipe['fadeBeats'],interval,elapsed_loop_seconds)
                                 start_beat,goal=window['entryBeat'],window['mixAtBeat']
                                 self.update(targetBeat=goal,timing=dict(window),segmentBeats=window['segmentBeats'])
                             continue
@@ -7864,7 +8109,9 @@ class DJSession:
                             play_deadline = observed_at+(goal+TIMED_PLAY_WINDOW_BEATS-current['beatPosition'])*60/max(40,current['bpm'])
                             if self.native_analysis:
                                 count = number(self.read(client,'deck_count'),2,4)
-                                if count not in (2,4) or max(self.decks)>count:
+                                if (count not in (2,4) or max(self.decks)>count
+                                        or retimed_play_index == index and retimed_play_later
+                                        and _fixed_playlist is not None and count != 4):
                                     raise MixerControlChanged('The native deck layout changed. No Play was sent.')
                                 physical_decks = tuple(range(1,int(count)+1))
                             prepared_handoff = NativeHandoff(self.q,self.send,self.sleep)
@@ -7934,7 +8181,7 @@ class DJSession:
                                 self.state['phase']='stopping'
                         break
                     if retimed_play_index == index:
-                        # This single recovery owns the next measured bar.
+                        # This reserved retry owns the next measured bar.
                         # Do not spend its short runway on spare or catalog work.
                         self.suspend_background_preparation()
                         self.sleep(.12)
@@ -8102,9 +8349,14 @@ class DJSession:
                             final_budget = native_deadline(deadline) if callable(native_deadline) else nullcontext()
                             with self.lock, self.availability.lock, final_budget, ExitStack() as refreshed_budget:
                                 require_launch_scope(play_scope,'playing')
+                                incoming_cue = reading.get('incomingCueProof')
+                                if _fixed_playlist is not None and index == 0 and (
+                                        immediate and entry_cadence or 'playlistOpeningNativeBpm' in (self.state.get('startup') or {})):
+                                    self.require_playlist_opening_exit(window,outgoing,readback_duration)
                                 if retimed_play_index == index and retimed_play_later:
                                     runway_sampled_at = time.monotonic()
                                     runway = self.later_exit_physical_runway(client,(active,incoming),outgoing)
+                                    read_started_at = time.time()
                                     incoming_beat = number(self.read(client,'beat_position',incoming),-10_000,100_000)
                                     incoming_position = number(self.read(client,'position_ms',incoming),-3_600_000,86_400_000)/1000
                                     clock = {'beat':cue['entryBeat'], 'position':cue['entrySeconds']}
@@ -8142,11 +8394,16 @@ class DJSession:
                                     if runway < fade_beats*60/outgoing['bpm']+time.monotonic()-runway_sampled_at:
                                         raise MixerControlChanged('The later handoff lost verified physical runway. No Play was sent.')
                                     require_launch_scope(play_scope,'playing')
+                                    incoming_cue = guarded_incoming_cue(expected['id'],incoming,incoming_beat,incoming_position,
+                                                                        cue,read_started_at)
                                 self.availability.require_track(expected)
                                 if time.monotonic()>=deadline:
                                     raise expired_window()
                                 self.state['phase']='mixing'
-                                yield {'at':time.time(), 'beat':last}
+                                receipt = {'at':time.time(), 'beat':last}
+                                if incoming_cue is not None:
+                                    receipt['incomingCueProof'] = incoming_cue
+                                yield receipt
 
                     handoff_options['play_guard'] = play_guard
                 elif not guarded_band_start:
@@ -9255,6 +9512,8 @@ class DJSession:
                         except (BridgeError,OSError,ValueError) as exc:
                             record_band_hold(exc)
                             raise
+                    if self.handoff.play_receipt and (cue_proof:=self.handoff.play_receipt.get('incomingCueProof')):
+                        evidence['incomingCueProof'] = cue_proof
                     evidence['verified'] = True
                     self.state['transitions'].append(evidence)
                 self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])

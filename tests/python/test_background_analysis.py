@@ -78,6 +78,33 @@ class BackgroundTests(unittest.TestCase):
         job.close(peer);self.assertFalse(job.owned)
         self.assertTrue(all('deck 3' in c and 'deck 1' not in c and 'deck 2' not in c for c in peer.commands))
         self.assertFalse(peer.values['deck 3 loaded']);self.assertEqual(peer.values['deck 3 volume'],1)
+
+    def test_playlist_stream_retry_needs_the_unchanged_spare_baseline(self):
+        for changed in (None,'deck 3 volume','deck 3 pfl','deck 3 get_effect_name 1','deck 3 loaded'):
+            with self.subTest(changed=changed):
+                peer,job = Peer(),self.job()
+                self.addCleanup(job.session.crate.close)
+                job.playlist_retry_baseline = {'volume':1.,'pfl':False,'effect':'Flanger'}
+                if changed:
+                    peer.values[changed] = .5 if changed.endswith('volume') else 'Echo' if changed.endswith('name 1') else True
+
+                def dispatch_claim(client,deck,action,*,dispatch):
+                    self.assertIs(client,peer)
+                    self.assertEqual(deck,3)
+                    return dispatch(action),True
+
+                with patch('hyphy_engine.background_analysis.dispatch_empty_spare',side_effect=dispatch_claim) as claim:
+                    if changed:
+                        with self.assertRaises(BridgeError):
+                            job.acquire(peer)
+                        claim.assert_not_called()
+                        self.assertEqual(peer.commands,[])
+                        self.assertFalse(job.owned)
+                    else:
+                        job.acquire(peer)
+                        claim.assert_called_once()
+                        self.assertTrue(job.owned)
+                        self.assertEqual(peer.commands,['deck 3 volume 0% & deck 3 pfl off'])
     def test_cold_start_empty_spare_slot_initializes_inactive_analyzer(self):
         from hyphy_engine.audio_analysis import PLUGIN
         peer=Peer();peer.values['deck 3 get_effect_name 1']='';job=self.job()

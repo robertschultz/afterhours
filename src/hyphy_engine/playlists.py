@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import copy
+import math
 
+from hyphy_engine import tempo_planner
 from hyphy_engine.dj_bridge import BridgeError
 
 
@@ -31,6 +33,67 @@ def check_path(path):
             or any(ord(char)<32 or ord(char)==127 for char in path)):
         raise ValueError('Enter one exact saved playlist path.')
     return path
+
+
+def usable_departure_exit(recording_id, candidate, selection, blend, goal):
+    # VirtualDJ binds raw cues to their parent report; a raw cue has no trackId.
+    if (not recording_id or recording_id!=selection.get('trackId') or not isinstance(candidate,dict)
+            or candidate.get('trackId',recording_id)!=recording_id or candidate.get('replayVerified') is not True
+            or not isinstance(candidate.get('id'),str) or not candidate['id']):
+        return False
+    exit_beat,exit_seconds,end_beat,end_seconds,capacity = (candidate.get(field) for field in
+        ('exitBeat','exitSeconds','endBeat','endSeconds','maxBlendBeats'))
+    entry_seconds = selection.get('entrySeconds')
+    if (not all(type(value) in (int,float) and math.isfinite(value) for value in
+                (exit_beat,exit_seconds,end_beat,end_seconds,capacity,entry_seconds,goal,blend))
+            or exit_beat<goal or not entry_seconds<exit_seconds<end_seconds
+            or min(capacity,end_beat-exit_beat+1e-4)<blend):
+        return False
+    return (candidate['id']==selection['id'] or
+            (candidate.get('exitReplayVerified') is True and not candidate.get('bassMatchFromTrackId')))
+
+
+def fit_terminal_departure(snapshot, successor, fade_beats):
+    """Keep the exact terminal arrival and fit only the closest legal solo departure."""
+    plan = snapshot['executionPlan']
+    row = plan['tempoSchedule'][-1]
+    tail = snapshot['order'][-1]
+    cue = plan['selections'][-1]
+    base = row['fromBpm']
+    ratio = row['maxPitchPercent']/100
+    native = tempo_planner.finite(successor.get('bpm'),40,300)
+    if native*(1-ratio)-1e-6<=base<=native*(1+ratio)+1e-6:
+        return row,None
+    low = max(tail['bpm']*(1-ratio),native*(1-ratio))
+    high = min(tail['bpm']*(1+ratio),native*(1+ratio))
+    if high-low<2e-6:
+        raise ValueError('These exact recordings have no common tempo within the pitch limit.')
+    # The native pitch guard compares the ratio strictly. Keep the target
+    # inward from either limit rather than rounding to exactly ±8 percent.
+    margin = min(.001,(high-low)/2)
+    if base>high:
+        target = math.floor(min(high-margin,base-.021)*1e6)/1e6
+    else:
+        target = math.ceil(max(low+margin,base+.021)*1e6)/1e6
+    if not low-1e-6<=target<=high+1e-6 or abs(target-base)>tempo_planner.MAX_CHANGE:
+        raise ValueError('The required playlist tempo change exceeds the bounded solo ramp.')
+    beats = tempo_planner.required_ramp_beats(target-base)
+    goal = cue['entryBeat']+row['startOffsetBeats']+beats+row['settleBeats']
+    source = next((track for track in (snapshot['analysis'].get('tracks') or ())
+                   if isinstance(track,dict) and track.get('id')==tail['id']),{})
+    candidates = source.get('cueCandidates') or ()
+    primary = next((candidate for candidate in candidates
+                    if isinstance(candidate,dict) and candidate.get('id')==cue['id']),None)
+    if usable_departure_exit(source.get('id'),primary,cue,fade_beats,goal):
+        later = None
+    else:
+        later = min((c for c in candidates if snapshot.get('entryCadence')
+                     and usable_departure_exit(source.get('id'),c,cue,fade_beats,goal)),key=lambda c:c['exitBeat'],default=None)
+        if later is None:
+            raise ValueError('No verified playlist exit has room for the full solo tempo ramp and blend.')
+    return {**row,'toBpm':target,'durationBeats':beats,
+            'reason':'Bring the exact next playlist recording into range during this track’s solo passage.'}, (
+                later['id'] if later is not None else None)
 
 
 @dataclass(frozen=True)
@@ -105,6 +168,8 @@ class FixedPlaylist:
             if pending:
                 if pending['status']=='blocked':
                     self.hold(session,end,pending.get('error') or 'The measured cue could not be confirmed.')
+                elif pending.get('playlistDeparture') and not session.queue_revision_authorized(pending):
+                    self.hold(session,end,'The playlist departure lost its future playback window. Its tempo was kept.')
                 return
             if slack<12 or end-state['index']>3:
                 return

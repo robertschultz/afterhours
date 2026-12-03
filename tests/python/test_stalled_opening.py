@@ -104,6 +104,10 @@ class OpeningPeer:
             return self.scratch[script.split()[1]]
         if script.startswith('deck '):
             _, deck, command = script.split(maxsplit=2)
+            if deck=='1' and self.case=='slow first telemetry after an early deck sample':
+                if command=='get_bpm':return 121
+                if command=='get_time elapsed absolute':return self.position_ms+1000*self.now
+                if command=='get_beatpos':return self.beat+2*self.now
             return {'get_deck':int(deck), 'play':self.playing[int(deck)-1], 'loaded':deck=='1',
                     'get_filepath':self.locator,'deck_has_error':False,'get_time total absolute':400_000,
                     'get_time elapsed absolute':self.position_ms,'get_beatpos':self.beat,

@@ -8,6 +8,7 @@ from contextlib import nullcontext, suppress
 import copy
 import math
 import queue
+from statistics import median
 import threading
 import time
 import uuid
@@ -35,6 +36,11 @@ OPENING_STALL_SECONDS_LIMIT = .025
 OPENING_CONFIRM_BEAT_ADVANCE = .05
 OPENING_CONFIRM_CLOCK_SLACK_SECONDS = .25
 OPENING_CONFIRM_GRID_SLACK_BEATS = .125
+OPENING_GRID_SETTLEMENT_SECONDS = 1.65
+OPENING_GRID_SETTLEMENT_MEDIA_SLACK = .075
+OPENING_GRID_SETTLEMENT_SPREAD = .10
+OPENING_GRID_CLOCK_READ_SECONDS = .12
+OPENING_GRID_CHANGED = 'The opening beat grid changed while verifying playback. No second Play was sent.'
 ROLLING_OPENER_PREPARE = (Action('reset_pitch',1),Action('key_lock',1),Action('seek_first_beat',1),
                           Action('set_crossfader',args=(0,)))
 
@@ -150,8 +156,109 @@ def require_solo_opening_route(session, client, deck, track_id, roster, reading)
         raise BridgeError('The solo opening route changed while verifying playback. No second Play was sent.')
 
 
+def require_initial_grid_ownership(session, client, deck, track_id, roster, reading, bpm, authorize, cutoff):
+    """Bracket an exceptional clock witness with exact native control readbacks."""
+    deadline = getattr(client,'native_deadline',None)
+    if not callable(deadline) or time.monotonic() >= cutoff:
+        raise BridgeError(OPENING_GRID_CHANGED)
+    with deadline(cutoff):
+        authorize()
+        native = session.read(client,'original_bpm',deck)
+        pitch = session.read(client,'pitch_slider',deck)
+        linked_decks = (deck, deck+2) if deck+2 in roster else (deck,)
+        if (any(type(value) not in (int,float) or not math.isfinite(value) for value in (native,pitch))
+                or abs(native-bpm) > OPENING_SETTLEMENT_AGREEMENT_BPM or abs(pitch-.5) > .0001
+                or as_bool(session.read(client,'linked_pitch'))
+                or any(as_bool(session.read(client,'dual_deck_mode',other)) for other in linked_decks)
+                or as_bool(session.read(client,'loop_active',deck)) or as_bool(session.read(client,'loop_roll_mode',deck))):
+            raise BridgeError(OPENING_GRID_CHANGED)
+        require_solo_opening_route(session,client,deck,track_id,roster,reading)
+        authorize()
+        if time.monotonic() >= cutoff:
+            raise BridgeError(OPENING_GRID_CHANGED)
+
+
+def read_initial_grid_clock(session, client, deck, cutoff):
+    """Keep elapsed and beat readings adjacent to avoid the full telemetry skew."""
+    from hyphy_engine.vdj_session import number
+
+    started = time.monotonic()
+    with client.native_deadline(min(cutoff,started+OPENING_GRID_CLOCK_READ_SECONDS)):
+        bpm = number(session.read(client,'bpm',deck),40,300)
+        before = number(session.read(client,'position_ms',deck),-3_600_000,3_600_000)/1000
+        beat = number(session.read(client,'beat_position',deck),-10000,100000)
+        after = number(session.read(client,'position_ms',deck),-3_600_000,3_600_000)/1000
+    finished = time.monotonic()
+    if (finished>=cutoff or finished-started>=OPENING_GRID_CLOCK_READ_SECONDS
+            or not 0<=after-before<=finished-started+OPENING_STALL_SECONDS_LIMIT):
+        raise BridgeError(OPENING_GRID_CHANGED)
+    return beat,(before+after)/2,bpm,started,finished
+
+
+def settle_initial_grid(session, client, deck, track_id, roster, reading, entry_beat, entry_seconds,
+                        initial_bpm, dispatched, authorize):
+    """Resolve one possible first-frame beat origin change without transport writes."""
+    cutoff = dispatched+OPENING_GRID_SETTLEMENT_SECONDS
+    if not callable(getattr(client,'native_deadline',None)):
+        return None
+    beat,position,bpm,_,_ = read_initial_grid_clock(session,client,deck,cutoff)
+    baseline_bpm = bpm
+    possible_origin = beat-(position-entry_seconds)*bpm/60
+    if abs(possible_origin-entry_beat)<=OPENING_CONFIRM_GRID_SLACK_BEATS:
+        return None  # The apparent change was only the full telemetry read skew.
+    if abs(abs(possible_origin-entry_beat)-1)>OPENING_CONFIRM_GRID_SLACK_BEATS:
+        raise BridgeError(OPENING_GRID_CHANGED)
+
+    origins = []
+    previous = first_frame = None
+    for index in range(3):
+        if index:
+            session.sleep(.2)
+            with client.native_deadline(cutoff):
+                reading=session.telemetry(client,clock_only=True)
+        current = reading['decks'][deck-1]
+        if current.get('id')!=track_id or current.get('playing') is not True:
+            raise BridgeError(OPENING_GRID_CHANGED)
+        require_initial_grid_ownership(session,client,deck,track_id,roster,reading,bpm,authorize,cutoff)
+        # This clock group follows the last native ID/route read, including on
+        # the terminal frame, so a same-recording seek during that read is seen.
+        frame = read_initial_grid_clock(session,client,deck,cutoff)
+        beat,position,current_bpm,started,finished = frame
+        origin = beat-(position-entry_seconds)*current_bpm/60
+        elapsed = position-entry_seconds
+        slack = OPENING_GRID_SETTLEMENT_MEDIA_SLACK
+        if (abs(origin-possible_origin)>OPENING_GRID_SETTLEMENT_SPREAD
+                or abs(current_bpm-initial_bpm)>OPENING_TEMPO_GUARD_BPM
+                or abs(current_bpm-baseline_bpm)>OPENING_SETTLEMENT_AGREEMENT_BPM
+                or started<=dispatched or not OPENING_STALL_SECONDS_LIMIT<elapsed<=finished-dispatched+slack):
+            raise BridgeError(OPENING_GRID_CHANGED)
+        if previous is not None:
+            movement = position-previous[1]
+            beat_movement = beat-previous[0]
+            if (started<=previous[4] or movement<=OPENING_STALL_SECONDS_LIMIT
+                    or not started-previous[4]-slack<=movement<=finished-previous[3]+slack
+                    or position-first_frame[1]<started-first_frame[4]-slack
+                    or beat_movement<=OPENING_CONFIRM_BEAT_ADVANCE
+                    or abs(beat_movement-movement*current_bpm/60)>OPENING_GRID_SETTLEMENT_SPREAD
+                    or any(abs(origin-other)>OPENING_GRID_SETTLEMENT_SPREAD for other in origins)):
+                raise BridgeError(OPENING_GRID_CHANGED)
+        else:
+            first_frame = frame
+        authorize()
+        if time.monotonic()>=cutoff:
+            raise BridgeError(OPENING_GRID_CHANGED)
+        origins.append(origin)
+        previous = frame
+        bpm = current_bpm
+
+    decks = list(reading['decks'])
+    decks[deck-1] = {**decks[deck-1],'beatPosition':beat,'position':position,'bpm':bpm}
+    return {**reading,'decks':decks,'entryGridSettlement':{'entryBeat':median(origins),
+                                                        'previousBeat':entry_beat,'frames':len(origins)}}
+
+
 def confirm_started(session, client, deck, track_id, entry_beat, *, stalled_entry=None, play_requested_at=None,
-                    solo_roster=()):
+                    solo_roster=(), grid_authorize=None, initial_native_bpm=None):
     """A Play flag alone does not confirm that the native audio clock is running."""
     stayed_quiet = stalled_entry is not None
     could_be_frozen = stayed_quiet and bool(solo_roster) and play_requested_at is not None
@@ -188,8 +295,20 @@ def confirm_started(session, client, deck, track_id, entry_beat, *, stalled_entr
         skew = after_read-before_read + (previous_end-previous_start if sampled_after_play else 0)
         min_beats = max(0,elapsed_advance-skew)*min(bpm,previous_bpm or bpm)/60-OPENING_CONFIRM_GRID_SLACK_BEATS
         max_beats = max(0,elapsed_advance+skew)*max(bpm,previous_bpm or bpm)/60+OPENING_CONFIRM_GRID_SLACK_BEATS
-        if beat_advance>max_beats or beat_advance < -OPENING_CONFIRM_GRID_SLACK_BEATS:
-            raise BridgeError('The opening beat grid changed while verifying playback. No second Play was sent.')
+        grid_changed = beat_advance>max_beats or beat_advance < -OPENING_CONFIRM_GRID_SLACK_BEATS
+        origin_shift = beat_advance-elapsed_advance*bpm/60
+        # Full telemetry reads beat before elapsed. Their separation can
+        # reduce the apparent origin shift by up to this read span in beats.
+        could_hide_origin_shift = origin_shift+skew*bpm/60>=1-OPENING_CONFIRM_GRID_SLACK_BEATS
+        if (not sampled_after_play and callable(grid_authorize) and solo_roster and play_requested_at is not None
+                and initial_native_bpm is not None and (grid_changed or elapsed_advance>OPENING_STALL_SECONDS_LIMIT
+                    and (abs(origin_shift)>.5 or could_hide_origin_shift))):
+            settled = settle_initial_grid(session,client,deck,track_id,solo_roster,reading,entry_beat,
+                                          stalled_entry,initial_native_bpm,play_requested_at,grid_authorize)
+            if settled is not None:
+                return settled
+        if grid_changed:
+            raise BridgeError(OPENING_GRID_CHANGED)
         if (sampled_after_play and before_read>previous_end and beat_advance>=min_beats
                 and elapsed_advance>OPENING_STALL_SECONDS_LIMIT and seconds>stalled_entry+OPENING_STALL_SECONDS_LIMIT
                 and beat_advance>OPENING_CONFIRM_BEAT_ADVANCE and beat>entry_beat+OPENING_CONFIRM_BEAT_ADVANCE):
@@ -773,12 +892,13 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             order.pop(0)
     first=order[0]
     play_dispatch = None
+    play_dispatch_clock = None
 
     def guarded_opening(**options):
         require_paused_opening('prepare-cue' if options.get('actions') else 'play')
 
         def dispatch(command):
-            nonlocal play_dispatch
+            nonlocal play_dispatch, play_dispatch_clock
             with s.lock:
                 authorize_solo_opening()
                 if not options.get('actions'):
@@ -790,6 +910,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                     play_dispatch = time.time()
                     startup.update(deck=1,playDispatchedAt=play_dispatch,playAcknowledged=False)
                     s.update(startup=copy.deepcopy(startup))
+                    play_dispatch_clock = time.monotonic()
                 return s.send(client,command)
 
         with s.preparation_authority(authorize_solo_opening):
@@ -824,6 +945,12 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
     play_acknowledged = False
     pause_verified = False
 
+    def authorize_grid_settlement():
+        with s.lock:
+            authorize_solo_opening()
+            if not play_acknowledged:
+                raise BridgeError(OPENING_GRID_CHANGED)
+
     def confirm_opening():
         nonlocal play_acknowledged, pause_verified
         if single:
@@ -838,10 +965,14 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             if playlist:s.require_paused_playlist_decks(client,prepare=True)
             s.execute(client, Action('start', 1))
         try:
-            return confirm_started(s,client,1,first['id'],startup['entryBeat'],
-                                  **({'stalled_entry':startup['entrySeconds'],'play_requested_at':play_requested_at,
-                                      'solo_roster':single_roster}
-                                     if single else {}))
+            options = {}
+            if single:
+                options.update(stalled_entry=startup['entrySeconds'],play_requested_at=play_requested_at,
+                               solo_roster=single_roster)
+                if play_dispatch_clock is not None and not (replaces_rejected or replaces_stalled) and s.playback is None:
+                    options.update(play_requested_at=play_dispatch_clock,grid_authorize=authorize_grid_settlement,
+                                   initial_native_bpm=startup['targetBpm'])
+            return confirm_started(s,client,1,first['id'],startup['entryBeat'],**options)
         except OpeningClockFrozenWithMeter as exc:
             startup['status']='blocked'
             if pause_stalled_opening(s,client,first,startup,folder_id,single_roster,authorize_solo_opening,
@@ -881,6 +1012,9 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                 if s.solo_opening_recovery:
                     s.solo_opening_recovery.clear_solo_opening()
                 startup['deck'] = 1
+                if grid := t.get('entryGridSettlement'):
+                    startup.update(entryBeat=grid['entryBeat'],entryGridSettlement=grid)
+                    clock_evidence.update(clockBasis='native-elapsed-and-settled-beat',entryGridSettlement=grid)
             startup.update(status='analyzing',playingAt=time.time(),targetBpm=target,skipped=copy.deepcopy(skipped))
             s.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,phase='playing',
                      message=f'Playing {first["title"]}. Preparing the next handoff on muted spare decks.')

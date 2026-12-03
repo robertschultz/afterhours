@@ -4,13 +4,15 @@ import math
 import secrets
 from hyphy_engine.paths import setting
 
-from hyphy_engine.catalog import locator_digest, recording_id
+from hyphy_engine.catalog import is_digest, locator_digest, recording_id
 from hyphy_engine.dj_bridge import VirtualDJ
 from hyphy_engine.native_sources import catalog_reference
 from hyphy_engine.playback import Action, PlaybackError
 
 LOOP_BACK_SETTING = "setting 'loopBackMode'"
 STALLED_OPENER_SCRATCH = ('$hop', '$hor')
+SUCCESSOR_PITCH_SCRATCH = ('$hpt', '$hpo', '$hpl')
+SUCCESSOR_PITCH_CLEANUP_SECONDS = .35
 
 # Field names are independent of wire commands and return normalized identities.
 READ_FIELDS = {
@@ -188,6 +190,10 @@ class StalledOpeningCleanupUnconfirmed(PlaybackError):
     """The paused-opening nonce or temporary recording could not be cleared."""
 
 
+class SuccessorPitchCleanupUnconfirmed(PlaybackError):
+    """The paused successor pitch guard still needs native cleanup."""
+
+
 class VirtualDJConnection:
     supports_local_first_beat = True
     supports_stems = True
@@ -210,28 +216,37 @@ class VirtualDJConnection:
     def status(self):
         return self.client.status()
 
-    def guarded_successor_pitch(self, selection_id, deck_count, *, beat, position_ms, bpm, pitch,
-                                original_bpm, ratio, dispatch):
-        """Apply one correction only to the unchanged, exact paused Deck B cue."""
+    def clear_successor_pitch_scratch(self):
+        """Revoke the pitch guard before discarding its fixed private operands."""
+        client = self.client
+        cleared = True
+        for name in SUCCESSOR_PITCH_SCRATCH:
+            try:
+                client.send(f"set_var '{name}' 0")
+                cleared = (str(client.query(f"get_var '{name}'",'text')).removesuffix('.0') == '0' and cleared)
+            except (PlaybackError,OSError):
+                cleared = False
+        if not cleared:
+            raise SuccessorPitchCleanupUnconfirmed(
+                'The native pitch guard could not be cleared. Stop to verify cleanup before restarting.')
+
+    def guarded_successor_pitch(self, selections, deck_count, *, beat, position_ms, bpm, pitch,
+                                original_bpm, ratio, cutoff, dispatch):
+        """Apply one correction only while the exact live pair and paused cue still match."""
         from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
         from hyphy_engine.vdj_catalog import fixed_native_clock
 
         limits = ((beat,-10_000,100_000), (position_ms,-3_600_000,3_600_000), (bpm,40,300),
                   (pitch,0,1), (original_bpm,40,300), (ratio,.92,1.08))
         if (type(deck_count) is not int or deck_count not in (2,4)
+                or not isinstance(selections,tuple) or len(selections)!=2 or not all(map(is_digest,selections))
+                or type(cutoff) not in (int,float) or not math.isfinite(cutoff)
                 or any(type(value) not in (int,float) or not low<=value<=high for value,low,high in limits)):
             raise PlaybackError('The exact paused tempo witness is unavailable. No pitch correction was sent.')
         client = self.client
-        locator = client.query('deck 2 get_filepath','text')
-        # Native text equality ignores case. Only a fixed provider token and
-        # a numeric identifier can identify the exact recording in this guard.
-        if (not isinstance(locator,str) or catalog_reference(locator)[0] is None
-                or locator_digest(locator) != selection_id):
-            raise PlaybackError('The paused recording has no verified streaming pitch guard. No correction was sent.')
-
-        marker,slot = '$hpt','$hpl'
+        cutoff = min(cutoff,client.deadline) if client.deadline is not None else cutoff
+        marker,*slots = SUCCESSOR_PITCH_SCRATCH
         lookup = f"get_var '{marker}'"
-        look = f"get_var '{slot}'"
         ready = 3*(secrets.randbelow(999_999)+1)
         accepted,rejected = ready+1,ready+2
         action = native_action(Action('set_pitch_ratio',2,(ratio,)))
@@ -239,7 +254,7 @@ class VirtualDJConnection:
         forbidden = ['pitch_lock','automix','deck 2 deck_has_error']
         forbidden.extend(f'deck {deck} play' for deck in range(2,deck_count+1))
         required = [f'get_decks {deck_count}','deck 1 play','deck 2 loaded','param_equal `crossfader` 0%',
-                    f'param_equal `deck 2 get_filepath` `{look}`',
+                    *(f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`" for deck,slot in enumerate(slots,1)),
                     f'param_equal `deck 2 get_beatpos` {fixed_native_clock(beat)}',
                     f'param_equal `deck 2 get_time elapsed absolute` {fixed_native_clock(position_ms)}',
                     f'param_equal `deck 2 get_bpm` {fixed_native_clock(bpm)}',
@@ -257,31 +272,44 @@ class VirtualDJConnection:
         def receipt():
             return str(client.query(lookup,'text')).removesuffix('.0')
 
+        def native_pair():
+            return tuple(client.query(f'deck {deck} get_filepath','text') for deck in (1,2))
+
+        staged = False
         try:
-            client.send_text(f"set_var '{slot}'",locator)
-            if client.query(look,'text') != locator:
-                raise PlaybackError('The paused recording guard could not be staged. No pitch correction was sent.')
-            client.send(f"set_var '{marker}' {ready}")
-            if receipt() != str(ready):
-                raise PlaybackError('The native pitch receipt could not be initialized. No pitch correction was sent.')
-            dispatch(command)
-            outcome = receipt()
-            if outcome == str(rejected):
-                raise PlaybackError('The paused successor changed before the native pitch correction. Your controls were kept.')
-            if outcome != str(accepted):
-                raise PlaybackError('The native pitch correction could not be confirmed. No correction was repeated.')
+            with client.native_deadline(cutoff-SUCCESSOR_PITCH_CLEANUP_SECONDS):
+                locators = native_pair()
+                # VirtualDJ text equality ignores case. Only canonical provider
+                # tokens and numeric recording IDs qualify for this wire guard.
+                if any(not isinstance(locator,str) or catalog_reference(locator)[0] is None
+                       or locator_digest(locator) != expected for locator,expected in zip(locators,selections,strict=True)):
+                    raise PlaybackError('The live pair has no verified streaming pitch guard. No correction was sent.')
+                staged = True
+                for slot,locator in zip(slots,locators,strict=True):
+                    client.send_text(f"set_var '{slot}'",locator)
+                    if client.query(f"get_var '{slot}'",'text') != locator:
+                        raise PlaybackError('The live pair guard could not be staged. No pitch correction was sent.')
+                client.send(f"set_var '{marker}' {ready}")
+                if receipt() != str(ready):
+                    raise PlaybackError('The native pitch receipt could not be initialized. No pitch correction was sent.')
+                if native_pair() != locators:
+                    raise PlaybackError('The live pair changed before the native pitch correction. Your controls were kept.')
+                dispatch(command)
+                outcome = receipt()
+                if outcome == str(rejected):
+                    raise PlaybackError('The live pair changed before the native pitch correction. Your controls were kept.')
+                if outcome != str(accepted):
+                    raise PlaybackError('The native pitch correction could not be confirmed. No correction was repeated.')
         finally:
-            # Revoke before clearing the private operand, so a late duplicate
-            # cannot dispatch on the wrong recording after this call returns.
-            cleared = True
-            for name in (marker,slot):
+            if staged:
                 try:
-                    client.send(f"set_var '{name}' 0")
-                    cleared = str(client.query(f"get_var '{name}'",'text')).removesuffix('.0')=='0' and cleared
-                except (PlaybackError,OSError):
-                    cleared = False
-            if not cleared:
-                raise PlaybackError('The native pitch guard could not be cleared. No correction was repeated.')
+                    with client.native_deadline(cutoff):
+                        self.clear_successor_pitch_scratch()
+                except SuccessorPitchCleanupUnconfirmed:
+                    raise
+                except (PlaybackError,OSError) as exc:
+                    raise SuccessorPitchCleanupUnconfirmed(
+                        'The native pitch guard could not be cleared. Stop to verify cleanup before restarting.') from exc
 
     def guarded_stream_switch(self, pair, ids, deck_count, *, promote=False, dispatch):
         """Start a paused successor, or route it after its clock is confirmed."""

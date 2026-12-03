@@ -1647,6 +1647,7 @@ class DJSession:
                                       prepared_cue, authorize, *, prepared_window=None):
         """Prove the opener and preserve the exact paused cue through a guarded pitch correction."""
         from hyphy_engine.opening_playback import OPENING_SETTLEMENT_AGREEMENT_BPM, require_solo_opening_route
+        from hyphy_engine.virtualdj_playback import SuccessorPitchCleanupUnconfirmed
 
         failure = tempo_planner.FlatTempoChanged
         planned_cue = {'beat':cue['entryBeat'], 'position':cue['entrySeconds']}
@@ -1692,6 +1693,9 @@ class DJSession:
             if subsequent:
                 beats_before_lead = prepared_window['mixAtBeat']-outgoing['beatPosition']-copilot_commands.HANDOFF_LEAD_BEATS
                 pitch_cutoff = verified_at + beats_before_lead*60/outgoing['bpm'] - OPENING_SUCCESSOR_CORRECTION_SECONDS/2
+            else:
+                pitch_cutoff = verified_at + OPENING_SUCCESSOR_CORRECTION_SECONDS
+            selections = (ramp.track['engine']['selection_id'],successor['engine']['selection_id'])
 
             def dispatch_ratio(ratio, original_bpm):
                 nonlocal pitch_after
@@ -1707,12 +1711,16 @@ class DJSession:
                 def dispatch(script):
                     with self.lock:
                         authorize()
-                        if subsequent and time.monotonic()>=pitch_cutoff:
+                        if time.monotonic()>=pitch_cutoff:
                             raise failure()
                         self.send(client,script)
 
-                guarded_pitch(successor['engine']['selection_id'],int(count),beat=beat,position_ms=position_ms,
-                              bpm=bpm,pitch=pitch,original_bpm=original_bpm,ratio=ratio,dispatch=dispatch)
+                try:
+                    guarded_pitch(selections,int(count),beat=beat,position_ms=position_ms,bpm=bpm,pitch=pitch,
+                                  original_bpm=original_bpm,ratio=ratio,cutoff=pitch_cutoff,dispatch=dispatch)
+                except SuccessorPitchCleanupUnconfirmed:
+                    self.remember_cleanup_failure('successor-pitch-guard',None)
+                    raise
                 pitch_after = .5+(ratio-1)/(2*pitch_range)
 
             self.match_tempo(client,successor,2,ramp.row['toBpm'],guarded_pitch=True,
@@ -2145,8 +2153,10 @@ class DJSession:
             if callable(describe):analysis=describe()
         with self.lock:
             opening_pause_scratch = kind=='stalled-opener-guard'
+            successor_pitch_scratch = kind=='successor-pitch-guard'
             sources=[{'ramps':names,'analysis':analysis,'loops':loops,'openingPauseScratch':opening_pause_scratch,
-                      'unknown':not (names or analysis or loops or opening_pause_scratch)}]
+                      'successorPitchScratch':successor_pitch_scratch,
+                      'unknown':not (names or analysis or loops or opening_pause_scratch or successor_pitch_scratch)}]
             if self.state.get('resumeBlocked'):sources.insert(0,self.state.get('cleanupPending'))
             self.state.update(resumeBlocked=True,cleanupPending=merge_cleanup_pending(*sources))
 
@@ -2180,6 +2190,28 @@ class DJSession:
                 opening_pause_scratch = False
             except (BridgeError,OSError) as exc:
                 errors.append(str(exc))
+        successor_pitch_scratch = pending.get('successorPitchScratch',False)
+        if successor_pitch_scratch:
+            clear = getattr(client,'clear_successor_pitch_scratch',None)
+
+            def all_paused(count):
+                return count in (2,4) and all(not as_bool(read_playback(client, Reading('playing', deck)))
+                                               for deck in range(1,int(count)+1))
+
+            try:
+                if fresh_set_decks is not None:
+                    raise BridgeError('Stop explicitly to verify the retained pitch guard before restarting.')
+                if not callable(clear):
+                    raise BridgeError('The successor pitch guard belongs to the original playback adapter.')
+                count = number(read_playback(client, Reading('deck_count')),2,4)
+                if not all_paused(count):
+                    raise BridgeError('All physical decks must be paused before clearing the retained pitch guard.')
+                clear()
+                if number(read_playback(client, Reading('deck_count')),2,4)!=count or not all_paused(count):
+                    raise BridgeError('The physical decks changed during pitch guard cleanup. Stop again to verify.')
+                successor_pitch_scratch = False
+            except (BridgeError,OSError,ValueError) as exc:
+                errors.append(str(exc))
         for descriptor in pending.get('analysis',[]):
             try:
                 if fresh_set_decks is None:cleanup_analysis_deck(client,descriptor)
@@ -2203,6 +2235,7 @@ class DJSession:
         if remaining:result['analysis']=remaining
         if retained_loops:result['loops']=retained_loops
         if opening_pause_scratch:result['openingPauseScratch']=True
+        if successor_pitch_scratch:result['successorPitchScratch']=True
         # A final read timeout must retain the updated restoration stage, so a
         # later explicit Stop can verify success without overwriting controls.
         self.update(resumeBlocked=True,cleanupPending=pending)
@@ -2210,7 +2243,7 @@ class DJSession:
             result['unknown']=True
             self.update(resumeBlocked=True,cleanupPending=result)
             raise BridgeError('A deck started during automation cleanup; recovery remains blocked.')
-        blocked=unknown or bool(remaining or retained_loops or result['ramps'] or opening_pause_scratch)
+        blocked=unknown or bool(remaining or retained_loops or result['ramps'] or opening_pause_scratch or successor_pitch_scratch)
         self.update(resumeBlocked=blocked,cleanupPending=result if blocked else None)
         if errors:raise BridgeError('Native automation cleanup remains unconfirmed: '+'; '.join(errors))
 
@@ -3082,7 +3115,7 @@ class DJSession:
             pending = self.state.get('cleanupPending') or {}
             analysis = pending.get('analysis') or []
             if (self.decks != deck_rotation.TWO or not self.state.get('resumeBlocked')
-                    or pending.get('unknown') or pending.get('ramps') or pending.get('loops') or pending.get('openingPauseScratch')
+                    or any(pending.get(key) for key in ('unknown','ramps','loops','openingPauseScratch','successorPitchScratch'))
                     or not all(row.get('deck') in (3, 4) and (row.get('identityChanged') or
                                ((row.get('identityUnconfirmed')
                                  or (row.get('isolatedPendingLoad') and row.get('loadPending')))

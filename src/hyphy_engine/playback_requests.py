@@ -225,6 +225,8 @@ def native_start_block(snapshot):
     if snapshot.get('resumeBlocked') is not True or not idle_decks(snapshot):
         return None
     cleanup = snapshot.get('cleanupPending')
+    if isinstance(cleanup, dict) and cleanup.get('successorPitchScratch') is True:
+        return 'Stop explicitly with all physical decks paused to verify the retained pitch guard before restarting.'
     rows = cleanup.get('analysis') if isinstance(cleanup, dict) else None
     changed = {row['deck'] for row in rows if isinstance(row, dict) and type(row.get('deck')) is int
                and row['deck'] in (3,4)

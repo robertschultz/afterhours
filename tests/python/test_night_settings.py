@@ -13,6 +13,16 @@ from hyphy_engine.dj_agent import DJAgent
 from hyphy_engine.playlists import FixedPlaylist, loaded_scope
 from test_agent_scenarios import ScenarioSession
 from test_dj_agent import decision,settled
+from test_playlist_playback import FOLDER as PLAYLIST_FOLDER, recording as playlist_recording
+
+
+def ready_playlist(session, playlist_id):
+    records = [playlist_recording(number, bpm=125) for number in (1, 2)]
+    playlist = FixedPlaylist.create(playlist_id=playlist_id, folder=PLAYLIST_FOLDER, records=records,
+                                    session_id=session.state['id'], loaded_scope=loaded_scope(session.state))
+    session.fixed_playlist = playlist
+    session.update(playlist=playlist.status())
+    return playlist
 
 
 class NightSettingsTests(unittest.TestCase):
@@ -168,11 +178,7 @@ class NightSettingsTests(unittest.TestCase):
                 session, agent, provider = self.make(path)
                 self.addCleanup(session.crate.close)
                 self.change(agent, 'rule', {'id':'reorder','on':not enabled})
-                playlist = FixedPlaylist.create(playlist_id='saved-order', folder={'id':'fixture','name':'Test'},
-                                                records=session.records[:2], session_id=session.state['id'],
-                                                loaded_scope=loaded_scope(session.state))
-                session.fixed_playlist = playlist
-                session.update(playlist=playlist.status())
+                playlist = ready_playlist(session, 'saved-order')
                 session.edit_setlist('allow-reorder', value=enabled)
 
                 def interrupted(**_):
@@ -205,11 +211,7 @@ class NightSettingsTests(unittest.TestCase):
         agent.save()
         self.assertTrue(agent.settings.state['allowReorder'])
 
-        replacement = FixedPlaylist.create(playlist_id='replacement', folder={'id':'fixture','name':'Test'},
-                                           records=session.records[:2], session_id=session.state['id'],
-                                           loaded_scope=loaded_scope(session.state))
-        session.fixed_playlist = replacement
-        session.update(playlist=replacement.status())
+        replacement = ready_playlist(session, 'replacement')
         with patch.object(session, 'start', return_value={'phase':'loading'}) as start:
             agent.start_playlist({'sessionId':session.state['id'],'playlistId':replacement.id})
         start.assert_called_once()

@@ -5,6 +5,7 @@ import json
 import threading
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from hyphy_engine import server
@@ -48,3 +49,32 @@ class QueuePlanningHTTPTests(unittest.TestCase):
             result=self.post('/api/dj-agent', {'action':'start-new-queue','messageId':'fresh','approveRequest':True})
         self.assertEqual(result['status'],'pending')
         self.assertEqual(planner.call_args.args[:5],('Start a fresh queue.','typed','fresh',True,'fresh-start'))
+
+    def test_playlist_load_and_start_use_separate_scoped_actions(self):
+        from hyphy_engine.playlists import playlist_context
+
+        load_scope=playlist_context(self.session.state)
+        play_scope={'sessionId':self.session.state['id'],'playlistId':'ordered-fixture'}
+        path='beatport:/Winter Test'
+        with (patch.object(server.LIVE_VOICE,'status',return_value={'status':'idle'}),
+              patch.object(self.session,'load_playlist',return_value={'active':True}) as load,
+              patch.object(self.session,'start_playlist',return_value={'active':True}) as start):
+            result=self.post('/api/set-session',{'action':'playlist-load','path':path,'expected':load_scope})
+            self.assertTrue(result['active'])
+            load.assert_called_once_with(path,load_scope)
+            start.assert_not_called()
+            self.post('/api/set-session',{'action':'playlist-start','expected':play_scope})
+            start.assert_called_once_with(play_scope)
+            with self.assertRaises(HTTPError) as result:
+                self.post('/api/set-session',{'action':'playlist-start','expected':play_scope,'path':path})
+            self.assertEqual(result.exception.code,409)
+            self.assertEqual(start.call_count,1)
+
+    def test_playlist_operations_refuse_an_active_voice_owner(self):
+        with (patch.object(server.LIVE_VOICE,'status',return_value={'status':'active'}),
+              patch.object(self.session,'start_playlist') as start):
+            with self.assertRaises(HTTPError) as request:
+                self.post('/api/set-session',{'action':'playlist-start','expected':{}})
+            self.assertEqual(request.exception.code,409)
+            self.assertIn('Close Talk',json.load(request.exception)['error'])
+            start.assert_not_called()

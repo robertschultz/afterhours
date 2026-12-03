@@ -456,7 +456,9 @@ class DJSession:
             result = copy.deepcopy(source)
             result['playlistAvailable'] = self.native_analysis and callable(getattr(self.catalog, 'read_playlist', None))
             playlist = result.get('playlist')
-            if playlist and playlist['id']==self.active_playlist_id and playlist['status']!='error':
+            if playlist:
+                playlist['ownsQueue'] = playlist['id']==self.active_playlist_id
+            if playlist and playlist['ownsQueue'] and playlist['status']!='error':
                 phase = result['phase']
                 status = {'playing':'playing','mixing':'playing','completed':'completed',
                           'stopped':'stopped','takeover':'error','error':'error'}.get(phase,'ready')

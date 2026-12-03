@@ -52,7 +52,7 @@ class PlaylistPlaybackTests(unittest.TestCase):
     def test_load_verifies_all_native_decks_and_preserves_prior_queue_without_play(self):
         result=self.load(lambda peer,path,**kwargs:(FOLDER,self.rows))
         self.assertEqual(result['playlist'],{'id':result['playlist']['id'],'name':'Winter Test','count':3,
-                                            'status':'ready','position':0,
+                                            'status':'ready','position':0,'ownsQueue':False,
                                             'message':'Ready to mix the saved playlist in order.'})
         self.assertEqual(result['order'],[self.prior])
         self.assertEqual(result['phase'],'stopped')
@@ -89,6 +89,7 @@ class PlaylistPlaybackTests(unittest.TestCase):
                                           _fixed_playlist=session.fixed_playlist)
         self.assertEqual([row['id'] for row in session.state['order']],[row['id'] for row in self.rows[:2]])
         self.assertEqual(session.state['setlist']['allowReorder'],False)
+        self.assertTrue(session.snapshot()['playlist']['ownsQueue'])
 
     def test_newly_prepared_set_cannot_be_replaced_by_a_loaded_playlist(self):
         result=self.load(lambda *a,**k:(FOLDER,self.rows))

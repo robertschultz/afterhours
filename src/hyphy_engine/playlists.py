@@ -91,7 +91,12 @@ class FixedPlaylist:
             if end==len(self.tracks):
                 session.update(rollingQueue=None)
                 return
-            if slack<12 or end-state['index']>3 or state.get('queuedUpdate'):
+            pending = state.get('queuedUpdate')
+            if pending:
+                if pending['status']=='blocked':
+                    self.hold(session,end,pending.get('error') or 'The measured cue could not be confirmed.')
+                return
+            if slack<12 or end-state['index']>3:
                 return
             next_track = self.tracks[end]
             session.add_playlist_candidates([next_track])
@@ -101,8 +106,12 @@ class FixedPlaylist:
             except (BridgeError,OSError,ValueError) as exc:
                 # Preserve the current measured pair. At the next unverified
                 # boundary the existing playback guard yields with music playing.
-                message = f'Playlist recording {end+1} could not be prepared in order. {exc}'
-                session.update(playlist=self.status('error',position=max(0,state['index']+1),message=message),
-                               rollingQueue={'status':'held','reason':'playlist-preparation'})
+                self.hold(session,end,str(exc))
                 return
             session.update(rollingQueue={'status':'preparing'})
+
+    def hold(self, session, index, detail):
+        message = f'Playlist recording {index+1} could not be prepared in order. {detail}'
+        session.update(playlist=self.status('error',position=max(0,session.state['index']+1),message=message),
+                       rollingQueue={'status':'held','reason':'playlist-preparation'})
+        session.event(message,'playlist')

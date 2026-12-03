@@ -3075,7 +3075,10 @@ class DJAgent:
         literal = curated_opening.bound_named_opening(text)
         explicit = curated_opening.may_start(text)
         candidate = self.start_candidate or {}
-        semantic = (not explicit and not manual and not snapshot.get('order') and not snapshot.get('resumeBlocked')
+        stopped_replacement = (snapshot.get('phase') in ('stopped','completed')
+                               and candidate.get('transportRequested') is True)
+        semantic = (not explicit and not manual and (not snapshot.get('order') or stopped_replacement)
+                    and not snapshot.get('resumeBlocked')
                     and candidate.get('id')==message_id and candidate.get('source')==source
                     and candidate.get('text')==text.strip() and candidate.get('sessionId')==snapshot['id']
                     and candidate.get('revision')==self.state['revision']

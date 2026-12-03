@@ -2216,6 +2216,39 @@ class CuratedOpeningTests(unittest.TestCase):
                          ['Exact opener','An alternate'])
         self.planner.assert_not_called()
 
+    def test_authorized_semantic_music_request_can_replace_a_stopped_queue(self):
+        for source, phrase, phase, accepted in (
+            ('typed','Give me Afro house and lean into a gradual move into vocal tracks.','stopped',True),
+            ('voice','Give me Afro house and lean into live hand percussion.','completed',True),
+            ('typed','Give me Afro house and lean into live hand percussion.','ready',False),
+            ('typed','Show me Afro house and suggest tracks.','stopped',False),
+        ):
+            with self.subTest(source=source, phrase=phrase, phase=phase):
+                self.setUp()
+                if source=='typed':
+                    self.agent.disable()
+                prior = self.native_opening()
+                self.session.update(active=False,phase=phase,order=[prior],candidates=[prior])
+                previous_id = self.session.state['id']
+                with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                      patch('hyphy_engine.dj_agent.threading.Thread'),
+                      patch.object(self.session,'discover_more') as discover):
+                    self.agent.message(phrase,source=source,message_id='stopped-brief',approved=True,
+                                       approve_preparation=source=='typed')
+                if accepted:
+                    discover.assert_called_once()
+                    self.resolver.assert_called_once()
+                    receipt = self.agent.playback_request
+                    self.assertTrue(receipt['curatedOpening'])
+                    self.assertTrue(receipt['freshQueue'])
+                    self.assertEqual(receipt['id'],'stopped-brief')
+                    self.assertNotEqual(self.session.state['id'],previous_id)
+                else:
+                    discover.assert_not_called()
+                    self.resolver.assert_not_called()
+                    self.assertEqual(self.session.state['id'],previous_id)
+                    self.assertEqual([x['id'] for x in self.session.state['order']],[prior['id']])
+
     def test_release_range_constraint_uses_curator_through_talk(self):
         prompt = 'Start mixing house. Stick to tracks first released between 2005 and 2014.'
         with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),

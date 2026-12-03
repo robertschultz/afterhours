@@ -1646,11 +1646,12 @@ class DJSession:
         def require_paused_cue(frame):
             require_solo_opening_route(self,client,1,ramp.track['id'],roster,frame)
             beat = number(self.read(client,'beat_position',2),-10000,100000)
-            position = number(self.read(client,'position_ms',2),-3600000,3600000)/1000
-            if (not paused_cue_clock_matches(beat,position,prepared_cue)
+            position_ms = number(self.read(client,'position_ms',2),-3600000,3600000)
+            if (not paused_cue_clock_matches(beat,position_ms/1000,prepared_cue)
                     or not as_bool(self.read(client,'loaded',2)) or as_bool(self.read(client,'playing',2))
                     or not self.matches_recording(client,successor,2)):
                 raise PausedMetadataCueChanged('The paused cue changed during tempo verification. Your cue was kept.')
+            return beat,position_ms
 
         with self.lock:
             authorize()
@@ -1659,15 +1660,30 @@ class DJSession:
                                                   committed_successor=successor['id'] if committed else None)
         outgoing,cued = pair(fresh)
         if abs(outgoing['bpm']-cued['bpm']) > .15:
-            def authorize_pitch():
+            guarded_pitch = getattr(client,'guarded_successor_pitch',None)
+            pitch = prepared_cue.get('pitch')
+            if not callable(guarded_pitch) or pitch is None:
+                raise MixerControlChanged('The paused successor pitch guard is unavailable. No correction was sent.')
+
+            def dispatch_ratio(ratio, original_bpm):
                 with self.lock:
                     authorize()
-                    require_paused_cue(fresh)
-                    if abs(number(self.read(client,'bpm',2),40,300)-prepared_bpm) > OPENING_SETTLEMENT_AGREEMENT_BPM:
+                    beat,position_ms = require_paused_cue(fresh)
+                    bpm = number(self.read(client,'bpm',2),40,300)
+                    if (abs(bpm-prepared_bpm) > OPENING_SETTLEMENT_AGREEMENT_BPM
+                            or abs(number(self.read(client,'pitch_slider',2),0,1)-pitch) > .000001):
                         raise MixerControlChanged('The paused successor tempo changed. Your pitch was kept.')
 
-            with self.preparation_authority(authorize_pitch):
-                self.match_tempo(client,successor,2,ramp.row['toBpm'],guarded_pitch=True)
+                def dispatch(script):
+                    with self.lock:
+                        authorize()
+                        self.send(client,script)
+
+                guarded_pitch(successor['engine']['selection_id'],int(count),beat=beat,position_ms=position_ms,
+                              bpm=bpm,pitch=pitch,original_bpm=original_bpm,ratio=ratio,dispatch=dispatch)
+
+            self.match_tempo(client,successor,2,ramp.row['toBpm'],guarded_pitch=True,
+                             dispatch_guarded_ratio=dispatch_ratio)
             fresh = self.telemetry(client,clock_only=True)
             outgoing,cued = pair(fresh)
         require_paused_cue(fresh)
@@ -5224,7 +5240,7 @@ class DJSession:
             self.match_tempo(client,track,deck,target_bpm,**({'guarded_pitch':True} if guarded_pitch else {}))
         self.event(f"Deck {deck_rotation.letter(deck)} ready · {track['title']} at {target_bpm:.1f} BPM", 'loaded')
 
-    def match_tempo(self, client, track, deck, target_bpm, *, guarded_pitch=False):
+    def match_tempo(self, client, track, deck, target_bpm, *, guarded_pitch=False, dispatch_guarded_ratio=None):
         def require_unlinked_pitch():
             self.check()
             if (self.state.get('resumeBlocked') or getattr(client,'supports_guarded_pitch',False) is not True
@@ -5232,7 +5248,10 @@ class DJSession:
                 raise BridgeError('Safe unlinked pitch control is unconfirmed. No transition was sent.')
 
         def set_ratio(ratio):
-            if guarded_pitch:
+            if dispatch_guarded_ratio is not None:
+                require_unlinked_pitch()
+                dispatch_guarded_ratio(ratio,original)
+            elif guarded_pitch:
                 with self.lock:
                     require_unlinked_pitch()
                     self.execute(client,Action('set_pitch_ratio_if_unlinked_paused',deck,(ratio,)))
@@ -5281,7 +5300,8 @@ class DJSession:
             bpm=number(self.read(client,'bpm', deck),40,300)
             native=number(self.read(client,'original_bpm', deck),40,300)
             if abs(native-original)>.03:
-                if refined or abs(native/original-1)>.02 or abs(target_bpm/native-1)>self.tempo_shift_limit():
+                if (dispatch_guarded_ratio is not None or refined or abs(native/original-1)>.02
+                        or abs(target_bpm/native-1)>self.tempo_shift_limit()):
                     raise BridgeError('The native tempo did not settle within the prepared range. No transition was started.')
                 original=native;refined=True;stable=0
                 set_ratio(target_bpm/native)
@@ -6285,6 +6305,27 @@ class DJSession:
                         and track_id not in state.get('setPins',())
                         and not any(draft.get(key) for key in ('cueChoices','mixTransitions','tempoTargets')))
 
+            def opening_successor_scope():
+                state = self.state
+                plan = state.get('executionPlan') or {}
+                startup = state.get('startup') or {}
+                control = state['copilot']
+                command = control.get('command') or {}
+                cadence = state.get('cadenceControl') or {}
+                cues = tuple(tuple(cue.get(key) for key in ('id','trackId','entryBeat','entrySeconds','exitBeat',
+                                                           'exitSeconds','endBeat','endSeconds','replayVerified'))
+                             for cue in plan.get('selections',())[:2])
+                tempos = tuple(tuple(row.get(key) for key in ('trackId','fromBpm','toBpm','durationBeats',
+                                                             'startOffsetBeats','settleBeats','maxPitchPercent'))
+                               for row in plan.get('tempoSchedule',())[:2])
+                # Appending a tail can change the plan ID while keeping the
+                # previously verified two-deck route and controls in place.
+                return (timed_catalog_scope(state,self.folder),state.get('startRequestId'),startup.get('id'),
+                        self._transport_generation,state['index'],bool(plan.get('applied')),
+                        tuple(row['id'] for row in state['order'][:2]),cues,tempos,control['mode'],
+                        command.get('id'),command.get('status'),state.get('entryCadenceRevision'),
+                        cadence.get('id'),cadence.get('status'))
+
             def prepare_rolling_continuation(reading, actual_entry, timing):
                 nonlocal opening_successor_owner
                 with self.lock:
@@ -6575,7 +6616,13 @@ class DJSession:
                     if not confirm_tail_body(cued):
                         return None
                     ramp = self.tempo_ramp
-                    if (opening_successor_eligible(queued,next_track['id'])
+                    eligible_opening_successor = opening_successor_eligible(queued,next_track['id'])
+                    if eligible_opening_successor and callable(getattr(client,'guarded_successor_pitch',None)):
+                        try:
+                            prepared_cue['pitch'] = number(self.read(client,'pitch_slider',incoming),0,1)
+                        except (BridgeError,OSError):
+                            pass  # Playback keeps its prepared tempo; correction requires this witness.
+                    if (eligible_opening_successor
                             and ramp and ramp.row and ramp.done and not ramp.observed_flat
                             and not ramp.row['durationBeats'] and not prepared['analysis'].get('tempoTargets')
                             and abs(outgoing['bpm']-ramp.row['toBpm']) > .2):
@@ -6724,8 +6771,7 @@ class DJSession:
                     with timing.span('queueAdoption'):
                         revised = self.adopt_queue(index, expected_revision=queued['id'])
                     if revised and record_opening_successor:
-                        opening_successor_owner = (self.timed_play_retry_scope(),self._transport_generation,
-                                                   {'beat':cued['beatPosition'],'position':cued['position']})
+                        opening_successor_owner = opening_successor_scope(),prepared_cue
                 if not revised:
                     return None
                 if self.mixer:
@@ -7071,8 +7117,8 @@ class DJSession:
                                     if (opening_successor_owner is not None and not final and index==0
                                             and abs(current['bpm']-next_deck['bpm']) > .15):
                                         def require_committed_successor():
-                                            if ((self.timed_play_retry_scope(),self._transport_generation)!=opening_successor_owner[:2]
-                                                    or not self.owns_timed_play_window(opening_successor_owner[0][0],(active,incoming))
+                                            if (opening_successor_scope()!=opening_successor_owner[0]
+                                                    or not self.owns_timed_play_window(self.timed_play_scope(),(active,incoming))
                                                     or self.tempo_ramp is not ramp
                                                     or not opening_successor_eligible(self.state.get('queuedUpdate') or {},expected['id'])):
                                                 raise tempo_planner.FlatTempoChanged()
@@ -7080,7 +7126,7 @@ class DJSession:
                                         self.mixer.validate_armed(client,check_stems=False)
                                         t,current,_ = self.realign_solo_opening_successor(client,ramp,t,observed_at,
                                             expected,planned['selections'][index+1],planned['tempoSchedule'][index+1]['fromBpm'],
-                                            opening_successor_owner[2],require_committed_successor,committed=True)
+                                            opening_successor_owner[1],require_committed_successor,committed=True)
                                         window = copilot_commands.retime(self.snapshot(),current,window['fadeBeats'],
                                             entry_interval=interval,actual_entry=window,elapsed_loop_seconds=elapsed_loop_seconds,
                                             minimum_exit_beat=goal,latest_beat=goal+min(16,current['bpm']*8/60),allow_bar_shift=True)

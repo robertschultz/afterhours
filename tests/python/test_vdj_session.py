@@ -1542,7 +1542,7 @@ class SessionTests(unittest.TestCase):
         self.simulate_run(30,8,128,control='solo-flat-successor',background=True)
 
     def test_solo_opening_tempo_step_after_cached_successor_adopts_uses_the_same_cue(self):
-        for change in ('','-cue','-manual-pitch'):
+        for change in ('','-cue','-manual-pitch','-tail'):
             with self.subTest(change=change):
                 self.simulate_run(30,8,128,control='solo-flat-successor-adopted'+change,background=True)
 
@@ -1582,10 +1582,12 @@ class SessionTests(unittest.TestCase):
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
         solo_successor_drift = bool(control and control.startswith('solo-flat-successor'))
         adopted_successor_drift = bool(control and control.startswith('solo-flat-successor-adopted'))
+        successor_tail = control=='solo-flat-successor-adopted-tail'
         solo_drift = solo_successor_drift or control in ('solo-flat-drift','solo-flat-borderline','solo-flat-transient')
         settled_opening_bpm = {'solo-flat-borderline':154.805,'solo-flat-transient':155.}.get(control,154.725)
         solo_proof_reads = []
         successor_step = []
+        successor_tail_revisions = []
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
         band_spare = control.removeprefix('band-fade-spare-') if control and control.startswith('band-fade-spare-') else None
@@ -1833,6 +1835,16 @@ class SessionTests(unittest.TestCase):
 
             catalog_step_budget = (lambda self,seconds:nullcontext()) if ready_priority or tail=='missing' else None
 
+            if solo_successor_drift:
+                def guarded_successor_pitch(peer,digest,count,*,beat,position_ms,bpm,pitch,original_bpm,ratio,dispatch):
+                    assert (digest,count) == (identity('1'),4)
+                    assert (beat,position_ms) == (decks[1]['beatPosition'],decks[1]['position']*1000)
+                    assert (bpm,pitch,original_bpm) == (155,.5,155)
+                    if successor_tail:
+                        assert [track['id'] for track in s.state['order']]==['0','1','2']
+                        assert successor_tail_revisions != [s.state['executionPlan']['id']]
+                    dispatch(f'fixture exact paused deck 2 pitch {ratio*100:.6f}%')
+
             if overlap_failure:
                 def guarded_overlap_restore(self,pair,ids,count,*,hold,observed,restore,ramps,dispatch):
                     assert (pair,ids,count) == ((1,2),('0','1'),2)
@@ -1925,8 +1937,12 @@ class SessionTests(unittest.TestCase):
             if flat_drift=='matched-background' and s.state['index']==3:
                 s.update(rollingQueue=None)  # End the finite witness after the staged queue adopts.
             if solo_drift and s.state['phase']=='playing':
+                if successor_tail and s.state['index']==0 and len(s.state['order'])==2 and not successor_tail_revisions:
+                    successor_tail_revisions.append(s.state['executionPlan']['id'])
+                    s.revise_queue(['0','1','2'],source='planner')
+                drift_after_adoption = len(s.state['order']) >= (3 if successor_tail else 2)
                 if (s.state['index']==0 and s.state.get('timing')
-                        and (len(s.state['order'])>1 if adopted_successor_drift else not solo_successor_drift or loads)):
+                        and (drift_after_adoption if adopted_successor_drift else not solo_successor_drift or loads)):
                     rate = settled_opening_bpm
                     if (not solo_successor_drift and control!='solo-flat-drift' and len(s.state['order'])==1
                             and not kwargs.get('clock_only')):
@@ -2123,7 +2139,7 @@ class SessionTests(unittest.TestCase):
                     s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
         def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False,measured_rearm=False,keep_loaded=False):
-            if solo_drift:
+            if solo_drift and track['id']=='1':
                 initial_bpm = 155 if solo_successor_drift else settled_opening_bpm
                 self.assertEqual((track['id'],deck,target,guarded_pitch),
                                  ('1',2,initial_bpm,not solo_successor_drift and control!='solo-flat-transient'))
@@ -2260,7 +2276,7 @@ class SessionTests(unittest.TestCase):
         def send(c,script):
             sent.append((script,now[0],copy.deepcopy(decks)))
             if script=='crossfader 0%':cross[0]=0
-            elif solo_successor_drift and script.startswith('pitch_lock ? nothing : deck 2 play ? nothing : deck 2 pitch '):
+            elif solo_successor_drift and script.startswith('fixture exact paused deck 2 pitch '):
                 self.assertFalse(decks[1]['playing'])
                 decks[1]['bpm'] = pool[1]['bpm'] * float(script.split()[-1].rstrip('%')) / 100
             elif short_exit_settle and script=='deck 1 master_tempo on':pass
@@ -2579,7 +2595,9 @@ class SessionTests(unittest.TestCase):
                 self.revision=revision;self.tracks=tracks;self.cache={};self.done=False;self.error=None
                 self.result=copy.deepcopy(full_report['tracks'][3 if changed_preload else 2:])
                 if solo_drift:
-                    self.result = copy.deepcopy(full_report['tracks'][1:2])
+                    ids = {track['id'] for track in tracks}
+                    ids &= {'1','2'} if successor_tail else {'1'}
+                    self.result = [row for row in copy.deepcopy(full_report['tracks']) if row['id'] in ids]
                 scan_jobs.append(self)
                 if metadata_recheck or shorter_exit:
                     wanted = {track['id'] for track in tracks}
@@ -3199,11 +3217,12 @@ class SessionTests(unittest.TestCase):
                     return
                 if solo_successor_drift:
                     pitch, = pitch_writes
-                    self.assertTrue(pitch.startswith('pitch_lock ? nothing : deck 2 play ? nothing : '))
+                    self.assertTrue(pitch.startswith('fixture exact paused deck 2 pitch '))
                     events = [event['kind'] for event in state['events']]
                     aligned,adopted = events.index('tempo-aligned'),events.index('queue-applied')
                     self.assertLess(adopted,aligned) if adopted_successor_drift else self.assertLess(aligned,adopted)
-                self.assertEqual([(row['from'],row['to']) for row in state['transitions']],[('0','1')])
+                expected_transitions = [('0','1'),('1','2')] if successor_tail else [('0','1')]
+                self.assertEqual([(row['from'],row['to']) for row in state['transitions']],expected_transitions)
                 self.assertEqual(state['transitions'][0]['tempoPlan']['toBpm'],settled_opening_bpm)
                 self.assertEqual(state['executionPlan']['tempoSchedule'][0]['toBpm'],155)
                 settlements = [event for event in state['events'] if event.get('stage')=='solo-opening-tempo-settled']

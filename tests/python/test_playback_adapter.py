@@ -1,6 +1,7 @@
 """Exercise the semantic playback contract without VirtualDJ scripts or OSC."""
 
 from contextlib import contextmanager
+import re
 from threading import Lock
 import time
 import unittest
@@ -71,6 +72,83 @@ class TestPlaybackBackend:
 
 
 class PlaybackAdapterTests(unittest.TestCase):
+    def test_native_successor_pitch_rejects_changes_at_dispatch_and_revokes_receipt(self):
+        from hyphy_engine.catalog import locator_digest
+        from hyphy_engine.virtualdj_playback import VirtualDJConnection
+
+        locator = '/music/Exact & verified.mp3'
+        original = {'get_beatpos':-.008,'get_time elapsed absolute':-4,
+                    'get_bpm':127.46810913085938,'get_bpm absolute':128.72154235839844,'pitch':49.5}
+        changes = {'unchanged':{},'load':{'locator':'/music/Other.mp3'},'seek':{'get_beatpos':4},
+                   'position':{'get_time elapsed absolute':0},'pitch':{'pitch':49.501},
+                   'bpm':{'get_bpm':127.5},'source-tempo':{'get_bpm absolute':128.8},
+                   'playing':{'playing':True},'linked':{'linked':True},'lost-receipt':{}}
+
+        for case,edit in changes.items():
+            with self.subTest(case=case):
+                class Peer:
+                    variables = {}
+                    pitch_writes = []
+                    attempts = []
+
+                    def send(self, script):
+                        marker,value = re.fullmatch(r"set_var '([^']+)' (\d+)",script).groups()
+                        self.variables[marker] = value
+
+                    def send_text(self, script, text):
+                        name, = re.fullmatch(r"set_var '([^']+)'",script).groups()
+                        self.variables[name] = text
+
+                    def query(self, script, kind):
+                        if script=='deck 2 get_filepath':
+                            return locator
+                        name, = re.fullmatch(r"get_var '([^']+)'",script).groups()
+                        return self.variables[name]
+
+                    def dispatch(self, script):
+                        self.attempts.append(script)
+                        self.assert_literal_operands(script)
+                        marker,ready = re.search(r"param_equal `get_var '([^']+)'` (\d+)",script).groups()
+                        if case=='lost-receipt':
+                            return  # No matching outcome ever arrived. Never replay this send.
+                        if self.variables[marker] != ready:
+                            return
+                        self.variables[marker] = str(int(ready)+2)
+                        slot, = re.search(r"param_equal `deck 2 get_filepath` `get_var '([^']+)'`",script).groups()
+                        values = {**original,'locator':locator,**edit}
+                        match = values['locator'] == self.variables[slot] and not (edit.get('playing') or edit.get('linked'))
+                        for verb in original:
+                            operand = re.search(rf'param_equal `deck 2 {re.escape(verb)}` ([-.\d]+)%? \?',script)
+                            match = float(operand[1]) == values[verb] and match
+                        if match:
+                            correction, = re.search(r'deck 2 pitch ([.\d]+)% &',script).groups()
+                            self.pitch_writes.append(float(correction))
+                            self.variables[marker] = str(int(ready)+1)
+
+                    def assert_literal_operands(self, script):
+                        for required in ('pitch_lock ? nothing','deck 2 play ? nothing','deck 4 play ? nothing'):
+                            if required not in script:
+                                raise AssertionError(f'Missing guard {required}')
+                        if locator in script or 'deck 1 pitch' in script:
+                            raise AssertionError('The pitch command exposed a locator or targeted the playing deck.')
+
+                peer = Peer()
+                native = VirtualDJConnection(peer)
+                scope = dict(beat=-.008,position_ms=-4,bpm=original['get_bpm'],pitch=.495,
+                             original_bpm=original['get_bpm absolute'],ratio=.98808735,dispatch=peer.dispatch)
+                if case == 'unchanged':
+                    native.guarded_successor_pitch(locator_digest(locator),4,**scope)
+                else:
+                    pattern = 'could not be confirmed' if case=='lost-receipt' else 'paused successor changed'
+                    with self.assertRaisesRegex(PlaybackError,pattern):
+                        native.guarded_successor_pitch(locator_digest(locator),4,**scope)
+                self.assertEqual(len(peer.attempts),1)
+                self.assertEqual(peer.pitch_writes,[98.808735] if case=='unchanged' else [])
+                self.assertEqual(list(peer.variables.values()),['0','0'])
+                if case=='unchanged':
+                    peer.dispatch(peer.attempts[0])  # A delayed duplicate cannot consume the revoked nonce.
+                    self.assertEqual(peer.pitch_writes,[98.808735])
+
     def test_virtualdj_pre_fader_read_is_independent_of_measured_transitions(self):
         from hyphy_engine.virtualdj_playback import VirtualDJConnection
 

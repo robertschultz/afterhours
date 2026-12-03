@@ -201,7 +201,7 @@ def plan_candidate(candidate):
 
     Native replay offsets, receipt details and the recording duration stay in
     the full report used by compile_plan; they are not model-selected controls.
-    No candidate, measurement precision or execution guard is discarded.
+    Keep the supplied measurement precision for every hosted choice.
     """
     return [([candidate[name].get(k) for k in ENERGY_COLUMNS]
              if isinstance(candidate.get(name),dict) else None)
@@ -209,11 +209,15 @@ def plan_candidate(candidate):
             for name in CUE_COLUMNS]
 
 
+def review_candidates(track):
+    return [cue for cue in track.get('cueCandidates',()) if not cue.get('bassMatchFromTrackId')]
+
+
 def plan_packet(report,seconds):
     tracks=[]
     for t in report['tracks']:
         tracks.append({**{k:t.get(k) for k in ('id','title','artist','bpm','camelot','genre','duration','variableTempo','limitations')},
-                       'cueCandidates':[plan_candidate(c) for c in t.get('cueCandidates',[])]})
+                       'cueCandidates':[plan_candidate(c) for c in review_candidates(t)]})
     return {'secondsBetweenEntries':seconds,'targetBpm':report.get('targetBpm'),
             'tempoPolicy':({'mode':'gradual outside overlaps','bpmPer16Bars':2,'maxChangePerTrack':4,
                             'maxPitchPercent':report.get('maxPitchPercent',8),'targets':report.get('tempoTargets'),
@@ -227,12 +231,13 @@ def plan_schema(report):
     """Constrain generation to exact recording/cue pairs before local validation."""
     schema=copy.deepcopy(PLAN_SCHEMA)
     tracks=report['tracks']
-    if not 2<=len(tracks)<=12 or any(not t.get('cueCandidates') for t in tracks):
+    available=[review_candidates(t) for t in tracks]
+    if not 2<=len(tracks)<=12 or any(not choices for choices in available):
         raise ValueError('Prepare measured cues for 2–12 tracks before planning; no request was sent.')
     schema['properties']['selections']['items']={'anyOf':[
         obj({'trackId':{'type':'string','enum':[t['id']]},
-             'candidateId':{'type':'string','enum':[c['id'] for c in t['cueCandidates']]},
-             'reason':STR}) for t in tracks]}
+             'candidateId':{'type':'string','enum':[c['id'] for c in choices]},
+             'reason':STR}) for t,choices in zip(tracks,available,strict=True)]}
     transitions=[]
     for a,b in zip(tracks,tracks[1:]):
         properties=copy.deepcopy(PLAN_SCHEMA['properties']['transitions']['items']['properties'])
@@ -243,7 +248,7 @@ def plan_schema(report):
     return schema
 
 
-def validate_plan(result,report,seconds):
+def validate_plan(result,report,seconds,*,hosted=False):
     from hyphy_engine.cue_planner import compile_plan
     if not isinstance(result,dict) or set(result)!=set(PLAN_SCHEMA['properties']):
         raise ValueError('AI plan had an invalid structure. No changes were applied.')
@@ -267,6 +272,10 @@ def validate_plan(result,report,seconds):
         if result['selections'] or result['transitions'] or not missing:
             raise ValueError('A held AI plan must explain its missing evidence and contain no executable cues.')
     else:
+        if hosted:
+            allowed = {track['id']:{cue['id'] for cue in review_candidates(track)} for track in report['tracks']}
+            if any(row['candidateId'] not in allowed.get(row['trackId'],()) for row in result['selections']):
+                raise ValueError('AI chose a cue outside the supplied review choices. No changes were applied.')
         compile_plan(enriched,report,report['tracks'],seconds)
     return enriched
 
@@ -303,7 +312,7 @@ def plan(report,seconds,approved=False,opener=urlopen,direction=None,standing_st
     if data.get('status')!='completed':raise ValueError('AI plan was incomplete. No changes were applied.')
     result_text=''.join(c.get('text','') for item in data.get('output',[]) if item.get('type')=='message'
                        for c in item.get('content',[]) if c.get('type')=='output_text')
-    try:result=validate_plan(json.loads(result_text),report,seconds)
+    try:result=validate_plan(json.loads(result_text),report,seconds,hosted=True)
     except (json.JSONDecodeError,TypeError):raise ValueError('AI plan could not be validated.') from None
     return {**result,'status':'reviewed','appliedToPlayback':False,
             'usage':{k:data.get('usage',{}).get(k) for k in ('input_tokens','output_tokens','total_tokens')},

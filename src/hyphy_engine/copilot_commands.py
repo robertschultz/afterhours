@@ -220,11 +220,12 @@ def _outro_bars(candidate, blend):
     return math.floor((min(span, candidate['maxBlendBeats']) - blend + 1e-4) / 4)
 
 
-def verified_outro(candidates, earliest, target, blend, *, allow_bar_shift, latest_beat=None):
+def verified_outro(candidates, earliest, target, blend, *, allow_bar_shift, latest_beat=None, selected_cue_id=None):
     """Choose a replayed exit whose measured span fits the full blend."""
     valid = []
     for candidate in candidates:
-        if candidate.get('replayVerified') is not True or candidate['maxBlendBeats'] < blend:
+        if (candidate.get('replayVerified') is not True or candidate['maxBlendBeats'] < blend
+                or candidate.get('bassMatchFromTrackId') and candidate['id'] != selected_cue_id):
             continue
         exit_beat = candidate['exitBeat']
         if not allow_bar_shift:
@@ -297,7 +298,7 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         target = entry['entryBeat'] + (entry_interval - elapsed_loop_seconds) * current['bpm'] / 60
     selected = verified_outro(source.get('cueCandidates', []), earliest, target, 0 if final else fade_beats+dispatch_slack_beats,
                               allow_bar_shift=not final and (entry_interval is not None or continuation or allow_bar_shift),
-                              latest_beat=latest_beat)
+                              latest_beat=latest_beat, selected_cue_id=cue['id'])
     window = cue_planner.execution_window(selected, position, fade_beats, final)
     window.update(entryBeat=entry['entryBeat'], entrySeconds=entry['entrySeconds'],
                   segmentBeats=window['endBeat']-entry['entryBeat'],
@@ -358,7 +359,8 @@ def continuation_runway(analysis, current):
         return 0
     source = next((row for row in (analysis or {}).get('tracks', []) if row['id'] == current.get('id')), {})
     exits = [cue['exitBeat'] + bars * 4 for cue in source.get('cueCandidates', [])
-             if cue.get('replayVerified') is True and (bars := _outro_bars(cue, 8)) >= 0]
+             if cue.get('replayVerified') is True and not cue.get('bassMatchFromTrackId')
+             and (bars := _outro_bars(cue, 8)) >= 0]
     # Keep the same eight-beat native readback lead required by retime().
     return max(0, (max(exits, default=position) - position - HANDOFF_LEAD_BEATS) * 60 / bpm)
 

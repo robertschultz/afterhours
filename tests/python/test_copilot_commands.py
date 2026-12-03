@@ -177,6 +177,21 @@ class CopilotControlTests(unittest.TestCase):
         self.assertEqual(opening['entryBeat'], 0)
         self.assertEqual(opening['mixAtBeat'], 144)
 
+    def test_retime_avoids_generic_donation_from_a_paired_bass_cue(self):
+        s=running()
+        current=copy.deepcopy(s.state['telemetry']['decks'][0])
+        current['beatPosition']=140
+        plan=s.state['executionPlan']
+        paired={**plan['selections'][0],'id':'paired-cue','bassMatchFromTrackId':'exact-predecessor',
+                'exitBeat':192,'exitSeconds':192*60/155,'endBeat':224,'endSeconds':224*60/155}
+        s.state['analysis']['tracks'][0]['cueCandidates'].append(paired)
+        with self.assertRaisesRegex(ValueError,'No verified'):
+            cc.retime(s.snapshot(),current,32)
+        plan['selections'][0]=paired
+        window=cc.retime(s.snapshot(),current,32)
+        self.assertEqual(window['candidateId'],'paired-cue')
+        self.assertEqual(window['entryBeat'],paired['entryBeat'])
+
     def test_alternating_cadence_counts_incoming_loop_time(self):
         session = running()
         original = session.state['executionPlan']['selections'][0]

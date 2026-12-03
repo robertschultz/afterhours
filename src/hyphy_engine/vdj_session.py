@@ -4037,7 +4037,7 @@ class DJSession:
             self.update(analysis=None, aiReview=None, executionPlan=None, preparationSelection=None,
                         secondsPerTrack=snapshot['secondsPerTrack'],
                         entryCadence=None, entryCadenceAnchor=0, entryCadenceRevision=None)
-            checked=[];candidates={};skipped=[]
+            checked=[];candidates={};skipped=[];bass_alternatives={}
             def omit(track,exc,code):
                 if code!=PREVIEW_ONLY:self.availability.record(track['id'],code,str(exc))
                 if not snapshot.get('setlist',{}).get('allowReorder',True) or snapshot.get('setlist',{}).get('lockedIds'):
@@ -4069,12 +4069,19 @@ class DJSession:
                     self.update(message=f'Preparing detailed waveform · {track["title"]}. Audio stays paused.')
                     self._scan_waveform(client, checked_track, evidence)
                 self.update(message=f'Mapping musical entry and exit candidates · {track["title"]}. Audio stays paused.')
+                options = {'timed':True} if entry_cadence else {}
+                if not entry_cadence and snapshot['secondsPerTrack']>=dj_settings.MIX_CADENCE_SECONDS['measured'] and checked:
+                    prior_id = checked[-1]['id']
+                    options['bass_predecessor'] = (prior_id, candidates[prior_id])
                 try:
                     candidates[track['id']]=self.measure_cues(client,checked_track,evidence,
                         checked[0]['bpm'] if checked else checked_track['bpm'],snapshot['secondsPerTrack'],
-                        **({'timed': True} if entry_cadence else {}))
+                        **options)
                 except cue_planner.LimitedAudio as exc:
                     omit(track,exc,'limited-decoded-audio');continue
+                measured = candidates[track['id']]
+                if measured and measured[-1].get('bassMatchFromTrackId'):
+                    bass_alternatives[track['id']] = measured.pop()
                 checked.append(checked_track)
                 self.availability.verified(track['id'])
             if len(checked)<2:
@@ -4084,6 +4091,9 @@ class DJSession:
                 targets=[r for r in targets if r['trackId'] in {t['id'] for t in checked}]
             validate_order([t['id'] for t in checked],checked,snapshot.get('maxTempoShift',8),snapshot['secondsPerTrack'],targets)
             report=self._analysis_report(checked)
+            for row in report['tracks']:
+                if row['id'] in bass_alternatives:
+                    row['bassCueAlternative']=bass_alternatives[row['id']]
             original={t['id']:t for t in order}
             if any(abs(a['bpm']/original[a['id']]['bpm']-1)>.02 or a.get('camelot')!=original[a['id']].get('camelot') for a in checked):
                 # Every cue above already uses this measured metadata. The
@@ -4194,9 +4204,14 @@ class DJSession:
             if authorize:authorize()
             result=(ai_mix.plan(report,snapshot['secondsPerTrack'],approved=True,direction=snapshot.get('agentDirection'),standing_style=standing_style)
                     if report.get('cueVersion') else ai_mix.review(report,snapshot['secondsPerTrack'],approved=True))
+            revised_report=report
+            if any(row.get('bassCueAlternative') for row in report['tracks']):
+                revised_report,result=cue_planner.prefer_supported_bass_cues(
+                    result,report,snapshot['order'],snapshot['secondsPerTrack'],snapshot['mixStyle'])
             self.check()
             if confirm_authorization:confirm_authorization()
-            self.update(aiReview=result,executionPlan=None,phase='ready',message='AI plan ready to inspect and apply.' if result.get('decision')=='propose' else 'AI review complete. Check its findings before another trial.')
+            self.update(analysis=revised_report,aiReview=result,executionPlan=None,phase='ready',
+                        message='AI plan ready to inspect and apply.' if result.get('decision')=='propose' else 'AI review complete. Check its findings before another trial.')
             self.event('AI plan saved. Apply it to prepare the selected cues; audio remains paused.','ai-review')
         self._launch(work,'reviewing')
         return self.snapshot()
@@ -4251,7 +4266,8 @@ class DJSession:
         return observed
 
     def measure_cues(self,client,track,evidence,target_bpm,seconds,deck=1,isolated=None, *, timed=False,
-                     first_successor_cadence=None,solo_opening_cadence=None,reserve_midtrack_outros=False):
+                     first_successor_cadence=None,solo_opening_cadence=None,reserve_midtrack_outros=False,
+                     bass_predecessor=None):
         isolated=deck in (3,4) if isolated is None else isolated is True
         if deck not in ((1,2,3,4) if isolated else (1,)):raise ValueError('Cue analysis uses paused deck A or an isolated spare deck.')
         if solo_opening_cadence is not None and (not isolated or not timed or first_successor_cadence is not None):
@@ -4435,6 +4451,21 @@ class DJSession:
                 if first_successor_cadence is not None and len(result)==cue_planner.FIRST_SUCCESSOR_CUE_LIMIT:
                     break
             if result:
+                if bass_predecessor and not isolated and not timed and evidence.get('variableTempo') is False:
+                    prior_id, previous = bass_predecessor
+                    probe = cue_planner.bass_entry_probe(evidence,rows,anchor,anchor_time,track['bpm'],
+                                                        target_bpm,seconds,span,previous,result)
+                    if probe:
+                        offset, alternative, baseline = probe
+                        try:cue = measure_candidate(offset,alternative,replay_exit=True)
+                        except OptionalCueReadUnavailable:
+                            guard()
+                            cue = None
+                        if cue is not None:
+                            gap=min(cue_planner.supported_bass_gap(old,cue) for old in previous)
+                            if gap+cue_planner.BASS_CUE_IMPROVEMENT_DB <= baseline:
+                                cue['bassMatchFromTrackId']=prior_id
+                                result.append(cue)
                 if midtrack_offsets := policy.get('midtrackOffsets'):
                     with optional_budget() as allowed:
                         if allowed:

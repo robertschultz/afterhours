@@ -57,13 +57,15 @@ def fit_terminal_departure(snapshot, successor, fade_beats):
         return row,None
     low = max(tail['bpm']*(1-ratio),native*(1-ratio))
     high = min(tail['bpm']*(1+ratio),native*(1+ratio))
-    if low>high:
+    if high-low<2e-6:
         raise ValueError('These exact recordings have no common tempo within the pitch limit.')
-    # Leave the target inside the shared range after six-decimal rounding.
+    # The native pitch guard compares the ratio strictly. Keep the target
+    # inward from either limit rather than rounding to exactly ±8 percent.
+    margin = min(.001,(high-low)/2)
     if base>high:
-        target = math.floor(min(high,base-.021)*1e6)/1e6
+        target = math.floor(min(high-margin,base-.021)*1e6)/1e6
     else:
-        target = math.ceil(max(low,base+.021)*1e6)/1e6
+        target = math.ceil(max(low+margin,base+.021)*1e6)/1e6
     if not low-1e-6<=target<=high+1e-6 or abs(target-base)>tempo_planner.MAX_CHANGE:
         raise ValueError('The required playlist tempo change exceeds the bounded solo ramp.')
     beats = tempo_planner.required_ramp_beats(target-base)

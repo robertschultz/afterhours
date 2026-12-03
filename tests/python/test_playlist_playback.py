@@ -748,7 +748,8 @@ class PlaylistPlaybackTests(unittest.TestCase):
                 self.assertEqual(plan['tempoSchedule'][:boundary],old['tempoSchedule'][:boundary])
                 row = plan['tempoSchedule'][boundary]
                 self.assertEqual(row['fromBpm'],127.000885)
-                self.assertAlmostEqual(row['toBpm'],126.36,places=5)
+                self.assertAlmostEqual(row['toBpm'],126.359,places=5)
+                self.assertLess(abs(row['toBpm']/records[-1]['bpm']-1),.08)
                 self.assertEqual(row['durationBeats'],24)
                 if later:
                     self.assertEqual(plan['selections'][boundary]['exitBeat'],96.)

@@ -71,6 +71,7 @@ _UNSET_ENTRY_CADENCE = object()
 _VOICE_STOP_PLAYBACK_CHANGED = object()
 VOICE_STOP_EVIDENCE_SECONDS = .15
 MIXER_ARM_DIAGNOSTIC_MAX_AGE = 2
+MAX_TIMED_OVERLAP_SAMPLES = 96
 CUE_DURATION_MATCH_SECONDS = .05
 PAUSED_CUE_WITNESS_SECONDS = .003
 PAUSED_CUE_WITNESS_BEATS = .02
@@ -8338,22 +8339,22 @@ class DJSession:
                             if not (self.matches_recording(client,track,active)
                                     and self.matches_recording(client,expected,incoming)
                                     and healthy_overlap_route()):
-                                return None
+                                return 'route-unverified', None
                             sampled_at = time.time()
                             outgoing_level = number(self.read(client,'signal_level',active),0,1)
                             incoming_level = number(self.read(client,'signal_level',incoming),0,1)
                             if not healthy_overlap_route():
-                                return None
+                                return 'route-unverified', None
                             beat_at = time.monotonic()
                             beat = number(self.read(client,'beat_position',active),-10000,100000)
                             prove_pair(None,require_master=False,check_roster=True)
                             after_fader = number(self.read(client,'crossfader'),0,1)
                         if not self.lock.acquire(blocking=False):
-                            return None
+                            return 'authority-unverified', None
                         try:
                             require_short_retry_scope('final routed overlap')
                             if time.monotonic()>=cutoff:
-                                return None
+                                return 'read-deadline', None
                         finally:
                             self.lock.release()
                         direction = stage['end']-stage['hold']
@@ -8363,8 +8364,8 @@ class DJSession:
                         if (not .05<after_fader<.95 or (after_fader-fader)*direction<0
                                 or not start_beat<beat<start_beat+SHORT_EQ_FINAL_BEATS or abs(beat-projected)>.30
                                 or (previous and beat<=previous[-1]['outgoingBeat'])):
-                            return None
-                        return {'outgoingDeck':active,'incomingDeck':incoming,'outgoingId':track['id'],
+                            return 'position-unverified', None
+                        return 'sampled', {'outgoingDeck':active,'incomingDeck':incoming,'outgoingId':track['id'],
                                 'incomingId':expected['id'],'meter':'signal_level','outgoingLevel':outgoing_level,
                                 'incomingLevel':incoming_level,'faderBefore':fader,'crossfader':after_fader,
                                 'outgoingBeat':beat,'sampledAt':sampled_at,'readCompletedAt':time.time()}
@@ -8379,6 +8380,7 @@ class DJSession:
                         stage['endpointReadRetries'] = 0
                         stage['outgoingTreble'] = {'status':'unverified'}
                         stage['finalOverlapSamples'] = []
+                        overlap_windows = stage['finalOverlapWindows'] = ['not-observed', 'not-observed']
                         overlap_attempted = set()
                         treble_attempted = False
                         retry_master = None
@@ -8463,14 +8465,25 @@ class DJSession:
                             if callable(native_budget) and .05<fader<.95:
                                 overlap_cutoff = min(next_poll-.005,time.monotonic()+.055,arrival-.08)
                                 for point, (low,high) in enumerate(((.18,.36),(.40,.64))):
-                                    if point in overlap_attempted or not low<=travel<=high or time.monotonic()>=overlap_cutoff:
+                                    if point in overlap_attempted or not low<=travel<=high:
+                                        continue
+                                    if time.monotonic()>=overlap_cutoff:
+                                        overlap_windows[point] = 'budget-unavailable'
                                         continue
                                     overlap_attempted.add(point)
                                     sampled_overlap = True
                                     try:
-                                        sample = observe_final_overlap(stage,fader,overlap_cutoff)
+                                        status, sample = observe_final_overlap(stage,fader,overlap_cutoff)
+                                    except (PlaybackReadTimeout,BridgeDeadlineReached):
+                                        overlap_windows[point] = 'read-deadline'
+                                        continue
+                                    except MixerControlChanged:
+                                        overlap_windows[point] = 'route-or-authority-unverified'
+                                        continue
                                     except (BridgeError,OSError,ValueError):
+                                        overlap_windows[point] = 'read-unverified'
                                         continue  # Keep incomplete evidence out of the verified receipt.
+                                    overlap_windows[point] = status
                                     if sample is not None:
                                         stage['finalOverlapSamples'].append(sample)
                             remaining = settle_by-time.monotonic()
@@ -8553,6 +8566,8 @@ class DJSession:
                 evidence = {'from': track['id'], 'to': expected['id'], 'at': dispatch_at, 'samples': [],
                             'timing': copy.deepcopy(window), 'observedStartBeat':observed_start_beat,
                             'incomingCueBeat':entries[incoming], 'recipe':recipe, 'mixerSamples':[]}
+                if self.native_analysis:
+                    evidence['samplePair'] = {'outgoingDeck':active,'incomingDeck':incoming,'meter':'signal_level'}
                 if self.handoff.play_receipt is not None:
                     evidence['playConfirmedAt'] = self.handoff.play_confirmed_at
                 if loop_strategy == 'incoming':
@@ -8813,10 +8828,14 @@ class DJSession:
                         raw_delta = abs(a['phase']-b['phase'])
                         phase_elapsed = b.get('phaseClock', 0) - a.get('phaseClock', 0)
                         delta = (a['phase'] + phase_elapsed*a['bpm']/60 - b['phase']) % 1
-                        evidence['samples'].append({'bpmA': a['bpm'], 'bpmB': b['bpm'],
+                        sample = {'bpmA': a['bpm'], 'bpmB': b['bpm'],
                             'phaseDifference': min(delta,1-delta), 'rawPhaseDifference': min(raw_delta,1-raw_delta),
                             'phaseReadOffsetSeconds': phase_elapsed, 'syncA':a['sync'],'syncB':b['sync'],
-                            'crossfader':t['crossfader'], 'levelA':a['level'],'levelB':b['level']})
+                            'crossfader':t['crossfader'], 'levelA':a['level'],'levelB':b['level']}
+                        if self.native_analysis and len(evidence['samples'])<MAX_TIMED_OVERLAP_SAMPLES:
+                            sample['sampledAt'] = t.get('sampledAt')
+                            sample['outgoingBeat'] = t['decks'][active-1]['beatPosition']
+                        evidence['samples'].append(sample)
                     if 'loop' in evidence:
                         outgoing_beat = t['decks'][active-1]['beatPosition']
                         if last_outgoing_beat is not None and outgoing_beat < last_outgoing_beat - 1:

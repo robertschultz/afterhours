@@ -426,6 +426,25 @@ class MixerTests(unittest.TestCase):
         self.assertTrue(any('hyphy_engine_in_mid' in script for script in sent))
         self.assertFalse(any('stem ' in script for script in sent))
 
+    def test_short_timed_rolling_prefers_guarded_eq_even_when_stems_are_ready(self):
+        for guarded, expected in ((True, 'frequency-eq'), (False, 'stems')):
+            with self.subTest(guarded=guarded):
+                mixer, values, sent = self.mixer(stems=True)
+                recipe = {**transition_recipe(track(),track()), 'fadeBeats':8}
+                client = SimpleNamespace(supports_pre_fader_signal=True,supports_source_signal=False)
+                before = values[1].copy()
+                mixer.arm(client,1,2,recipe,guarded_short=guarded)
+                self.assertEqual(recipe['leadControl'],expected)
+                self.assertEqual(values[1],before)
+                if expected=='frequency-eq':
+                    self.assertEqual(values[2]['eq_mid_freq'],0)
+                    self.assertTrue(all(values[2][name]==.5 for name in LEAD_CONTROLS))
+                    self.assertFalse(any('stem ' in action for action in sent))
+                    self.assertIn('routed overlap checks',recipe['leadControlNote'])
+                else:
+                    self.assertEqual(values[2]['eq_mid_freq'],.5)
+                    self.assertTrue(all(values[2][name]==0 for name in LEAD_CONTROLS))
+
     def test_stem_loss_before_play_rearms_only_the_silent_deck_for_eq(self):
         mixer,values,sent=self.mixer()
         recipe=transition_recipe(track(),track())

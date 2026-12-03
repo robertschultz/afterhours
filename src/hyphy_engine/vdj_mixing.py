@@ -810,7 +810,7 @@ class TransitionMixer(PlaybackAutomation):
             raise BridgeError('Mixer setting was not confirmed; it was not replayed.')
         return actual
 
-    def arm(self, client, outgoing, incoming, recipe):
+    def arm(self, client, outgoing, incoming, recipe, *, guarded_short=False):
         self.arm_readback = None
         self.short_midrange_dispatch = None
         if as_bool(self.read_field(client, 'playing', incoming)):
@@ -828,14 +828,20 @@ class TransitionMixer(PlaybackAutomation):
         incoming_controls=self.read(client,incoming)
         if any(abs(incoming_controls[k]-.5)>.025 for k in self.lead_controls(client)):
             raise BridgeError('Incoming vocal/instrument controls changed; restore them before preparing a mix.')
-        ready={d:self.stems_ready(client,d) for d in (outgoing,incoming)}
-        self.lead_mode='stems' if all(ready.values()) else 'frequency-eq'
+        band_meter = self.band_meter(client)
+        self.band_profile = band_profile_for_recipe(recipe) if band_meter else None
+        # Prepared stem controls alone do not verify an audible overlap. The
+        # short guarded path checks both routed decks before releasing the mix.
+        stems = not guarded_short and all(self.stems_ready(client, deck) for deck in (outgoing,incoming))
+        self.lead_mode = 'stems' if stems else 'frequency-eq'
+        if guarded_short:
+            note = 'Short rolling handoff uses frequency EQ with routed overlap checks.'
+        elif stems:
+            note = 'Native vocal and instrument handoff; phrase boundaries remain unverified.'
+        else:
+            note = 'High-quality stems not ready; midrange EQ reduces overlap but cannot isolate vocals.'
         # Record the actual control path in the reusable session evidence.
-        recipe.update(leadPolicy=LEAD_POLICY,tonalOverlap=False,leadControl=self.lead_mode,
-                      leadControlNote=('Native vocal and instrument handoff; phrase boundaries remain unverified.'
-                                       if self.lead_mode=='stems' else
-                                       'High-quality stems not ready; midrange EQ reduces overlap but cannot isolate vocals.'))
-        self.band_profile = band_profile_for_recipe(recipe) if self.band_meter(client) else None
+        recipe.update(leadPolicy=LEAD_POLICY,tonalOverlap=False,leadControl=self.lead_mode,leadControlNote=note)
         if 'bandProfile' in recipe:
             recipe['bandProfileStatus'] = 'armed' if self.band_profile else 'fixed-fallback'
         entry_level = recipe['entryLevel']

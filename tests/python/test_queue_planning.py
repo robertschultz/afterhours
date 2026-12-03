@@ -2539,7 +2539,7 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertIsNone(page.genre_page_unavailable)
         self.assertEqual(session.state['phase'],'playing')
 
-    def exhausted_explicit_genre_tail(self, *, penultimate=False, request=None):
+    def exhausted_explicit_genre_tail(self, *, penultimate=False, request=None, cadence=None):
         session = self.session
         rows = [{**track(key),'artist':artist,'genre':genre,'duration':300,
                  'catalog':{'provider':provider,'track_id':str(number)},
@@ -2554,6 +2554,8 @@ class QueuePlanningTests(unittest.TestCase):
         rows[0]['label'] = 'Opener Label'
         rows[1]['label'] = 'Current Label'
         native = self.timed_set(['a','b'],rows=rows,seen=[],index=0 if penultimate else 1)
+        if cadence is not None:
+            session.update(entryCadence=cadence)
         session.update(curatorOpeningGenres=['funky house'],mixStyle='phrase',analysis={'tracks':[
             {'id':native['b']['id'],'duration':300,'cueCandidates':[
                 {'exitBeat':400,'endBeat':432,'maxBlendBeats':32,'replayVerified':True}]}]})
@@ -2597,11 +2599,11 @@ class QueuePlanningTests(unittest.TestCase):
         return roller,native,page
 
     @contextmanager
-    def exhausted_genre_archive(self):
+    def exhausted_genre_archive(self, *, cadence=None, current_frame=None):
         session = self.session
-        roller,native,page = self.exhausted_explicit_genre_tail(request='Play a funky house set')
+        roller,native,page = self.exhausted_explicit_genre_tail(request='Play a funky house set', cadence=cadence)
         current = {'deck':2,'id':native['b']['id'],'position':98,'beatPosition':200,'bpm':125,
-                   'playing':True,'loaded':True}
+                   'playing':True,'loaded':True,**(current_frame or {})}
         retired = {'deck':1,'id':native['a']['id'],'playing':False,'loaded':True}
         session.update(telemetry={'sampledAt':time.time(),'crossfader':1,'decks':[retired,current]})
         clock = [10.]
@@ -2745,6 +2747,175 @@ class QueuePlanningTests(unittest.TestCase):
             self.assertEqual(child.exact_preparation.value_for(native['c']['engine']['selection_id']),'netsearch://bp3')
             self.assertEqual(session.state['queuedUpdate']['status'],'analyzing')
             self.assertEqual([row['id'] for row in session.state['order']],[native[key]['id'] for key in 'ab'])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_archive_tail_replay_keeps_program_playing_until_verified_successor_adoption(self):
+        for outcome in ('recover', 'different-root', 'operator-takeover'):
+            with self.subTest(outcome=outcome):
+                self.setUp()
+                # The original cue has just passed, but the browser pages
+                # finished empty with replay-verified exits still ahead.
+                frame = {'beatPosition':80.77, 'position':40.78, 'controls':{'durationMs':197320}}
+                with self.exhausted_genre_archive(cadence=[30, 60], current_frame=frame) as replay:
+                    self.replay_archive_tail(*replay, outcome)
+
+    def replay_archive_tail(self, roller, native, current, clock, outcome):
+        from copy import deepcopy
+        from hyphy_engine import copilot_commands, cue_planner
+        from hyphy_engine.record_crate import RecordCrate
+        from test_analysis_cleanup import CleanupPeer
+        from test_cue_planner import fixture
+
+        session = self.session
+        session.crate.close()
+        session.crate = RecordCrate()
+        self.addCleanup(session.crate.close)
+        peer = CleanupPeer()
+        features, report, review = fixture(2)
+        digests = {}
+        for row, track in zip(report['tracks'], (native['a'], native['b']), strict=True):
+            row.update(track)
+            digest = track['engine']['selection_id']
+            digests[digest] = digest
+            row.update(duration=197.32, energyMap={'coverage':1, 'reportDigest':digest},
+                       points=[{'label':'realEnd', 'seconds':197.32}])
+            original = row['cueCandidates'][0]
+            exits = (80, 96, 112, 128, 144, 160, 176, 192, 272, 336)
+            row['cueCandidates'] = []
+            for exit_beat in exits:
+                entry = exit_beat - 64
+                row['cueCandidates'].append({
+                    **original, 'id':f'fixture-cue-{exit_beat}', 'entryBeat':entry, 'entrySeconds':entry*.48,
+                    'introEndSeconds':(entry+32)*.48, 'exitBeat':exit_beat, 'exitSeconds':exit_beat*.48,
+                    'endBeat':exit_beat+32, 'endSeconds':(exit_beat+32)*.48,
+                })
+        report['targetBpm'] = 125
+        review['selections'] = [
+            {'trackId':track['id'], 'candidateId':'fixture-cue-80', 'reason':'Measured fixture cue.'}
+            for track in report['tracks']
+        ]
+        review['transitions'] = [{
+            **review['transitions'][0], 'fromId':native['a']['id'], 'toId':native['b']['id'],
+            'blendBeats':8,
+        }]
+        review['secondsBetweenEntries'] = 30
+        old_order = deepcopy(session.state['order'])
+        existing_plan = session.state['executionPlan']
+        existing_plan['selections'] = [
+            {'trackId':track['id'], **track['cueCandidates'][0]} for track in report['tracks']
+        ]
+        session.update(analysis=report, aiReview=review)
+        old_entry = deepcopy(existing_plan['selections'][1])
+        held_beat, held_position = current['beatPosition'], current['position']
+        self.assertGreater(held_beat, old_entry['exitBeat'])
+        interval = session.state['entryCadence'][1]
+        self.assertLess((current['beatPosition']-old_entry['entryBeat'])*60/current['bpm'], interval)
+        self.assertEqual(session.final_preparation_runway(native['b'], 1, current), 0)
+        runway = min(session.recording_preparation_runway(native['b']['id'], current),
+                     copilot_commands.continuation_runway(report, current))
+        self.assertGreater(runway, 120)
+        self.assertNotIn(native['c']['id'], [row['id'] for row in session.state['candidates']])
+        session.crate.upsert({**native['c'], 'playback_verified':True}, source='analysis', analysis='analyzed')
+        curator = HyphyCuratorRefill(enabled=True, clock=lambda:clock[0], artist_relations=Mock())
+        roller.hyphy_curator = curator
+        peer.values['deck 2 play'] = True
+        root = session.folder
+        # No live decoder or provider is consulted. The worker still claims its
+        # spare, validates exact identity and binds the cue report to a new scan.
+        lead = native['c']
+        exact = lead['engine']['selection_id']
+        locator = 'netsearch://bp3'
+        fresh_digest = 'f'*64
+        archived = {**lead, 'duration':197.32, 'energyMap':{'coverage':1, 'reportDigest':'a'*64},
+                    'points':[{'label':'realEnd', 'seconds':197.32}]}
+        measured = {**archived, 'energyMap':{'coverage':1, 'reportDigest':fresh_digest}}
+        digests[exact] = fresh_digest
+        successor_cues = deepcopy(report['tracks'][0]['cueCandidates'])
+
+        def claim(client, deck, command, *, dispatch):
+            self.assertEqual(deck, 3)
+            self.assertFalse(client.values['deck 3 loaded'])
+            return dispatch(command), True
+
+        def load(client, deck, handle, digest, folder, target, *, dispatch, **options):
+            self.assertEqual((deck, digest, folder), (3, exact, root['id']))
+            self.assertEqual(handle.value_for(digest), locator)
+            self.assertTrue(options['require_empty'])
+            dispatch('deck 3 load fixture')
+            client.values.update({'deck 3 loaded':True, 'deck 3 get_filepath':locator})
+
+        def analyze(helper, client, row, deck, **options):
+            helper.load(client, row, deck)
+            return lead
+
+        def scan(client, row, sound_end, *, deck, isolated, **options):
+            self.assertEqual((deck, isolated, row['id'], sound_end), (3, True, lead['id'], 197.32))
+            self.assertEqual(client.query('deck 3 volume'), 0)
+            self.assertEqual(client.query('deck 3 get_filepath', 'text'), locator)
+            return {'reportDigest':fresh_digest}
+
+        with (patch.object(session, 'discover_more') as search,
+              patch.object(session.catalog, 'folder', return_value=root),
+              patch.object(session.loader, 'paused_target', return_value=object()),
+              patch.object(session.loader, 'dispatch_restored', side_effect=load),
+              patch('hyphy_engine.background_analysis.dispatch_empty_spare', side_effect=claim),
+              patch('hyphy_engine.background_analysis.track_analysis',
+                    side_effect=[{'tracks':[archived]}, {'tracks':[measured]}]),
+              patch('hyphy_engine.background_analysis.scan_track', side_effect=scan) as decoded,
+              patch.object(DJSession, 'analyze_deck', autospec=True, side_effect=analyze),
+              patch.object(DJSession, 'measure_cues', return_value=successor_cues) as cues,
+              patch.object(cue_planner, 'read_scan', side_effect=lambda key:({'features':features},digests[key]))):
+            roller.tick_explicit_genre_tail(session, current, 0, lookahead_seconds=0, tail_runway=runway)
+            lookup = curator.archive_native_lookup
+            self.assertEqual([row['id'] for _,row in lookup.future.result(timeout=2)], [lead['id']])
+            clock[0] += .2
+            roller.tick_explicit_genre_tail(session, current, 0, lookahead_seconds=0, tail_runway=runway)
+            pending = session.state['queuedUpdate']
+            self.assertEqual(pending['rollingTrackId'], lead['id'])
+            self.assertEqual(pending['status'], 'needs-analysis')
+            self.assertIsNone(session.adopt_queue(1, expected_revision=pending['id']))
+            # Keep advancing Deck B while servicing the real spare mailbox.
+            started = time.monotonic()
+            while session.state['queuedUpdate']['status'] in ('needs-analysis', 'analyzing'):
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, 3, session.state.get('backgroundAnalysis'))
+                current.update(position=held_position+elapsed, beatPosition=held_beat+elapsed*current['bpm']/60)
+                session.service_background(peer, runway-elapsed)
+                time.sleep(.003)
+            prepared = session.state['queuedUpdate']
+            self.assertEqual(prepared['status'], 'ready', prepared.get('error'))
+            self.assertEqual(session.state['order'], old_order)
+            self.assertEqual(prepared['prepared']['analysis']['tracks'][-1]['energyMap']['reportDigest'],
+                             fresh_digest)
+            decoded.assert_called_once()
+            cues.assert_called_once()
+            self.assertEqual(cues.call_args.kwargs['deck'], 3)
+            self.assertTrue(cues.call_args.kwargs['isolated'])
+            search.assert_not_called()
+            if outcome == 'different-root':
+                session.folder = {'id':locator_digest('another fixture root')}
+            elif outcome == 'operator-takeover':
+                session.state['copilot']['mode'] = 'off'
+            adopted = session.adopt_queue(1, expected_revision=pending['id'])
+        if outcome == 'recover':
+            order, plan = adopted
+            self.assertEqual(order[:2], old_order)
+            self.assertEqual(order[-1]['id'], lead['id'])
+            self.assertEqual(session.state['lastQueueApplication']['queueRevision'], pending['id'])
+            window = copilot_commands.retime(session.snapshot(), current, plan['transitions'][1]['fadeBeats'],
+                                             entry_interval=interval, actual_entry=old_entry, continuation=True)
+            self.assertGreater(window['mixAtBeat'], current['beatPosition'])
+            self.assertEqual(window['entryBeat'], old_entry['entryBeat'])
+            self.assertLessEqual(abs(window['plannedEntryInterval']-interval), 2)
+        else:
+            self.assertIsNone(adopted)
+            self.assertEqual(session.state['order'], old_order)
+        self.assertTrue(peer.values['deck 2 play'])
+        self.assertFalse(peer.values['deck 3 loaded'])
+        self.assertGreater(current['beatPosition'], held_beat)
+        self.assertEqual(peer.commands.count('deck 3 load fixture'), 1)
+        self.assertTrue(all(command.startswith('deck 3 ') for command in peer.commands))
+        self.assertNotIn('deck 3 play', peer.commands)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_spent_archive_allows_normal_queue_tick_without_reopening_the_catalog_retry(self):

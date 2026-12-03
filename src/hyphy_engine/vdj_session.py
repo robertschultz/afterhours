@@ -7447,13 +7447,19 @@ class DJSession:
                                                -deck_rotation.crossfader_end(active))>.02):
                                     raise MixerControlChanged('The measured playing pair changed. No Play was sent.')
                                 self.require_band_spares_paused(client,band_pair,physical_decks)
+                                sampled_at = time.monotonic()
                                 beat = number(self.read(client,'beat_position',active),-10000,100000)
                                 if not goal-.1<=beat<=goal+1:
                                     raise MixerControlChanged('The measured Play window expired. No Play was sent.')
-                                require_band_mix()
-                                self.availability.require_track(expected)
-                                require_band_play_window()
-                                yield {'at':time.time(), 'beat':beat}
+                                cutoff = min(play_cutoff,sampled_at+(goal+1-beat)*60/current['bpm'])
+                                with band_budget(cutoff):
+                                    if not self.matches_recording(client,expected,incoming):
+                                        raise MixerControlChanged('The incoming recording changed. No measured handoff Play was sent.')
+                                    require_band_mix()
+                                    self.availability.require_track(expected)
+                                    if time.monotonic()>=cutoff:
+                                        raise MixerControlChanged('The measured Play window expired. No Play was sent.')
+                                    yield {'at':time.time(), 'beat':beat}
 
                         handoff_options['play_guard'] = band_play_guard
 
@@ -8344,7 +8350,6 @@ class DJSession:
                     raise failure
                 if staged_eq:
                     evidence['shortFade']['outgoingPauseConfirmedAt'] = time.time()
-                evidence['verified'] = True
                 evidence['syncObserved'] = any(s['syncA'] or s['syncB'] for s in evidence['samples'])
                 if not staged_eq:
                     self.handoff.cancel_ramps(client)
@@ -8369,6 +8374,27 @@ class DJSession:
                         try:
                             with band_budget(publish_cutoff):
                                 require_band_mix()
+                                if as_bool(self.read(client,'playing',active)):
+                                    raise MixerControlChanged('The outgoing Pause is no longer confirmed.')
+                                paused_at = time.time()
+                                level = number(self.read(client,'signal_level',incoming),0,1)
+                                meter_at = time.time()
+                                if as_bool(self.read(client,'load_error',incoming)):
+                                    raise MixerControlChanged('An incoming stream fault was reported after outgoing Pause.')
+                                if level<.01:
+                                    raise MixerControlChanged('The incoming deck was not audible after outgoing Pause.')
+                                beat_started = time.monotonic()
+                                beat = number(self.read(client,'beat_position',incoming),-10000,100000)
+                                phase_clock = (beat_started+time.monotonic())/2
+                                position = number(self.read(client,'position_ms',incoming),-3_600_000,3_600_000)/1000
+                                prior = band_previous[1]
+                                elapsed = time.monotonic()-prior['phaseClock']
+                                sampled_at = time.time()
+                                max_advance = elapsed*(1+self.state.get('maxTempoShift',8)/100)+CUE_REPLAY_TOLERANCE
+                                if (beat<=prior['beatPosition'] or not 0<position-prior['position']<=max_advance
+                                        or not self.continuous_band_clock(prior,
+                                            {'beatPosition':beat,'phaseClock':phase_clock})):
+                                    raise MixerControlChanged('The incoming native clock did not advance continuously after outgoing Pause.')
                                 if (as_bool(self.read(client,'playing',active))
                                         or not as_bool(self.read(client,'playing',incoming))
                                         or not self.matches_recording(client,track,active)
@@ -8379,9 +8405,14 @@ class DJSession:
                                 require_band_mix()
                                 if time.monotonic()>=publish_cutoff:
                                     raise MixerControlChanged('The measured handoff proof expired before confirmation.')
+                                evidence['bandFade'].update(outgoingPauseConfirmedAt=paused_at,
+                                    incomingSoloProof={'deck':incoming,'level':level,'meter':'signal_level',
+                                        'beatPosition':beat,'positionSeconds':position,'meterSampledAt':meter_at,
+                                        'sampledAt':sampled_at})
                         except (BridgeError,OSError,ValueError) as exc:
                             record_band_hold(exc)
                             raise
+                    evidence['verified'] = True
                     self.state['transitions'].append(evidence)
                 self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])
                 self.archive_verified_transition(evidence, archive_owner, t, (active, incoming), (track, expected), rolling)

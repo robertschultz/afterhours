@@ -18,7 +18,12 @@ class PlaylistOrderingTests(unittest.TestCase):
         self.assertNotEqual(list(order),tracks)
         self.assertCountEqual([row['id'] for row in order],[row['id'] for row in tracks])
         self.assertEqual(len(tempo_planner.estimate(order,120)),500)
-        self.assertLessEqual(check.call_count,12)
+        self.assertLessEqual(check.call_count,13)
+
+    def test_shuffling_can_keep_the_only_viable_opener_when_the_source_is_already_well_ordered(self):
+        tracks=[recording(1,bpm=107), recording(2,bpm=112), recording(3,bpm=100)]
+        order=smart_order(tracks,seconds=120,timed=False,cache={},seed='fixture',check=lambda:None)
+        self.assertEqual([row['bpm'] for row in order],[107,100,112])
 
     def test_pair_scoring_uses_only_compatible_replay_verified_cue_windows(self):
         tracks=[recording(i) for i in range(1,5)]

@@ -8,6 +8,7 @@ from hyphy_engine.dj_bridge import BridgeError
 
 
 MAX_PLAYLIST_RECORDINGS = 500
+PLAYLIST_MAX_TEMPO_SHIFT = 8
 PLAYLIST_ORDER_MODES = ('saved','smart-shuffle')
 
 

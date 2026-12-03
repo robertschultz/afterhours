@@ -3201,7 +3201,7 @@ class DJSession:
         self.crate.remember(tracks,source='playlist')
 
     def start_playlist(self,expected):
-        from hyphy_engine.playlists import loaded_scope
+        from hyphy_engine.playlists import PLAYLIST_MAX_TEMPO_SHIFT, loaded_scope
 
         with self.lock:
             state=self.state
@@ -3224,7 +3224,7 @@ class DJSession:
                 self.require_available(playlist.ids[:2])
                 self.state['setlist']={'allowReorder':False,'lockedIds':[],'sourceById':{}}
                 seconds=playlist.timing[0] if playlist.timing is not None else state['secondsPerTrack']
-                self.plan(list(playlist.ids[:2]),seconds=seconds,excerpt_bars=0,
+                self.plan(list(playlist.ids[:2]),seconds=seconds,excerpt_bars=0,max_tempo_shift=PLAYLIST_MAX_TEMPO_SHIFT,
                           mix_style='phrase',source='operator',use_mix_cadence=True,_playlist=playlist)
                 self.catalog_job=None
                 self.dig_job=None

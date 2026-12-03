@@ -6,6 +6,7 @@ from random import Random
 
 from hyphy_engine import cue_planner, tempo_planner
 from hyphy_engine.audio_analysis import exceeds_scan_duration
+from hyphy_engine.playlists import PLAYLIST_MAX_TEMPO_SHIFT
 from hyphy_engine.queue_planning import transition_cost
 
 
@@ -25,11 +26,19 @@ def smart_order(tracks, *, seconds, timed, cache, seed, check):
             if cue:
                 cues[track_id] = cue
 
-    # Preserve a reliable route through tempo changes while exploring nearby
-    # alternatives. The work remains bounded even for a 500-record playlist.
     sorted_tracks = list(tracks)
     random.shuffle(sorted_tracks)
     sorted_tracks.sort(key=lambda track:track['bpm'])
+
+    def fits_opening(bpm):
+        low,high = tempo_planner.native_recording_tempo_window(bpm,PLAYLIST_MAX_TEMPO_SHIFT)
+        return low<=sorted_tracks[0]['bpm'] and sorted_tracks[-1]['bpm']<=high
+
+    # Measured opening playback freezes the first deck at native tempo. Each
+    # one-record append freezes the prepared prefix and leaves the new tail at
+    # that tempo. An unconstrained full-list estimate would invent ramps that
+    # the rolling worker can never introduce.
+    openers = [index for index,track in enumerate(sorted_tracks) if fits_opening(track['bpm'])]
 
     def walk(start):
         remaining = list(range(len(sorted_tracks)))
@@ -45,11 +54,16 @@ def smart_order(tracks, *, seconds, timed, cache, seed, check):
             remaining.remove(following)
         return [sorted_tracks[index] for index in route]
 
-    last = len(tracks)-1
     routes = [sorted_tracks, list(reversed(sorted_tracks))]
-    for start in sorted({0,last//4,last//2,3*last//4,last}):
-        check()
-        routes.append(walk(start))
+    if len(tracks)>2:
+        # If every greedy walk reconstructs the saved route, keep its feasible
+        # opener and try a minimal change at the tail.
+        routes.append([*tracks[:-2],tracks[-1],tracks[-2]])
+    if openers:
+        last = len(openers)-1
+        for start in sorted({0,last//4,last//2,3*last//4,last}):
+            check()
+            routes.append(walk(openers[start]))
 
     saved = tuple(track['id'] for track in tracks)
     seen = {saved}
@@ -57,11 +71,13 @@ def smart_order(tracks, *, seconds, timed, cache, seed, check):
     for route in routes:
         check()
         ids = tuple(track['id'] for track in route)
-        if ids in seen:
+        if ids in seen or not fits_opening(route[0]['bpm']):
             continue
         seen.add(ids)
+        opening_bpm=route[0]['bpm']
+        targets=[{'trackId':track['id'],'bpm':opening_bpm} for track in route]
         try:
-            tempo_planner.estimate(route, seconds)
+            tempo_planner.estimate(route,seconds,limit=PLAYLIST_MAX_TEMPO_SHIFT,targets=targets)
         except ValueError:
             continue
         score = sum(transition_cost(a,b,cues) for a,b in pairwise(route))
@@ -69,6 +85,6 @@ def smart_order(tracks, *, seconds, timed, cache, seed, check):
             best = score, route
 
     if best is None:
-        raise ValueError('Smart Shuffle could not find a different order that fits the whole playlist. '
-                         'Try saved order or different mix timing.')
+        raise ValueError('Smart Shuffle could not find a different order whose opening tempo fits the whole playlist. '
+                         'Try saved order or a narrower range of tempos.')
     return tuple(best[1])

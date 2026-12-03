@@ -4110,6 +4110,12 @@ class SessionTests(unittest.TestCase):
             for row in transitions:
                 self.assertTrue(row['verified'])
                 stage = row['bandFade']
+                pair = {'outgoingDeck':int(row['from'])%2+1,'incomingDeck':int(row['to'])%2+1,'meter':'signal_level'}
+                self.assertEqual(row['samplePair'],pair)
+                for sample in row['samples']:
+                    self.assertLessEqual(row['at'],sample['sampledAt'])
+                    self.assertLessEqual(sample['sampledAt'],row['completedAt'])
+                    self.assertGreaterEqual(sample['outgoingBeat'],row['observedStartBeat'])
                 self.assertEqual(stage['routedReleaseProof']['meter'],'signal_level')
                 self.assertEqual(stage['endpointSignalProof']['meter'],'signal_level')
                 self.assertLess(stage['routedReleaseProof']['barErrorBeats'],.2)
@@ -4167,7 +4173,15 @@ class SessionTests(unittest.TestCase):
                 for row,(incoming,outgoing) in zip(transitions,sync_sources,strict=True):
                     stage = row['shortFade']
                     samples = stage['finalOverlapSamples']
+                    self.assertEqual(row['samplePair'],{'outgoingDeck':outgoing,'incomingDeck':incoming,'meter':'signal_level'})
+                    outcomes = stage['finalOverlapWindows']
+                    self.assertEqual(len(outcomes),2)
+                    self.assertEqual(outcomes.count('sampled'),len(samples))
+                    if final_meter_case in ('meter-timeout','mixer-bypassed','mixer-bypassed-before-meter'):
+                        expected = 'read-deadline' if final_meter_case=='meter-timeout' else 'route-unverified'
+                        self.assertEqual(outcomes,[expected,expected])
                     if final_meter_case=='frozen-beat':
+                        self.assertIn('position-unverified',outcomes)
                         self.assertLessEqual(len(samples),1,'A frozen clock cannot prove two distinct overlap points.')
                     else:
                         self.assertEqual(len(samples),2 if valid else 0)

@@ -1,0 +1,276 @@
+"""Playlist fixtures preserve the operator's order and issue no real transport."""
+import copy
+from contextlib import nullcontext
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+from hyphy_engine import ai_mix, cue_planner
+from hyphy_engine.catalog import locator_digest, recording_id
+from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.playlists import FixedPlaylist, loaded_scope, playlist_context
+from hyphy_engine.vdj_session import DJSession
+from test_cue_planner import fixture
+
+
+FOLDER = {'id':locator_digest('beatport:/Winter Test'), 'name':'Winter Test'}
+PATH = 'beatport:/Winter Test'
+
+
+def recording(number, *, title=None, bpm=155):
+    digest=locator_digest(f'netsearch://bp{10000+number}')
+    return {'id':recording_id('virtualdj',digest),'title':title or f'Track {number}','artist':f'Artist {number}',
+            'bpm':bpm,'duration':240,'camelot':'8A',
+            'engine':{'selection_id':digest,'folder_id':FOLDER['id']},
+            'catalog':{'provider':'beatport','track_id':str(10000+number)}}
+
+
+class PlaylistPlaybackTests(unittest.TestCase):
+    def setUp(self):
+        self.session=DJSession(threading.Lock())
+        self.addCleanup(self.session.crate.close)
+        self.session.state['phase']='stopped'
+        self.prior=recording(91)
+        self.session.state['order']=[self.prior]
+        self.rows=[recording(1),recording(2),recording(3)]
+        self.native=Mock()
+        self.statuses={'deck_count':4,'automix':False,'playing':False}
+        self.read=self.enterContext(patch.object(self.session,'read',side_effect=lambda peer,verb,deck=None:
+                                                deck if verb=='deck_number' else self.statuses[verb]))
+
+    def load(self, reader):
+        session=self.session
+        def inline(work, phase, *, on_read_exit):
+            session.state.update(active=True,phase=phase)
+            try:work(self.native)
+            finally:
+                on_read_exit()
+                session.state['active']=False
+        with (patch.object(session.catalog,'read_playlist',side_effect=reader) as catalog,
+              patch.object(session,'_launch',side_effect=inline)):
+            result=session.load_playlist(PATH,playlist_context(session.state))
+            catalog.assert_called_once()
+        return result
+
+    def finish_worker(self):
+        self.session.worker.join(2)
+        self.assertFalse(self.session.worker.is_alive())
+        result=self.session.snapshot()
+        self.assertFalse(result['active'])
+        return result
+
+    def test_load_verifies_all_native_decks_and_preserves_prior_queue_without_play(self):
+        result=self.load(lambda peer,path,**kwargs:(FOLDER,self.rows))
+        self.assertEqual(result['playlist'],{'id':result['playlist']['id'],'name':'Winter Test','count':3,
+                                            'status':'ready','position':0,'ownsQueue':False,
+                                            'message':'Ready to mix the saved playlist in order.'})
+        self.assertFalse(result['playlistOwnsQueue'])
+        self.assertEqual(result['order'],[self.prior])
+        self.assertEqual(result['phase'],'stopped')
+        self.native.send.assert_not_called()
+        self.assertEqual([args.args[-1] for args in self.read.call_args_list if args.args[1]=='playing'],
+                         [1,2,3,4,1,2,3,4])
+        self.assertEqual(self.session.fixed_playlist.ids,tuple(row['id'] for row in self.rows))
+
+    def test_load_refusal_is_explicit_and_keeps_the_existing_queue(self):
+        for case in ('catalog incomplete','duplicate exact row','missing tempo'):
+            with self.subTest(case=case):
+                def reader(*args,**kwargs):
+                    if case=='catalog incomplete':
+                        raise BridgeError('Only part of the source could be read.')
+                    if case=='duplicate exact row':
+                        return FOLDER,[*self.rows,self.rows[0]]
+                    return FOLDER,[*self.rows,recording(4,bpm=None)]
+                result=self.load(reader)
+                self.assertEqual(result['playlist']['status'],'error')
+                self.assertEqual(result['playlist']['count'],0)
+                self.assertEqual(result['order'],[self.prior])
+                self.native.send.assert_not_called()
+
+    def test_start_accepts_only_the_loaded_scope_and_opts_into_regular_measured_mix(self):
+        result=self.load(lambda *a,**k:(FOLDER,self.rows))
+        expected={'sessionId':result['id'],'playlistId':result['playlist']['id']}
+        session=self.session
+        with patch.object(session,'start',return_value={'phase':'loading'}) as start:
+            with self.assertRaisesRegex(ValueError,'matching paused playlist'):
+                session.start_playlist({**expected,'playlistId':'stale'})
+            start.assert_not_called()
+            session.start_playlist(expected)
+            start.assert_called_once_with(immediate=True,initialize_mixer=True,opening_variety=False,
+                                          _fixed_playlist=session.fixed_playlist)
+        self.assertEqual([row['id'] for row in session.state['order']],[row['id'] for row in self.rows[:2]])
+        self.assertEqual(session.state['setlist']['allowReorder'],False)
+        self.assertTrue(session.snapshot()['playlist']['ownsQueue'])
+        for phase,status in (('playing','playing'),('stopped','stopped'),('completed','completed'),('takeover','error')):
+            session.state.update(phase=phase,index=1)
+            view=session.snapshot()['playlist']
+            self.assertTrue(view['ownsQueue'])
+            self.assertEqual(view['position'],2)
+            self.assertEqual(view['status'],status)
+
+    def test_newly_prepared_set_cannot_be_replaced_by_a_loaded_playlist(self):
+        result=self.load(lambda *a,**k:(FOLDER,self.rows))
+        expected={'sessionId':result['id'],'playlistId':result['playlist']['id']}
+        session=self.session
+        session.state['order']=[recording(92)]
+        with self.assertRaisesRegex(ValueError,'matching paused playlist'):
+            session.start_playlist(expected)
+        self.assertEqual(session.state['order'],[recording(92)])
+
+    def test_new_previews_and_failed_start_preserve_previous_playlist_ownership(self):
+        session=self.session
+        original=self.load(lambda *args,**kwargs:(FOLDER,self.rows))
+        with patch.object(session,'start',return_value={'phase':'loading'}):
+            session.start_playlist({'sessionId':original['id'],'playlistId':original['playlist']['id']})
+        session.state.update(phase='completed',index=1)
+        previous_order=copy.deepcopy(session.state['order'])
+        self.assertTrue(session.snapshot()['playlistOwnsQueue'])
+
+        def unreadable(*args,**kwargs):
+            loading=session.snapshot(compact=True)
+            self.assertEqual(loading['playlist']['status'],'loading')
+            self.assertFalse(loading['playlist']['ownsQueue'])
+            self.assertTrue(loading['playlistOwnsQueue'])
+            raise BridgeError('Only part of the source could be read.')
+
+        result=self.load(unreadable)
+        self.assertEqual(result['playlist']['status'],'error')
+        self.assertFalse(result['playlist']['ownsQueue'])
+        self.assertTrue(result['playlistOwnsQueue'])
+        self.assertEqual(result['order'],previous_order)
+        with self.assertRaisesRegex(ValueError,'saved playlist play control'):
+            session.start()
+
+        replacement=[recording(6),recording(7),recording(8)]
+        result=self.load(lambda *args,**kwargs:(FOLDER,replacement))
+        self.assertEqual(result['playlist']['status'],'ready')
+        self.assertFalse(result['playlist']['ownsQueue'])
+        self.assertTrue(result['playlistOwnsQueue'])
+        self.assertEqual(result['order'],previous_order)
+        with self.assertRaisesRegex(ValueError,'saved playlist play control'):
+            session.start()
+        with self.assertRaisesRegex(ValueError,'owns the running queue'):
+            session.revise_queue([row['id'] for row in previous_order],source='operator')
+
+        expected={'sessionId':result['id'],'playlistId':result['playlist']['id']}
+        with patch.object(session,'start',side_effect=BridgeError('Control unavailable.')):
+            with self.assertRaisesRegex(BridgeError,'Control unavailable'):
+                session.start_playlist(expected)
+        after_failure=session.snapshot()
+        self.assertFalse(after_failure['playlist']['ownsQueue'])
+        self.assertTrue(after_failure['playlistOwnsQueue'])
+        self.assertEqual(after_failure['order'],previous_order)
+
+        with patch.object(session,'start',return_value={'phase':'loading'}):
+            session.start_playlist(expected)
+        current=session.snapshot()
+        self.assertTrue(current['playlistOwnsQueue'])
+        self.assertTrue(current['playlist']['ownsQueue'])
+        self.assertEqual(current['order'],replacement[:2])
+        self.assertFalse(session.new_set()['playlistOwnsQueue'])
+
+    def test_read_worker_connect_or_lock_failure_allows_retry_without_changing_retained_queue(self):
+        session=self.session
+        original=self.load(lambda *args,**kwargs:(FOLDER,self.rows))
+        with patch.object(session,'start',return_value={'phase':'loading'}):
+            session.start_playlist({'sessionId':original['id'],'playlistId':original['playlist']['id']})
+        session.state.update(phase='stopped',index=1,startedAt=10,endedAt=20)
+        previous_order=copy.deepcopy(session.state['order'])
+
+        with patch.object(session.catalog,'read_playlist',return_value=(FOLDER,self.rows)) as catalog:
+            with session.control_lock:
+                with self.assertRaisesRegex(ValueError,'busy'):
+                    session.load_playlist(PATH,playlist_context(session.state))
+            self.assertTrue(session.snapshot()['playlist']['ownsQueue'])
+            with patch.object(session,'connect',side_effect=BridgeError('Native interface unavailable.')) as connect:
+                session.load_playlist(PATH,playlist_context(session.state))
+                refused=self.finish_worker()
+            connect.assert_called_once()
+            self.assertEqual(refused['playlist']['status'],'error')
+            self.assertIn('verification did not finish',refused['playlist']['message'])
+            self.assertTrue(refused['playlistOwnsQueue'])
+            self.assertFalse(refused['playlist']['ownsQueue'])
+            self.assertEqual((refused['phase'],refused['endedAt'],refused['order']),('stopped',20,previous_order))
+
+            contested=Mock()
+            contested.acquire.side_effect=[False,False]
+            with (patch.object(session,'observing',True),
+                  patch.object(session,'control_lock',contested),
+                  patch.object(session,'connect') as connect):
+                session.load_playlist(PATH,playlist_context(session.state))
+                refused=self.finish_worker()
+            connect.assert_not_called()
+            self.assertEqual([args.kwargs for args in contested.acquire.call_args_list],
+                             [{'blocking':False},{'timeout':3}])
+            self.assertEqual(refused['playlist']['status'],'error')
+            self.assertTrue(refused['playlistOwnsQueue'])
+            self.assertEqual((refused['phase'],refused['endedAt'],refused['order']),('stopped',20,previous_order))
+            catalog.assert_not_called()
+
+            with patch.object(session,'connect',return_value=nullcontext(self.native)):
+                session.load_playlist(PATH,playlist_context(session.state))
+                ready=self.finish_worker()
+            catalog.assert_called_once()
+        self.assertEqual(ready['playlist']['status'],'ready')
+        self.assertEqual((ready['phase'],ready['endedAt'],ready['order']),('stopped',20,previous_order))
+        with patch.object(session,'start',return_value={'phase':'loading'}):
+            session.start_playlist({'sessionId':ready['id'],'playlistId':ready['playlist']['id']})
+        self.assertTrue(session.snapshot()['playlist']['ownsQueue'])
+
+    def test_two_deck_playlist_preview_is_readable_but_start_never_touches_transport(self):
+        session=self.session
+        self.statuses['deck_count']=2
+        preview=self.load(lambda *args,**kwargs:(FOLDER,self.rows))
+        self.assertEqual(preview['playlist']['status'],'ready')
+        expected={'sessionId':preview['id'],'playlistId':preview['playlist']['id']}
+        with (patch.object(session,'connect',return_value=nullcontext(self.native)),
+              patch.object(session,'prepare_deck') as prepare, patch.object(session,'execute') as execute):
+            session.start_playlist(expected)
+            refused=self.finish_worker()
+        self.assertEqual(refused['playlist']['status'],'error')
+        self.assertIn('needs four VirtualDJ decks',refused['playlist']['message'])
+        self.assertIn('silent cue analysis',refused['playlist']['message'])
+        prepare.assert_not_called()
+        execute.assert_not_called()
+        self.native.send.assert_not_called()
+        self.native.status.assert_not_called()
+
+    def test_exact_prefix_extends_past_twelve_through_measured_queue_adoption(self):
+        session=self.session
+        originals,report,response=fixture(seconds=30)
+        records=[{**originals[0],'id':str(index),'title':f'Record {index}','bpm':155}
+                 for index in range(16)]
+        report['tracks']=report['tracks'][:2]
+        report['fingerprint']=cue_planner.fingerprint(report['tracks'])
+        response={**response,'selections':response['selections'][:2],'transitions':response['transitions'][:1]}
+        review=ai_mix.validate_plan(response,report,30)
+        plan=cue_planner.compile_plan(review,report,records[:2],30)
+        plan['applied']=True
+        playlist=FixedPlaylist.create(playlist_id='playlist',folder=FOLDER,records=records,
+                                      session_id=session.state['id'],loaded_scope=loaded_scope(session.state))
+        session.fixed_playlist=playlist
+        session.active_playlist_id=playlist.id
+        session.state.update(active=True,phase='playing',index=0,playlist=playlist.status(),
+                             rollingQueue={'status':'ready'},order=records[:2],candidates=records[:2],
+                             executionPlan=plan,analysis=report,aiReview=review,secondsPerTrack=30,
+                             setlist={'allowReorder':False,'lockedIds':[],'sourceById':{'0':'operator','1':'operator'}})
+        with self.assertRaisesRegex(ValueError,'owns the running queue'):
+            session.revise_queue(['0','1','2'],source='operator')
+        self.assertFalse(session.queue_revision_authorized({'tracks':records[:3]}))
+        self.enterContext(patch.object(session,'verify_analysis_receipts'))
+        for next_index in range(2,len(records)):
+            with self.subTest(next_index=next_index):
+                state=session.state
+                state['index']=next_index-2
+                playlist.tick(session,80)
+                queued=state['queuedUpdate']
+                self.assertEqual([track['id'] for track in queued['tracks']],list(playlist.ids[:next_index+1]))
+                incoming=copy.deepcopy(report['tracks'][1])
+                incoming.update(id=str(next_index),title=records[next_index]['title'])
+                tracks,prepared=session.fit_background_tracks(session.snapshot(),queued,queued['tracks'],[incoming],next_index)
+                queued.update(status='ready',prepared=prepared,tracks=tracks)
+                adopted,_=session.adopt_queue(next_index-2)
+                self.assertEqual([track['id'] for track in adopted],list(playlist.ids[:next_index+1]))
+        playlist.tick(session,80)
+        self.assertIsNone(session.state['rollingQueue'])
+        self.assertIsNone(session.state['queuedUpdate'])

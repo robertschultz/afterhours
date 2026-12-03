@@ -850,6 +850,14 @@ class SessionTests(unittest.TestCase):
     def test_a_four_deck_set_keeps_long_blends_inside_each_pair(self):
         self.simulate_run(60,64,192,four=True)
 
+    def test_saved_playlist_mixes_in_order_on_a_b_and_stops_after_its_last_track(self):
+        self.simulate_run(30,8,128,background=True,control='fixed-playlist',four=True)
+
+    def test_saved_playlist_handback_proves_the_physical_roster_before_resuming(self):
+        for case in ('playing','paused','spare-playing','missing-spares','spare-before-play'):
+            with self.subTest(case=case):
+                self.simulate_run(30,8,128,background=True,control=f'fixed-playlist-resume-{case}',four=True)
+
     def test_four_track_two_bar_handoffs_preserve_preload_and_spacing(self):
         self.simulate_run(30,8,128)
 
@@ -1704,6 +1712,8 @@ class SessionTests(unittest.TestCase):
         successor_tail_revisions = []
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
+        fixed_playlist = bool(control and control.startswith('fixed-playlist'))
+        playlist_resume = control.removeprefix('fixed-playlist-resume-') if fixed_playlist and control!='fixed-playlist' else None
         band_spare = control.removeprefix('band-fade-spare-') if control and control.startswith('band-fade-spare-') else None
         band_roster = control.removeprefix('band-fade-roster-') if control and control.startswith('band-fade-roster-') else None
         band_roster_reads = []
@@ -1913,6 +1923,14 @@ class SessionTests(unittest.TestCase):
             review=ai_mix.validate_plan(response,report,seconds);plan=cue_planner.compile_plan(review,report,pool[:length],seconds);plan['applied']=True
             s.update(order=pool[:length],analysis=report,aiReview=review,executionPlan=plan,
                      setlist={**s.state['setlist'],'sourceById':{t['id']:'planner' for t in pool[:length]}})
+        if fixed_playlist:
+            from hyphy_engine.playlists import FixedPlaylist, loaded_scope
+            playlist=FixedPlaylist.create(playlist_id='playlist',folder={'id':identity('playlist'),'name':'Winter Test'},
+                                          records=pool,session_id=s.state['id'],loaded_scope=loaded_scope(s.state))
+            s.fixed_playlist=playlist
+            s.active_playlist_id=playlist.id
+            s.update(playlist=playlist.status(),setlist={'allowReorder':False,'lockedIds':[],
+                                                       'sourceById':{t['id']:'operator' for t in pool[:2]}})
         if quick_insert:s.plan(['0','1'],seconds=seconds,excerpt_bars=0,mix_style='quick')
         now=[0.0];cross=[0.0];fade=[None];sent=[];reads=[];ramps={};revised=[False];steered=[];loads=[]
         insertions=[]
@@ -1941,16 +1959,17 @@ class SessionTests(unittest.TestCase):
         if selected_spare:
             decks.extend({'deck':n,'loaded':True,'playing':False,'id':f'spare-{n}',
                           'bpm':111 if n==3 else 90,'beatPosition':0,'phase':0,'level':0,'sync':False} for n in (3,4))
-        if control in ('resume','handback','paused-handback'):
+        if control in ('resume','handback','paused-handback') or playlist_resume:
             s.update(phase='takeover',index=0,startedAt=-10,mixerBaselines=copy.deepcopy(controls))
             decks[0].update(id='0',playing=True,beatPosition=80)
             decks[1].update(id='1')
             if control=='handback':
                 s.state['copilot']['mode']='off'
                 controls[1].update(eq_low_freq=.77,eq_mid_freq=.86,eq_high_freq=1,level=.48)
-            if control=='paused-handback':
+            if control=='paused-handback' or playlist_resume in ('paused','spare-before-play'):
                 s.update(phase='error',lastError='Deck tempos moved after alignment. No transition was sent.')
                 decks[0]['playing']=False;cross[0]=.46
+            if playlist_resume=='spare-playing':decks[2]['playing']=True
         class Peer:
             supports_source_signal = control=='short-eq-source-loss' or loop_fallback or timed_retry=='bass-rescope'
             supports_continuous_loops = loop_fallback
@@ -2191,7 +2210,7 @@ class SessionTests(unittest.TestCase):
                     decks[1]['controls']['durationMs'] = (decks[1]['position']+2)*1000
                 elif rolling_rescue=='shorter-exit-pinned':
                     s.update(setPins=['2'])
-            t={'decks':copy.deepcopy(decks[:4 if four else 2]),'crossfader':cross[0],'sampledAt':now[0]}
+            t={'decks':copy.deepcopy(decks[:4 if four and not fixed_playlist else 2]),'crossfader':cross[0],'sampledAt':now[0]}
             if band_fade:
                 if in_band_release_proof and not band_spare_started:
                     decks[3]['playing'] = True
@@ -2248,6 +2267,25 @@ class SessionTests(unittest.TestCase):
                 elif control=='hold-go' and steered==['hold'] and decks[0]['beatPosition']>=140:
                     self.assertFalse(any('play_sync' in command or command.startswith('mix_now') for command,_,_ in sent))
                     s.copilot_command('go','go',context(s.snapshot()));steered.append('go')
+            if fixed_playlist and not steered and s.state['phase']=='playing' and s.state['index']==0:
+                from hyphy_engine.copilot_commands import context
+
+                steered.append('reject fixed skip')
+                changed=s.set_reorder_preference(True)
+                self.assertFalse(changed['setlist']['allowReorder'])
+                self.assertNotIn('skip',changed['copilot']['supportedCommands'])
+                expected=context(changed)
+                with self.assertRaisesRegex(ValueError,'saved playlist order'):
+                    s.copilot_command('skip','playlist-skip',expected)
+                self.assertNotIn('playlist-skip',s.copilot_requests)
+                # A stale pending command still cannot replace the prepared deck.
+                s.state['copilot']['command']={
+                    'action':'skip','id':'pending-playlist-skip','context':expected,'status':'pending',
+                }
+                replacement=Mock()
+                self.assertIsNone(s.service_copilot(c,decks[0],2,replacement,128,{}))
+                replacement.assert_not_called()
+                self.assertEqual(s.state['copilot']['command']['status'],'failed')
             if revise and not revised[0] and s.state['phase']=='playing':
                 revised[0]=True;ids=['0','1','3','2']
                 s.revise_queue(ids,mix_transitions=[{'fromId':a,'toId':b,'technique':'short-handoff',
@@ -2262,7 +2300,7 @@ class SessionTests(unittest.TestCase):
                 staged=s.revise_queue(['0','1','2','3'])
                 self.assertEqual(staged['queuedUpdate']['protectedIds'],['0','1','2'])
                 insertions.append('3')
-            if background and not revised[0] and s.state['phase']=='playing':
+            if background and not fixed_playlist and not revised[0] and s.state['phase']=='playing':
                 revised[0]=True;ids=['0','1','2','3']
                 if solo_drift:
                     s.revise_queue(ids[:2],source='planner')
@@ -2507,6 +2545,10 @@ class SessionTests(unittest.TestCase):
                     head,amount=command.rsplit(' ',1);_,deck,key=head.split(maxsplit=2)
                     controls[int(deck)][key]=float(amount.rstrip('%'))/100
         def query(c,script,kind=None):
+            if playlist_resume=='missing-spares' and script=='get_decks':return 2
+            if (playlist_resume=='spare-before-play' and script=='deck 3 play'
+                    and s.mixer and s.mixer.baselines):
+                return True
             if script=='automix' and lead_retry:
                 return lead_retry=='automix' and len(lead_retry_reads)==2
             if script=='automix' and solo_drift:
@@ -2816,11 +2858,15 @@ class SessionTests(unittest.TestCase):
             if (control=='short-eq-dependency-gap' and s.state['phase']=='mixing' and deck==1 and key=='eq_low_freq'
                     and 'out_low' in s.mixer.done and 'in_low' not in s.mixer.done and decks[1]['beatPosition']>=67):
                 sleep(4.9)
+            if key=='get_deck' and fixed_playlist:return deck
             return decks[deck-1]['playing'] if key=='play' else controls[deck][key]
         class MeasuredJob:
             def __init__(self,session,revision,tracks,cache):
                 self.revision=revision;self.tracks=tracks;self.cache={};self.done=False;self.error=None
                 self.result=copy.deepcopy(full_report['tracks'][3 if changed_preload else 2:])
+                if fixed_playlist:
+                    selected_ids={track['id'] for track in tracks}
+                    self.result=[row for row in self.result if row['id'] in selected_ids]
                 if solo_drift:
                     ids = {track['id'] for track in tracks}
                     ids &= {'1','2'} if successor_tail else {'1'}
@@ -2840,6 +2886,9 @@ class SessionTests(unittest.TestCase):
             def invalidate_cached_recording(self, track_id):
                 self.cache.pop(track_id,None)
             def step(self,c,slack):
+                if fixed_playlist:
+                    self.done=slack>=16
+                    return
                 if solo_drift:
                     self.done = slack >= 16
                     return
@@ -3236,6 +3285,34 @@ class SessionTests(unittest.TestCase):
                 agent.message('take back over' if control=='paused-handback' else 'go ahead and beat match into the next track',message_id='handback')
                 self.assertEqual(s.state['copilot']['command']['status'],'confirmed')
                 provider.assert_not_called()
+            elif fixed_playlist:
+                with patch('hyphy_engine.rolling_queue.RollingQueue.tick',side_effect=AssertionError('Do not curate the playlist.')):
+                    if playlist_resume in ('spare-playing','missing-spares','spare-before-play'):
+                        refusals={'spare-playing':'only the current playlist deck', 'missing-spares':'needs four VirtualDJ decks',
+                                  'spare-before-play':'Pause all VirtualDJ decks'}
+                        with self.assertRaisesRegex(BridgeError,refusals[playlist_resume]):
+                            s.start(resume=True,resume_paused=playlist_resume=='spare-before-play')
+                        self.assertFalse(any(script=='deck 1 play' for script,_,_ in sent))
+                        if playlist_resume!='spare-before-play':
+                            self.assertEqual(sent,[])
+                            self.assertEqual(loads,[])
+                        return
+                    s.start(_fixed_playlist=playlist,resume=bool(playlist_resume),resume_paused=playlist_resume=='paused')
+                if playlist_resume:
+                    self.assertEqual(sum(script=='deck 1 play' for script,_,_ in sent),int(playlist_resume=='paused'))
+                    self.assertNotIn(('0',1),loads)
+                result=s.snapshot()
+                self.assertEqual(result['phase'],'completed')
+                self.assertEqual(result['playlist']['status'],'completed')
+                self.assertEqual(steered,['reject fixed skip'])
+                self.assertEqual(result['deckRotation'],[1,2])
+                self.assertEqual([row['id'] for row in result['order']],['0','1','2','3'])
+                self.assertEqual([(r['from'],r['to'],r['verified']) for r in result['transitions']],
+                                 [('0','1',True),('1','2',True),('2','3',True)])
+                self.assertEqual(sync_sources,[(2,1),(1,2),(2,1)])
+                self.assertFalse(any(row['playing'] for row in result['telemetry']['decks']))
+                self.assertFalse(any(row['playing'] for row in decks))
+                return
             elif tail:
                 s.start(rolling_queue=tail!='finite')
                 result, = tail_terminal

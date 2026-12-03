@@ -1390,6 +1390,36 @@ class OpeningTests(unittest.TestCase):
         self.assertEqual(trace.count('deck 1 play'),1)
         self.assertNotIn('prepare-next',trace)
 
+    def test_playlist_rechecks_physical_spares_before_mixer_setup_and_play(self):
+        for stage in ('before setup','before play'):
+            with self.subTest(stage=stage):
+                s,_,trace,playing,_=self.setup_session()
+                native_read=s.read
+                spare=[stage=='before setup']
+
+                def read(client, field, deck=None, argument=None):
+                    if field=='deck_count':return 4
+                    if field=='deck_number':return deck
+                    if field=='automix':return False
+                    if field=='playing' and deck in (3,4):return spare[0] and deck==4
+                    return native_read(client,field,deck,argument)
+
+                def start_spare(_client):
+                    spare[0]=True
+
+                with (patch.object(s,'read',side_effect=read),
+                      patch('hyphy_engine.opening_playback.BackgroundAnalysis') as job,
+                      patch('hyphy_engine.opening_playback.TransitionMixer') as mixer):
+                    mixer.return_value.baselines={}
+                    mixer.return_value.initialize_opening.side_effect=start_spare
+                    with self.assertRaisesRegex(BridgeError,'Pause all VirtualDJ decks'):
+                        start_and_prepare(s,None,s.snapshot()['order'][:2],playlist=True)
+                    self.assertEqual(mixer.return_value.initialize_opening.call_count,int(stage=='before play'))
+                    job.assert_not_called()
+                self.assertFalse(playing[0])
+                self.assertNotIn('deck 1 play',trace)
+                if stage=='before setup':self.assertEqual(trace,[])
+
     def test_unknown_start_result_never_replays_play_or_starts_analysis(self):
         s,report,trace,playing,beat=self.setup_session()
         send=s.send

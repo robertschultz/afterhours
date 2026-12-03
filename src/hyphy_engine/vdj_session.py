@@ -226,7 +226,8 @@ class TempoFitError(ValueError):
 
 
 def validate_order(ids, candidates, max_tempo_shift=8, seconds=30, tempo_targets=None, frozen=None, opening=None,
-                   fixed=False, history_prefix=(), retained_final_resume=False, *, committed_prefix=()):
+                   fixed=False, history_prefix=(), retained_final_resume=False, *, committed_prefix=(),
+                   playlist_order=False):
     # Only an engine-owned exact heard prefix may extend the 12-record window.
     if not isinstance(ids,list) or ids[:len(history_prefix)]!=list(history_prefix):
         raise ValueError("Played queue history must stay unchanged.")
@@ -242,7 +243,7 @@ def validate_order(ids, candidates, max_tempo_shift=8, seconds=30, tempo_targets
     tracks = [*committed_prefix, *(by_id[i] for i in ids[len(committed_prefix):])]
     if not fixed and (long_recording:=next((t for t in tracks if exceeds_scan_duration(t)),None)):
         raise ValueError(f'{long_recording["title"]} exceeds the measured-mix scan limit. Choose an individual recording.')
-    if len({song_identity(t)[0] for t in tracks}) != len(tracks):
+    if not playlist_order and len({song_identity(t)[0] for t in tracks}) != len(tracks):
         raise ValueError('This short set repeats a song title. Choose different songs, including across remasters.')
     if fixed:
         if tempo_targets:raise ValueError('Tempo ramps need a measured mix plan; quick preview holds one tempo.')
@@ -397,6 +398,8 @@ class DJSession:
             loader = VirtualDJRecordingLoader(recordings) if loader is None else loader
         self.catalog = catalog
         self.loader = loader
+        self.fixed_playlist = None
+        self.active_playlist_id = None
         # Retain the old native database handle for custom native integrations.
         self.recordings = getattr(loader, "recordings", None)
         self.state = {'id': uuid.uuid4().hex, 'phase': 'idle', 'active': False,
@@ -426,6 +429,7 @@ class DJSession:
                     'index', 'startup', 'copilot', 'telemetry', 'setPins', 'setPlayedPins',
                     'entryCadence', 'entryCadenceAnchor', 'entryCadenceRevision', 'cadenceControl')
             result = copy.deepcopy({key: state[key] for key in keys if key in state})
+            result['fixedPlaylistActive'] = self.has_running_playlist()
             result['order'] = [{'id': track['id']} for track in state['order']]
             result['setlist'] = {'allowReorder': (state.get('setlist') or {}).get('allowReorder', True)}
             plan = state.get('executionPlan')
@@ -450,12 +454,25 @@ class DJSession:
                 if queued:
                     source['queuedUpdate'] = {key: queued.get(key) for key in ('id','tracks','status','reason')}
             result = copy.deepcopy(source)
+            result['playlistAvailable'] = self.native_analysis and callable(getattr(self.catalog, 'read_playlist', None))
+            result['playlistOwnsQueue'] = self.active_playlist_id is not None
+            playlist = result.get('playlist')
+            if playlist:
+                playlist['ownsQueue'] = playlist['id']==self.active_playlist_id
+            if playlist and playlist['ownsQueue']:
+                playlist['position'] = max(0,result['index']+1)
+                if playlist['status']!='error':
+                    phase = result['phase']
+                    status = {'playing':'playing','mixing':'playing','completed':'completed',
+                              'stopped':'stopped','takeover':'error','error':'error'}.get(phase,'ready')
+                    playlist.update(status=status,message=result['message'])
             if self.standing_mix_cadence is not None:
                 result['mixCadence'] = self.standing_mix_cadence
             result['catalogFolder'] = copy.deepcopy(self.folder)
             result['cadenceContext'] = copilot_commands.cadence_context(self.state)
         result['copilotContext'] = copilot_commands.context(result)
-        result['copilot']['supportedCommands'] = ['hold', 'go', 'skip', 'off', 'on', 'mix', 'resume']
+        result['copilot']['supportedCommands'] = ['hold', 'go', 'off', 'on', 'mix', 'resume']
+        if not result['playlistOwnsQueue']:result['copilot']['supportedCommands'].insert(2,'skip')
         result['copilot']['leadMode'] = {'leading':'all','mix':'mix','off':'off'}[result['copilot']['mode']]
         self._project_recording_availability(result)
         result['crateSummary'] = self.crate.summary()
@@ -909,6 +926,8 @@ class DJSession:
                 return self.snapshot()
             s = self.snapshot()
             copilot_commands.check_context(s, expected)
+            if action=='skip' and s['playlistOwnsQueue']:
+                raise ValueError('Skip would change the saved playlist order.')
             if held_recording is not None and (action != 'resume' or held_recording != copilot_commands.held_recording(s)):
                 raise ValueError('The held recording changed before Resume arrived. No playback was started.')
             state = self.state['copilot']
@@ -1035,6 +1054,8 @@ class DJSession:
             s = self.snapshot()
         command = s['copilot'].get('command') or {}
         try:
+            if command['action']=='skip' and s['playlistOwnsQueue']:
+                raise ValueError('Skip would change the saved playlist order.')
             copilot_commands.check_context(s, command['context'])
             active, cued = copilot_commands.playing_pair(s)
             if active['deck'] != current['deck'] or cued['deck'] != incoming:
@@ -1172,6 +1193,8 @@ class DJSession:
                 crate=self.crate, playback=self.playback, catalog=self.catalog, loader=self.loader,
                 analysis=self.analysis_backend, discovery=self.discovery,
             ).state
+            self.fixed_playlist=None
+            self.active_playlist_id=None
             # Fresh set clears its order, not the operator's music collection.
             # Exact identities and saved searches still revalidate at load.
             self.state['candidates']=catalog
@@ -2110,7 +2133,7 @@ class DJSession:
     def backend_name(self):
         return self.playback.name if self.playback is not None else 'VirtualDJ'
 
-    def _launch(self, fn, phase, wait_for_control=False):
+    def _launch(self, fn, phase, wait_for_control=False, *, on_read_exit=None):
         with self.lock:
             if self.state['active']:
                 raise ValueError("A session operation is already running.")
@@ -2127,10 +2150,12 @@ class DJSession:
             self._voice_stop_confirmation = None
             self.state.pop('voiceStop', None)
             self.state.update(active=True, phase=phase, lastError=None)
-            self.worker = threading.Thread(target=self._work if acquired else self._wait_for_control, args=(fn,), daemon=True)
+            self.worker = threading.Thread(target=self._work if acquired else self._wait_for_control, args=(fn,),
+                                           kwargs={'on_read_exit':on_read_exit} if on_read_exit is not None else {},
+                                           daemon=True)
             self.worker.start()
 
-    def _wait_for_control(self, fn):
+    def _wait_for_control(self, fn, *, on_read_exit=None):
         # Reserve the single worker before waiting for a read-only observation.
         # Wait outside the state lock so its telemetry update can finish. This
         # is one dispatch, never a retry of an uncertain engine command.
@@ -2139,10 +2164,12 @@ class DJSession:
                      f'{self.backend_name} readings did not finish. No command was sent.')
             with self.lock:
                 self.update(active=False,phase='error',message=message,lastError=message)
+                if on_read_exit is not None:on_read_exit()
                 if (self.state['copilot'].get('command') or {}).get('status')=='pending':
                     self._copilot_result('failed',message)
             return
-        self._work(fn)
+        if on_read_exit is None:self._work(fn)
+        else:self._work(fn,on_read_exit=on_read_exit)
 
     def remember_cleanup_failure(self, kind, owner):
         """Retain bounded owned ramps and exact analysis-deck cleanup evidence."""
@@ -2529,7 +2556,7 @@ class DJSession:
             return None
         return None
 
-    def _work(self, fn):
+    def _work(self, fn, *, on_read_exit=None):
         client = None
         cleanup_failed = False
         expired_window = None
@@ -2728,8 +2755,10 @@ class DJSession:
                     self.update(phase='takeover', message='You have control. No pause was sent.')
                 except (BridgeError, OSError):
                     self.update(message=f'Stop could not be confirmed. Pause the decks in {self.backend_name}.')
+            if on_read_exit is not None:on_read_exit()
             terminal=self.snapshot()
-            if terminal['phase'] in ('stopped','error') and terminal.get('startedAt'):
+            if ((on_read_exit is None or self.stop_audio) and terminal['phase'] in ('stopped','error')
+                    and terminal.get('startedAt')):
                 # Stop may be repeated after completion to verify paused decks
                 # or retry owned cleanup. That does not extend a finished set.
                 if not (self.stop_audio and terminal.get('endedAt') is not None):
@@ -2991,7 +3020,7 @@ class DJSession:
 
     def plan(self, ids, seconds=30, excerpt_bars=16, max_tempo_shift=8, mix_style='phrase',
              source='planner', tempo_targets=None, _tempo_route=None, _archive_boundary=True, quick_blend_seconds=None,
-             *, _single_rolling_opener=False, use_mix_cadence=False):
+             *, _single_rolling_opener=False, use_mix_cadence=False, _playlist=None):
         with self.lock:
             if self.state['active']:
                 raise ValueError('Wait for the current session operation to finish.')
@@ -3024,7 +3053,7 @@ class DJSession:
             else:
                 order = validate_order(ids, self.state['candidates'], max_tempo_shift, seconds, tempo_targets,
                                        frozen=_tempo_route,opening=_tempo_route[0]['fromBpm'] if _tempo_route else None,
-                                       fixed=mix_style=='quick')
+                                       fixed=mix_style=='quick',playlist_order=_playlist is not None)
             if source=='planner':self.require_available(ids)
             policy=self.state.get('setlist',{'allowReorder':True,'lockedIds':[],'sourceById':{}})
             previous=[t['id'] for t in self.state['order']]
@@ -3050,8 +3079,139 @@ class DJSession:
                               analysis=None, aiReview=None, executionPlan=None, preparationSelection=None, queuedUpdate=None, lastQueueApplication=None, lastQueueRepair=None, startedAt=None, endedAt=None, startup=None,lastError=None,
                               tempoTargets=copy.deepcopy(tempo_targets),tempoControl=None,backgroundAnalysis=None,rollingQueue=None,
                               mixPlans=[transition_recipe(a,b,mix_style,seconds,order[0]['bpm']) for a,b in zip(order,order[1:])])
+            if _playlist is None:
+                self.state.pop('playlist',None)
+                self.fixed_playlist=None
+                self.active_playlist_id=None
             self.event(f'{"Operator reordered" if source=="operator" else "Planner ordered"} {len(order)} tracks. Prepare audio to choose measured cues.', 'plan')
             return self.snapshot()
+
+    def has_running_playlist(self):
+        state=self.state
+        return bool(state['active'] and self.active_playlist_id and
+                    (state.get('playlist') or {}).get('id')==self.active_playlist_id)
+
+    def require_paused_playlist_decks(self,client,*,prepare=False,playing_deck=None):
+        if playing_deck not in (None,1,2):
+            raise BridgeError('The current playlist recording must be on deck A or B.')
+        count = number(self.read(client,'deck_count'),2,4)
+        if prepare and count!=4:
+            raise BridgeError('Playlist playback needs four VirtualDJ decks. Decks C and D are for silent cue analysis.')
+        if (count not in (2,4) or as_bool(self.read(client,'automix'))
+                or any(number(self.read(client,'deck_number',deck),1,4)!=deck
+                       or as_bool(self.read(client,'playing',deck))!=(deck==playing_deck)
+                       for deck in range(1,int(count)+1))):
+            if playing_deck is not None:
+                raise BridgeError('Keep only the current playlist deck playing and turn off Automix before resuming.')
+            raise BridgeError('Pause all VirtualDJ decks and turn off Automix before using a saved playlist.')
+
+    def load_playlist(self,path,expected):
+        from hyphy_engine.playlists import FixedPlaylist, MAX_PLAYLIST_RECORDINGS, check_path, loaded_scope, playlist_context
+
+        path = check_path(path)
+        reader=getattr(self.catalog,'read_playlist',None)
+        if not self.native_analysis or not callable(reader):
+            raise ValueError('The connected playback catalog cannot read saved playlists.')
+        with self.lock:
+            state=self.state
+            if (expected!=playlist_context(state) or not playback_requests.idle_decks(state)
+                    or state.get('resumeBlocked') or self.worker and self.worker.is_alive()):
+                raise ValueError('The booth changed or is busy. Stop playback before loading the playlist.')
+            phase=state['phase']
+            scope=loaded_scope(state)
+            request_id=uuid.uuid4().hex
+            previous=state.get('playlist')
+            prior_message=state['message']
+            prior_error=state.get('lastError')
+            self.update(playlist={'id':request_id,'name':'','count':0,'status':'loading','position':0,
+                                  'message':'Reading the saved playlist in its original order.'})
+
+            def reading_receipt():
+                receipt=state.get('playlist') or {}
+                return receipt if (self.state is state and receipt.get('id')==request_id
+                                   and receipt.get('status')=='loading') else None
+
+            def record_failure(status,message):
+                with self.lock:
+                    if receipt:=reading_receipt():
+                        unchanged=loaded_scope({**state,'phase':phase})==scope
+                        prior=({'phase':phase,'message':prior_message,'lastError':prior_error}
+                               if unchanged and not self.stop_audio else {})
+                        self.update(playlist={**receipt,'status':status,'message':message},**prior)
+
+            def finish_read():
+                record_failure('error','Playlist verification did not finish. Check the VirtualDJ connection and try again.')
+
+            def work(client):
+                try:
+                    self.check()
+                    self.require_paused_playlist_decks(client)
+                    folder,records=reader(client,path,send=self.send,wait=self.sleep,limit=MAX_PLAYLIST_RECORDINGS)
+                    self.check()
+                    self.require_paused_playlist_decks(client)
+                    playlist=FixedPlaylist.create(playlist_id=request_id,folder=folder,records=records,
+                                                  session_id=state['id'],loaded_scope=scope)
+                    for track in playlist.tracks:self.require_recording_identity(track)
+                    with self.lock:
+                        self.check()
+                        if not reading_receipt() or loaded_scope({**state,'phase':phase})!=scope:
+                            raise BridgeError('The booth changed while the playlist was read.')
+                        self.fixed_playlist=playlist
+                        self.update(phase=phase,playlist=playlist.status(message='Ready to mix the saved playlist in order.'))
+                        self.event(f'Saved playlist verified · {len(records)} recordings in order.','playlist')
+                except Cancelled:
+                    record_failure('stopped','The playlist read was stopped.')
+                    raise
+                except (BridgeError,OSError,ValueError) as exc:
+                    record_failure('error',str(exc))
+
+            try:
+                self._launch(work,'discovering',on_read_exit=finish_read)
+            except (BridgeError,OSError,ValueError):
+                self.state['playlist']=previous
+                raise
+            return self.snapshot()
+
+    def add_playlist_candidates(self, tracks):
+        rows={row['id']:row for row in self.state['candidates']}
+        rows.update({track['id']:copy.deepcopy(track) for track in tracks})
+        self.state['candidates']=list(rows.values())
+        self.crate.remember(tracks,source='playlist')
+
+    def start_playlist(self,expected):
+        from hyphy_engine.playlists import loaded_scope
+
+        with self.lock:
+            state=self.state
+            playlist=self.fixed_playlist
+            if (playlist is None or not playlist.owns(state)
+                    or expected!={'sessionId':state['id'],'playlistId':playlist.id}
+                    or state['playlist']['status']!='ready' or self.active_playlist_id==playlist.id
+                    or loaded_scope(state)!=playlist.loaded_scope or not playback_requests.idle_decks(state)
+                    or state.get('resumeBlocked') or self.worker and self.worker.is_alive()):
+                raise ValueError('The matching paused playlist is unavailable. Load it again before starting.')
+            if dj_settings.lead(state)!='all':
+                raise ValueError('Enable automatic mixing before starting the saved playlist.')
+            before={**state,'events':state['events'].copy()}
+            previous_assets=self.catalog_job,self.dig_job,self.folder
+            previous_playlist_id=self.active_playlist_id
+            try:
+                self.add_playlist_candidates(playlist.tracks[:2])
+                self.require_available(playlist.ids[:2])
+                self.state['setlist']={'allowReorder':False,'lockedIds':[],'sourceById':{}}
+                self.plan(list(playlist.ids[:2]),seconds=state['secondsPerTrack'],excerpt_bars=0,
+                          mix_style='phrase',source='operator',use_mix_cadence=True,_playlist=playlist)
+                self.catalog_job=None
+                self.dig_job=None
+                self.folder=playlist.folder
+                self.active_playlist_id=playlist.id
+                return self.start(immediate=True,initialize_mixer=True,opening_variety=False,_fixed_playlist=playlist)
+            except (BridgeError,OSError,ValueError):
+                self.catalog_job,self.dig_job,self.folder=previous_assets
+                self.active_playlist_id=previous_playlist_id
+                self.state.clear()
+                self.state.update(before)
+                raise
 
     def discover_more(self, query, artist='', genre='', bpm_min=40, bpm_max=300, recheck_missing=False,
                       external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
@@ -3085,6 +3245,8 @@ class DJSession:
         if any(type(v) not in (int,float) or not math.isfinite(v) for v in (bpm_min,bpm_max)) or not 40<=bpm_min<=bpm_max<=300:
             raise ValueError('Choose a tempo range from 40 to 300 BPM.')
         with self.lock:
+            if self.has_running_playlist():
+                raise ValueError('The saved playlist owns the running queue in its original order.')
             if manual_playing and (not opening_shortlist or dj_settings.lead(self.state) not in ('off','all')
                     or self.state['active'] or self.state.get('resumeBlocked')
                     or playback_requests.manual_playing_scope(self.state)!=manual_playing):
@@ -3360,10 +3522,19 @@ class DJSession:
                 job.related_prefetch_running=False
 
     def revise_queue(self,ids,reason='',mix_transitions=None,tempo_targets=None,preserve_prefix=0,cue_choices=None, *,
-                     source=None, announce=True, authorize_stage=None):
+                     source=None, announce=True, authorize_stage=None, _playlist=None):
         """Stage a future revision without touching the playing/cued prefix."""
         with self.lock:
             s=self.state
+            if self.active_playlist_id is not None:
+                if (_playlist is None or _playlist is not self.fixed_playlist or not self.has_running_playlist()
+                        or not isinstance(ids,list)
+                        or tuple(ids)!=_playlist.ids[:len(ids)] or len(ids)!=len(s['order'])+1
+                        or preserve_prefix!=len(s['order']) or source!='operator'
+                        or mix_transitions or tempo_targets or cue_choices):
+                    raise ValueError('The saved playlist owns the running queue in its original order.')
+            elif _playlist is not None:
+                raise ValueError('The saved playlist no longer owns playback.')
             if source not in (None,'operator','planner'):
                 raise ValueError('Unknown setlist source.')
             if type(preserve_prefix) is not int or not 0<=preserve_prefix<=len(s['order']):
@@ -3381,7 +3552,8 @@ class DJSession:
             order=validate_order(ids,s['candidates'],s.get('maxTempoShift',8),s['secondsPerTrack'],tempo_targets,
                                  frozen or None,opening if audible else None,fixed=quick,
                                  history_prefix=[t['id'] for t in s['order'][:max(0,s['index'])]] if audible else [],
-                                 committed_prefix=s['order'][:protected] if audible else ())
+                                 committed_prefix=s['order'][:protected] if audible else (),
+                                 playlist_order=_playlist is not None)
             keep_prepared=preserve_prefix>0 and old_plan.get('applied')
             if not audible and not keep_prepared:
                 return self.plan(ids,s['secondsPerTrack'],s['excerptBars'],s.get('maxTempoShift',8),s['mixStyle'],source=source or 'planner',tempo_targets=tempo_targets,quick_blend_seconds=s.get('quickBlendSeconds'),use_mix_cadence=s.get('useMixCadence',False))
@@ -3436,6 +3608,8 @@ class DJSession:
                 'mixTransitions':copy.deepcopy(mix_transitions),'tempoTargets':copy.deepcopy(tempo_targets),
                 'cueChoices':copy.deepcopy(cue_choices) if cue_choices else None,
                 'standingStyle':copy.deepcopy(getattr(self,'standing_style',None))}
+            if _playlist is not None:
+                pending['playlistId']=_playlist.id
             if authorize_stage is not None and authorize_stage() is not True:
                 raise TimedRefillRevoked('The archive preparation window closed. The playing queue was kept.')
             self.state['queuedUpdate']=pending
@@ -3539,6 +3713,15 @@ class DJSession:
         return 'original'
 
     def queue_revision_authorized(self, pending):
+        if pending and self.has_running_playlist() and pending.get('playlistId')!=self.active_playlist_id:
+            return False
+        if playlist_id:=pending.get('playlistId'):
+            playlist=self.fixed_playlist
+            if (playlist is None or playlist_id!=self.active_playlist_id or playlist.id!=playlist_id
+                    or not self.has_running_playlist() or self.cancel.is_set()
+                    or dj_settings.lead(self.state)=='off' or self.state['copilot']['held']
+                    or not playlist.order_matches(pending['tracks'])):
+                return False
         if automatic_queue_revision(pending) and not self.state.get('rollingQueue'):
             return False
         recheck = pending.get('metadataRecheckId')
@@ -3909,7 +4092,7 @@ class DJSession:
                         and opening_decode.authorized(self,q['id'],todo[0])):
                     job.opening_decode_reuse = opening_decode
                 job.draft_failure_scope=self.draft_failure_scope()
-                if automatic_queue_revision(q):
+                if automatic_queue_revision(q) or q.get('playlistId'):
                     def authorize():
                         try:self.require_queue_revision(job.revision)
                         except TimedRefillRevoked:
@@ -3921,7 +4104,7 @@ class DJSession:
         with self.lock:
             previous = (self.state.get('backgroundAnalysis') or {}).get('message')
         try:
-            if automatic_queue_revision(q):self.require_queue_revision(job.revision)
+            if automatic_queue_revision(q) or q.get('playlistId'):self.require_queue_revision(job.revision)
             catalog=self.catalog_job
             if (catalog and not catalog.done
                     and (isinstance(getattr(catalog,'timed_scope',None),tuple)
@@ -3929,7 +4112,7 @@ class DJSession:
                     and not job.navigation_idle()):
                 catalog.resume_search()
             job.step(client,seconds_available)
-            if automatic_queue_revision(q):self.require_queue_revision(job.revision)
+            if automatic_queue_revision(q) or q.get('playlistId'):self.require_queue_revision(job.revision)
         except TimedRefillRevoked:
             job.timed_scope_revoked=True
             if message := self.retire_stale_queue_revision():
@@ -4148,7 +4331,7 @@ class DJSession:
                     and self.queue_revision_authorized(queued))
             fit_miss = automatic_measured_fit_miss(self.state) if self.queue_revision_authorized(queued) else None
             rolling_status = (self.state.get('rollingQueue') or {}).get('status')
-            rolling=(dj_settings.lead(self.state)=='all' and self.state['setlist']['allowReorder']
+            rolling=(dj_settings.lead(self.state)=='all' and (self.state['setlist']['allowReorder'] or self.active_playlist_id)
                      and (rolling_status in ('ready','preparing','searching')
                           or (rolling_status=='held' and fit_miss is not None)))
             quarantined = self.quarantined_preparation_decks()
@@ -4223,6 +4406,8 @@ class DJSession:
         with self.lock:
             if self.state['active'] or any(d.get('playing') for d in (self.state.get('telemetry') or {}).get('decks',[])):
                 raise ValueError('Stop the set before editing its order or locks.')
+            if self.active_playlist_id is not None:
+                raise ValueError('Start a fresh set to edit the saved playlist order or locks.')
             policy=copy.deepcopy(self.state.get('setlist',{'allowReorder':True,'lockedIds':[],'sourceById':{}}))
             current=[t['id'] for t in self.state['order']]
             if operation=='allow-reorder':
@@ -4249,6 +4434,7 @@ class DJSession:
         """Future planner policy only. Never rewrite an accepted audio plan."""
         if type(value) is not bool:raise ValueError('Reorder preference must be on or off.')
         with self.lock:
+            if self.active_playlist_id is not None:return self.snapshot()
             policy=copy.deepcopy(self.state.get('setlist',{'allowReorder':True,'lockedIds':[],'sourceById':{}}))
             policy['allowReorder']=value
             self.update(setlist=policy)
@@ -6169,7 +6355,7 @@ class DJSession:
               held_recording=None, rolling_queue=False, entry_cadence=_UNSET_ENTRY_CADENCE, loop_handoffs=False, loop_strategy=None,
               request_id=None, expected=None, *, startup_id=None, trajectory=None, opening_variety=True,
               _single_rolling_opener=False, _replaces_rejected=None, _replaces_stalled=None,
-              _manual_playing=None, _authorize_request=None):
+              _manual_playing=None, _authorize_request=None, _fixed_playlist=None):
         from hyphy_engine.rolling_queue import RollingQueue
 
         if ((request_id is not None or expected is not None)
@@ -6181,6 +6367,12 @@ class DJSession:
                                        or not re.fullmatch(r'[0-9a-f]{32}', startup_id)):
             raise ValueError('An opening receipt requires one immediate start. No control was sent.')
         snapshot = self.snapshot()
+        if snapshot['playlistOwnsQueue']:
+            owned=self.fixed_playlist
+            if (owned is None or owned.id!=self.active_playlist_id or not owned.owns(snapshot)
+                    or not resume and _fixed_playlist is not owned):
+                raise ValueError('Use the saved playlist play control for this ordered set.')
+            _fixed_playlist=owned
         for track in snapshot['order']:
             self.require_recording_identity(track)
         self.dig_restart()
@@ -6205,7 +6397,7 @@ class DJSession:
             raise ValueError('Specify either the legacy outgoing loop or one loop strategy.')
         if (entry_cadence or loop_strategy != 'none') and snapshot['mixStyle'] != 'phrase':
             raise ValueError('Timed entries and loop handoffs require a measured phrase-mixing set.')
-        rolling = RollingQueue(self.discovery) if rolling_queue else None
+        rolling = _fixed_playlist or (RollingQueue(self.discovery) if rolling_queue else None)
         if snapshot.get('resumeBlocked'):
             raise ValueError('Native automation cleanup is unconfirmed. Stop playback and verify cleanup before starting another set.')
         immediate=bool(immediate and not resume and not (planned or {}).get('applied'))
@@ -6234,7 +6426,8 @@ class DJSession:
                                    fixed=snapshot['mixStyle']=='quick',
                                    history_prefix=[t['id'] for t in snapshot['order'][:max(0,snapshot['index'])]] if resume else [],
                                    retained_final_resume=bool(resume and snapshot['index']==len(snapshot['order'])-1 and
-                                       (planned or {}).get('applied') and (planned or {}).get('orderIds')==[t['id'] for t in snapshot['order']]))
+                                       (planned or {}).get('applied') and (planned or {}).get('orderIds')==[t['id'] for t in snapshot['order']]),
+                                   playlist_order=_fixed_playlist is not None)
         if not immediate and snapshot['mixStyle']=='phrase' and not (snapshot.get('analysis') or {}).get('cueVersion'):
             raise ValueError('Analyze this set and apply a measured mix plan before starting.')
         if not immediate and (planned or (snapshot.get('analysis') and snapshot['analysis'].get('cueVersion'))):
@@ -6356,6 +6549,8 @@ class DJSession:
                         return
         def work(client):
             nonlocal order,planned,entry_cadence,cadence_anchor
+            if _fixed_playlist is not None and not resume:
+                self.require_paused_playlist_decks(client,prepare=True)
             self.update(rollingQueue={'status': 'ready'} if rolling else None,
                         secondsPerTrack=snapshot['secondsPerTrack'],entryCadence=entry_cadence,
                         entryCadenceAnchor=cadence_anchor,entryCadenceRevision=snapshot.get('entryCadenceRevision') if resume else None,
@@ -6371,7 +6566,9 @@ class DJSession:
             # The decks this set plays through. A resumed set keeps the
             # rotation it started with; a new one takes what the layout allows.
             saved=tuple(snapshot.get('deckRotation') or deck_rotation.TWO)
-            self.decks=(saved if saved in (deck_rotation.TWO,deck_rotation.FOUR) else deck_rotation.TWO) if resume else self.choose_rotation(client)
+            if _fixed_playlist is not None:self.decks=deck_rotation.TWO
+            elif resume:self.decks=saved if saved in (deck_rotation.TWO,deck_rotation.FOUR) else deck_rotation.TWO
+            else:self.decks=self.choose_rotation(client)
             self.active_deck=None;self.pair_decks=None
             if not resume:self.failed_opening_spare=None
             self.update(deckRotation=list(self.decks))
@@ -6385,7 +6582,8 @@ class DJSession:
             if immediate:
                 from hyphy_engine.opening_playback import start_and_prepare
                 order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id,
-                    opening_variety=opening_variety,**({'single':True,'rolling':rolling} if single else {}),
+                    opening_variety=opening_variety,**({'playlist':True} if _fixed_playlist is not None else {}),
+                    **({'single':True,'rolling':rolling} if single else {}),
                     **({'manual_playing':_manual_playing,'authorize_request':_authorize_request}
                        if _manual_playing else {}),
                     **({'replaces_rejected':_replaces_rejected} if _replaces_rejected else {}),
@@ -6401,6 +6599,8 @@ class DJSession:
                 if held_recording is not None and (not paused_current or [current['deck'], current['id']] != held_recording[1:]):
                     raise BridgeError('The held recording changed before handback. No playback was started.')
                 active, index = current['deck'], snapshot['index']
+                if _fixed_playlist is not None:
+                    self.require_paused_playlist_decks(client,prepare=True,playing_deck=active if not paused_current else None)
                 final = index == len(order)-1
                 resume_window = copilot_commands.retime(snapshot, current, 0 if final else planned['transitions'][index]['fadeBeats'], final)
                 # A changing tempo route was cancelled on takeover. Resuming it
@@ -6433,6 +6633,9 @@ class DJSession:
                 active, index = 1, 0
             entries = {d['deck']: round(d['beatPosition']) for d in t['decks'] if 'beatPosition' in d}
             if snapshot['mixStyle']=='phrase' and not immediate:
+                if _fixed_playlist is not None:
+                    self.require_paused_playlist_decks(client,prepare=True,
+                        playing_deck=active if resume and not paused_current else None)
                 self.mixer = TransitionMixer(self.q,self.send)
                 if resume:
                     self.mixer.resume_preflight(client,active,snapshot.get('mixerBaselines'),adopt_playing=adopt_mixer,
@@ -6454,12 +6657,14 @@ class DJSession:
                 copilot_commands.retime({**self.snapshot(),'order':order,'executionPlan':planned,'index':index},checked,
                                         0 if final else planned['transitions'][index]['fadeBeats'],final)
                 self.availability.require_track(order[index])
+                if _fixed_playlist is not None:self.require_paused_playlist_decks(client,prepare=True)
                 self.execute(client, Action('start', active))
                 t=confirm_started(self,client,active,order[index]['id'],checked['beatPosition'])
                 copilot_commands.playing_pair({**snapshot,'telemetry':t})
             if not resume and not immediate:
                 self.availability.require_track(order[0])
                 entry = t['decks'][0]['beatPosition']
+                if _fixed_playlist is not None:self.require_paused_playlist_decks(client,prepare=True)
                 if request_id is None:
                     self.execute(client, Action('start', 1))
                     t=confirm_started(self,client,1,order[0]['id'],entry)
@@ -7395,7 +7600,7 @@ class DJSession:
                             exit_runway = copilot_commands.continuation_runway(self.state['analysis'], current)
                             keep_rolling_tail = (has_rolling_lease and current['beatPosition'] >= goal
                                                  and dj_settings.lead(self.state) == 'all'
-                                                 and self.state['setlist']['allowReorder'])
+                                                 and (self.state['setlist']['allowReorder'] or _fixed_playlist is not None))
                         if not has_rolling_lease:
                             if not draft_authorized:
                                 runway = 0
@@ -7601,15 +7806,16 @@ class DJSession:
                                 physical = self.recording_preparation_runway(track['id'],current)
                                 explicit_retry_deadline = observed_at + min(exit_runway,physical)
                                 options['tail_runway'] = max(0,explicit_retry_deadline-now)
-                        if explicit_retry_deadline is not None:
+                        if explicit_retry_deadline is not None and _fixed_playlist is None:
                             rolling.tick_explicit_genre_tail(self,current,discovery_slack,**options)
                         else:
                             rolling.tick(self,discovery_slack,**options)
                     catalog_options = {'lookahead_seconds':lookahead_slack-(time.monotonic()-observed_at)}
                     if isinstance(getattr(self.catalog_job,'timed_tail_retry_scope',None),tuple):
                         catalog_options['explicit_retry_deadline'] = explicit_retry_deadline
-                    self.service_catalog(client,discovery_slack,**catalog_options)
-                    self.service_dig(client,discovery_slack)
+                    if _fixed_playlist is None:
+                        self.service_catalog(client,discovery_slack,**catalog_options)
+                        self.service_dig(client,discovery_slack)
                     job = self.background_job
                     if entry_cadence and job and not job.done and slack >= 14:
                         # With runway to spare, use the gap between deck

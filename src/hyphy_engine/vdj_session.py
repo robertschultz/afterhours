@@ -77,6 +77,9 @@ PAUSED_CUE_WITNESS_BEATS = .02
 CUE_REPLAY_TOLERANCE = .2
 TIMED_PLAY_WINDOW_BEATS = 1
 MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
+STREAM_PRELOAD_PROBE_SECONDS = .5
+STREAM_PRELOAD_SETTLE_SECONDS = 1.
+STREAM_PRELOAD_SETTLE_POLL = .2
 
 
 SCOPED_DRAFT_CHOICES = ('genreRedirectScope','genreTrajectoryScope','ordinaryTailScope','timedReserveScope')
@@ -1818,7 +1821,107 @@ class DJSession:
             raise TimedRampStartDeferred('Tempo ramp deferred because the native solo deck changed.')
         return number(observe('beat_position',active),-10000,100000)
 
-    def wait_observed(self, client, seconds):
+    @contextmanager
+    def observe_preload_stream_loss(self, client, pair, tracks, plan, index):
+        """Let an owned, already measured successor finish sooner after a positive fault."""
+        scoped = self._preparation_authority
+        previous = getattr(scoped,'preload_stream_loss',None)
+        previous_confirmed = getattr(scoped,'preload_stream_confirmed',False)
+        previous_guard = getattr(scoped,'preload_stream_guard',None)
+        previous_authorize = getattr(scoped,'authorize',None)
+        with self.lock:
+            scope = self.timed_play_retry_scope(),self._transport_generation
+        outgoing,incoming = pair
+        failed,successor = tracks
+        ids = (failed['id'],successor['id'])
+        cue = plan['selections'][index]
+        attempted = False
+
+        def authorize():
+            self.check()
+            if previous_authorize is not None:
+                previous_authorize()
+            state = self.state
+            current_plan = state.get('executionPlan') or {}
+            if ((self.timed_play_retry_scope(),self._transport_generation) != scope
+                    or scope[0][0][3] != ids or not self.owns_timed_play_window(scope[0][0],pair)
+                    or not current_plan.get('applied') or current_plan.get('id')!=plan['id']
+                    or not state.get('rollingQueue') or state.get('activeHandoff') or state.get('resumeBlocked')
+                    or dj_settings.lead(state) != 'all' or not state['setlist']['allowReorder']):
+                raise MixerControlChanged('The stream recovery lost playback ownership.')
+
+        def physical_witness(cutoff, *, expected_count=None):
+            deadline = getattr(client,'native_deadline',None)
+            with deadline(cutoff) if callable(deadline) else nullcontext():
+                if not as_bool(self.read(client,'load_error',outgoing)):
+                    return None
+                expected = deck_rotation.crossfader_end(outgoing)
+                count = number(self.read(client,'deck_count'),2,4)
+                if (count not in (2,4) or max(pair)>count or (expected_count is not None and count!=expected_count)
+                        or as_bool(self.read(client,'automix'))
+                        or abs(number(self.read(client,'crossfader'),0,1)-expected)>.001
+                        or not all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck))) for deck in pair)
+                        or any(as_bool(self.read(client,'playing',deck)) for deck in range(1,int(count)+1))
+                        or not all(self.matches_recording(client,row,deck) for row,deck in zip(tracks,pair))
+                        or not as_bool(self.read(client,'loaded',incoming))
+                        or as_bool(self.read(client,'load_error',incoming))
+                        or time.monotonic()>=cutoff):
+                    return None
+                return count
+
+        with ExitStack() as authority:
+            def observed(reading):
+                nonlocal attempted
+                if attempted or not reading:
+                    return False
+                decks = {row['deck']:row for row in reading['decks']}
+                source,paused = decks.get(outgoing,{}),decks.get(incoming,{})
+                if (source.get('id') != ids[0] or source.get('playing') is not False
+                        or paused.get('id') != ids[1] or paused.get('playing') is not False
+                        or paused.get('loaded') is not True or not callable(getattr(client,'guarded_stream_switch',None))):
+                    return False
+                attempted = True
+                cutoff = time.monotonic()+STREAM_PRELOAD_PROBE_SECONDS
+                try:
+                    count = physical_witness(cutoff)
+                    if count is None:
+                        return False
+                    with self.lock:
+                        authorize()
+                        if time.monotonic()>=cutoff:
+                            return False
+                        state = self.state
+                        report = state.get('analysis') or {}
+                        source_report = next((row for row in report.get('tracks',()) if row['id']==ids[1]),{})
+                        proof = next((row for row in source_report.get('cueCandidates',()) if row['id']==cue['id']),{})
+                        if (cue.get('trackId') != ids[1] or cue.get('replayVerified') is not True
+                                or proof.get('replayVerified') is not True
+                                or any(proof.get(field)!=cue.get(field) for field in (
+                                    'entryBeat','entrySeconds','recordingDuration','seekCalibration'))):
+                            return False
+                        authority.enter_context(self.preparation_authority(authorize))
+                        scoped.preload_stream_confirmed = True
+
+                        def require_physical():
+                            self.check_cue_authority()
+                            if physical_witness(time.monotonic()+STREAM_PRELOAD_PROBE_SECONDS,
+                                                expected_count=count) is None:
+                                raise MixerControlChanged('The native decks or route changed during stream recovery.')
+
+                        scoped.preload_stream_guard = require_physical
+                except (BridgeError,OSError,ValueError):
+                    return False
+                return True
+
+            scoped.preload_stream_loss = observed
+            try:
+                yield
+            finally:
+                scoped.preload_stream_loss = previous
+                scoped.preload_stream_confirmed = previous_confirmed
+                scoped.preload_stream_guard = previous_guard
+
+    def wait_observed(self, client, seconds, *, interruption=None):
         with self.lock:
             playing = self.state['phase'] == 'playing'
         if not playing:
@@ -1826,7 +1929,9 @@ class DJSession:
         deadline = time.monotonic() + seconds
         while True:
             self.check()
-            self.service_telemetry(client)
+            reading = self.service_telemetry(client)
+            if interruption is not None and interruption(reading):
+                return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return
@@ -1842,6 +1947,9 @@ class DJSession:
             return client.execute(*script) if isinstance(script, tuple) else client.send(script)
 
         authorize = getattr(self._preparation_authority, 'authorize', None)
+        stream_guard = getattr(self._preparation_authority, 'preload_stream_guard', None)
+        if stream_guard is not None:
+            stream_guard()
         observed_tempo=(getattr(self.tempo_ramp,'observed_flat',False) is True
                         or getattr(self._preparation_authority,'observed_tempo',False))
         if authorize is None and not observed_tempo:
@@ -4824,6 +4932,8 @@ class DJSession:
         direct_first_beat_misses = 0
         direct_first_beat_timeout = None
         use_local = False
+        observe_loss = None if same else getattr(self._preparation_authority,'preload_stream_loss',None)
+        accelerated_until = 0
         # VirtualDJ reports the absolute elapsed playhead in integer ms.
         # At the native first-beat seek, allow only a few ms of rounding.
         anchor_tolerance_ms = 3.0
@@ -4928,7 +5038,21 @@ class DJSession:
                 stable = 0
             remaining = deadline - clock()
             if remaining > 0:
-                self.wait_observed(client, min(.6, remaining))
+                if time.monotonic()<accelerated_until:
+                    # Keep the same four matching reads. Only shorten the wait
+                    # between them for this already measured exact successor.
+                    self.wait_observed(client,min(STREAM_PRELOAD_SETTLE_POLL,remaining))
+                elif observe_loss is not None:
+                    if self.wait_observed(client,min(.6,remaining),interruption=observe_loss):
+                        observe_loss = None
+                        accelerated_until = time.monotonic()+STREAM_PRELOAD_SETTLE_SECONDS
+                        # The wake can happen before any sleep. Never count
+                        # two observations of the same metadata instant.
+                        remaining = deadline - clock()
+                        if remaining > 0:
+                            self.wait_observed(client,min(STREAM_PRELOAD_SETTLE_POLL,remaining))
+                else:
+                    self.wait_observed(client,min(.6,remaining))
         else:
             unsettled_metadata()
         if 150<=track['bpm']<=190 and 75<=bpm<=95 and abs(bpm*2/track['bpm']-1)<=.08:
@@ -4936,6 +5060,8 @@ class DJSession:
                 unsettled_metadata()
             # Correct a half-time grid, not the audio playback speed. This is a
             # reversible native analysis edit; the original media is untouched.
+            if getattr(self._preparation_authority,'preload_stream_confirmed',False):
+                self.guard_paused_cue(client,track,deck)
             original=bpm
             self.execute(client, Action('set_bpm', deck, (bpm*2,)))
             self.sleep(.2)
@@ -4987,9 +5113,12 @@ class DJSession:
             with self.lock:
                 self.state['order']=[actual if t['id']==track['id'] else t for t in self.state['order']]
         calibrated = cue is not None and cue.get('seekCalibration') is not None
+        failed_outgoing = getattr(self._preparation_authority,'preload_stream_confirmed',False)
         def guard():self.guard_paused_cue(client,track,deck)
 
         with timing.span('cuePitch') if timing is not None else nullcontext():
+            if failed_outgoing:
+                guard()
             if calibrated:
                 duration = self.cue_seek_duration(client,track,deck,cue,guard)
                 self.execute(client, Action('key_lock',deck))
@@ -5000,6 +5129,8 @@ class DJSession:
             if cue and not calibrated:
                 # Replay the measured absolute position, not a relative seek whose
                 # result can depend on the local region of a fluid grid.
+                if failed_outgoing:
+                    guard()
                 self.execute(client, Action('seek_fraction', deck, (cue['entrySeconds'] / cue['recordingDuration'],)))
             elif not cue:
                 with self.lock:
@@ -5009,7 +5140,7 @@ class DJSession:
             # variable grid can have a different local BPM after seeking.
             self.sleep(.15)
             if cue:
-                if calibrated:
+                if calibrated or failed_outgoing:
                     guard()
                 beat=number(self.read(client,'beat_position', deck),-10000,100000)
                 position=number(self.read(client,'position_ms', deck),0,1200000)/1000
@@ -5915,7 +6046,11 @@ class DJSession:
                                     raise MixerControlChanged('Stream replacement lost playback ownership.')
 
                             authority = self.preparation_authority(authorize_replacement,failed_occupant=failed_occupant)
-                        with authority:
+                        stream_watch = (self.observe_preload_stream_loss(
+                            client,self.pair_decks,order[index-1:index+1],planned,index)
+                            if prefer_exact and not interrupted and index>0 and self.pair_decks and
+                            self.pair_decks[1]==deck and self.state['index']==index-1 else nullcontext())
+                        with authority, stream_watch:
                             ready(client,order[index],deck,target,index,measured_rearm=prefer_exact or failed_occupant is not None,
                                   effective_tempo=effective_tempo)
                     except NativeStreamRejected as exc:

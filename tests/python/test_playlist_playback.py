@@ -5,9 +5,10 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from hyphy_engine import ai_mix, cue_planner
+from hyphy_engine import ai_mix, cue_planner, tempo_planner
 from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.opening_playback import measured_plan
 from hyphy_engine.playlists import FixedPlaylist, loaded_scope, playlist_context
 from hyphy_engine.vdj_session import DJSession
 from test_cue_planner import fixture
@@ -38,7 +39,7 @@ class PlaylistPlaybackTests(unittest.TestCase):
         self.read=self.enterContext(patch.object(self.session,'read',side_effect=lambda peer,verb,deck=None:
                                                 deck if verb=='deck_number' else self.statuses[verb]))
 
-    def load(self, reader):
+    def load(self, reader, **options):
         session=self.session
         def inline(work, phase, *, on_read_exit):
             session.state.update(active=True,phase=phase)
@@ -48,7 +49,7 @@ class PlaylistPlaybackTests(unittest.TestCase):
                 session.state['active']=False
         with (patch.object(session.catalog,'read_playlist',side_effect=reader) as catalog,
               patch.object(session,'_launch',side_effect=inline)):
-            result=session.load_playlist(PATH,playlist_context(session.state))
+            result=session.load_playlist(PATH,playlist_context(session.state),**options)
             catalog.assert_called_once()
         return result
 
@@ -63,7 +64,8 @@ class PlaylistPlaybackTests(unittest.TestCase):
         result=self.load(lambda peer,path,**kwargs:(FOLDER,self.rows))
         self.assertEqual(result['playlist'],{'id':result['playlist']['id'],'name':'Winter Test','count':3,
                                             'status':'ready','position':0,'ownsQueue':False,
-                                            'message':'Ready to mix the saved playlist in order.'})
+                                            'orderMode':'saved','message':'Ready to mix the saved playlist in order.'})
+        self.assertEqual(result['playlistOrderModes'],['saved','smart-shuffle'])
         self.assertFalse(result['playlistOwnsQueue'])
         self.assertEqual(result['order'],[self.prior])
         self.assertEqual(result['phase'],'stopped')
@@ -116,6 +118,92 @@ class PlaylistPlaybackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'matching paused playlist'):
             session.start_playlist(expected)
         self.assertEqual(session.state['order'],[recording(92)])
+
+    def test_smart_shuffle_freezes_all_exact_recordings_before_explicit_start(self):
+        session=self.session
+        source=[recording(i,bpm=122+i%6) for i in range(1,18)]
+        ready=self.load(lambda *args,**kwargs:(FOLDER,source),order_mode='smart-shuffle')
+        self.assertEqual(ready['playlist']['status'],'ready')
+        self.assertEqual(ready['playlist']['orderMode'],'smart-shuffle')
+        self.assertEqual(ready['playlist']['count'],len(source))
+        self.assertEqual(ready['order'],[self.prior])
+        chosen=session.fixed_playlist
+        self.assertNotEqual(chosen.ids,tuple(row['id'] for row in source))
+        self.assertCountEqual(chosen.ids,[row['id'] for row in source])
+        self.native.send.assert_not_called()
+
+        expected={'sessionId':ready['id'],'playlistId':ready['playlist']['id']}
+        previous_cadence=session.standing_mix_cadence
+        session.standing_mix_cadence='test-60'
+        with self.assertRaisesRegex(ValueError,'Mix timing changed'):
+            session.start_playlist(expected)
+        session.standing_mix_cadence=previous_cadence
+        with patch.object(session,'start',return_value={'phase':'loading'}):
+            session.start_playlist(expected)
+        self.assertEqual(session.snapshot()['playlist']['orderMode'],'smart-shuffle')
+        self.assertEqual([row['id'] for row in session.state['order']],list(chosen.ids[:2]))
+
+    def test_smart_shuffle_refuses_unroutable_metadata_and_leaves_prior_set_intact(self):
+        source=[recording(1,bpm=90),recording(2,bpm=170),recording(3,bpm=270)]
+        result=self.load(lambda *args,**kwargs:(FOLDER,source),order_mode='smart-shuffle')
+        self.assertEqual(result['playlist']['status'],'error')
+        self.assertEqual(result['playlist']['orderMode'],'smart-shuffle')
+        self.assertIn('fits the whole playlist',result['playlist']['message'])
+        self.assertFalse(result['playlistOwnsQueue'])
+        self.assertEqual(result['order'],[self.prior])
+        self.native.send.assert_not_called()
+
+    def test_smart_shuffle_can_append_a_third_track_to_the_real_measured_opening(self):
+        session=self.session
+        source=[recording(i,bpm=bpm) for i,bpm in enumerate((100,107,112),1)]
+        ready=self.load(lambda *args,**kwargs:(FOLDER,source),order_mode='smart-shuffle')
+        self.assertEqual(ready['playlist']['status'],'ready')
+        chosen=session.fixed_playlist
+        self.assertCountEqual(chosen.ids,[row['id'] for row in source])
+        self.assertEqual(chosen.tracks[0]['bpm'],107)
+        # The old whole-list estimate admitted a route that relies on a ramp
+        # the rolling worker never gets to add to its locked opening pair.
+        reverse=tuple(reversed(source))
+        self.assertTrue(any(row['durationBeats'] for row in tempo_planner.estimate(reverse,120)))
+        wrong=chosen.shuffled(reverse,(120,()))
+
+        _,report,_=fixture(seconds=30,count=3)
+        base=report['tracks'][0]
+
+        def measured(track):
+            reading={**copy.deepcopy(base),**track}
+            cue=reading['cueCandidates'][0]
+            for key in ('entrySeconds','introEndSeconds','exitSeconds','endSeconds'):
+                cue[key]*=155/track['bpm']
+            return reading
+
+        for playlist in (wrong,chosen):
+            with self.subTest(opener=playlist.tracks[0]['bpm']):
+                opening,follow,third=playlist.tracks
+                session.fixed_playlist=playlist
+                session.active_playlist_id=playlist.id
+                session.state.update(active=True,phase='playing',index=0,playlist=playlist.status(),
+                    rollingQueue={'status':'ready'},queuedUpdate=None,order=[opening,follow],candidates=[opening,follow],
+                    executionPlan=None,analysis=None,aiReview=None,secondsPerTrack=30,
+                    setlist={'allowReorder':False,'lockedIds':[],'sourceById':{row['id']:'operator' for row in (opening,follow)}})
+                prepared=measured_plan(session.snapshot(),[opening,follow],[measured(opening),measured(follow)],
+                                       {'bpm':opening['bpm'],'beatPosition':1})
+                prepared['executionPlan']['applied']=True
+                session.state.update(prepared)
+                frozen=prepared['executionPlan']['tempoSchedule']
+                self.assertEqual([row['toBpm'] for row in frozen],[opening['bpm']]*2)
+                playlist.tick(session,80)
+                queued=session.state['queuedUpdate']
+                if playlist is wrong:
+                    self.assertIsNone(queued)
+                    self.assertEqual(session.snapshot()['playlist']['status'],'error')
+                    self.assertIn('Playlist recording 3',session.snapshot()['playlist']['message'])
+                    continue
+                self.assertEqual([row['id'] for row in queued['tracks']],list(playlist.ids))
+                tracks,full=session.fit_background_tracks(session.snapshot(),queued,queued['tracks'],[measured(third)],2)
+                self.assertEqual(full['executionPlan']['tempoSchedule'][:2],frozen)
+                self.assertEqual([row['toBpm'] for row in full['executionPlan']['tempoSchedule']],[107]*3)
+                self.assertEqual([row['id'] for row in tracks],list(playlist.ids))
 
     def test_new_previews_and_failed_start_preserve_previous_playlist_ownership(self):
         session=self.session

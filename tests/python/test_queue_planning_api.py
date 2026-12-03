@@ -63,6 +63,8 @@ class QueuePlanningHTTPTests(unittest.TestCase):
             self.assertTrue(result['active'])
             load.assert_called_once_with(path,load_scope)
             start.assert_not_called()
+            self.post('/api/set-session',{'action':'playlist-load','path':path,'expected':load_scope,'orderMode':'smart-shuffle'})
+            load.assert_called_with(path,load_scope,order_mode='smart-shuffle')
             self.post('/api/set-session',{'action':'playlist-start','expected':play_scope})
             start.assert_called_once_with(play_scope)
             with self.assertRaises(HTTPError) as result:

@@ -443,6 +443,8 @@ class DJSession:
             return result
 
     def snapshot(self, *, compact=False):
+        from hyphy_engine.playlists import PLAYLIST_ORDER_MODES
+
         with self.lock:
             source = self.state
             if compact:
@@ -456,6 +458,7 @@ class DJSession:
                     source['queuedUpdate'] = {key: queued.get(key) for key in ('id','tracks','status','reason')}
             result = copy.deepcopy(source)
             result['playlistAvailable'] = self.native_analysis and callable(getattr(self.catalog, 'read_playlist', None))
+            if result['playlistAvailable']:result['playlistOrderModes']=list(PLAYLIST_ORDER_MODES)
             result['playlistOwnsQueue'] = self.active_playlist_id is not None
             playlist = result.get('playlist')
             if playlist:
@@ -3106,10 +3109,16 @@ class DJSession:
                 raise BridgeError('Keep only the current playlist deck playing and turn off Automix before resuming.')
             raise BridgeError('Pause all VirtualDJ decks and turn off Automix before using a saved playlist.')
 
-    def load_playlist(self,path,expected):
-        from hyphy_engine.playlists import FixedPlaylist, MAX_PLAYLIST_RECORDINGS, check_path, loaded_scope, playlist_context
+    def playlist_timing(self):
+        seconds,cadence=dj_settings.mix_entry_timing({**self.state,'mixCadence':self.standing_mix_cadence,'useMixCadence':True})
+        return seconds,tuple(cadence or ())
+
+    def load_playlist(self,path,expected,*,order_mode='saved'):
+        from hyphy_engine.playlists import FixedPlaylist, MAX_PLAYLIST_RECORDINGS, PLAYLIST_ORDER_MODES, check_path, loaded_scope, playlist_context
 
         path = check_path(path)
+        if order_mode not in PLAYLIST_ORDER_MODES:
+            raise ValueError('Choose saved order or Smart Shuffle.')
         reader=getattr(self.catalog,'read_playlist',None)
         if not self.native_analysis or not callable(reader):
             raise ValueError('The connected playback catalog cannot read saved playlists.')
@@ -3120,12 +3129,13 @@ class DJSession:
                 raise ValueError('The booth changed or is busy. Stop playback before loading the playlist.')
             phase=state['phase']
             scope=loaded_scope(state)
+            timing=self.playlist_timing() if order_mode=='smart-shuffle' else None
             request_id=uuid.uuid4().hex
             previous=state.get('playlist')
             prior_message=state['message']
             prior_error=state.get('lastError')
             self.update(playlist={'id':request_id,'name':'','count':0,'status':'loading','position':0,
-                                  'message':'Reading the saved playlist in its original order.'})
+                                  'orderMode':order_mode,'message':'Reading the saved playlist in its original order.'})
 
             def reading_receipt():
                 receipt=state.get('playlist') or {}
@@ -3153,12 +3163,23 @@ class DJSession:
                     playlist=FixedPlaylist.create(playlist_id=request_id,folder=folder,records=records,
                                                   session_id=state['id'],loaded_scope=scope)
                     for track in playlist.tracks:self.require_recording_identity(track)
+                    if timing is not None:
+                        from hyphy_engine.playlist_ordering import smart_order
+
+                        seconds,cadence=timing
+                        shuffled=smart_order(playlist.tracks,seconds=seconds,timed=bool(cadence),
+                                             cache=self.analysis_cache,seed=request_id,check=self.check)
+                        playlist=playlist.shuffled(shuffled,timing)
                     with self.lock:
                         self.check()
                         if not reading_receipt() or loaded_scope({**state,'phase':phase})!=scope:
                             raise BridgeError('The booth changed while the playlist was read.')
+                        if timing is not None and timing!=self.playlist_timing():
+                            raise BridgeError('Mix timing changed. Load the playlist again to refresh Smart Shuffle.')
                         self.fixed_playlist=playlist
-                        self.update(phase=phase,playlist=playlist.status(message='Ready to mix the saved playlist in order.'))
+                        message=('Smart Shuffle is ready. Every playlist recording was kept.' if timing is not None
+                                 else 'Ready to mix the saved playlist in order.')
+                        self.update(phase=phase,playlist=playlist.status(message=message))
                         self.event(f'Saved playlist verified · {len(records)} recordings in order.','playlist')
                 except Cancelled:
                     record_failure('stopped','The playlist read was stopped.')
@@ -3180,7 +3201,7 @@ class DJSession:
         self.crate.remember(tracks,source='playlist')
 
     def start_playlist(self,expected):
-        from hyphy_engine.playlists import loaded_scope
+        from hyphy_engine.playlists import PLAYLIST_MAX_TEMPO_SHIFT, loaded_scope
 
         with self.lock:
             state=self.state
@@ -3193,6 +3214,8 @@ class DJSession:
                 raise ValueError('The matching paused playlist is unavailable. Load it again before starting.')
             if dj_settings.lead(state)!='all':
                 raise ValueError('Enable automatic mixing before starting the saved playlist.')
+            if playlist.timing is not None and playlist.timing!=self.playlist_timing():
+                raise ValueError('Mix timing changed. Load the playlist again to refresh Smart Shuffle.')
             before={**state,'events':state['events'].copy()}
             previous_assets=self.catalog_job,self.dig_job,self.folder
             previous_playlist_id=self.active_playlist_id
@@ -3200,7 +3223,8 @@ class DJSession:
                 self.add_playlist_candidates(playlist.tracks[:2])
                 self.require_available(playlist.ids[:2])
                 self.state['setlist']={'allowReorder':False,'lockedIds':[],'sourceById':{}}
-                self.plan(list(playlist.ids[:2]),seconds=state['secondsPerTrack'],excerpt_bars=0,
+                seconds=playlist.timing[0] if playlist.timing is not None else state['secondsPerTrack']
+                self.plan(list(playlist.ids[:2]),seconds=seconds,excerpt_bars=0,max_tempo_shift=PLAYLIST_MAX_TEMPO_SHIFT,
                           mix_style='phrase',source='operator',use_mix_cadence=True,_playlist=playlist)
                 self.catalog_job=None
                 self.dig_job=None

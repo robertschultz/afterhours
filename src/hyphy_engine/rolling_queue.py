@@ -389,7 +389,7 @@ class RollingQueue:
         return timed_genre(inferred[0]) if inferred else timed_style(state,tail,direction_limit)
 
     @staticmethod
-    def opening_archive_scope(session):
+    def opening_archive_scope(session, *, owned_draft=None):
         """Bind the first exact-provider lookup independently of the pending cue plan."""
         if getattr(session,'native_analysis',False) is not True:
             return None
@@ -397,10 +397,12 @@ class RollingQueue:
         startup = state.get('startup') or {}
         order = state['order']
         cadence = state.get('entryCadence') or ()
+        pending = state.get('queuedUpdate')
         if (not cadence or cadence[0]>60 or state['index']!=0
                 or len(order)!=1 or len(requested_opening_genres(state))!=1 or requested_era(state)
                 or state.get('genreTrajectory') or genre_redirect.active(state) or state.get('resumeBlocked')
-                or state.get('queuedUpdate') or state['phase']!='playing' or not timed_refill_allowed(state)
+                or (pending and (owned_draft is None or pending['id']!=owned_draft))
+                or state['phase']!='playing' or not timed_refill_allowed(state)
                 or session.cancel.is_set() or startup.get('status') not in ('analyzing','ready')
                 or not startup.get('id') or not state.get('startedAt') or startup.get('playingAt')!=state['startedAt']
                 or startup.get('requestedIds')!=[order[0]['id']] or startup.get('openingId')!=order[0]['id']):

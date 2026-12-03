@@ -1,12 +1,16 @@
 """Overlap one exact successor's silent preparation with the rolling opener."""
 from contextlib import nullcontext
+from dataclasses import dataclass
 import time
 
 from hyphy_engine import copilot_commands, cue_planner
-from hyphy_engine.background_analysis import guard_isolation, SpareLoadIdentityUnconfirmed, SpareLoadPending
+from hyphy_engine.background_analysis import (
+    VerifiedOpeningDecode, guard_isolation, SpareLoadIdentityUnconfirmed, SpareLoadPending,
+)
 from hyphy_engine.deck_rotation import TWO
-from hyphy_engine.dj_bridge import BridgeError, as_bool
+from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.preparation_pool import PreparationPool
+from hyphy_engine.native_sources import exact_native_catalog_reference
 from hyphy_engine.track_metadata import finite_number
 
 
@@ -18,6 +22,43 @@ PROGRAM_CLOCK_CONFIRM_SECONDS = .1
 PROGRAM_CLOCK_SLACK_SECONDS = .45  # Adjacent native clock observations can straddle one OSC round trip.
 PROGRAM_POSITION_ADVANCE_SECONDS = .01
 PROGRAM_BEAT_ADVANCE = .01
+DECODE_REUSE_SECONDS = 12
+
+
+@dataclass(frozen=True)
+class OpeningDecodeReuse:
+    """A scoped decode receipt with no cue or transport authority."""
+    scope: tuple
+    proof: VerifiedOpeningDecode
+    track_id: str
+    deck: int
+    expires: float
+
+    @property
+    def folder_id(self):
+        return self.scope[1][0][2]
+
+    def authorized(self, session, revision, track):
+        from hyphy_engine.rolling_queue import RollingQueue
+
+        with session.lock:
+            state = session.state
+            draft = state.get('queuedUpdate') or {}
+            reserve = draft.get('timedReserveScope') or {}
+            reference = exact_native_catalog_reference(track['id'],track.get('catalog'))
+            engine = track.get('engine') or {}
+            return (time.monotonic()<self.expires and session.decks==TWO
+                    and (state.get('startup') or {}).get('status')=='ready'
+                    and not state.get('timedContinuation') and draft.get('id')==revision
+                    and track['id']==self.track_id and draft.get('rollingTrackId')==self.track_id
+                    and draft.get('protectedIds')==[self.scope[4]]
+                    and (draft.get('sourceById') or {}).get(self.track_id)=='planner'
+                    and reserve.get('source')=='curator-reference' and reserve.get('trackIds')==[self.track_id]
+                    and reserve.get('scope')==self.scope[1] and reference is not None
+                    and reference[0]==self.scope[1][-1] and engine.get('folder_id')==self.folder_id
+                    and engine.get('selection_id')==self.proof.selection_id
+                    and session.queue_revision_authorized(draft)
+                    and RollingQueue.opening_archive_scope(session,owned_draft=revision)==self.scope)
 
 
 class OpeningSuccessor:
@@ -34,6 +75,7 @@ class OpeningSuccessor:
         self.next_lookup = 0
         self.claimed_at = None
         self.measurement = None
+        self.decode_reuse = None
         self.finished = False
         self.lead = None
         self.quarantined_deck = None
@@ -120,8 +162,9 @@ class OpeningSuccessor:
 
     def step(self, client, opener_pool, current, physical_runway, *, observed_at, window=None):
         if self.finished:
-            if self.measurement is not None and not self.observe_program_clock(current):
+            if (self.measurement is not None or self.decode_reuse is not None) and not self.observe_program_clock(current):
                 self.measurement = None
+                self.decode_reuse = None
             return
         if self.scope is None:
             with self.session.lock:
@@ -139,16 +182,21 @@ class OpeningSuccessor:
             nominal = min(nominal,(window['mixAtBeat']-current['beatPosition'])*60/current['bpm'])
         cutoff = observed_at + min(nominal,physical_runway) - self.lead
         self.cutoff = cutoff if self.cutoff is None else min(self.cutoff,cutoff)
-        if (time.monotonic() >= self.cutoff or physical_runway < 12 or not self.observe_program_clock(current)):
+        if physical_runway < 12 or not self.observe_program_clock(current):
+            self.close(client,retain_decode=False)
+            return
+        if time.monotonic() >= self.cutoff:
             self.close(client)
             return
         if not self.program_clock_advances():
             return
         try:
             self.step_pool(client,opener_pool,physical_runway)
+        except BridgeDeadlineReached:
+            self.close(client,retain_decode=time.monotonic()>=self.cutoff)
         except (BridgeError, OSError, ValueError):
             # An optional miss or revoked request never blocks the opener.
-            self.close(client)
+            self.close(client,retain_decode=False)
 
     def step_pool(self, client, opener_pool, physical_runway):
         native_deadline = getattr(client,'native_deadline',None)
@@ -207,7 +255,7 @@ class OpeningSuccessor:
         if self.cutoff is not None:
             self.cutoff = min(self.cutoff,time.monotonic()+POST_OPENER_GRACE_SECONDS)
 
-    def close(self, client):
+    def close(self, client, *, retain_decode=True):
         if self.finished:
             return
         self.finished = True
@@ -217,12 +265,35 @@ class OpeningSuccessor:
         self.pool.closed = True
         native_deadline = getattr(client,'native_deadline',None)
         deadline = min(time.monotonic(),self.cutoff) + SPARE_RELEASE_SECONDS
+        proof = child.verified_opening_decode if retain_decode and child.owned else None
         try:
             with native_deadline(deadline) if callable(native_deadline) else nullcontext():
                 child.close(client)
         except (BridgeError, OSError, ValueError) as exc:
             self.measurement = None
             self.retain_cleanup(client,child,exc,deadline)
+        else:
+            if (isinstance(proof,VerifiedOpeningDecode) and not child.owned and child.loaded==proof.selection_id
+                    and child.deck==self.pool.only_deck and proof.selection_id==self.track['engine']['selection_id']
+                    and self.claimed_at<=proof.verified_at<=time.time() and time.monotonic()<deadline):
+                self.decode_reuse = OpeningDecodeReuse(self.scope,proof,self.track['id'],child.deck,
+                                                       self.cutoff+DECODE_REUSE_SECONDS)
+
+    def retain_decode(self):
+        if self.decode_reuse is None:
+            return
+        s = self.session
+        with s.lock:
+            if (time.monotonic()>=self.decode_reuse.expires
+                    or self.rolling.opening_archive_scope(s)!=self.scope
+                    or s.state['startup']['status']!='ready' or s.state.get('timedContinuation')):
+                return
+            try:
+                current, _ = copilot_commands.playing_pair(s.state)
+            except ValueError:
+                return
+            if self.observe_program_clock(current):
+                s._first_successor_decode = self.decode_reuse
 
     def retain_cleanup(self, client, child, error, deadline):
         s = self.session

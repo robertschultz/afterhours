@@ -550,6 +550,7 @@ def prepare_rolling_opener(session, client, snapshot, startup, order, observe, r
                         'message':'Opening cue verified. The isolated spare needs inspection.'})
             authorize()
             successor.publish(client,observe)
+            successor.retain_decode()
             t=s.state['telemetry']
         return order,plan,t,window
     except (BridgeError,ValueError,OSError) as exc:

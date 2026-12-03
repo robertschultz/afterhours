@@ -34,6 +34,7 @@ class PreparationPool:
         self.opening_spare_fallback = None
         self.only_deck = None
         self.first_successor_cadence = None
+        self.opening_decode_reuse = None
         self.solo_opening_cadence = solo_opening_cadence
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
@@ -212,6 +213,9 @@ class PreparationPool:
                 job.exact_preparation=self.exact_handles.get(track['id'])
                 job.require_fresh_decode=track['id'] in self.fresh_decode_ids
                 job.first_successor_cadence=self.first_successor_cadence
+                if job.require_fresh_decode and self.opening_decode_reuse is not None:
+                    job.opening_decode_reuse = self.opening_decode_reuse
+                    self.opening_decode_reuse = None
                 job.solo_opening_cadence=self.solo_opening_cadence
                 job.reserve_midtrack_outros=track['id'] in self.midtrack_outro_ids
                 self.jobs.append(job);active.append(job);loading=job;break

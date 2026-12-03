@@ -4311,7 +4311,8 @@ class QueuePlanningTests(unittest.TestCase):
                         'working-synced','playhead-jump','beat-jump','tempo-jump','loop-started','after-measurement-jump',
                         'release-clock-jump','initially-frozen','frozen-program','frozen-position','frozen-beat',
                         'early-native-loop','native-loop-at-release','unknown-loop-at-release',
-                        'next-cadence-unproven','no-following-reserve','inverse-cadence','inverse-cadence-revoked'):
+                        'next-cadence-unproven','no-following-reserve','inverse-cadence','inverse-cadence-revoked',
+                        'decode-only'):
             with self.subTest(outcome=outcome):
                 if outcome!='verified':
                     self.setUp()
@@ -4355,6 +4356,8 @@ class QueuePlanningTests(unittest.TestCase):
                     cue.update(entryBeat=64,entrySeconds=32,exitBeat=opening_exit,exitSeconds=opening_exit/2,
                                endBeat=opening_exit+32,endSeconds=opening_exit/2+16)
                     if deck==4:
+                        if outcome=='decode-only':
+                            row['energyMap'].update(reportDigest='4'*64,verification='two-stable-scans-and-native-sound-end')
                         cue.update(introEndSeconds=48,exitBeat=128,exitSeconds=64,endBeat=160,endSeconds=80,
                                    spanBeats=64,maxBlendBeats=32)
                         offsets = ((0,16,32) if outcome=='next-cadence-unproven'
@@ -4549,7 +4552,8 @@ class QueuePlanningTests(unittest.TestCase):
 
                 def decoded(_client, track, sound_end, *, deck, **_options):
                     self.assertEqual((deck,track['id'],sound_end),(4,next_track['id'],238))
-                    return {'recordingId':track['engine']['selection_id'],'reportDigest':'report-4',
+                    return {'recordingId':track['engine']['selection_id'],'reportDigest':evidence[4]['energyMap']['reportDigest'],
+                            'soundEndSeconds':sound_end,'passes':2,
                             'verifiedAt':begin-1 if outcome=='stale-receipt' else local_clock.time(),
                             'method':'two-stable-scans-and-native-sound-end'}
 
@@ -4560,6 +4564,10 @@ class QueuePlanningTests(unittest.TestCase):
 
                 observe()
                 fit = (Mock(return_value=False) if outcome=='fit-rejected' else session.fit_prepared_prefix)
+                cue_measurement = {'return_value':evidence[4]['cueCandidates']}
+                if outcome=='decode-only':
+                    cue_measurement = {'side_effect':BridgeError(
+                        f'No usable measured excerpt was found for {next_track["title"]}. Try another recording.')}
                 read_folder = {'id':locator_digest('beatport:') if outcome=='native-root' else folder}
                 with (patch('hyphy_engine.opening_successor.time',local_clock),
                       patch('hyphy_engine.opening_playback.time',local_clock),
@@ -4569,7 +4577,7 @@ class QueuePlanningTests(unittest.TestCase):
                       patch('hyphy_engine.background_analysis.track_analysis',return_value={'tracks':[evidence[4]]}),
                       patch('hyphy_engine.background_analysis.scan_track',side_effect=decoded) as scan,
                       patch.object(DJSession,'analyze_deck',return_value=next_track),
-                      patch.object(DJSession,'measure_cues',return_value=evidence[4]['cueCandidates']) as cues,
+                      patch.object(DJSession,'measure_cues',**cue_measurement) as cues,
                       patch.object(session.loader,'dispatch_restored',side_effect=load),
                       patch.object(session.catalog,'folder',return_value=read_folder),
                       patch.object(session,'fit_prepared_prefix',side_effect=fit),
@@ -4639,7 +4647,7 @@ class QueuePlanningTests(unittest.TestCase):
                     if outcome not in ('stale-receipt','fit-rejected','native-root',
                                        'working-changed-at-release','after-measurement-jump','release-clock-jump',
                                        'native-loop-at-release','unknown-loop-at-release',
-                                       'next-cadence-unproven','no-following-reserve','inverse-cadence-revoked'):
+                                       'next-cadence-unproven','no-following-reserve','inverse-cadence-revoked','decode-only'):
                         scan.assert_not_called()
                     if outcome in ('after-measurement-jump','release-clock-jump'):
                         scan.assert_called_once()
@@ -4664,6 +4672,19 @@ class QueuePlanningTests(unittest.TestCase):
                         self.assertEqual(peer.values['deck 4 volume'],.27)
                 else:
                     self.assertFalse(any(job.owned for job in children if job.deck==4))
+                reuse = session._first_successor_decode
+                if outcome=='decode-only':
+                    self.assertEqual((reuse.track_id,reuse.deck,reuse.proof.digest),(next_track['id'],4,'4'*64))
+                    self.assertEqual(reuse.proof.sound_end,238)
+                    self.assertIsNone(pending)
+                    self.assertNotIn(next_track['id'],session.analysis_cache)
+                    scan.assert_called_once()
+                    cues.assert_called_once()
+                    [decode] = [event for event in session.state['events']
+                                if event.get('stage')=='first-successor-decode-verified']
+                    self.assertEqual((decode['trackId'],decode['deck'],decode['decodePasses']),(next_track['id'],4,2))
+                else:
+                    self.assertIsNone(reuse)
                 if outcome=='fast-opener':
                     self.assertLess(elapsed[0],9)
                 if four_decks:

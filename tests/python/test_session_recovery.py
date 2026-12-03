@@ -1,5 +1,6 @@
 """Durable queue recovery with native transport and provider calls forbidden."""
 import copy,json,stat,tempfile,threading,unittest
+import sys
 from pathlib import Path
 from unittest.mock import patch
 from hyphy_engine.catalog_browser import CatalogBrowser, context
@@ -19,6 +20,46 @@ def session():
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_no_automatic_queue_recovery_still_restores_native_opening_hold(self):
+        from hyphy_engine import server
+
+        class BeforeHTTP(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            recovery=SessionRecovery(root/'native-set.json')
+            recovery.arm_solo_opening()
+            recovery.path.write_text('This automatic queue file must not be read.')
+            target=DJSession(threading.Lock(),
+                             client_factory=lambda *a,**k:self.fail('Startup must not touch native playback.'))
+            self.addCleanup(target.crate.close)
+            with (patch.object(sys,'argv',['engine','--no-recovery']),patch.object(server,'RUNTIME',root),
+                  patch.object(server,'DJ_SESSION',target),
+                  patch.object(server.DJ_AGENT,'restore_settings',side_effect=BeforeHTTP),
+                  patch.object(SessionRecovery,'restore',side_effect=AssertionError('Automatic recovery is disabled.'))):
+                with self.assertRaises(BeforeHTTP):
+                    server.main()
+            self.assertTrue(target.state['cleanupPending']['soloOpening'])
+            self.assertIsNone(target.state['startup'])
+            self.assertIsNotNone(target.solo_opening_recovery)
+
+    def test_solo_projection_cannot_reappear_through_the_saved_queue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source=session()
+            self.addCleanup(source.crate.close)
+            source.update(resumeBlocked=True,cleanupPending={'soloOpening':True,'unknown':True})
+            recovery=SessionRecovery(Path(directory)/'native-set.json')
+            recovery.save(source)
+            row=json.loads(recovery.path.read_bytes())
+            self.assertTrue(row['session']['cleanupPending']['soloOpening'])
+            target=DJSession(threading.Lock(),
+                             client_factory=lambda *a,**k:self.fail('Restore must not touch native playback.'))
+            self.addCleanup(target.crate.close)
+            self.assertTrue(recovery.restore(target)['restored'])
+            self.assertTrue(target.state['resumeBlocked'])
+            self.assertEqual(target.state['cleanupPending'],{'ramps':[],'unknown':True})
+
     def single_opening(self):
         source = session()
         self.addCleanup(source.crate.close)

@@ -1,5 +1,6 @@
 """Translate Hyphy Engine deck and mixer operations to VirtualDJ OSC."""
 from contextlib import contextmanager
+from itertools import count
 import math
 import secrets
 from hyphy_engine.paths import setting
@@ -11,6 +12,8 @@ from hyphy_engine.playback import Action, PlaybackError
 
 LOOP_BACK_SETTING = "setting 'loopBackMode'"
 STALLED_OPENER_SCRATCH = ('$hop', '$hor')
+SERVICE_OPENING_NONCE_RANGE = 4_000_000
+SERVICE_OPENING_NONCES = count(secrets.randbelow(SERVICE_OPENING_NONCE_RANGE))
 SUCCESSOR_PITCH_SCRATCH = ('$hpt', '$hpo', '$hpl')
 SUCCESSOR_PITCH_CLEANUP_SECONDS = .35
 
@@ -188,6 +191,10 @@ class VirtualDJPlayback:
 
 class StalledOpeningCleanupUnconfirmed(PlaybackError):
     """The paused-opening nonce or temporary recording could not be cleared."""
+
+
+class OpeningDispatchRefused(PlaybackError):
+    """The native opening guard explicitly rejected before any deck action."""
 
 
 class SuccessorPitchCleanupUnconfirmed(PlaybackError):
@@ -469,7 +476,6 @@ class VirtualDJConnection:
         marker='$hyphy_og'
         slot='$hyphy_or'
         lookup=f"get_var '{slot}'"
-        clear=f"set_var '{slot}' 0"
 
         def receipt():
             value=client.query(f"get_var '{marker}'",'text')
@@ -478,7 +484,7 @@ class VirtualDJConnection:
             except ValueError:
                 return None
 
-        ready=3*(secrets.randbelow(999_999)+1)
+        ready=3*(next(SERVICE_OPENING_NONCES)%SERVICE_OPENING_NONCE_RANGE+1)
         client.send(f"set_var '{marker}' {ready}")
         if receipt()!=ready:
             raise PlaybackError('The native opening guard receipt could not be verified.')
@@ -503,6 +509,8 @@ class VirtualDJConnection:
             command=f"{condition} ? {reject} : ( {command} )"
         for condition in reversed(predicates):
             command=f"{condition} ? ( {command} ) : {reject}"
+        if actions is None:
+            command=f"param_equal `get_var '{marker}'` {ready} ? ( {command} ) : nothing"
 
         staged=False
         try:
@@ -516,17 +524,23 @@ class VirtualDJConnection:
             dispatch(f'( {command} )')
             outcome=receipt()
             if outcome==rejected:
-                raise PlaybackError('The native opening guard saw a folder, deck or mixer change.')
+                raise OpeningDispatchRefused('The native opening guard saw a folder, deck or mixer change.')
             if outcome!=accepted:
                 raise PlaybackError('Opening dispatch is unconfirmed. No command was repeated.')
         finally:
             if staged:
                 try:
-                    client.send(clear)
-                    if client.query(lookup,'text') not in (0,0.0,'0','0.0'):
-                        raise PlaybackError('The native opening guard scratch value was not cleared.')
+                    self.clear_service_opening_scratch()
                 except (PlaybackError,OSError):
                     raise PlaybackError('The native opening guard cleanup is unconfirmed. No Play was repeated.') from None
+
+    def clear_service_opening_scratch(self):
+        """Revoke the solo opening nonce before releasing its recording selector."""
+        names = ("'$hyphy_og'", "'$hyphy_or'")
+        for name in names:
+            self.client.send(f'set_var {name} 0')
+        if any(self.client.query(f'get_var {name}','text') not in (0,0.0,'0','0.0') for name in names):
+            raise PlaybackError('The native opening guard scratch values were not cleared.')
 
     def clear_stalled_opening_scratch(self, *, pause_only=False):
         """Revoke fixed stalled opener guards without touching a deck."""

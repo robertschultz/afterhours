@@ -882,7 +882,7 @@ class OpeningTests(unittest.TestCase):
                         if script=="set_var '$hyphy_or' 0":
                             self.scratch='0'
                             return
-                        if not script.startswith('( param_equal `get_decks` 4'):
+                        if not script.startswith(('( param_equal `get_decks` 4',"( param_equal `get_var '$hyphy_og'`")):
                             return raw.send(script)
                         cue='deck 1 goto_first_beat' in script
                         if (outcome=='foreign before cue' and cue) or (outcome=='foreign before Play' and not cue):

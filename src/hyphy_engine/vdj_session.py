@@ -6219,6 +6219,32 @@ class DJSession:
                     self.sleep(delay)
             beat = observed
 
+    def require_playlist_opening_exit(self, window, outgoing, readback_duration):
+        """Cross-check the first handoff against the exact startup media receipt."""
+        startup = self.state.get('startup') or {}
+        native_bpm = startup.get('playlistOpeningNativeBpm')
+        if (native_bpm is None or window.get('playlistOpeningNativeBpm') != native_bpm
+                or window.get('entrySeconds') != startup.get('entrySeconds')
+                or startup.get('openingId') != outgoing.get('id')):
+            raise MixerControlChanged('The playlist opening clock was lost before the handoff. No Play was sent.')
+        # The elapsed read precedes the final beat read in this group. Verify
+        # the same measured region without another native query on the beat.
+        position = number(outgoing.get('position'),-3600,86_400)
+        exit_seconds = window['exitSeconds']
+        if (abs(outgoing['bpm']-native_bpm)>.15
+                or position < exit_seconds-readback_duration-CUE_REPLAY_TOLERANCE
+                or position > exit_seconds+60/native_bpm+CUE_REPLAY_TOLERANCE):
+            raise MixerControlChanged('The playlist opening position changed before the handoff. No Play was sent.')
+
+    def retime_after_stems_loss(self, current, window, fade_beats, interval, elapsed_loop_seconds):
+        state = self.snapshot()
+        if 'playlistOpeningNativeBpm' in window:
+            return copilot_commands.retime(state,current,fade_beats,actual_entry=window,entry_interval=interval,
+                                          elapsed_loop_seconds=elapsed_loop_seconds,cadence_stage='opening-stems-fallback')
+        changed = copilot_commands.retime(state,current,fade_beats)
+        changed['basis']='measured-continuation-exit'
+        return changed
+
     def later_exit_physical_runway(self, client, pair, outgoing):
         """Use current native duration and elapsed playhead for a late handoff."""
         active = pair[0]
@@ -7708,8 +7734,8 @@ class DJSession:
                             self.event(recipe['leadControlNote'],'technique')
                             current=self.telemetry(client)['decks'][active-1]
                             if current['beatPosition']>=goal-4:
-                                window=copilot_commands.retime(self.snapshot(),current,recipe['fadeBeats'])
-                                window['basis']='measured-continuation-exit'
+                                interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor)
+                                window=self.retime_after_stems_loss(current,window,recipe['fadeBeats'],interval,elapsed_loop_seconds)
                                 start_beat,goal=window['entryBeat'],window['mixAtBeat']
                                 self.update(targetBeat=goal,timing=dict(window),segmentBeats=window['segmentBeats'])
                             continue
@@ -8036,19 +8062,12 @@ class DJSession:
                             deadline = min(play_deadline,sampled_at+(goal+TIMED_PLAY_WINDOW_BEATS-last)*60/max(40,outgoing['bpm']))
                             if not goal<=last<=goal+TIMED_PLAY_WINDOW_BEATS or time.monotonic()>=deadline:
                                 raise expired_window()
-                            if native_bpm := window.get('playlistOpeningNativeBpm'):
-                                # The elapsed read precedes the final beat read
-                                # in this group. Verify the same measured region
-                                # without adding another command on the beat.
-                                position = number(outgoing.get('position'),-3600,86_400)
-                                exit_seconds = window['exitSeconds']
-                                if (abs(outgoing['bpm']-native_bpm)>.15
-                                        or position < exit_seconds-readback_duration-CUE_REPLAY_TOLERANCE
-                                        or position > exit_seconds+60/native_bpm+CUE_REPLAY_TOLERANCE):
-                                    raise MixerControlChanged('The playlist opening position changed before the handoff. No Play was sent.')
                             final_budget = native_deadline(deadline) if callable(native_deadline) else nullcontext()
                             with self.lock, self.availability.lock, final_budget, ExitStack() as refreshed_budget:
                                 require_launch_scope(play_scope,'playing')
+                                if _fixed_playlist is not None and index == 0 and (
+                                        immediate and entry_cadence or 'playlistOpeningNativeBpm' in (self.state.get('startup') or {})):
+                                    self.require_playlist_opening_exit(window,outgoing,readback_duration)
                                 if retimed_play_index == index and retimed_play_later:
                                     runway_sampled_at = time.monotonic()
                                     runway = self.later_exit_physical_runway(client,(active,incoming),outgoing)

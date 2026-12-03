@@ -1147,6 +1147,24 @@ class SessionTests(unittest.TestCase):
     def test_measured_set_crossfades_on_time_when_stems_drop_before_play(self):
         self.simulate_run(30,8,128,control='stems-drop')
 
+    def test_playlist_launch_requires_the_original_media_clock_and_a_matching_exit_readback(self):
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        proof = {'openingId':'opening','entrySeconds':.854,'playlistOpeningNativeBpm':120.}
+        session.update(startup=proof)
+        window = {'entrySeconds':.854,'playlistOpeningNativeBpm':120.,'exitSeconds':60.}
+        outgoing = {'id':'opening','position':59.7,'bpm':120.}
+        # The earlier elapsed read can precede the downbeat after mixer checks.
+        session.require_playlist_opening_exit(window,outgoing,.15)
+        for changed in ({'entrySeconds':12.},{'playlistOpeningNativeBpm':None}):
+            with self.subTest(changed=changed),self.assertRaisesRegex(BridgeError,'opening clock was lost'):
+                session.require_playlist_opening_exit({**window,**changed},outgoing,.15)
+        for changed in ({'position':90.},{'position':59.},{'bpm':121.}):
+            with self.subTest(changed=changed),self.assertRaisesRegex(BridgeError,'opening position changed'):
+                session.require_playlist_opening_exit(window,{**outgoing,**changed},.15)
+        with self.assertRaisesRegex(BridgeError,'opening clock was lost'):
+            session.require_playlist_opening_exit(window,{**outgoing,'id':'another-recording'},.15)
+
     def test_ordinary_rolling_handoff_budgets_slow_mixer_readback_before_play(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer',ordinary_mixer=True)
 

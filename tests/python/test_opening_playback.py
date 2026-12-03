@@ -707,6 +707,31 @@ class OpeningTests(unittest.TestCase):
         self.assertAlmostEqual(retry['plannedEntryInterval'],124.301)
         self.assertEqual(retry['playlistOpeningNativeBpm'],bpm)
         self.assertEqual(retry['endBeat']-retry['mixAtBeat'],16)
+
+        # Losing stems just before the first exit selects the next measured
+        # bar and keeps the original 60-second request for the EQ blend.
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        session.update(**prepared)
+        fallback = session.retime_after_stems_loss(reading(59.3),paired,16,60,0)
+        self.assertEqual(fallback['mixAtBeat'],128)
+        self.assertEqual(fallback['entrySeconds'],.854)
+        self.assertEqual(fallback['requestedEntryInterval'],60)
+        self.assertAlmostEqual(fallback['plannedEntryInterval'],124.301)
+        self.assertEqual(fallback['cadenceSelection']['stage'],'opening-stems-fallback')
+
+        # Go and Resume ask for the next verified exit, without an interval.
+        steered = {**prepared,'copilot':{'held':True}}
+        go = copilot_commands.go_handoff(steered,reading(62),paired,None)
+        resume = copilot_commands.retime(steered,reading(62),16,actual_entry=paired)
+        reopened = copilot_commands.retime({**prepared,'playlistOwnsQueue':True,
+            'startup':{**entry,'playlistOpeningNativeBpm':bpm,'openingId':'opening'}},reading(62),16)
+        for window in (go,resume,reopened):
+            self.assertEqual(window['mixAtBeat'],128)
+            self.assertEqual(window['entrySeconds'],.854)
+            self.assertEqual(window['playlistOpeningNativeBpm'],bpm)
+            self.assertAlmostEqual(window['plannedEntryInterval'],124.301)
+
         with self.assertRaisesRegex(OpeningHandoffHeld,'native speed'):
             timed_opening_window(prepared,{**reading(48),'bpm':bpm+1},opened,60,16,pair_ready=True)
         with self.assertRaisesRegex(OpeningHandoffHeld,'No verified handoff'):

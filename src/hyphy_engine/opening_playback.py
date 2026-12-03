@@ -624,7 +624,8 @@ def start_manual_and_prepare(session, client, order, startup, snapshot, outgoing
 
 
 def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety=True,single=False,
-                      replaces_rejected=None,replaces_stalled=None,rolling=None,manual_playing=None,authorize_request=None):
+                      replaces_rejected=None,replaces_stalled=None,rolling=None,manual_playing=None,authorize_request=None,
+                      playlist=False):
     from hyphy_engine.catalog import LoadCleanupUnconfirmed
     from hyphy_engine.vdj_catalog import valid_stalled_opening_cue
     from hyphy_engine.vdj_session import NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged,number,validate_order
@@ -636,7 +637,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
     if manual_playing:
         return start_manual_and_prepare(s,client,order,startup,snapshot,manual_playing,authorize_request,rolling)
     try:
-        omission=None if single else preview_tail(s.availability,snapshot,order,min(2,len(order)))
+        omission=None if single or playlist else preview_tail(s.availability,snapshot,order,min(2,len(order)))
         if omission:
             order=validate_order(omission['retainedIds'],omission['tracks'],snapshot.get('maxTempoShift',8),
                                  snapshot['secondsPerTrack'],omission['tempoTargets'])
@@ -800,7 +801,9 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
         fader=number(s.read(client,'crossfader'),0,1)
         guarded_opening(actions=ROLLING_OPENER_PREPARE,expected_fader=fader)
     else:
-        if any(as_bool(s.read(client, 'playing', deck)) for deck in (1,2)):
+        if playlist:
+            s.require_paused_playlist_decks(client,prepare=True)
+        elif any(as_bool(s.read(client, 'playing', deck)) for deck in (1,2)):
             raise BridgeError('A deck started manually. The opening start was cancelled.')
         s.execute(client,*ROLLING_OPENER_PREPARE[:3])
         s.execute(client,ROLLING_OPENER_PREPARE[3])
@@ -828,6 +831,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                     startup['playAcknowledged']=True
                     s.update(startup=copy.deepcopy(startup))
         else:
+            if playlist:s.require_paused_playlist_decks(client,prepare=True)
             s.execute(client, Action('start', 1))
         try:
             return confirm_started(s,client,1,first['id'],startup['entryBeat'],

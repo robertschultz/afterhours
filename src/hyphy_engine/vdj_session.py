@@ -3091,13 +3091,18 @@ class DJSession:
         return bool(state['active'] and self.active_playlist_id and
                     (state.get('playlist') or {}).get('id')==self.active_playlist_id)
 
-    def require_paused_playlist_decks(self,client,*,prepare=False):
+    def require_paused_playlist_decks(self,client,*,prepare=False,playing_deck=None):
+        if playing_deck not in (None,1,2):
+            raise BridgeError('The current playlist recording must be on deck A or B.')
         count = number(self.read(client,'deck_count'),2,4)
         if prepare and count!=4:
             raise BridgeError('Playlist playback needs four VirtualDJ decks. Decks C and D are for silent cue analysis.')
         if (count not in (2,4) or as_bool(self.read(client,'automix'))
                 or any(number(self.read(client,'deck_number',deck),1,4)!=deck
-                       or as_bool(self.read(client,'playing',deck)) for deck in range(1,int(count)+1))):
+                       or as_bool(self.read(client,'playing',deck))!=(deck==playing_deck)
+                       for deck in range(1,int(count)+1))):
+            if playing_deck is not None:
+                raise BridgeError('Keep only the current playlist deck playing and turn off Automix before resuming.')
             raise BridgeError('Pause all VirtualDJ decks and turn off Automix before using a saved playlist.')
 
     def load_playlist(self,path,expected):
@@ -6561,8 +6566,9 @@ class DJSession:
             # The decks this set plays through. A resumed set keeps the
             # rotation it started with; a new one takes what the layout allows.
             saved=tuple(snapshot.get('deckRotation') or deck_rotation.TWO)
-            self.decks=(saved if saved in (deck_rotation.TWO,deck_rotation.FOUR) else deck_rotation.TWO) if resume else (
-                deck_rotation.TWO if _fixed_playlist is not None else self.choose_rotation(client))
+            if _fixed_playlist is not None:self.decks=deck_rotation.TWO
+            elif resume:self.decks=saved if saved in (deck_rotation.TWO,deck_rotation.FOUR) else deck_rotation.TWO
+            else:self.decks=self.choose_rotation(client)
             self.active_deck=None;self.pair_decks=None
             if not resume:self.failed_opening_spare=None
             self.update(deckRotation=list(self.decks))
@@ -6576,7 +6582,8 @@ class DJSession:
             if immediate:
                 from hyphy_engine.opening_playback import start_and_prepare
                 order,planned,t,resume_window=start_and_prepare(self,client,order,startup_id=startup_id,
-                    opening_variety=opening_variety,**({'single':True,'rolling':rolling} if single else {}),
+                    opening_variety=opening_variety,**({'playlist':True} if _fixed_playlist is not None else {}),
+                    **({'single':True,'rolling':rolling} if single else {}),
                     **({'manual_playing':_manual_playing,'authorize_request':_authorize_request}
                        if _manual_playing else {}),
                     **({'replaces_rejected':_replaces_rejected} if _replaces_rejected else {}),
@@ -6592,6 +6599,8 @@ class DJSession:
                 if held_recording is not None and (not paused_current or [current['deck'], current['id']] != held_recording[1:]):
                     raise BridgeError('The held recording changed before handback. No playback was started.')
                 active, index = current['deck'], snapshot['index']
+                if _fixed_playlist is not None:
+                    self.require_paused_playlist_decks(client,prepare=True,playing_deck=active if not paused_current else None)
                 final = index == len(order)-1
                 resume_window = copilot_commands.retime(snapshot, current, 0 if final else planned['transitions'][index]['fadeBeats'], final)
                 # A changing tempo route was cancelled on takeover. Resuming it
@@ -6624,6 +6633,9 @@ class DJSession:
                 active, index = 1, 0
             entries = {d['deck']: round(d['beatPosition']) for d in t['decks'] if 'beatPosition' in d}
             if snapshot['mixStyle']=='phrase' and not immediate:
+                if _fixed_playlist is not None:
+                    self.require_paused_playlist_decks(client,prepare=True,
+                        playing_deck=active if resume and not paused_current else None)
                 self.mixer = TransitionMixer(self.q,self.send)
                 if resume:
                     self.mixer.resume_preflight(client,active,snapshot.get('mixerBaselines'),adopt_playing=adopt_mixer,
@@ -6645,12 +6657,14 @@ class DJSession:
                 copilot_commands.retime({**self.snapshot(),'order':order,'executionPlan':planned,'index':index},checked,
                                         0 if final else planned['transitions'][index]['fadeBeats'],final)
                 self.availability.require_track(order[index])
+                if _fixed_playlist is not None:self.require_paused_playlist_decks(client,prepare=True)
                 self.execute(client, Action('start', active))
                 t=confirm_started(self,client,active,order[index]['id'],checked['beatPosition'])
                 copilot_commands.playing_pair({**snapshot,'telemetry':t})
             if not resume and not immediate:
                 self.availability.require_track(order[0])
                 entry = t['decks'][0]['beatPosition']
+                if _fixed_playlist is not None:self.require_paused_playlist_decks(client,prepare=True)
                 if request_id is None:
                     self.execute(client, Action('start', 1))
                     t=confirm_started(self,client,1,order[0]['id'],entry)

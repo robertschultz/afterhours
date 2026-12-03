@@ -1,21 +1,24 @@
 """Playlist fixtures preserve the operator's order and issue no real transport."""
 import copy
 from contextlib import nullcontext
+import queue
+import re
 import threading
 import unittest
 from unittest.mock import Mock, patch
 
 from hyphy_engine import ai_mix, cue_planner, tempo_planner
+from hyphy_engine.background_analysis import BackgroundAnalysis
 from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.opening_playback import measured_plan
 from hyphy_engine.playlists import FixedPlaylist, loaded_scope, playlist_context
-from hyphy_engine.vdj_session import DJSession
+from hyphy_engine.vdj_session import DJSession, RecordingLookupIncomplete
 from test_cue_planner import fixture
 
 
-FOLDER = {'id':locator_digest('beatport:/Winter Test'), 'name':'Winter Test'}
 PATH = 'beatport:/Winter Test'
+FOLDER = {'id':locator_digest(PATH), 'name':'Winter Test', 'provider':'beatport'}
 
 
 def recording(number, *, title=None, bpm=155):
@@ -24,6 +27,50 @@ def recording(number, *, title=None, bpm=155):
             'bpm':bpm,'duration':240,'camelot':'8A',
             'engine':{'selection_id':digest,'folder_id':FOLDER['id']},
             'catalog':{'provider':'beatport','track_id':str(10000+number)}}
+
+
+class SavedPlaylistLoadPeer:
+    """Simulate only the exact private-load commands, without an OSC connection."""
+
+    def __init__(self):
+        self.folder=PATH
+        self.loaded={}
+        self.scratch={}
+        self.loads=[]
+
+    def query(self, script, kind=None):
+        if marker:=re.fullmatch(r"get_var '([^']+)'",script):
+            return self.scratch[marker[1]]
+        if script=='get_browsed_folder_path':return self.folder
+        if script=='get_browsed_folder':return FOLDER['name']
+        if script=='get_decks':return 4
+        if script=='automix':return False
+        if match:=re.fullmatch(r'deck ([1-4]) (.+)',script):
+            deck=int(match[1])
+            loaded=self.loaded.get(deck,'')
+            return {'get_deck':deck,'play':False,'loaded':bool(loaded),'get_filepath':loaded,'volume':0,'pitch':1,
+                    'pfl':False,'deck_has_error':False}[match[2]]
+        raise AssertionError('Unexpected playlist read.')
+
+    def send_text(self, script, value):
+        marker=re.fullmatch(r"set_var '([^']+)'",script)
+        if not marker:raise AssertionError('Unexpected playlist scratch field.')
+        self.scratch[marker[1]]=value
+
+    def send(self, script):
+        if marker:=re.fullmatch(r"set_var '([^']+)' (\d+)",script):
+            self.scratch[marker[1]]=int(marker[2])
+            return '/fixture'
+        load=re.search(r"get_var '([^']+)' & param_cast 'text' & deck ([1-4]) load & set_var '([^']+)' (\d+)",script)
+        if not load:raise AssertionError('Only an exact guarded Load may be sent.')
+        deck=int(load[2])
+        if not script.startswith(f'deck {deck} play ?') or f'deck {deck} loaded' not in script:
+            raise AssertionError('The paused target must be checked in the Load script.')
+        locator=self.scratch[load[1]]
+        self.loaded[deck]=locator
+        self.scratch[load[3]]=int(load[4])
+        self.loads.append((deck,locator_digest(locator)))
+        return '/fixture'
 
 
 class PlaylistPlaybackTests(unittest.TestCase):
@@ -59,6 +106,14 @@ class PlaylistPlaybackTests(unittest.TestCase):
         result=self.session.snapshot()
         self.assertFalse(result['active'])
         return result
+
+    def own_playlist(self):
+        preview=self.load(lambda *args,**kwargs:(FOLDER,self.rows))
+        with patch.object(self.session,'start',return_value={'phase':'loading'}):
+            self.session.start_playlist({'sessionId':preview['id'],'playlistId':preview['playlist']['id']})
+        self.session.state.update(active=True,phase='loading',index=0)
+        self.assertFalse(self.session.positions)
+        return preview['playlist']['id']
 
     def test_load_verifies_all_native_decks_and_preserves_prior_queue_without_play(self):
         result=self.load(lambda peer,path,**kwargs:(FOLDER,self.rows))
@@ -322,6 +377,84 @@ class PlaylistPlaybackTests(unittest.TestCase):
         execute.assert_not_called()
         self.native.send.assert_not_called()
         self.native.status.assert_not_called()
+
+    def test_saved_opener_and_cued_recording_load_exactly_without_a_search_cursor(self):
+        session=self.session
+        owner=self.own_playlist()
+        peer=SavedPlaylistLoadPeer()
+        with (patch.object(session,'select',side_effect=AssertionError('Unexpected browser search.')),
+              patch.object(session,'wait_observed')):
+            for deck,track in enumerate(self.rows[:2],1):
+                session.load(peer,track,deck,reuse_selected=(deck==1))
+            session.load(peer,self.rows[0],2,measured_rearm=True)
+            self.assertEqual(peer.loads,[(1,self.rows[0]['engine']['selection_id']),
+                                        (2,self.rows[1]['engine']['selection_id']),
+                                        (2,self.rows[0]['engine']['selection_id'])])
+            with self.assertRaisesRegex(RecordingLookupIncomplete,'outside the prepared'):
+                session.load(peer,self.rows[2],2)
+            with self.assertRaisesRegex(RecordingLookupIncomplete,'outside the prepared'):
+                session.playlist_load_handle(recording(91),owner=owner)
+        self.assertTrue(all(value==0 or name.startswith('$hyphy_engine_spare_gate_')
+                            for name,value in peer.scratch.items()))
+
+    def test_spare_load_uses_the_staged_playlist_occurrence_and_rechecks_owner_at_dispatch(self):
+        session=self.session
+        owner=self.own_playlist()
+        first,second,third=self.rows
+        session.state.update(phase='playing',queuedUpdate={
+            'id':'next','playlistId':owner,'tracks':self.rows,'status':'analyzing',
+        })
+        job=BackgroundAnalysis(session,'next',[third],deck=3)
+        job.thread=Mock()
+        job.owned=True
+        target={'loaded':False,'selectionId':None,'volume':0.,'pitch':1.,'pfl':False}
+        peer=SavedPlaylistLoadPeer()
+        owned,handle=session.playlist_load_handle(third)
+        request={'track':third,'browserEpoch':job.browser_epoch,'folderId':FOLDER['id'],
+                 'located':(handle,target),'playlistOwner':owned}
+
+        helper=Mock()
+        helper.loader=session.loader
+        helper.folder=FOLDER
+        helper.locate_for_load.side_effect=AssertionError('Unexpected browser search.')
+
+        def exchange(kind,script,arg,**options):
+            response=queue.Queue()
+            job.pending.put((kind,script,arg,response))
+            job.step(peer,40)
+            value=response.get_nowait()
+            if isinstance(value,Exception):raise value
+            return value
+
+        with patch.object(job,'request',side_effect=exchange),patch.object(job,'wait'):
+            job.load(helper,peer,first,3)  # Opening decode can reuse its owned spare for the next row.
+            job.load(helper,peer,third,3)  # The later queued row uses the same exact route.
+        helper.locate_for_load.assert_not_called()
+        self.assertEqual(peer.loads,[(3,first['engine']['selection_id']),(3,third['engine']['selection_id'])])
+        self.assertEqual(job.requested_load,third['engine']['selection_id'])
+
+        response=queue.Queue()
+        peer.loaded.clear()
+        job.loaded=None
+        session.state['queuedUpdate']=None
+        job.pending.put(('load','',request,response))
+        job.step(peer,40)
+        self.assertIsInstance(response.get_nowait(),RecordingLookupIncomplete)
+        self.assertEqual(len(peer.loads),2)
+        session.state.update(active=False,phase='stopped')
+        with self.assertRaisesRegex(RecordingLookupIncomplete,'playlist changed'):
+            job.load(helper,peer,first,3)
+        helper.locate_for_load.assert_not_called()
+
+    def test_missing_future_provider_handle_blocks_explicit_play_before_any_deck_changes(self):
+        session=self.session
+        mismatched={**self.rows[2],'catalog':{'provider':'beatport','track_id':'not the same recording'}}
+        preview=self.load(lambda *args,**kwargs:(FOLDER,[*self.rows[:2],mismatched]))
+        with patch.object(session,'start') as transport:
+            with self.assertRaisesRegex(ValueError,'Playlist recording 3 has no verified exact load handle'):
+                session.start_playlist({'sessionId':preview['id'],'playlistId':preview['playlist']['id']})
+            transport.assert_not_called()
+        self.assertEqual(session.snapshot()['order'],[self.prior])
 
     def test_exact_prefix_extends_past_twelve_through_measured_queue_adoption(self):
         session=self.session

@@ -58,6 +58,7 @@ class RelatedArtist:
     source_url: str
     anchor: str = ''
     observed_at: datetime | None = None
+    preferred_only: bool = False
 
     def public_seed_id(self):
         # Public artist radio binds the seed MBID in the URL. Opaque caller
@@ -556,7 +557,7 @@ class HyphyCuratorRefill:
         self.relation_worker = None
         self.relation_requested_at = -float('inf')
 
-    def related_artists(self, anchors):
+    def related_artists(self, anchors, *, preferred=()):
         """Read Curator's verified artist cache and refresh it off the playback worker."""
         cache = self.artist_relations
         if not self.enabled or cache is None:
@@ -570,11 +571,35 @@ class HyphyCuratorRefill:
                 names.setdefault(normalized(artist),artist)
                 for key, name in credited_names(artist).items():
                     names.setdefault(key,name)
-        views = [(name,cache.get(name)) for name in tuple(names.values())[:4] if normalized(name)]
+        original_keys = tuple(key for key in tuple(names)[:4] if key)
+        # Keep the original cache budget and result order. Explore one display
+        # credit per preferred recording separately so a collaboration cannot
+        # replace the ready fallback reads with its individual credits.
+        preferred_keys = tuple(dict.fromkeys(key for track in preferred
+            if (key := normalized(track.get('artist'))) and key in names))[:4]
+        views = {key:cache.get(names[key]) for key in dict.fromkeys((*original_keys,*preferred_keys))}
+
+        def edges(keys):
+            results = {}
+            for key in keys:
+                view = views[key]
+                if view.status=='ready' and view.radio is not None:
+                    for artist_id, name in view.radio.related_artists:
+                        name_key = normalized(name)
+                        if name_key and name_key not in names and 0 < len(name) <= 95 and ';' not in name:
+                            edge = RelatedArtist(name,artist_id,view.radio.source_url,names[key],getattr(view.radio,'observed_at',None))
+                            results.setdefault(name_key,edge)
+            return tuple(results.values())[:12]
+
+        fallback = edges(original_keys)
         now = self.clock()
         if (now-self.relation_requested_at >= RETRY_INTERVAL
                 and (self.relation_worker is None or not self.relation_worker.is_alive())):
-            missing = next((name for name, view in views if view.status == 'missing'),None)
+            missing = next((names[key] for key in original_keys if views[key].status=='missing'),None)
+            if missing and fallback:
+                # Spend only an already available refresh slot on exploration.
+                # A cold fallback keeps its original first request.
+                missing = next((names[key] for key in preferred_keys if views[key].status=='missing'),missing)
             if missing:
                 def refresh():
                     try:cache.refresh(missing)
@@ -584,15 +609,7 @@ class HyphyCuratorRefill:
                 self.relation_requested_at = now
                 self.relation_worker = Thread(target=refresh,name='hyphy-curator-artist-relations',daemon=True)
                 self.relation_worker.start()
-        results = {}
-        for anchor, view in views:
-            if view.status=='ready' and view.radio is not None:
-                for artist_id, name in view.radio.related_artists:
-                    key = normalized(name)
-                    if key and key not in names and 0 < len(name) <= 95 and ';' not in name:
-                        edge = RelatedArtist(name,artist_id,view.radio.source_url,anchor,getattr(view.radio,'observed_at',None))
-                        results.setdefault(key,edge)
-        return tuple(results.values())[:12]
+        return (*fallback,*(replace(edge,preferred_only=True) for edge in edges(preferred_keys) if edge not in fallback))
 
     def suggest_opening_artist(self, name):
         if not self.enabled:

@@ -734,6 +734,7 @@ def rolling_native_genre_matches(requested, track):
 class NativeGenreRecovery:
     direction: object
     query: str
+    try_local_first: bool = False
 
     def accepts(self, track, *, cached=False):
         return self.rejection(track,cached=cached) is None
@@ -786,7 +787,7 @@ class NativeGenreRecovery:
         return (first,second) if second is not None else (first,)
 
 
-def native_genre_recovery(selection, keywords):
+def native_genre_recovery(selection, keywords, *, request_text=None, candidates=()):
     """Use a single structured genre without weakening named or dated requests."""
     direction = selection.direction
     if (selection.mode!='open' or direction is None or len(direction.genres)!=1
@@ -801,7 +802,12 @@ def native_genre_recovery(selection, keywords):
     query = keywords(genre)
     if not query or len(query)>60 or ';' in query:
         return None
-    return NativeGenreRecovery(direction, query)
+    selector = playback_requests.opening_selector(request_text,candidates) if request_text else None
+    # Only take the earlier route when the complete operator request
+    # independently resolves to the same simple genre as Curator.
+    local_first = (selection.continuation_genres is None and not selection.style_hints
+                   and selector=={'kind':'genre','value':genre})
+    return NativeGenreRecovery(direction, query, try_local_first=local_first)
 
 
 def native_genre_shortlist(selection, keywords, *, request_text):

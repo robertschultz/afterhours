@@ -1187,6 +1187,13 @@ class SessionTests(unittest.TestCase):
                 self.doCleanups()
                 self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-retry-later-'+reason)
 
+    def test_later_handoff_rechecks_addressed_clocks_after_runway(self):
+        for reason in ('outgoing-jump','outgoing-elapsed','incoming-beat','incoming-elapsed','normal-advance'):
+            with self.subTest(reason=reason):
+                self.doCleanups()
+                self.simulate_run(30,8,128,bpms=[120]*4,
+                                  control=f'slow-mixer-retry-later-final-{reason}-after-runway')
+
     def test_preflight_cannot_retime_twice_across_a_change_to_plain_fade(self):
         self.simulate_run(30,16,128,bpms=[120]*4,control='slow-mixer-retry-legacy-window',loop_fallback=True)
 
@@ -1499,6 +1506,9 @@ class SessionTests(unittest.TestCase):
         later_final_change = timed_retry.removeprefix('later-final-') if timed_retry and timed_retry.startswith('later-final-') else None
         later_changed = []
         after_later_runway = []
+        later_position_shift = {}
+        earlier_dispatch_beat = []
+        later_success = timed_retry=='later-verified' or later_final_change=='normal-advance-after-runway'
         second_arm_change = timed_retry.removeprefix('second-arm-') if timed_retry and timed_retry.startswith('second-arm-') else None
         if second_arm_change:
             timed_retry = 'second'
@@ -1722,7 +1732,7 @@ class SessionTests(unittest.TestCase):
                     deck['position'] = deck['beatPosition']/2
                 if timed_retry=='later-duration':
                     decks[0]['controls'] = {'durationMs':80_000}
-                if (timed_retry=='later-verified' and s.state['phase']=='playing' and s.state['index']==1
+                if (later_success and s.state['phase']=='playing' and s.state['index']==1
                         and len(s.state['transitions'])==1 and not s.cancel.is_set()):
                     s.stop(pause=False)
             if overlap_failure and s.state['index'] >= 2:
@@ -2138,7 +2148,7 @@ class SessionTests(unittest.TestCase):
             if later_timed_retry and key=='loop':
                 return deck==1 and (timed_retry=='later-loop' or (later_final_change=='loop' and bool(later_changed)))
             if later_timed_retry and key=='get_time elapsed absolute':
-                return decks[deck-1]['beatPosition']*500
+                return decks[deck-1]['beatPosition']*500+later_position_shift.get(deck,0)
             if later_timed_retry and key=='get_time total absolute':
                 if timed_retry=='later-missing-duration':
                     from hyphy_engine.playback import PlaybackReadTimeout
@@ -2533,6 +2543,18 @@ class SessionTests(unittest.TestCase):
                                 cross[0]=.25
                             elif later_final_change=='master-after-runway':
                                 master[0]=2
+                            elif later_final_change=='outgoing-jump-after-runway':
+                                decks[0]['beatPosition'] += 8
+                            elif later_final_change=='outgoing-elapsed-after-runway':
+                                later_position_shift[1] = 4000
+                            elif later_final_change=='incoming-beat-after-runway':
+                                decks[1]['beatPosition'] += 8
+                                later_position_shift[2] = -4000  # Isolate a grid change from an elapsed seek.
+                            elif later_final_change=='incoming-elapsed-after-runway':
+                                later_position_shift[2] = 4000
+                            elif later_final_change=='normal-advance-after-runway':
+                                earlier_dispatch_beat.append(decks[0]['beatPosition'])
+                                sleep(.06)
                             else:
                                 s.update(cleanupPending={'unknown':True})
                         return runway
@@ -2917,7 +2939,7 @@ class SessionTests(unittest.TestCase):
                 else:
                     self.assertEqual(recovered,[])
                 plays = [deck for command,_,deck in sent if command.endswith(' play_sync')]
-                if timed_retry=='later-verified':
+                if later_success:
                     transition, = state['transitions']
                     self.assertEqual((transition['from'],transition['to']),('0','1'))
                     self.assertTrue(transition['verified'])
@@ -2926,6 +2948,9 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(transition['timing']['plannedEntryInterval'],50)
                     self.assertEqual(len(plays),1)
                     self.assertEqual(sync_sources,[(2,1)])
+                    if earlier_dispatch_beat:
+                        self.assertGreater(transition['observedStartBeat'],earlier_dispatch_beat[0])
+                        self.assertAlmostEqual(transition['observedStartBeat'],plays[0][0]['beatPosition'])
                 else:
                     self.assertEqual(state['transitions'],[])
                     self.assertEqual(plays,[])

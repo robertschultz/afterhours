@@ -4,7 +4,7 @@ One worker owns the playback connection while preparing and running. Read-only s
 display, including hidden tabs. Cancellation is checked between bounded reads;
 no load, start, or transition is automatically replayed after uncertainty.
 """
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import copy
 from hashlib import sha256
 import logging
@@ -7058,12 +7058,13 @@ class DJSession:
                             raise expired_window()
                         budget = native_deadline(play_deadline) if callable(native_deadline) else nullcontext()
                         with budget:
+                            cue = planned['selections'][index+1]
                             checked = self.observe_timed_mixer_exit(client,active,incoming,current,expected['id'],goal,
-                                                                   prepared_handoff,planned['selections'][index+1],
+                                                                   prepared_handoff,cue,
                                                                    (track,expected),physical_decks)
                             if checked is None:
                                 raise MixerControlChanged('The handoff lost its playback authority. No Play was sent.')
-                            last, _, reading, sampled_at = checked
+                            last, readback_duration, reading, sampled_at = checked
                             outgoing = reading['decks'][active-1]
                             if tempo_row and abs(outgoing['bpm']-tempo_row['toBpm'])>.2:
                                 raise MixerControlChanged('Deck tempos moved after alignment. No transition was sent.')
@@ -7071,14 +7072,40 @@ class DJSession:
                             if not goal<=last<=goal+TIMED_PLAY_WINDOW_BEATS or time.monotonic()>=deadline:
                                 raise expired_window()
                             final_budget = native_deadline(deadline) if callable(native_deadline) else nullcontext()
-                            with self.lock, self.availability.lock, final_budget:
+                            with self.lock, self.availability.lock, final_budget, ExitStack() as refreshed_budget:
                                 require_launch_scope(play_scope,'playing')
                                 if retimed_play_index == index and retimed_play_later:
                                     runway_sampled_at = time.monotonic()
                                     runway = self.later_exit_physical_runway(client,(active,incoming),outgoing)
+                                    incoming_beat = number(self.read(client,'beat_position',incoming),-10_000,100_000)
+                                    incoming_position = number(self.read(client,'position_ms',incoming),-3_600_000,86_400_000)/1000
+                                    clock = {'beat':cue['entryBeat'], 'position':cue['entrySeconds']}
+                                    if not paused_cue_clock_matches(incoming_beat,incoming_position,clock,replay=True):
+                                        raise MixerControlChanged('The paused cue moved before the later handoff. No Play was sent.')
+                                    active_position = number(self.read(client,'position_ms',active),-3_600_000,86_400_000)/1000
+                                    active_sampled_at = time.monotonic()
+                                    active_beat = number(self.read(client,'beat_position',active),-10_000,100_000)
+                                    if not goal<=active_beat<=goal+TIMED_PLAY_WINDOW_BEATS:
+                                        raise expired_window()
+                                    age = time.monotonic()-sampled_at
+                                    rate = outgoing['bpm']/60
+                                    beat_advance = active_beat-last
+                                    position_advance = active_position-number(outgoing.get('position'),-3600,86_400)
+                                    # The earlier elapsed sample can predate its beat read by the readback group.
+                                    if (not -CUE_REPLAY_TOLERANCE<=beat_advance<=age*rate+CUE_REPLAY_TOLERANCE
+                                            or not -CUE_REPLAY_TOLERANCE<=position_advance<=(age+readback_duration)*1.08+CUE_REPLAY_TOLERANCE):
+                                        raise MixerControlChanged('The outgoing clock moved before the later handoff. No Play was sent.')
+                                    last = active_beat
+                                    deadline = min(deadline,active_sampled_at+(goal+TIMED_PLAY_WINDOW_BEATS-last)/rate)
+                                    if time.monotonic()>=deadline:
+                                        raise expired_window()
+                                    if callable(native_deadline):
+                                        refreshed_budget.enter_context(native_deadline(deadline))
+
                                     def read_route(field, deck=None, argument=None):
                                         return self.read(client,field,deck,argument)
 
+                                    # A route change during the runway or clock reads must still block Play.
                                     if ((self.native_analysis and self.read(client,'deck_count') != len(physical_decks))
                                             or not self.matches_recording(client,track,active)
                                             or not self.matches_recording(client,expected,incoming)

@@ -4188,6 +4188,7 @@ class SessionTests(unittest.TestCase):
                             raise BridgeError('Response lost after Load.')
                         return {'verified':True}
                     with (patch.object(s.loader,'automatic_preparation_handle', return_value=handle),
+                          patch.object(s.loader,'atomic_rolling_owner', return_value=identity('1')),
                           patch.object(s.loader,'paused_target', return_value=native_target),
                           patch.object(s.loader,'load_restored', side_effect=checked_load) as restored,
                           patch.object(s.loader,'load_selected', side_effect=checked_load) as selected,
@@ -4199,6 +4200,7 @@ class SessionTests(unittest.TestCase):
                     if restored.called:
                         self.assertEqual(restored.call_args.args[1:4], (1,handle,identity('2')))
                         self.assertEqual(restored.call_args.kwargs['atomic_target'],native_target)
+                        self.assertEqual(restored.call_args.kwargs['rolling_owner'],(2,identity('1')))
                     receipts = s.state['transitions']
                     if later_rearm in ('lost','changed-target'):
                         if later_rearm=='lost':

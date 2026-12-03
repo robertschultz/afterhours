@@ -3,8 +3,10 @@ import copy
 from pathlib import Path
 from contextlib import nullcontext
 import queue
+import re
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -165,6 +167,67 @@ class AtomicTargetPeer(Peer):
             self.variables[restore_slot] = '0.0'
         if not self.lost_gate_receipt:
             self.variables[marker] += 1 if applied else 2
+        return '/vdj/' + VirtualDJ.path(script)
+
+
+class RollingTargetPeer(Peer):
+    def __init__(self, deck=2):
+        super().__init__(deck)
+        outgoing = 3-deck
+        self.before_native_gate = lambda: None
+        self.actual_loads = []
+        self.values.update({'get_browsed_folder_path':'applemusic:','get_browsed_folder':'Apple Music',
+                            f'deck {deck} loaded':True,f'deck {deck} get_filepath':'netsearch://bp19',
+                            f'deck {outgoing} get_filepath':'netsearch://bp11',f'deck {outgoing} play':True,
+                            'crossfader':float(outgoing-1),
+                            'mixermode':True,'fake_mixer':False,'crossfader_disable':False,'crossfader_hamster':False,
+                            "deck 1 cross_assign 'left'":True, "deck 2 cross_assign 'right'":True,
+                            'deck 3 play':False,'deck 4 play':False})
+
+    def send_text(self, script, value):
+        name = script.split("'")[1]
+        assert name in (f'$hro{self.deck}',f'$hri{self.deck}',f'$hrr{self.deck}')
+        self.variables[name] = value
+        return '/vdj/' + VirtualDJ.path(script)
+
+    def condition(self, condition):
+        if condition.startswith('get_decks '):
+            return self.values['get_decks']==int(condition.split()[-1])
+        if condition.startswith('param_equal '):
+            lhs, ref, literal, pct = re.fullmatch(r'param_equal `([^`]+)` (?:`([^`]+)`|"([^"]+)"|(\d+)%)', condition).groups()
+            expected = self.query(ref) if ref else literal if literal else int(pct)/100
+            return self.query(lhs)==expected
+        return self.values[condition]
+
+    def send(self, script):
+        deck = self.deck
+        marker = f'$hr{deck}'
+        if script.startswith(f"set_var '{marker}' "):
+            self.variables[marker] = int(script.rsplit(' ',1)[1])
+            return '/vdj/' + VirtualDJ.path(script)
+        if not script.startswith(f'deck {deck} play ?') or f"set_var '{marker}'" not in script:
+            return super().send(script)
+        self.before_native_gate()
+        tokens = re.split(r' ([?:]) ',script)
+
+        def branch(index):
+            expression = tokens[index]
+            if index+1>=len(tokens) or tokens[index+1]!='?':
+                return expression,index+1
+            yes,divider = branch(index+2)
+            assert tokens[divider]==':'
+            no,end = branch(divider+1)
+            return (yes if self.condition(expression) else no),end
+
+        action,end = branch(0)
+        assert end==len(tokens) and '(' not in script
+        desired = self.variables[f'$hrr{deck}']
+        self.sent.append((script,desired))
+        if f" & param_cast 'text' & deck {deck} load & " in action:
+            self.actual_loads.append(desired)
+            self.values.update({f'deck {deck} loaded':True,f'deck {deck} get_filepath':desired})
+        if not self.lost_gate_receipt:
+            self.variables[marker] = int(action.rsplit(' ',1)[1])
         return '/vdj/' + VirtualDJ.path(script)
 
 
@@ -447,6 +510,74 @@ class ExactRestoreTests(unittest.TestCase):
                 self.assertEqual(len(peer.sent), 1)
                 self.assertFalse(peer.values['deck 2 play'])
                 self.assertEqual(session.snapshot()['order'][0]['id'], TRACK['id'])
+
+    def test_rolling_exact_load_fences_host_scope_and_final_native_pair(self):
+        changes = {
+            'play':{'deck 1 play':False},
+            'outgoing recording':{'deck 1 get_filepath':'netsearch://bp22'},
+            'crossfader':{'crossfader':.55},
+            'outgoing assignment':{"deck 1 cross_assign 'left'":False},
+            'incoming assignment':{"deck 2 cross_assign 'right'":False},
+            'automix':{'automix':True},
+            'folder':{'get_browsed_folder_path':'beatport:'},
+            'deck count':{'get_decks':2},
+            'spare':{'deck 3 play':True},
+            'paused recording':{'deck 2 get_filepath':'netsearch://bp44'},
+        }
+        verified = ('verified','verified reverse','verified two decks')
+        for case in (*verified,'scope','lost',*changes):
+            with self.subTest(case=case):
+                target_deck = 1 if case=='verified reverse' else 2
+                outgoing_deck = 3-target_deck
+                session,peer = self.session(),RollingTargetPeer(target_deck)
+                if case=='verified two decks':
+                    peer.values['get_decks'] = 2
+                session.folder = {'id':identity('applemusic:')}
+                outgoing = {'id':'virtualdj:'+identity('netsearch://bp11'),
+                            'catalog':{'provider':'beatport','track_id':'11'}}
+                owner = session.loader.atomic_rolling_owner(outgoing,session.folder['id'])
+                self.assertEqual(owner,identity('netsearch://bp11'))
+                self.assertIsNone(session.loader.atomic_rolling_owner(outgoing,identity('other:')))
+                self.assertIsNone(session.loader.atomic_rolling_owner({**outgoing,'catalog':{}},session.folder['id']))
+                incoming_id = 'virtualdj:'+identity('netsearch://bp19')
+                decks = [{'deck':outgoing_deck,'loaded':True,'playing':True,'id':outgoing['id']},
+                         {'deck':target_deck,'loaded':True,'playing':False,'id':incoming_id}]
+                session.update(phase='playing',active=True,order=[outgoing],index=0,telemetry={
+                    'crossfader':float(outgoing_deck-1),'sampledAt':time.time(),
+                    'decks':sorted(decks,key=lambda row:row['deck'])})
+                track = {**TRACK,'catalog':{'provider':'beatport','track_id':'33'},
+                         'id':'virtualdj:'+identity('netsearch://bp33'),
+                         'engine':{'selection_id':identity('netsearch://bp33')}}
+                original_authority = session.send
+                authorized = True
+
+                def authorize():
+                    if not authorized:
+                        raise TimedRefillRevoked('The timed queue scope changed.')
+
+                def dispatch(client, script):
+                    nonlocal authorized
+                    if case=='scope':
+                        authorized = False
+                    return original_authority(client,script)
+
+                peer.before_native_gate = lambda: peer.values.update(changes.get(case,{}))
+                peer.lost_gate_receipt = case=='lost'
+                with (patch.object(session,'locate_for_load',side_effect=AssertionError('No browser retry')),
+                      patch.object(session,'send',side_effect=dispatch),
+                      patch('hyphy_engine.vdj_catalog.secrets.randbelow',return_value=999_998),
+                      session.preparation_authority(authorize,
+                          first_successor_target=[outgoing_deck,target_deck,incoming_id,True],
+                          rolling_load_owner=(outgoing_deck,owner))):
+                    if case in verified:
+                        session.load(peer,track,target_deck,measured_rearm=True)
+                    else:
+                        error = TimedRefillRevoked if case=='scope' else BridgeError if case=='lost' else PausedTargetChanged
+                        with self.assertRaises(error):
+                            session.load(peer,track,target_deck,measured_rearm=True)
+                self.assertEqual(peer.actual_loads,['netsearch://bp33'] if case in (*verified,'lost') else [])
+                self.assertEqual(len(peer.sent),int(case!='scope'))
+                self.assertTrue(all(peer.variables[f'{slot}{target_deck}']=='0.0' for slot in ('$hro','$hri','$hrr')))
 
     def test_public_load_receipt_contains_only_exact_digest(self):
         peer = Peer()

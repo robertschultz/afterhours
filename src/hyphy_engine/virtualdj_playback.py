@@ -51,6 +51,7 @@ READ_FIELDS = {
     'synced': ('is_sync', 'bool'),
     'master_deck': ('masterdeck', 'bool'),
     'linked_pitch': ('pitch_lock', 'bool'),
+    'dual_deck_mode': ('dualdeckmode', 'bool'),
     'pitch_range': ('pitch_range', None),
     'pitch_slider': ('pitch', None),
     'variable_beat_grid': ('is_fluid', 'bool'),

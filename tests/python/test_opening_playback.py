@@ -14,7 +14,7 @@ from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.native_recording import ExactRecording
 from hyphy_engine.opening_playback import (
-    OpeningHandoffHeld, measured_plan, prepare_rolling_opener, start_and_prepare, start_manual_and_prepare,
+    OpeningHandoffHeld, confirm_started, measured_plan, prepare_rolling_opener, start_and_prepare, start_manual_and_prepare,
     timed_opening_window,
 )
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
@@ -968,7 +968,7 @@ class OpeningTests(unittest.TestCase):
             s.stop();s.worker.join(2)
 
     def test_one_record_starts_before_analysis_then_reuses_the_rolling_worker(self):
-        for outcome in ('refill','unmeasurable opener','physical spare busy','late physical spare','automix active',
+        for outcome in ('refill','initial grid settles','unmeasurable opener','physical spare busy','late physical spare','automix active',
                         'changed native folder','foreign before cue','foreign before Play','folder before Play'):
             with self.subTest(outcome=outcome):
                 session,report,trace,_,_,_,_=self.forrest_opening()
@@ -1010,6 +1010,9 @@ class OpeningTests(unittest.TestCase):
                             return self.marker
                         if script=="get_var '$hyphy_or'":return self.scratch
                         raise AssertionError(script)
+
+                    def native_deadline(self, cutoff):
+                        return nullcontext()
 
                     def send_text(self,script,value):
                         self.scratch=value
@@ -1064,6 +1067,12 @@ class OpeningTests(unittest.TestCase):
                     if field=='automix':return outcome=='automix active'
                     if field=='selection_id' and deck==1:return identity(peer.locator)
                     if field=='recording_id' and deck==1:return 'virtualdj:'+identity(peer.locator)
+                    if outcome=='initial grid settles':
+                        if field in ('bpm','original_bpm'):return first['bpm']
+                        if field=='position_ms':return 1000*(.470+clock-peer.played_at)
+                        if field=='beat_position':return 1.00483535+(clock-peer.played_at)*first['bpm']/60
+                        if field=='pitch_slider':return .5
+                        if field in ('linked_pitch','dual_deck_mode','loop_active','loop_roll_mode'):return False
                     if field=='playing' and deck==4:
                         return (outcome=='physical spare busy'
                                 or outcome=='late physical spare' and 'crossfader 0%' in trace)
@@ -1074,11 +1083,16 @@ class OpeningTests(unittest.TestCase):
                 def readback(client,*,clock_only=False):
                     value=telemetry(client)
                     value['sampledAt']=time.time()
-                    value['decks'][0].update(id='virtualdj:'+identity(peer.locator),loaded=True)
+                    deck = value['decks'][0]
+                    deck.update(id='virtualdj:'+identity(peer.locator),loaded=True)
+                    if outcome=='initial grid settles':
+                        deck.update(position=.470,beatPosition=0)
                     if peer.played_at is not None:
-                        deck = value['decks'][0]
                         position = clock-peer.played_at
                         deck.update(position=position,beatPosition=position*deck['bpm']/60)
+                        if outcome=='initial grid settles':
+                            deck['position'] += .470
+                            deck['beatPosition'] += 1.00483535
                     value['decks'][1]['loaded']=bool(value['decks'][1]['id'])
                     session.update(telemetry=value)
                     return value
@@ -1169,15 +1183,103 @@ class OpeningTests(unittest.TestCase):
                 self.assertFalse(any('deck 1 goto' in cmd for cmd in trace[trace.index('deck 1 play')+1:]))
                 self.assertFalse(any('deck 1 pause' in cmd for cmd in trace))
                 self.assertTrue(state['telemetry']['decks'][0]['playing'])
-                if outcome=='refill':
+                if outcome in ('refill','initial grid settles'):
                     self.assertEqual(state['startup']['status'],'ready')
                     self.assertEqual(len(ticks),1, (state['message'],trace))
                     self.assertEqual([row['id'] for row in ticks[0]['tracks']],[first['id'],second['id']])
                     self.assertEqual(ticks[0]['protectedIds'],[first['id']])
+                    if outcome=='initial grid settles':
+                        self.assertAlmostEqual(state['startup']['entryBeat'],1.00483535)
+                        self.assertEqual(state['startup']['entrySeconds'],.470)
+                        self.assertEqual(state['startup']['entryGridSettlement']['frames'],3)
+                    else:
+                        self.assertNotIn('entryGridSettlement',state['startup'])
                 else:
                     self.assertFalse(ticks)
                     self.assertEqual(state['startup']['status'],'handoff-held')
                     self.assertIn('No measured exit could be verified',state['message'])
+
+    def test_initial_grid_settlement_only_confirms_a_continuous_owned_native_clock(self):
+        skewed_openings = {
+            'slow beat-then-elapsed shifted': (1.00483535,.500),
+            'moderate skew with near-one shift': (.99,.229),
+            'moderate skew with lower shift': (.90,.208),
+        }
+        for outcome in ('settled','slow first shifted',*skewed_openings,'slow first unchanged','late grid change','forward seek','later seek',
+                        'small successive seeks','second grid change','seek at last route read',
+                        'pitch control','linked pitch','dual deck mode','loop','loop roll','spare playing',
+                        'changed recording','lost authority','expired read'):
+            with self.subTest(outcome=outcome):
+                clock, frame, seek_offset = 0, -1, 0
+                bpm = 129.9990234375
+                entry = .470
+                original = 'opening-recording'
+                session = Mock()
+                client = Mock(native_deadline=lambda cutoff: nullcontext())
+
+                def sleep(seconds):
+                    nonlocal clock
+                    clock += seconds
+
+                def motion():
+                    elapsed = clock + seek_offset + (.27 if outcome=='forward seek' or outcome=='later seek' and frame>0 else 0)
+                    if outcome=='small successive seeks':elapsed += .05*frame
+                    origin = 0 if outcome=='slow first unchanged' else expected_origin
+                    if outcome=='late grid change' and not frame:origin=0
+                    if outcome=='second grid change' and frame>0:origin=0
+                    return entry+elapsed,origin+elapsed*bpm/60
+
+                def telemetry(_client, *, clock_only=False):
+                    nonlocal frame, clock
+                    frame += 1
+                    position,beat = motion()
+                    if telemetry_skew and frame==0:
+                        clock+=telemetry_skew
+                        position=motion()[0]
+                    reading = {'decks':[{'deck':1,'id':'foreign' if outcome=='changed recording' and frame>0 else original,
+                                        'playing':True,'bpm':bpm,'position':position,'beatPosition':beat},
+                                       {'deck':2,'playing':False}], 'crossfader':0}
+                    if outcome in ('slow first shifted','slow first unchanged') and frame==0:clock+=.500
+                    if outcome=='expired read' and frame==2:clock=2
+                    return reading
+
+                def read(_client, field, deck=None, argument=None):
+                    nonlocal seek_offset
+                    if outcome=='seek at last route read' and field=='recording_id' and frame==2:
+                        seek_offset=25
+                    if field=='position_ms':return motion()[0]*1000
+                    if field=='beat_position':return motion()[1]
+                    return {'deck_count':4, 'automix':False,'crossfader_side':True,
+                            'playing':deck==1 or (deck==4 and outcome=='spare playing' and frame>0),
+                            'crossfader':0,'recording_id':original,'original_bpm':bpm,'bpm':bpm,
+                            'pitch_slider':.503 if outcome=='pitch control' else .5,
+                            'linked_pitch':outcome=='linked pitch','dual_deck_mode':deck==3 and outcome=='dual deck mode',
+                            'loop_active':outcome=='loop','loop_roll_mode':outcome=='loop roll'}[field]
+
+                def authorize():
+                    if outcome=='lost authority' and frame>0:
+                        raise BridgeError('The authority for the opening recording changed.')
+
+                session.sleep.side_effect=sleep
+                session.telemetry.side_effect=telemetry
+                session.read.side_effect=read
+                args = (session,client,1,original,0)
+                expected_origin,telemetry_skew = skewed_openings.get(outcome,(1.00483535,0))
+                options = {'stalled_entry':entry,'play_requested_at':0,'solo_roster':(1,2,3,4),
+                           'grid_authorize':authorize,'initial_native_bpm':130.00540161}
+                with patch('hyphy_engine.opening_playback.time',Mock(wraps=time,monotonic=lambda:clock)):
+                    if outcome in ('settled','slow first shifted',*skewed_openings):
+                        confirmed=confirm_started(*args,**options)
+                        self.assertAlmostEqual(confirmed['entryGridSettlement']['entryBeat'],expected_origin)
+                        self.assertEqual(confirmed['entryGridSettlement']['frames'],3)
+                        self.assertEqual(frame,2)
+                    elif outcome=='slow first unchanged':
+                        self.assertNotIn('entryGridSettlement',confirm_started(*args,**options))
+                    else:
+                        with self.assertRaises(BridgeError):
+                            confirm_started(*args,**options)
+                session.execute.assert_not_called()
+                session.send.assert_not_called()
 
     def test_one_record_path_requires_exact_unowned_catalog_and_does_not_change_manual_plan_rules(self):
         session,report,trace,*_=self.forrest_opening()

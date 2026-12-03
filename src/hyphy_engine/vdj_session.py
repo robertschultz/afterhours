@@ -6233,12 +6233,36 @@ class DJSession:
         state = self.state
         return timed_refill_allowed(state) and not (state.get('resumeBlocked') or state.get('cleanupPending'))
 
-    def retry_timed_exit(self, client, expired, pair, authority, current, window, cue, interval, elapsed_loop):
+    def playlist_later_exit_allowed(self, playlist, scope, pair, tracks):
+        """A fixed playlist can retime its exact pair without giving it queue edit authority."""
+        state = self.state
+        receipt = state.get('playlist') or {}
+        index = state['index']
+        if (index < 0 or playlist is not self.fixed_playlist or playlist.id != self.active_playlist_id or not playlist.owns(state)
+                or receipt.get('status') not in ('ready','playing') or receipt.get('orderMode') != playlist.order_mode
+                or not self.native_analysis or self.decks != deck_rotation.TWO or not state.get('entryCadence')
+                or state.get('resumeBlocked') or state.get('cleanupPending') or state['setlist']['allowReorder']
+                or dj_settings.lead(state) != 'all' or not self.owns_timed_play_window(scope,pair)
+                or (self.folder or {}).get('id') != playlist.folder['id'] or not playlist.order_matches(state['order'])):
+            return False
+        selected = state['order'][index:index+2]
+        originals = playlist.tracks[index:index+2]
+        if not (len(selected) == len(originals) == len(tracks) == 2):
+            return False
+        for planned, current, original in zip(tracks,selected,originals,strict=True):
+            selection = (original.get('engine') or {}).get('selection_id')
+            if (not is_digest(selection) or planned['id'] != current['id'] or current['id'] != original['id']
+                    or any((row.get('engine') or {}).get('selection_id') != selection for row in (planned,current))):
+                return False
+        return True
+
+    def retry_timed_exit(self, client, expired, pair, authority, current, window, cue, interval, elapsed_loop,
+                         *, fixed_later_playlist=None):
         """Find one new verified exit after a measured deadline with no Play sent."""
         missed = expired.handoff
         deadline = getattr(client, 'native_deadline', None)
         if (not callable(deadline) or missed is None or missed.dispatched or missed.play_receipt is not None
-                or missed.loop or missed.ramps):
+                or missed.loop or missed.ramps or (fixed_later_playlist is not None and expired.decks != deck_rotation.FOUR)):
             return None
 
         def owns_retry():
@@ -6246,8 +6270,13 @@ class DJSession:
                     and (self.state.get('cadenceControl') or {}).get('status')!='pending'
                     and self.timed_play_retry_scope()==authority)
 
+        def allows_later_exit():
+            if fixed_later_playlist is None:
+                return self.later_exit_allowed()
+            return self.playlist_later_exit_allowed(fixed_later_playlist,expired.scope,pair,expired.tracks)
+
         with self.lock:
-            if not owns_retry():
+            if not owns_retry() or (fixed_later_playlist is not None and not allows_later_exit()):
                 return None
         active,incoming = pair
         goal = window['mixAtBeat']
@@ -6269,21 +6298,24 @@ class DJSession:
             with self.lock:
                 if not owns_retry():
                     return None
-                try:
-                    replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
-                        latest_beat=goal+min(16,outgoing['bpm']*8/60),cadence_stage='play-window-retry',**options)
-                except copilot_commands.NoVerifiedHandoff:
-                    if interval is None or not self.later_exit_allowed():
-                        return None
-                    replacement = None
+                replacement = None
+                if fixed_later_playlist is None:
+                    try:
+                        replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
+                            latest_beat=goal+min(16,outgoing['bpm']*8/60),cadence_stage='play-window-retry',**options)
+                    except copilot_commands.NoVerifiedHandoff:
+                        pass
             later = replacement is None
             if later:
+                with self.lock:
+                    if interval is None or not allows_later_exit():
+                        return None
                 # The timing target already failed. Keep the exact prepared
                 # pair and look for one later replayed window before the record ends.
                 with deadline(cutoff):
                     runway = self.later_exit_physical_runway(client,pair,outgoing)
                 with self.lock:
-                    if not owns_retry() or not self.later_exit_allowed():
+                    if not owns_retry() or not allows_later_exit():
                         return None
                     age = max(0,time.monotonic()-sampled_at)
                     physical = runway-age
@@ -6297,7 +6329,7 @@ class DJSession:
                         minimum_exit_beat=observed+age*rate+copilot_commands.HANDOFF_LEAD_BEATS,
                         cadence_stage='later-play-window-retry',**options)
             with self.lock:
-                if not owns_retry() or (later and not self.later_exit_allowed()):
+                if not owns_retry() or (later and not allows_later_exit()):
                     return None
                 if time.monotonic()>=cutoff:
                     return None
@@ -7465,11 +7497,14 @@ class DJSession:
 
                 def reserve_timed_retry(expired):
                     nonlocal t, rolling_continuation, retimed_play_index, retimed_play_authority, retimed_play_later, retry_timed_play
-                    if retimed_play_index == index or retried_mixer_window:
+                    after_nearby_retry = retimed_play_index == index
+                    if (retried_mixer_window or (after_nearby_retry and (_fixed_playlist is None or retimed_play_later
+                            or launch_authority != retimed_play_authority))):
                         return False
                     interval = cue_planner.cadence_interval(entry_cadence,index,cadence_anchor)
                     recovered = self.retry_timed_exit(client,expired,(active,incoming),launch_authority,current,
-                        window,planned['selections'][index+1],interval,elapsed_loop_seconds)
+                        window,planned['selections'][index+1],interval,elapsed_loop_seconds,
+                        **({'fixed_later_playlist':_fixed_playlist} if after_nearby_retry else {}))
                     if recovered is None:
                         return False
                     t,new_window,retimed_play_later = recovered
@@ -7486,8 +7521,12 @@ class DJSession:
                 def require_retimed_play_authority():
                     if retimed_play_index == index:
                         with self.lock:
-                            if (self.timed_play_retry_scope()!=retimed_play_authority
-                                    or (retimed_play_later and not self.later_exit_allowed())):
+                            same_authority = self.timed_play_retry_scope() == retimed_play_authority
+                            if same_authority and retimed_play_later:
+                                same_authority = (self.later_exit_allowed() if _fixed_playlist is None else
+                                    self.playlist_later_exit_allowed(_fixed_playlist,retimed_play_authority[0],
+                                                                    (active,incoming),(track,expected)))
+                            if not same_authority:
                                 raise MixerControlChanged('Control changed before the rescheduled handoff. No Play was sent.')
 
                 def require_launch_scope(scope, phase):
@@ -7760,7 +7799,9 @@ class DJSession:
                             play_deadline = observed_at+(goal+TIMED_PLAY_WINDOW_BEATS-current['beatPosition'])*60/max(40,current['bpm'])
                             if self.native_analysis:
                                 count = number(self.read(client,'deck_count'),2,4)
-                                if count not in (2,4) or max(self.decks)>count:
+                                if (count not in (2,4) or max(self.decks)>count
+                                        or retimed_play_index == index and retimed_play_later
+                                        and _fixed_playlist is not None and count != 4):
                                     raise MixerControlChanged('The native deck layout changed. No Play was sent.')
                                 physical_decks = tuple(range(1,int(count)+1))
                             prepared_handoff = NativeHandoff(self.q,self.send,self.sleep)
@@ -7830,7 +7871,7 @@ class DJSession:
                                 self.state['phase']='stopping'
                         break
                     if retimed_play_index == index:
-                        # This single recovery owns the next measured bar.
+                        # This reserved retry owns the next measured bar.
                         # Do not spend its short runway on spare or catalog work.
                         self.suspend_background_preparation()
                         self.sleep(.12)

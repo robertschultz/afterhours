@@ -139,6 +139,7 @@ class CatalogSearch:
         self.opening_exclude_id=opening_exclude_id
         self.opening_previous_order=opening_previous_order
         self.recovery_rows=None
+        self.genre_opening_header_checked=False
         self.first_playable=None
         self.opening_attempts = [] if opening_nonce and opening_picks else None
         self.opening_started = None
@@ -395,6 +396,49 @@ class CatalogSearch:
 
     def genre_root_cutoff(self):
         return self.deadline - OPENING_ALTERNATE_ROOT_MIN_SECONDS - SERVICE_ROOT_NAVIGATION_SECONDS
+
+    def recover_genre_opening_header(self, client, authorize, send, cutoff):
+        """Enter one native result when a verified service search is still on its header."""
+        bound = getattr(client,'native_deadline',None)
+        if (self.genre_opening_header_checked or self.position!=0 or cutoff is None
+                or not callable(bound) or self.clock()>=cutoff):
+            return False
+        self.genre_opening_header_checked = True
+        session = self.session
+        root = self.service_roots[self.service_index]['id']
+
+        def require_scope():
+            session.check()
+            authorize()
+            published = session.state.get('catalogSearch') or {}
+            if (published.get('status')!='searching' or published.get('openingNonce')!=self.opening_nonce
+                    or published.get('folder')!=root or (session.folder or {}).get('id')!=root
+                    or any(deck.get('playing') for deck in (session.state.get('telemetry') or {}).get('decks',()))):
+                raise BridgeError('The request or catalog root changed before selecting the first genre result.')
+            if self.clock()>=cutoff:
+                raise BridgeDeadlineReached('The genre opening lookup window ended.')
+
+        def require_root():
+            require_scope()
+            if session.catalog.folder(client)['id']!=root:
+                raise BridgeError('The catalog root changed before selecting the first genre result.')
+
+        try:
+            with session.lock, bound(cutoff):
+                require_root()
+                require_scope()
+                try:
+                    visible = session.catalog.count(client,query=session.q)
+                except BridgeError:
+                    return False
+                if type(visible) is not int or visible<=0:
+                    return False
+                require_root()
+                require_scope()
+                session.catalog.advance(client,1,send=send)
+        except (PlaybackReadTimeout,BridgeDeadlineReached,CatalogTemporarilyUnavailable):
+            return False
+        return True
 
     def restart_opening_query(self):
         self.folder = None
@@ -813,6 +857,9 @@ class CatalogSearch:
                 # Advance once under the same lookup authority, then verify an exact row.
                 self.cached_opening_selection_advanced=True
                 self.phase='recover-cached-selection'
+                return
+            if (isinstance(error,CatalogSelectionNotObserved) and self.recovery_rows is not None
+                    and self.recover_genre_opening_header(client,authorize,browser_send,opening_read_deadline)):
                 return
             attempt = self.opening_attempt
             unseen_after_scroll = (isinstance(error,CatalogSelectionNotObserved) and self.position==0

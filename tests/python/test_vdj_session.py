@@ -1367,6 +1367,18 @@ class SessionTests(unittest.TestCase):
     def test_measured_band_fade_holds_on_a_silent_route_before_any_outgoing_cut_or_pause(self):
         self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade-silent')
 
+    def test_measured_band_fade_recovers_a_brief_routed_signal_dip(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade-release-dip')
+
+    def test_measured_band_fade_leaves_the_outgoing_deck_playing_after_sustained_loss(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade-release-quiet')
+
+    def test_measured_band_fade_does_not_wait_for_a_dip_near_the_endpoint(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade-release-late')
+
+    def test_measured_band_fade_stops_a_signal_recheck_if_a_spare_starts(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade-release-spare')
+
     def test_measured_ab_band_fades_complete_on_a_four_deck_layout(self):
         self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade-physical-four')
 
@@ -2091,12 +2103,15 @@ class SessionTests(unittest.TestCase):
         band_roster = control.removeprefix('band-fade-roster-') if control and control.startswith('band-fade-roster-') else None
         band_roster_reads = []
         band_receipt = control.removeprefix('band-fade-receipt-') if control and control.startswith('band-fade-receipt-') else None
+        band_release = control.removeprefix('band-fade-release-') if control and control.startswith('band-fade-release-') else None
+        band_release_samples = []
         band_receipt_changes = []
         band_spare_started = []
         in_band_release_proof = False
         band_play_beats = []
-        physical_band_layout = control=='band-fade-physical-four' or band_spare is not None or band_roster is not None
-        band_fade = physical_band_layout or band_receipt is not None or control in ('band-fade','band-fade-silent')
+        physical_band_layout = (control=='band-fade-physical-four' or band_spare is not None
+                                or band_roster is not None or band_release=='spare')
+        band_fade = physical_band_layout or band_receipt is not None or band_release is not None or control in ('band-fade','band-fade-silent')
         overlap_failure = control in ('short-eq-stream-rejected','short-eq-stream-rejected-foreign')
         overlap_foreign = control=='short-eq-stream-rejected-foreign'
         overlap_failed = []
@@ -2620,6 +2635,16 @@ class SessionTests(unittest.TestCase):
                     if (control=='band-fade-silent' and s.state['phase']=='mixing'
                             and deck['deck']==s.mixer.incoming):
                         deck['level'] = 0
+                    if (band_release and s.state['index']==0 and s.state['phase']=='mixing'
+                            and deck['deck']==s.mixer.incoming and s.handoff and (stage := s.handoff.band_fade)
+                            and stage['phase']=='finishing'):
+                        travel = (cross[0]-stage['hold'])/(stage['end']-stage['hold'])
+                        if band_release!='late' or travel>.7:
+                            band_release_samples.append(now[0])
+                            if len(band_release_samples)==1 or band_release=='quiet':
+                                deck['level'] = .007
+                            if band_release=='spare' and len(band_release_samples)==2:
+                                decks[2]['playing'] = True
             s.update(telemetry=t);reads.append(now[0])
             if tail and s.state['index']==1 and s.state['phase']=='playing' and s.state['fadeBeats']==0:
                 current = decks[1]
@@ -4744,6 +4769,30 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(stale_cue_read[1:], ['returned','kept'])
                 return
             elif band_fade:
+                if band_release=='spare':
+                    with self.assertRaisesRegex(BridgeError,'Another physical deck started'):
+                        s.start()
+                    self.assertTrue(decks[2]['playing'])
+                    self.assertFalse(any(cmd.endswith(' pause') for cmd,_,_ in sent))
+                    self.assertEqual(s.state['transitions'],[])
+                    return
+                if band_release in ('quiet','late'):
+                    from hyphy_engine.vdj_mixing import BandReleaseInputUnverified
+                    with self.assertRaisesRegex(BandReleaseInputUnverified,'routed signal stayed below'):
+                        s.start()
+                    self.assertEqual(len(band_release_samples),2 if band_release=='quiet' else 1)
+                    if band_release=='quiet':
+                        self.assertAlmostEqual(band_release_samples[1]-band_release_samples[0],.05)
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertFalse(any(cmd.endswith(' pause') for cmd,_,_ in sent))
+                    self.assertEqual(sync_sources,[(2,1)])
+                    stage = s.state['activeHandoff']['bandFade']
+                    self.assertEqual(stage['status'],'held')
+                    self.assertEqual(stage['releaseSignalHold']['level'],.007)
+                    self.assertLess(stage['releaseSignalHold']['crossfader'],stage['end'])
+                    if band_release=='late':
+                        self.assertNotIn('releaseSignalRecheck',stage)
+                    return
                 if band_roster=='replacement':
                     with self.assertRaisesRegex(BridgeError,'incoming recording changed'):
                         s.start()
@@ -4834,6 +4883,13 @@ class SessionTests(unittest.TestCase):
                 self.assertLessEqual(stage['outgoingPauseConfirmedAt'],solo['meterSampledAt'])
                 self.assertLessEqual(solo['meterSampledAt'],solo['sampledAt'])
             self.assertEqual([row['bandFade']['hold'] for row in transitions],[.35,.65,.35])
+            if band_release=='dip':
+                recheck = transitions[0]['bandFade']['releaseSignalRecheck']
+                self.assertEqual(recheck['first']['level'],.007)
+                self.assertEqual(recheck['first']['status'],'signal-quiet')
+                self.assertEqual(recheck['retry']['status'],'verified')
+                self.assertAlmostEqual(band_release_samples[1]-band_release_samples[0],.05)
+                self.assertEqual(sync_sources,[(2,1),(1,2),(2,1)])
             if band_roster=='slow':
                 self.assertEqual(len(band_roster_reads),1)
                 self.assertIsNotNone(band_roster_reads[0])

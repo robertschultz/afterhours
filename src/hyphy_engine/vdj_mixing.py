@@ -39,6 +39,19 @@ class MixerControlChanged(BridgeError):
     """An operator changed the owned mixer before a blend was dispatched."""
 
 
+class BandReleaseInputUnverified(MixerControlChanged):
+    """The incoming signal or its beat grid did not confirm the release."""
+
+    def __init__(self, observation):
+        reason = {
+            'meter-unavailable': 'The incoming deck’s routed meter was unavailable',
+            'signal-quiet': 'The incoming deck’s routed signal stayed below the release threshold',
+            'phase-unverified': 'The decks’ synchronized phase could not be confirmed',
+            'bar-unverified': 'The decks’ bar alignment could not be confirmed',
+        }[observation['status']]
+        super().__init__(reason+' during the blend. No outgoing Pause was sent.')
+
+
 class ShortEQControlUnverified(MixerControlChanged):
     """The observed EQ or level did not confirm a planned short overlap."""
 
@@ -983,11 +996,11 @@ class TransitionMixer(PlaybackAutomation):
         return None
 
     @classmethod
-    def band_signal_proof(cls, incoming, outgoing):
-        """Verify the four-beat bar, including the offset between deck reads."""
-        signal = cls.signal_proof(incoming, outgoing)
-        if signal is None:
-            return None
+    def band_signal_observation(cls, incoming, outgoing):
+        """Retain bar and meter results separately during a measured blend."""
+        observed = cls.signal_observation(incoming, outgoing)
+        if observed['status'] not in ('verified', 'signal-quiet'):
+            return observed
         offset = (incoming['phaseClock'] - outgoing['phaseClock']) * outgoing['bpm'] / 60
         phases = (outgoing.get('barPhase'), incoming.get('barPhase'))
         if all(type(phase) in (int, float) and math.isfinite(phase) for phase in phases):
@@ -995,10 +1008,18 @@ class TransitionMixer(PlaybackAutomation):
         else:
             beats = (outgoing.get('beatPosition'), incoming.get('beatPosition'))
             if not all(type(beat) in (int, float) and math.isfinite(beat) for beat in beats):
-                return None
+                return {**observed, 'status':'bar-unverified'}
             delta = (beats[0] - beats[1] + offset) % 4
         error = min(delta, 4-delta)
-        return {**signal, 'barErrorBeats':error} if error <= .20 else None
+        return {**observed, 'barErrorBeats':error,
+                'status':observed['status'] if error <= .20 else 'bar-unverified'}
+
+    @classmethod
+    def band_signal_proof(cls, incoming, outgoing):
+        observed = cls.band_signal_observation(incoming, outgoing)
+        if observed['status'] != 'verified':
+            return None
+        return {key:observed[key] for key in ('level', 'phaseErrorBeats', 'barErrorBeats')}
 
     def confirm_incoming(self, incoming, outgoing, *, expected_ids=None):
         """Keep the crossfader closed until the synchronized incoming source is proven."""

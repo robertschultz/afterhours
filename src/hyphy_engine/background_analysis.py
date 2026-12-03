@@ -397,6 +397,8 @@ class BackgroundAnalysis:
         self.duration_miss=None
         self.exact_track_failure=None
         self.exact_preparation=None
+        self.playlist_retry_baseline=None
+        self.playlist_retry_preflight=None
         self.require_fresh_decode=False
         self.fresh_decode_receipt=None
         self.verified_opening_decode=None
@@ -504,9 +506,14 @@ class BackgroundAnalysis:
                 as_bool(client.query(f'deck {self.deck} effect_active 1','bool'))):
             raise BridgeError(f'Deck {self.deck} needs an inactive effect slot for background analysis.')
         self.baseline={'volume':float(client.query(f'deck {self.deck} volume')),'pfl':as_bool(client.query(f'deck {self.deck} pfl','bool')),'effect':previous}
+        if expected := self.playlist_retry_baseline:
+            if (abs(self.baseline['volume']-expected['volume'])>=.00001 or self.baseline['pfl']!=expected['pfl']
+                    or self.baseline['effect']!=(expected['effect'] or PLUGIN)):
+                raise BridgeError('The cleared playlist preparation deck controls changed. No repeat Load was sent.')
         def own():self.owned=True
         action = f'deck {self.deck} volume 0% & deck {self.deck} pfl off'
-        if self.exact_preparation:
+        exact_claim = self.exact_preparation is not None or self.playlist_retry_baseline is not None
+        if exact_claim:
             _, claimed = dispatch_empty_spare(client,self.deck,action,
                                                dispatch=lambda script:self.send(client,script,before=own))
             if not claimed:
@@ -520,7 +527,7 @@ class BackgroundAnalysis:
             # does not restore an empty selection, so initialize only this
             # empty, owned slot with our inactive pass-through analyzer.
             action = f'deck {self.deck} effect_select 1 "{PLUGIN}"'
-            if self.exact_preparation:
+            if exact_claim:
                 _, selected = dispatch_empty_spare(client,self.deck,action,
                                                     dispatch=lambda script:self.send(client,script))
                 if not selected:
@@ -651,6 +658,8 @@ class BackgroundAnalysis:
                         def dispatch_prepared(command):
                             with self.session.lock:
                                 self.session.playlist_load_handle(track,owner=playlist_owner)
+                                if self.playlist_retry_preflight is not None:
+                                    self.playlist_retry_preflight(client)
                                 return self.send(client,command,before=latch)
 
                         dispatch={'before_dispatch':None,'dispatch':dispatch_prepared}

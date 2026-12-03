@@ -26,7 +26,7 @@ from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadata
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.track_metadata import finite_number
 from hyphy_engine.vdj_catalog import AutomaticSpareOccupied, ExactRestoreFolderChanged, dispatch_empty_spare
-from hyphy_engine.vdj_mixing import loop_cleanup_descriptor
+from hyphy_engine.vdj_mixing import CONTROLS, LEAD_CONTROLS, loop_cleanup_descriptor
 
 class AnalysisCancelled(Exception):pass
 class CatalogInterrupted(BridgeError):pass
@@ -171,6 +171,8 @@ def merge_cleanup_pending(*sources):
     opening_pause_scratch = False
     successor_pitch_scratch = False
     solo_opening = False
+    paused_mixer_arm = None
+    conflicting_mixer_arm = False
     for source in sources:
         if not isinstance(source,dict):unknown=True;continue
         ramps=source.get('ramps',[])
@@ -209,16 +211,29 @@ def merge_cleanup_pending(*sources):
         opening_pause_scratch |= source.get('openingPauseScratch') is True
         successor_pitch_scratch |= source.get('successorPitchScratch') is True
         solo_opening |= source.get('soloOpening') is True
+        if 'pausedMixerArm' in source:
+            arm = source['pausedMixerArm']
+            controls = arm.get('controls') if isinstance(arm,dict) else None
+            if (not isinstance(controls,dict) or set(arm)!={'deck','controls'}
+                    or type(arm['deck']) is not int or arm['deck'] not in (1,2)
+                    or set(controls) not in (set(CONTROLS),set(CONTROLS+LEAD_CONTROLS))
+                    or any(type(value) not in (int,float) or not 0<=value<=1 for value in controls.values())):
+                unknown = True
+            elif paused_mixer_arm is None:
+                paused_mixer_arm = copy.deepcopy(arm)
+            elif paused_mixer_arm != arm:
+                conflicting_mixer_arm = unknown = True
         unknown=unknown or bool(source.get('unknown'))
     analysis=[row for deck,row in sorted(decks.items()) if deck not in conflicts]
     retained_loops = [row for deck, row in sorted(loops.items()) if deck not in loop_conflicts]
     result={'ramps':sorted(set(names)), 'unknown':unknown or not (
-        names or analysis or retained_loops or opening_pause_scratch or successor_pitch_scratch or solo_opening)}
+        names or analysis or retained_loops or opening_pause_scratch or successor_pitch_scratch or solo_opening or paused_mixer_arm)}
     if analysis:result['analysis']=analysis
     if retained_loops:result['loops']=retained_loops
     if opening_pause_scratch:result['openingPauseScratch']=True
     if successor_pitch_scratch:result['successorPitchScratch']=True
     if solo_opening:result['soloOpening']=True
+    if paused_mixer_arm and not conflicting_mixer_arm:result['pausedMixerArm']=paused_mixer_arm
     return result
 
 def cleanup_analysis_deck(client, descriptor, *, verify_only=False):

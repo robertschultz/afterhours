@@ -679,6 +679,7 @@ class TransitionMixer(PlaybackAutomation):
         self.lead_mode = None
         self.armed = None
         self.arm_readback = None
+        self.preserve_paused_arm_on_stop = False
         self.short_midrange_dispatch = None
         self.resume_controls = {}
         self.signal_pair = None

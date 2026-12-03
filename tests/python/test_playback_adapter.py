@@ -232,6 +232,78 @@ class PlaybackAdapterTests(unittest.TestCase):
                     peer.send.assert_not_called()
                     dispatch.assert_not_called()
 
+    def test_paused_mixer_restore_wire_guards_exact_cue_and_only_writes_the_incoming_controls(self):
+        from hyphy_engine.catalog import locator_digest, recording_id
+        from hyphy_engine.dj_bridge import VirtualDJ, encode_osc
+        from hyphy_engine.virtualdj_playback import (PAUSED_MIXER_ARM_SCRATCH, PausedMixerRestoreUnconfirmed,
+                                                   VirtualDJConnection)
+
+        marker,*slots = PAUSED_MIXER_ARM_SCRATCH
+        locators = ('netsearch://bp12345678','netsearch://ap1234567890')
+        ids = tuple(recording_id('virtualdj',locator_digest(locator)) for locator in locators)
+        observed = {'eq_low_freq':0.,'eq_high_freq':.5,'eq_mid_freq':.5,'stem Vocal':0.,'stem Instru':0.,'level':.421875}
+        restore = {'eq_low_freq':.5,'stem Vocal':.5,'stem Instru':.5,'level':.5625}
+        cue = {'beat':31.99121856689453,'positionMs':15963.}
+        for pair in ((1,2),(2,1)):
+            for outcome in ('accepted','still-ready','pending','invalid-locator'):
+                with self.subTest(pair=pair,outcome=outcome):
+                    outgoing,incoming = pair
+                    peer = Mock()
+                    values = dict.fromkeys(PAUSED_MIXER_ARM_SCRATCH,'0')
+                    scratch_clears = []
+                    actions = []
+                    peer.native_deadline.side_effect = lambda cutoff:nullcontext()
+
+                    def query(script, _kind):
+                        if script.startswith('get_var '):return values[script.split("'")[1]]
+                        if script==f'deck {outgoing} get_filepath':return locators[0]
+                        return '/exact/other.wav' if outcome=='invalid-locator' else locators[1]
+
+                    def write(script, value=None):
+                        name = script.split("'")[1]
+                        values[name] = value if value is not None else script.split()[-1]
+                        if values[name]=='0':scratch_clears.append(name)
+
+                    def dispatch(script):
+                        actions.append(script)
+                        self.assertEqual([values[slot] for slot in slots],list(locators))
+                        for deck,slot in zip(pair,slots,strict=True):
+                            self.assertIn(f"param_equal `deck {deck} get_filepath` `get_var '{slot}'` ?",script)
+                            side = 'left' if deck==1 else 'right'
+                            self.assertIn(f"deck {deck} cross_assign '{side}' ?",script)
+                        self.assertIn("get_decks 4 ?",script)
+                        self.assertIn(f'deck {outgoing} play ?',script)
+                        self.assertIn(f'deck {incoming} play ? :',script)
+                        self.assertIn('deck 3 play ? :',script)
+                        self.assertIn('deck 4 play ? :',script)
+                        self.assertIn(f'param_equal `deck {incoming} get_beatpos` {cue["beat"]} ?',script)
+                        self.assertIn(f'param_equal `deck {incoming} get_time elapsed absolute` {cue["positionMs"]} ?',script)
+                        self.assertNotIn(' && ',script)
+                        self.assertFalse(any(locator in script for locator in locators))
+                        for name,value in restore.items():
+                            self.assertIn(f'param_equal `deck {incoming} {name}` {observed[name]*100:.8g}% ?',script)
+                            self.assertIn(f'deck {incoming} {name} {value*100:.4f}% &',script)
+                        self.assertEqual(re.findall(r'deck ([12]) (?:level|eq_[a-z_]+|stem [A-Za-z]+) [\d.]+% &',script),
+                                         [str(incoming)]*len(restore))
+                        self.assertNotRegex(script,r'deck [1-4] (?:pause|play_sync|unload|goto|loop_exit)\b')
+                        self.assertLessEqual(len(encode_osc('/vdj/'+VirtualDJ.path(script))),960)
+                        nonce = int(values[marker])
+                        self.assertRegex(script,rf"get_var '{re.escape(marker)}'` {nonce} \? set_var '{re.escape(marker)}' {nonce+2} &")
+                        values[marker] = str(nonce+{'accepted':1,'still-ready':0,'pending':2}[outcome])
+
+                    peer.send.side_effect = write
+                    peer.send_text.side_effect = write
+                    peer.query.side_effect = query
+                    native = VirtualDJConnection(peer)
+                    args = dict(cue=cue,observed=observed,restore=restore,cutoff=101.25,dispatch=dispatch)
+                    if outcome in ('still-ready','pending'):
+                        with self.assertRaises(PausedMixerRestoreUnconfirmed):
+                            native.guarded_paused_mixer_restore(pair,ids,**args)
+                    else:
+                        self.assertEqual(native.guarded_paused_mixer_restore(pair,ids,**args),outcome=='accepted')
+                    self.assertEqual(len(actions),int(outcome!='invalid-locator'))
+                    self.assertEqual(scratch_clears,list(PAUSED_MIXER_ARM_SCRATCH) if actions else [])
+
     def test_virtualdj_pre_fader_read_is_independent_of_measured_transitions(self):
         from hyphy_engine.virtualdj_playback import VirtualDJConnection
 

@@ -19,6 +19,7 @@ SERVICE_OPENING_NONCE_RANGE = 4_000_000
 SERVICE_OPENING_NONCES = count(secrets.randbelow(SERVICE_OPENING_NONCE_RANGE))
 SUCCESSOR_PITCH_SCRATCH = ('$hpt', '$hpo', '$hpl')
 SUCCESSOR_PITCH_CLEANUP_SECONDS = .35
+PAUSED_MIXER_ARM_SCRATCH = ('$hpma', '$hpmo', '$hpmi')
 STEM_METER_MAX_SECONDS = .5
 
 # Field names are independent of wire commands and return normalized identities.
@@ -205,6 +206,10 @@ class SuccessorPitchCleanupUnconfirmed(PlaybackError):
     """The paused successor pitch guard still needs native cleanup."""
 
 
+class PausedMixerRestoreUnconfirmed(PlaybackError):
+    """The one-shot paused mixer command or its native revoke was unconfirmed."""
+
+
 @dataclass(frozen=True)
 class IsolatedVocalMeterReading:
     """One raw paused-deck observation. Its audio meaning is unverified."""
@@ -296,6 +301,95 @@ class VirtualDJConnection:
         if not cleared:
             raise SuccessorPitchCleanupUnconfirmed(
                 'The native pitch guard could not be cleared. Stop to verify cleanup before restarting.')
+
+    def guarded_paused_mixer_restore(self, pair, ids, *, cue, observed, restore, cutoff, dispatch):
+        """Restore only the exact idle incoming channel with a one-shot native comparison."""
+        from hyphy_engine import deck_rotation
+        from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+        from hyphy_engine.vdj_catalog import fixed_native_clock
+
+        outgoing,incoming = pair
+        controls = CONTROLS-{'filter'}
+        if (not deck_rotation.pair(outgoing,incoming,deck_rotation.TWO)
+                or set(cue) != {'beat','positionMs'} or set(observed) not in (controls,controls-{'stem Vocal','stem Instru'})
+                or not restore or not restore.keys() <= observed.keys()
+                or any(type(value) not in (int,float) or not 0<=value<=1 for value in (*observed.values(),*restore.values()))
+                or finite_number(cue['beat'],-10_000,100_000) is None
+                or finite_number(cue['positionMs'],-3_600_000,3_600_000) is None):
+            return False
+        client = self.client
+        marker,*slots = PAUSED_MIXER_ARM_SCRATCH
+        lookup = f"get_var '{marker}'"
+        ready = 3*(secrets.randbelow(999_999)+1)
+        accepted,pending = ready+1,ready+2
+
+        def receipt():
+            return str(client.query(lookup,'text')).removesuffix('.0')
+
+        staged = False
+        try:
+            with client.native_deadline(cutoff-.25):
+                locators = tuple(client.query(f'deck {deck} get_filepath','text') for deck in pair)
+                # Native string comparison is case insensitive. Only exact provider IDs qualify.
+                if any(not isinstance(locator,str) or not catalog_reference(locator)[0]
+                       or recording_id('virtualdj',locator_digest(locator)) != expected
+                       for locator,expected in zip(locators,ids,strict=True)):
+                    return False
+                prefix = deck_prefix(incoming)
+                command = ' & '.join([f"set_var '{marker}' {pending}",
+                                       *(native_action(Action('set_control',incoming,(name,value)))
+                                       for name,value in restore.items()), f"set_var '{marker}' {accepted}"])
+                forbidden = ['automix','fake_eq','fake_mixer','crossfader_disable','crossfader_hamster',
+                             f'{prefix}loop',f'{prefix}deck_has_error']
+                forbidden.extend(f'deck {deck} play' for deck in deck_rotation.FOUR if deck!=outgoing)
+                required = ['get_decks 4','mixermode',f'deck {outgoing} play',
+                            f'{prefix}loaded',f'param_equal `crossfader` {deck_rotation.crossfader_end(outgoing):.0%}',
+                            f'param_equal `{prefix}get_beatpos` {fixed_native_clock(cue["beat"])}',
+                            f'param_equal `{prefix}get_time elapsed absolute` {fixed_native_clock(cue["positionMs"])}']
+                for deck,slot in zip(pair,slots,strict=True):
+                    required.extend((f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`",
+                                     f"deck {deck} cross_assign '{deck_rotation.side(deck)}'"))
+                # Compare every value the wire action writes. The caller observes the full channel before and after.
+                required.extend(f'param_equal `{prefix}{name}` {observed[name]*100:.8f}'.rstrip('0').rstrip('.')+'%'
+                                for name in restore)
+                # A chained action such as "play && ... ?" is not a predicate in VDJScript.
+                # Use nested guards with empty no-op branches to fit OSC's script limit.
+                command = f'param_equal `{lookup}` {ready} ? {command} :'
+                for condition in reversed(forbidden):
+                    command = f'{condition} ? : {command}'
+                for condition in reversed(required):
+                    command = f'{condition} ? {command} :'
+                if len(command.encode('ascii'))+len('/vdj/')>NATIVE_SCRIPT_LIMIT:
+                    return False
+                staged = True
+                for slot,locator in zip(slots,locators,strict=True):
+                    client.send_text(f"set_var '{slot}'",locator)
+                    if client.query(f"get_var '{slot}'",'text')!=locator:
+                        return False
+                client.send(f"set_var '{marker}' {ready}")
+                if receipt()!=str(ready):
+                    return False
+                dispatch(command)
+                # Pending, an unmet condition and a missed response are ambiguous.
+                if receipt()!=str(accepted):
+                    raise PausedMixerRestoreUnconfirmed('The paused mixer restore dispatch is unconfirmed.')
+                return True
+        finally:
+            if staged:
+                try:
+                    with client.native_deadline(cutoff):
+                        self.clear_paused_mixer_restore_scratch()
+                except (PlaybackError,OSError) as exc:
+                    raise PausedMixerRestoreUnconfirmed('The paused mixer restore guard is unconfirmed.') from exc
+
+    def clear_paused_mixer_restore_scratch(self):
+        """Revoke the paused mixer guard before clearing its exact recording operands."""
+        from hyphy_engine.vdj_catalog import _cleared_native_text
+
+        for name in PAUSED_MIXER_ARM_SCRATCH:
+            self.client.send(f"set_var '{name}' 0")
+            if not _cleared_native_text(self.client.query(f"get_var '{name}'",'text')):
+                raise PausedMixerRestoreUnconfirmed('The paused mixer restore guard could not be cleared.')
 
     def guarded_successor_pitch(self, selections, deck_count, *, beat, position_ms, bpm, pitch,
                                 original_bpm, ratio, cutoff, dispatch):

@@ -2002,6 +2002,114 @@ class DJSession:
                                'tempo',stage='fixed-playlist-flat-tempo-check',outcome='held',reason=reason,**evidence)
             raise failure() from exc
 
+    def restore_fixed_playlist_paused_arm(self, client, playlist, authority, pair, tracks, recipe, cue, armed_deck):
+        """Revert only verified writes to the unstarted playlist channel after a tempo hold."""
+        from hyphy_engine.virtualdj_playback import PausedMixerRestoreUnconfirmed
+
+        mixer = self.mixer
+        if mixer is not None:
+            mixer.preserve_paused_arm_on_stop = True
+        outgoing,incoming = pair
+        native_restore = getattr(client,'guarded_paused_mixer_restore',None)
+        deadline = getattr(client,'native_deadline',None)
+        cutoff = time.monotonic()+1.25
+        dispatched = False
+        stage = 'guard-unavailable'
+        baseline = None
+
+        def authorized():
+            self.check()
+            return (time.monotonic()<cutoff and self.mixer is mixer and mixer.recipe is recipe
+                    and (mixer.outgoing,mixer.incoming)==pair and mixer.arm_readback is not None
+                    and not (mixer.ramps or mixer.done or self.state.get('activeHandoff') or self.state.get('tempoTargets'))
+                    and not (self.handoff and (self.handoff.dispatched or self.handoff.ramps or self.handoff.loop))
+                    and (self.timed_play_retry_scope(),self._transport_generation)==authority
+                    and self.playlist_later_exit_allowed(playlist,authority[0][0],pair,tracks))
+
+        def dispatch(script):
+            nonlocal stage,dispatched
+            with self.lock:
+                if not authorized():
+                    stage = 'authority-changed'
+                    raise BridgeError('Playlist mixer cleanup lost playback ownership.')
+                dispatched = True
+                self.send(client,script)
+
+        def observe_cue():
+            def read(field, deck=None, argument=None):
+                return self.read(client,field,deck,argument)
+
+            if (read('deck_count')!=4 or as_bool(read('automix'))
+                    or not all(self.matches_recording(client,track,deck) for track,deck in zip(tracks,pair,strict=True))
+                    or not self.timed_handoff_route_matches(read,outgoing,incoming,deck_rotation.FOUR)):
+                raise BridgeError('The silent incoming recording or booth route changed.')
+            beat = number(read('beat_position',incoming),-10_000,100_000)
+            elapsed = number(read('position_ms',incoming),-3_600_000,3_600_000)
+            if not paused_cue_clock_matches(beat,elapsed/1000,armed_witness):
+                raise BridgeError('The incoming cue changed after mixer preparation.')
+            return {'beat':beat,'positionMs':elapsed}
+
+        try:
+            if not mixer or not callable(deadline) or not callable(native_restore):
+                raise BridgeError('The native mixer restore is unavailable.')
+            stage = 'authority-changed'
+            with self.lock:
+                if not authorized():
+                    raise BridgeError('Playlist mixer cleanup lost playback ownership.')
+            stage = 'route-or-cue-changed'
+            if (armed_deck.get('id')!=tracks[1]['id'] or armed_deck.get('playing') is not False
+                    or cue.get('replayVerified') is not True or cue.get('trackId')!=tracks[1]['id']
+                    or not paused_cue_clock_matches(armed_deck.get('beatPosition'),armed_deck.get('position'),
+                        {'beat':cue['entryBeat'],'position':cue['entrySeconds']},replay=True)):
+                raise BridgeError('The paused cue could not be corroborated before mixer cleanup.')
+            armed_witness = {'beat':armed_deck['beatPosition'],'position':armed_deck['position']}
+            with deadline(cutoff):
+                current_cue = observe_cue()
+                stage = 'controls-changed'
+                changes = mixer.unstarted_arm_readback(client,recipe)
+                if not changes:
+                    raise BridgeError('The incoming mixer controls no longer match the prepared values.')
+                baseline = dict(mixer.arm_readback[0])
+                expected = dict(mixer.armed[incoming])
+                restore = {name:baseline[name] for name in changes}
+                stage = 'native-guard-refused'
+                if not native_restore(pair,tuple(track['id'] for track in tracks),cue=current_cue,
+                                      observed=expected,restore=restore,cutoff=cutoff,dispatch=dispatch):
+                    dispatched = False  # The adapter only returns False before the native command is sent.
+                    raise BridgeError('The native guard did not authorize the mixer restore.')
+                stage = 'restore-unconfirmed'
+                observed = mixer.read(client,incoming)
+                after_cue = observe_cue()
+                if (any(abs(observed[name]-value)>.001 for name,value in {**expected,**restore}.items())
+                        or not paused_cue_clock_matches(after_cue['beat'],after_cue['positionMs']/1000,
+                            {'beat':current_cue['beat'],'position':current_cue['positionMs']/1000})
+                        or time.monotonic()>=cutoff):
+                    raise BridgeError('The restored incoming controls or paused cue could not be confirmed.')
+            with self.lock:
+                if authorized():
+                    mixer.arm_readback = None
+                    message = f'Deck {deck_rotation.letter(incoming)}’s paused mixer settings were restored.'
+                    self.event(message,'tempo',stage='fixed-playlist-paused-mixer-cleanup',outcome='restored',
+                               deck=incoming,controls=sorted(restore))
+                    return message
+                raise BridgeError('The playlist changed during mixer cleanup.')
+        except (BridgeError,OSError,ValueError) as exc:
+            unconfirmed = dispatched or isinstance(exc,PausedMixerRestoreUnconfirmed)
+            if unconfirmed and stage=='native-guard-refused':stage = 'native-command-unconfirmed'
+            letter = deck_rotation.letter(incoming)
+            message = (f'Deck {letter} mixer restoration is unconfirmed. Inspect its settings before starting another set.'
+                       if unconfirmed else f'Deck {letter} mixer settings were kept. Check its paused channel before restarting.')
+            with self.lock:
+                if self.fixed_playlist is playlist and playlist.owns(self.state):
+                    if unconfirmed:
+                        sources = [{'pausedMixerArm':{'deck':incoming,'controls':baseline}}]
+                        if self.state.get('resumeBlocked'):
+                            sources.append(self.state.get('cleanupPending'))
+                        self.update(resumeBlocked=True,cleanupPending=merge_cleanup_pending(*sources))
+                    self.event(message,'tempo',stage='fixed-playlist-paused-mixer-cleanup',
+                               outcome='unconfirmed' if unconfirmed else 'held',reason=stage,deck=incoming)
+            return message
+
     @contextmanager
     def timed_preload_ramp(self, client, elapsed_loop_seconds):
         scope=self._preparation_authority
@@ -2410,6 +2518,15 @@ class DJSession:
                 successor_pitch_scratch = False
             except (BridgeError,OSError,ValueError) as exc:
                 errors.append(str(exc))
+        paused_mixer_arm = pending.get('pausedMixerArm')
+        if paused_mixer_arm:
+            try:
+                if fresh_set_decks is not None:
+                    raise BridgeError('Stop explicitly to verify the retained playlist mixer guard.')
+                self.verify_paused_mixer_cleanup(client,paused_mixer_arm)
+                paused_mixer_arm = None
+            except (BridgeError,OSError,ValueError) as exc:
+                errors.append(str(exc))
         for descriptor in pending.get('analysis',[]):
             try:
                 if fresh_set_decks is None:cleanup_analysis_deck(client,descriptor)
@@ -2435,6 +2552,7 @@ class DJSession:
         if opening_pause_scratch:result['openingPauseScratch']=True
         if successor_pitch_scratch:result['successorPitchScratch']=True
         if pending.get('soloOpening'):result['soloOpening']=True
+        if paused_mixer_arm:result['pausedMixerArm']=paused_mixer_arm
         # A final read timeout must retain the updated restoration stage, so a
         # later explicit Stop can verify success without overwriting controls.
         self.update(resumeBlocked=True,cleanupPending=pending)
@@ -2443,9 +2561,30 @@ class DJSession:
             self.update(resumeBlocked=True,cleanupPending=result)
             raise BridgeError('A deck started during automation cleanup; recovery remains blocked.')
         blocked=unknown or bool(remaining or retained_loops or result['ramps'] or opening_pause_scratch
-                                or successor_pitch_scratch or result.get('soloOpening'))
+                                or successor_pitch_scratch or result.get('soloOpening') or paused_mixer_arm)
         self.update(resumeBlocked=blocked,cleanupPending=result if blocked else None)
         if errors:raise BridgeError('Native automation cleanup remains unconfirmed: '+'; '.join(errors))
+
+    def verify_paused_mixer_cleanup(self, client, arm):
+        """Explicit Stop may revoke the guard and verify controls without changing them."""
+        revoke = getattr(client,'clear_paused_mixer_restore_scratch',None)
+        deadline = getattr(client,'native_deadline',None)
+        if not callable(revoke) or not callable(deadline):
+            raise BridgeError('The retained playlist mixer guard belongs to the original playback adapter.')
+
+        def require_paused():
+            if (read_playback(client,Reading('deck_count'))!=4
+                    or any(as_bool(read_playback(client,Reading('playing',deck))) for deck in deck_rotation.FOUR)):
+                raise BridgeError('Pause all four decks before verifying playlist mixer cleanup.')
+
+        with deadline(time.monotonic()+1.25):
+            require_paused()
+            revoke()
+            for name,expected in arm['controls'].items():
+                actual = number(read_playback(client,Reading('control',arm['deck'],name)),0,1)
+                if abs(actual-expected)>.001:
+                    raise BridgeError(f"Deck {deck_rotation.letter(arm['deck'])} mixer controls still differ from their captured values.")
+            require_paused()
 
     def timed_play_scope(self):
         state = self.state
@@ -2870,6 +3009,7 @@ class DJSession:
                             dispatched_at = time.time() if before else None
                         paused = not any(as_bool(read_playback(stop, Reading('playing', deck))) for deck in self.decks)
                         if paused:
+                            retained_mixer_arm = (self.state.get('cleanupPending') or {}).get('pausedMixerArm')
                             try:
                                 self.retry_paused_cleanup(stop)
                             except (BridgeError, OSError) as exc:
@@ -2882,7 +3022,8 @@ class DJSession:
                                 except (BridgeError,OSError):pass
                         # Pausing after a terminal pre-Play miss does not
                         # establish ownership of the current mixer controls.
-                        if paused and self.mixer and expired_window is None:
+                        if (paused and self.mixer and expired_window is None and not retained_mixer_arm
+                                and getattr(self.mixer,'preserve_paused_arm_on_stop',False) is not True):
                             for deck,controls in self.mixer.baselines.items():
                                 execute_playback(stop, *(Action('set_control', deck, (name, v)) for name, v in controls.items()))
                         if paused:
@@ -7988,6 +8129,7 @@ class DJSession:
                     return None
 
                 band_meter_for_window()
+                armed_deck = t['decks'][incoming-1] if _fixed_playlist is not None and not final else None
                 start_beat, goal = window['entryBeat'], window['mixAtBeat']
                 self.update(segmentBeats=window['segmentBeats'], targetBeat=goal, fadeBeats=window['fadeBeats'],
                             timing=dict(window), message=f"Playing {track['title']}")
@@ -8167,8 +8309,17 @@ class DJSession:
                                 if (_fixed_playlist is not None and not final and loop_strategy == 'none'
                                         and not confirmed_playlist_tempo and type(cued_bpm) in (int,float)
                                         and abs(current['bpm']-cued_bpm) > .15):
-                                    self.confirm_fixed_playlist_flat_tempo(client,_fixed_playlist,ramp,t,observed_at,
-                                                                           window,(active,incoming),(track,expected))
+                                    with self.lock:
+                                        arm_authority = self.timed_play_retry_scope(),self._transport_generation
+                                    try:
+                                        self.confirm_fixed_playlist_flat_tempo(client,_fixed_playlist,ramp,t,observed_at,
+                                                                               window,(active,incoming),(track,expected))
+                                    except tempo_planner.FlatTempoChanged as exc:
+                                        if prepared_handoff is not None or not armed_deck:
+                                            raise
+                                        cleanup = self.restore_fixed_playlist_paused_arm(client,_fixed_playlist,arm_authority,
+                                            (active,incoming),(track,expected),recipe,planned['selections'][index+1],armed_deck)
+                                        raise BridgeError(f'{exc} {cleanup}') from exc
                                     confirmed_playlist_tempo = True
                                     continue  # Keep the original exit and require the normal Play readbacks.
                                 if single and not _manual_playing and index == 0 and final:

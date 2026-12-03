@@ -25,6 +25,21 @@ MIN_DURATION_SECONDS = 45
 REISSUE_DURATION_TOLERANCE_SECONDS = 4
 REMASTER_SUFFIX = re.compile(r' (?:[0-9]{4} )?remaster(?:ed)?(?: [0-9]{4})?$')
 GENRE_COMPONENT = re.compile(r"[A-Za-z0-9]+(?:[ &'\-]+[A-Za-z0-9]+)*")
+# Match the roles in a mixing instruction: a quality of a transition or
+# groove, or how to blend two tracks. Track versions, credits, numbers and
+# other catalog constraints have no place in this grammar.
+MIX_SUBJECT = r'(?:transitions|blends|handoffs|grooves)'
+MIX_QUALITY = r'(?:smooth(?:er)?|seamless|gradual|gentle|steady|flowing|long(?:er)?|shorter|extended|uninterrupted)'
+MIX_QUALITIES = rf'(?:very |more )?{MIX_QUALITY}(?: (?:and )?{MIX_QUALITY})*'
+MIX_DESCRIPTION = rf'{MIX_QUALITIES} {MIX_SUBJECT}'
+MIX_PREFACE = r"(?:(?:i(?:'d| would) (?:like|prefer)|i (?:want|prefer)|we (?:want|prefer)|aim for|with) )?"
+MIX_PREFERENCE = re.compile(
+    rf"(?:and )?(?:{MIX_PREFACE}{MIX_DESCRIPTION}(?: (?:and|with) {MIX_DESCRIPTION})*"
+    rf"|(?:(?:keep|make) )?(?:the )?{MIX_SUBJECT} (?:should (?:be|feel) )?{MIX_QUALITIES}"
+    r"|(?:blend|mix) (?:the tracks|between tracks) (?:smoothly|gradually|gently|seamlessly)"
+    r"|let the grooves (?:breathe|build|flow))"
+    r"(?: (?:and|with) (?:little|less|minimal|fewer) (?:stop[- ]start|hard cuts|abrupt stops|interruptions|gaps))?")
+GENRE_MIX_BOUNDARY = re.compile(r"[.!?;,]\s+| (?=(?:with|keep|make|let|and (?:keep|make|blend|mix|let)) )")
 UNSUPPORTED_GENRE_EXCLUSION = re.compile(
     r'\b(?:no|not(?! only\b)|don t|dont|never|avoid|skip|without|except|excluding|'
     r'anything but|everything but|other than|instead of|rather than|stay away from) (?:[^\W_]+ ){0,4}$')
@@ -787,6 +802,21 @@ class NativeGenreRecovery:
         return (first,second) if second is not None else (first,)
 
 
+def genre_opening_selector(text, candidates):
+    """Read the explicit opener while leaving complete mixing guidance with Curator."""
+    selector = playback_requests.opening_selector(text,candidates)
+    if selector:
+        return selector
+    value = playback_requests.normalized_intent(text)
+    if not value or not may_start(value):
+        return None
+    opening, *remainder = GENRE_MIX_BOUNDARY.split(value,maxsplit=1)
+    if not remainder or not all(MIX_PREFERENCE.fullmatch(clause) for clause in opening_clauses(remainder[0])):
+        return None
+    selector = playback_requests.opening_selector(opening,candidates)
+    return selector if selector and selector['kind']=='genre' else None
+
+
 def native_genre_recovery(selection, keywords, *, request_text=None, candidates=()):
     """Use a single structured genre without weakening named or dated requests."""
     direction = selection.direction
@@ -802,9 +832,9 @@ def native_genre_recovery(selection, keywords, *, request_text=None, candidates=
     query = keywords(genre)
     if not query or len(query)>60 or ';' in query:
         return None
-    selector = playback_requests.opening_selector(request_text,candidates) if request_text else None
-    # Only take the earlier route when the complete operator request
-    # independently resolves to the same simple genre as Curator.
+    selector = genre_opening_selector(request_text,candidates) if request_text else None
+    # The operator's complete request and the modeled catalog constraints
+    # must agree before a generic genre result can overtake ranked probes.
     local_first = (selection.continuation_genres is None and not selection.style_hints
                    and selector=={'kind':'genre','value':genre})
     return NativeGenreRecovery(direction, query, try_local_first=local_first)

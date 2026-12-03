@@ -1060,7 +1060,7 @@ class CuratedOpeningTests(unittest.TestCase):
         self.planner.assert_not_called()
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
-    def test_simple_style_admits_a_ranked_local_page_before_slow_speculative_probes(self):
+    def test_explicit_style_with_mixing_guidance_prioritizes_the_ranked_local_page(self):
         from hyphy_curator.opening import OpeningBrief
 
         class GenrePeer(ExactSearchPeer):
@@ -1082,6 +1082,7 @@ class CuratedOpeningTests(unittest.TestCase):
             peer = GenrePeer(root,{(root,'disco'):(
                 ('netsearch://ap521','Wrong provider',300_000,'Foreign Artist','Disco'),
                 ('netsearch://bp521','Wrong genre',300_000,'Other Artist','Techno'),
+                ('netsearch://bp520','Short preview',29_000,'Preview Artist','Disco'),
                 (match,'Verified Disco',300_000,'Opener Artist','Disco'),
             )})
             job = CatalogSearch(self.session,terms,'','',40,300,clock=lambda:self.now,
@@ -1105,20 +1106,23 @@ class CuratedOpeningTests(unittest.TestCase):
             queries = [(folder,command) for folder,command in peer.commands if command.startswith('search ')]
             return receipt, queries
 
-        early, local = run('Put on some disco.')
-        baseline, serial = run('Put on disco. You pick the opener.')
+        request = "Put on some disco. I'd like extended grooves with little stop-start."
+        early, local = run(request)
+        baseline, serial = run(None)  # Same modeled direction and rows with the early route disabled.
         self.assertEqual(local,[(root,'search "disco"')])
         self.assertGreaterEqual(len(serial),4)
         self.assertGreater(baseline['elapsedSeconds']-early['elapsedSeconds'],7)
         self.assertEqual(early['attempts'][0]['path'],'local-genre-first')
-        self.assertEqual(early['attempts'][0]['rejections'],{'providerScope':1,'genreMismatch':1})
+        self.assertEqual(early['attempts'][0]['rejections'],{'providerScope':1,'genreMismatch':1,'duration':1})
         for counter in (501, 502):
             cached = {**self.native_opening(f'Cached {counter}',f'netsearch://bp{counter}'),'genre':'Disco'}
             self.session.crate.upsert(cached,source='analysis',analysis='analyzed')
-        warm, warm_searches = run('Put on some disco.')
+        warm, warm_searches = run(request)
+        warm_baseline, _ = run(None)
         self.assertEqual([attempt['path'] for attempt in warm['attempts']],['cache-exact','local-genre-first'])
         self.assertEqual(len(warm_searches),2)
         self.assertEqual(warm_searches[-1],(root,'search "disco"'))
+        self.assertGreater(warm_baseline['elapsedSeconds']-warm['elapsedSeconds'],7)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_local_style_page_keeps_the_cached_alternate_and_declines_without_runway(self):
@@ -1161,13 +1165,14 @@ class CuratedOpeningTests(unittest.TestCase):
             commands = [command for folder,command in peer.commands if command.startswith('search ')]
             return receipt,commands
 
-        early, commands = run(25,'Play disco.')
+        qualified = 'Play disco. Keep the blends gradual and smooth.'
+        early, commands = run(25,qualified)
         self.assertEqual(commands,[f'search "{queries[0]}"','search "disco"',f'search "{queries[1]}"'])
         self.assertEqual([attempt['path'] for attempt in early['attempts']],
                          ['cache-exact','local-genre-first','cache-exact'])
         for runway in (16,19):
             with self.subTest(runway=runway):
-                self.assertEqual(run(runway,'Play disco.'),run(runway))
+                self.assertEqual(run(runway,qualified),run(runway))
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_local_style_priority_preserves_other_opening_constraints(self):
@@ -1179,7 +1184,6 @@ class CuratedOpeningTests(unittest.TestCase):
             ('Play disco by a single artist.',exact,None),
             ('Play disco. No remixes.',exact,None),
             ('Play disco. Think of Get Lucky as the opener.',exact,None),
-            ('Play disco. I would like extended grooves.',exact,None),
             ('Play 1970s disco.',exact,None),
             ('Play house.',exact,None),
             ('Play disco.',exact,('house',)),
@@ -1193,6 +1197,24 @@ class CuratedOpeningTests(unittest.TestCase):
                 self.assertFalse(recovery and recovery.try_local_first)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_mix_preferences_can_use_different_phrasings_without_selecting_a_recording(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        for request,genre in (
+            ('Play a house mix. Please blend the tracks gradually.','house'),
+            ('Play some jazz with smoother transitions and longer blends.','jazz'),
+            ('Put on some techno. Keep the transitions long and smooth. Let the grooves breathe.','techno'),
+            ('Play disco. I would like extended grooves.','disco'),
+            ('Play ambient. The transitions should feel more gradual.','ambient'),
+            ('Could you play disco, with very smooth transitions and minimal gaps?','disco'),
+        ):
+            with self.subTest(request=request):
+                selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=(genre,)))
+                recovery = curated_opening.native_genre_recovery(selection,self.session.catalog.keywords,
+                                                                 request_text=request)
+                self.assertTrue(recovery.try_local_first)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_unrecognized_compound_classification_cannot_reorder_native_opening_searches(self):
         decision = {'mode':'open','artist':None,'title':None,'genres':['Disco'],'continuation_genres':None,
                     'start_year':None,'end_year':None,'opener_binding':'explicit-genre',
@@ -1204,7 +1226,15 @@ class CuratedOpeningTests(unittest.TestCase):
             'Play disco. Use the clean version.',
             'Play disco. Make the first track I Feel Love.',
             'Play disco. Keep every track under one hundred BPM.',
-            "Put on some disco. I'd like extended grooves with little stop-start.",
+            'Play disco. Keep the transitions long, but start with I Feel Love.',
+            'Play disco. Keep the transitions long. Pull the first track from a specific playlist.',
+            'Play disco. I would like extended mixes.',
+            'Play disco. Keep the transitions smooth with the 1977 releases only.',
+            'Play disco. I want smooth transitions and a track by Donna Summer.',
+            'Play disco. Keep the transitions smooth. No remixes.',
+            'Play disco. Keep the transitions smooth. Wait for my signal.',
+            'Play disco. I want "Smooth Transitions".',
+            'Play house or disco. Keep the transitions long.',
         ):
             with self.subTest(request=request):
                 selection = curated_opening.resolve(request,(),None,
@@ -1551,7 +1581,7 @@ class CuratedOpeningTests(unittest.TestCase):
               patch.object(self.session, '_launch', side_effect=lambda work, phase: self.session.update(
                   active=True, phase=phase)),
               patch('hyphy_engine.curated_opening.begin', side_effect=resolve)):
-            self.agent.message("Put on some disco. I'd like extended grooves.", source='voice',
+            self.agent.message("Put on some disco. You pick the opener.", source='voice',
                                message_id='failed-native-genre', approved=True)
 
         root, apple = 'beatport:', 'applemusic:'

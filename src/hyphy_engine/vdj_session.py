@@ -1456,7 +1456,8 @@ class DJSession:
 
     @contextmanager
     def preparation_authority(self, authorize, *, failed_occupant=None, trace_first_successor=False,
-                              first_successor_target=None, confirm_load=None, before_first_seek=None):
+                              first_successor_target=None, confirm_load=None, before_first_seek=None,
+                              rolling_load_owner=None):
         """Fence provisional paused-deck writes on the current playback worker."""
         scope = self._preparation_authority
         previous = getattr(scope, 'authorize', None)
@@ -1465,12 +1466,14 @@ class DJSession:
         previous_target = getattr(scope, 'first_successor_target', None)
         previous_confirmation = getattr(scope, 'confirm_load', None)
         previous_seek_guard = getattr(scope, 'before_first_seek', None)
+        previous_rolling_owner = getattr(scope, 'rolling_load_owner', None)
         scope.authorize = authorize
         scope.failed_occupant = failed_occupant or previous_occupant
         scope.trace_first_successor = trace_first_successor or previous_trace
         scope.first_successor_target = first_successor_target or previous_target
         scope.confirm_load = confirm_load or previous_confirmation
         scope.before_first_seek = before_first_seek or previous_seek_guard
+        scope.rolling_load_owner = rolling_load_owner or previous_rolling_owner
         try:
             authorize()
             yield
@@ -1481,6 +1484,7 @@ class DJSession:
             scope.first_successor_target = previous_target
             scope.confirm_load = previous_confirmation
             scope.before_first_seek = previous_seek_guard
+            scope.rolling_load_owner = previous_rolling_owner
 
     @contextmanager
     def first_successor_load_span(self, stage, deck):
@@ -5376,6 +5380,7 @@ class DJSession:
         authorize = getattr(self._preparation_authority, 'authorize', None)
         failed_occupant = getattr(self._preparation_authority, 'failed_occupant', None)
         first_successor_target = getattr(self._preparation_authority, 'first_successor_target', None)
+        rolling_load_owner = getattr(self._preparation_authority, 'rolling_load_owner', None)
         dispatch = {}
         if authorize is not None or getattr(self._preparation_authority,'observed_tempo',False):
             if getattr(self.loader, 'supports_scoped_load', False) is not True:
@@ -5436,6 +5441,8 @@ class DJSession:
                     or expected_loaded and (not expected_id or paused['selectionId']!=expected_id)):
                 raise PausedTargetChanged('The paused incoming recording changed. No Load was sent.')
             dispatch['atomic_target'] = paused
+            if rolling_load_owner is not None:
+                dispatch['rolling_owner'] = rolling_load_owner
 
             def dispatch_first_successor(script):
                 with self.lock:
@@ -7212,6 +7219,8 @@ class DJSession:
                     or source.get('cuePreparationScope')==cue_planner.FIRST_SUCCESSOR_CUE_SCOPE))
                 refined = False
                 short_exit_target = None
+                later_rearm_target = None
+                later_rearm_owner = None
 
                 def choose_exit(outgoing):
                     fade = next_recipe['fadeBeats']
@@ -7236,9 +7245,10 @@ class DJSession:
                     current = self.state.get('queuedUpdate') or {}
                     return (current.get('id') == queued['id'] and self.queue_revision_authorized(current)
                             and not control['held'] and (control.get('command') or {}).get('status') != 'pending'
-                            and (short_exit_target is None or short_exit_authorized(current)))
+                            and (short_exit_target is None and later_rearm_target is None
+                                 or exact_exit_authorized(current)))
 
-                def short_exit_authorized(current):
+                def exact_exit_authorized(current):
                     state = self.state
                     track_id = next_track['id']
                     return ((self.timed_play_retry_scope(),self._transport_generation)==continuation_scope
@@ -7251,7 +7261,7 @@ class DJSession:
                             and state['setlist']['sourceById'].get(track_id)!='operator'
                             and unprotected_automatic_choice(state,current,track_id,keep_siblings=True))
 
-                def require_short_exit_recording():
+                def require_exact_exit_recording():
                     if (as_bool(self.read(client,'playing',incoming))
                             or not as_bool(self.read(client,'loaded',incoming))
                             or not self.matches_recording(client,next_track,incoming)):
@@ -7296,7 +7306,8 @@ class DJSession:
                             and (not grid_change or timed_reserve_scope(self.state, self.folder) == cadence_scope)
                             and (not ordinary_scope or ordinary_scope == ordinary_tail_scope(self.state,self.folder)))
 
-                def prepare_current(operation,*args,first_successor=False,target_witness=None,before_first_seek=None,**kwargs):
+                def prepare_current(operation,*args,first_successor=False,target_witness=None,
+                                    before_first_seek=None,rolling_load_owner=None,**kwargs):
                     scoped = (target_witness is not None or queued.get('timedScope') or
                               automatic_queue_revision(queued) and getattr(self.loader,'supports_scoped_load',False) is True)
                     if not scoped:
@@ -7311,8 +7322,9 @@ class DJSession:
                             if first_successor and (not self.first_successor_rearm(current,next_track,index)
                                     or current['timedReserveScope']['openingPair']!=opening_pair):
                                 raise TimedRefillRevoked('The first successor no longer owns automatic cue preparation.')
-                            if short_exit_target is not None and (target_witness is None or loaded):
-                                require_short_exit_recording()
+                            if ((short_exit_target is not None or later_rearm_target is not None)
+                                    and (target_witness is None or loaded)):
+                                require_exact_exit_recording()
                             elif keep_loaded and (as_bool(self.read(client,'playing',incoming))
                                                   or not self.matches_recording(client,next_track,incoming)):
                                 raise PausedTargetChanged('The paused recording changed during handoff preparation.')
@@ -7326,7 +7338,8 @@ class DJSession:
                     with self.preparation_authority(require_continuation_revision,trace_first_successor=trace,
                                                     first_successor_target=opening_pair if first_successor else target_witness,
                                                     confirm_load=confirm_continuation_load if target_witness is not None else None,
-                                                    before_first_seek=before_first_seek):
+                                                    before_first_seek=before_first_seek,
+                                                    rolling_load_owner=rolling_load_owner):
                         if not trace:
                             return operation(*args,**kwargs)
                         with self.first_successor_load_span('paused-cue-preparation',incoming):
@@ -7365,7 +7378,7 @@ class DJSession:
                                     or self.decks!=deck_rotation.TWO or not self.native_analysis or not (self.folder or {}).get('id')
                                     or next_recipe['technique']!='restrained-bass-swap'
                                     or len(tracks)!=index+2 or len(live['tracks'])!=len(tracks)
-                                    or not owned_paused or not short_exit_authorized(live)
+                                    or not owned_paused or not exact_exit_authorized(live)
                                     or getattr(self.loader,'supports_exact_automatic_preparation',False) is not True
                                     or getattr(self.loader,'supports_scoped_load',False) is not True
                                     or getattr(self.loader,'supports_atomic_target',False) is not True
@@ -7393,16 +7406,43 @@ class DJSession:
                         if early_successor and (not self.first_successor_rearm(self.state['queuedUpdate'],next_track,index)
                                 or self.loader.automatic_preparation_handle(next_track) is None):
                             raise PausedTargetChanged('The verified first successor lost its exact preparation. No Load was sent.')
+                        if (entry_cadence and index>0 and _fixed_playlist is None and queued.get('timedScope')
+                                and short_exit_target is None and not keep_loaded and not cue_witness
+                                and self.native_analysis and self.decks==deck_rotation.TWO
+                                and (self.folder or {}).get('id')
+                                and getattr(self.loader,'supports_exact_automatic_preparation',False) is True
+                                and getattr(self.loader,'supports_scoped_load',False) is True
+                                and getattr(self.loader,'supports_atomic_target',False) is True):
+                            # Keep the verified load off the browser when the
+                            # previous handoff still owns the paused deck.
+                            previous = self.state['transitions'][-1] if self.state['transitions'] else {}
+                            pair = previous.get('samplePair') or {}
+                            cue = candidate_plan['selections'][index+1]
+                            owner_for = getattr(self.loader,'atomic_rolling_owner',None)
+                            if (previous.get('verified') is True and previous.get('to')==outgoing['id']
+                                    and previous.get('from')==order[index-1]['id']
+                                    and (pair.get('outgoingDeck'),pair.get('incomingDeck'))==(incoming,active)
+                                    and (paused.get('loaded') is False and not paused.get('id')
+                                         or paused.get('loaded') is True and paused.get('id')==previous['from'])
+                                    and source.get('id')==cue.get('trackId')==next_track['id']
+                                    and cue.get('replayVerified') is True
+                                    and exact_exit_authorized(self.state['queuedUpdate'])
+                                    and callable(owner_for)
+                                    and (owner:=owner_for(tracks[index],self.folder['id'])) is not None
+                                    and self.loader.automatic_preparation_handle(next_track) is not None):
+                                later_rearm_target = [active,incoming,paused.get('id'),paused['loaded']]
+                                later_rearm_owner = active,owner
                     if cue_witness:
                         require_timed_cue_pair(cue_witness['clock'])
                     seek_guard = (lambda: require_timed_cue_pair(cue_witness['clock'])) if cue_witness and keep_loaded else None
+                    exact_target = short_exit_target or later_rearm_target
                     try:
                         with timing.span('incomingSetup'):
                             prepare_current(ready,client,next_track,incoming,target,index+1,override=candidate_plan,
                                             effective_tempo=current_flat_tempo,first_successor=early_successor,
-                                            measured_rearm=early_successor or short_exit_target is not None,
-                                            keep_loaded=keep_loaded,target_witness=short_exit_target,
-                                            before_first_seek=seek_guard)
+                                            measured_rearm=early_successor or exact_target is not None,
+                                            keep_loaded=keep_loaded,target_witness=exact_target,
+                                            before_first_seek=seek_guard,rolling_load_owner=later_rearm_owner)
                     except (CueGridOriginChanged, TrackMetadataChanged) as correction:
                         with self.lock:
                             if not revision_is_current():
@@ -7514,7 +7554,7 @@ class DJSession:
                     grid_change = isinstance(exc, CueGridOriginChanged)
                     timed_cue = moved_cue or bool(queued.get('pausedCueRecheck'))
                     if moved_cue and (not queued.get('timedScope') or self.decks!=deck_rotation.TWO
-                            or early_successor or short_exit_target is not None
+                            or early_successor or short_exit_target is not None or later_rearm_target is not None
                             or queued.get('cueChoices') or queued.get('mixTransitions') or queued.get('tempoTargets')
                             or source.get('id') != next_track['id']
                             or candidate_plan['selections'][index+1].get('replayVerified') is not True
@@ -7609,9 +7649,9 @@ class DJSession:
                 with self.lock:
                     if not revision_is_current():
                         return None
-                    if short_exit_target is not None:
+                    if short_exit_target is not None or later_rearm_target is not None:
                         try:
-                            require_short_exit_recording()
+                            require_exact_exit_recording()
                         except PausedTargetChanged as exc:
                             raise MixerControlChanged(str(exc)) from exc
                     if refined:

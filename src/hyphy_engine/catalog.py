@@ -114,6 +114,11 @@ class RecordingLoader(Protocol):
     Their `automatic_preparation_handle(track)` performs a bounded in-memory
     lookup for a verified restoration handle before any spare deck is claimed.
     An absent handle defers the automatic candidate without a browser Load.
+
+    Adapters can expose `atomic_rolling_owner(track, scope)` for verified
+    provider recordings. Their `load_restored` accepts `rolling_owner` as the
+    outgoing deck and identity. Load requires that pair, route, and scope in
+    the same native operation as the paused-target check.
     """
 
     namespace: str

@@ -1215,6 +1215,13 @@ class SessionTests(unittest.TestCase):
     def test_ordinary_rolling_short_blend_reports_staged_meter(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-final-meter-verified',ordinary_mixer=True)
 
+    def test_later_timed_rolling_successor_uses_exact_handle_or_one_browser_lookup(self):
+        for route in ('exact', 'browser', 'lost', 'changed-target'):
+            with self.subTest(route=route):
+                self.doCleanups()
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='ready-priority', later_rearm=route)
+
     def test_ordinary_rolling_handoff_still_refuses_changed_mixer_controls(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-takeover',ordinary_mixer=True)
 
@@ -1771,7 +1778,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(peer.writes,['pitch_lock ? nothing : deck 2 play ? nothing : deck 2 pitch 100.333333%'])
         self.assertTrue(client.read(Reading('linked_pitch')))
 
-    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False,ordinary_mixer=False,fixed_later=None):
+    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False,ordinary_mixer=False,fixed_later=None,later_rearm=None):
         """Deterministic peer simulation; this does not play or assess music."""
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
         solo_successor_drift = bool(control and control.startswith('solo-flat-successor'))
@@ -1913,7 +1920,7 @@ class SessionTests(unittest.TestCase):
                 track['bpm'] = bpm
         for track in pool:
             track['engine'] = {'selection_id':identity(track['id'])}
-        if ordinary_metadata or shorter_exit:
+        if ordinary_metadata or shorter_exit or later_rearm:
             s.folder = {'id':identity('folder')}
             for track in pool:
                 track['engine']['folder_id'] = s.folder['id']
@@ -2413,7 +2420,7 @@ class SessionTests(unittest.TestCase):
                     s.revise_queue(ids[:3], source='planner')
                     s.state['queuedUpdate']['rollingTrackId'] = '2'
                     return t
-                if shorter_exit or metadata_recheck:
+                if shorter_exit or metadata_recheck or later_rearm:
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.revise_queue(ids[:3],source='planner')
                     s.state['queuedUpdate']['rollingTrackId'] = '2'
@@ -2428,6 +2435,14 @@ class SessionTests(unittest.TestCase):
                     s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
         def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False,measured_rearm=False,keep_loaded=False):
+            if later_rearm and track['id']=='2':
+                self.assertEqual(measured_rearm, later_rearm != 'browser')
+                if measured_rearm:
+                    self.assertEqual(s._preparation_authority.first_successor_target, [2,1,'0',True])
+                with patch('hyphy_engine.vdj_session.recording_digest', side_effect=lambda tid, **kwargs: identity(tid)):
+                    s.load(c,track,deck,measured_rearm=measured_rearm)
+                if not measured_rearm:
+                    sleep(1.6)
             if solo_drift and track['id']=='1':
                 initial_bpm = opening_bpm if solo_successor_drift else settled_opening_bpm
                 self.assertAlmostEqual(target,initial_bpm,places=5)
@@ -3001,7 +3016,7 @@ class SessionTests(unittest.TestCase):
                     ids &= {'1','2'} if successor_tail else {'1'}
                     self.result = [row for row in copy.deepcopy(full_report['tracks']) if row['id'] in ids]
                 scan_jobs.append(self)
-                if metadata_recheck or shorter_exit:
+                if metadata_recheck or shorter_exit or later_rearm:
                     wanted = {track['id'] for track in tracks}
                     self.result = [row for row in self.result if row['id'] in wanted]
                     if metadata_updates and not measured_cue and '2' in wanted:
@@ -4160,7 +4175,53 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(proof['first']['routedLevel'],.0036361776292324066)
                     self.assertLess(proof['retry']['beat'],5)
             elif ready_priority:
-                s.start(rolling_queue=True, entry_cadence=[60,30])
+                if not later_rearm:
+                    s.start(rolling_queue=True, entry_cadence=[60,30])
+                else:
+                    exact = later_rearm != 'browser'
+                    occupant = 'operator-cue' if later_rearm=='changed-target' else '0'
+                    native_target = {'loaded':True,'selectionId':identity(occupant)}
+                    handle = object() if exact else None
+                    def checked_load(*args, before_dispatch, **kwargs):
+                        before_dispatch()
+                        if later_rearm=='lost':
+                            raise BridgeError('Response lost after Load.')
+                        return {'verified':True}
+                    with (patch.object(s.loader,'automatic_preparation_handle', return_value=handle),
+                          patch.object(s.loader,'atomic_rolling_owner', return_value=identity('1')),
+                          patch.object(s.loader,'paused_target', return_value=native_target),
+                          patch.object(s.loader,'load_restored', side_effect=checked_load) as restored,
+                          patch.object(s.loader,'load_selected', side_effect=checked_load) as selected,
+                          patch.object(s,'locate_for_load', return_value=None) as locate):
+                        s.start(rolling_queue=True, entry_cadence=[60,30])
+                    self.assertEqual(restored.call_count, int(exact and later_rearm!='changed-target'), s.state['message'])
+                    self.assertEqual(selected.call_count, int(not exact), s.state['message'])
+                    self.assertEqual(locate.call_count, int(not exact), s.state['message'])
+                    if restored.called:
+                        self.assertEqual(restored.call_args.args[1:4], (1,handle,identity('2')))
+                        self.assertEqual(restored.call_args.kwargs['atomic_target'],native_target)
+                        self.assertEqual(restored.call_args.kwargs['rolling_owner'],(2,identity('1')))
+                    receipts = s.state['transitions']
+                    if later_rearm in ('lost','changed-target'):
+                        if later_rearm=='lost':
+                            self.assertIn('Response lost after Load.',s.state['message'])
+                        else:
+                            self.assertTrue(any(event.get('reason')=='The paused incoming recording changed. No Load was sent.'
+                                                for event in s.state['events']))
+                        self.assertEqual(len(receipts),1)
+                        self.assertTrue(decks[1]['playing'])
+                        self.assertFalse(decks[0]['playing'])
+                    elif later_rearm=='browser':
+                        self.assertIn('No verified handoff remains ahead.',s.state['message'])
+                        self.assertEqual(len(receipts),1)
+                        self.assertTrue(decks[1]['playing'])
+                        self.assertFalse(decks[0]['playing'])
+                    else:
+                        self.assertEqual(len(receipts),2,s.state['message'])
+                        self.assertAlmostEqual(receipts[-1]['at']-receipts[-2]['at'],30,delta=2)
+                        self.assertGreaterEqual(receipts[-1]['timing']['mixAtBeat']
+                                                - receipts[-1]['timing']['cadenceSelection']['playheadBeat'],8)
+                    return
             elif shorter_exit:
                 operator_edits = []
                 if short_exit_adoption:

@@ -897,8 +897,18 @@ class BackgroundAnalysis:
                             and self.first_successor_cadence is None and self.solo_opening_cadence is None)
                 if midtrack:
                     timed_option['reserve_midtrack_outros'] = True
-                evidence['cueCandidates']=helper.measure_cues(client,checked,evidence,checked['bpm'],s['secondsPerTrack'],
-                                                              deck=self.deck,isolated=True,**timed_option)
+                if self.playlist_owner and self.authorize is not None and pending.get('id')==self.revision:
+                    from hyphy_engine.playlists import cadence_for_preparation
+
+                    if timing:=cadence_for_preparation(s,pending,checked,self.playlist_owner):
+                        timed_option['playlist_cadence'] = timing
+                cues=helper.measure_cues(client,checked,evidence,checked['bpm'],s['secondsPerTrack'],
+                                          deck=self.deck,isolated=True,**timed_option)
+                playlist_exit = None
+                if cues and cues[-1].get('playlistCadence'):
+                    exit_cue = cues.pop()
+                    playlist_exit = {**exit_cue.pop('playlistCadence'),'cue':exit_cue}
+                evidence['cueCandidates']=cues
                 evidence['preparationSeconds']=s['secondsPerTrack']
                 if timed:
                     evidence['timedPreparation'] = True
@@ -914,6 +924,8 @@ class BackgroundAnalysis:
                     evidence['cuePreparationScope']=cue_planner.SOLO_OPENING_CUE_SCOPE
                 else:
                     self.cache[track['id']]=copy.deepcopy(evidence)
+                if playlist_exit:
+                    evidence['playlistCadenceExit']=playlist_exit
                 self.result.append(evidence)
                 self.session.availability.verified(track['id'])
             self.status='complete';self.message='Upcoming recordings analyzed; validating their handoffs.'

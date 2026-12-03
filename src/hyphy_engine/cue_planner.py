@@ -127,6 +127,38 @@ def cached_solo_opening_exit(cached, request):
     return abs(cue['exitBeat']-target)*60/request.program_bpm <= TIMED_CUE_FIT_SECONDS
 
 
+def fixed_playlist_exit_probe(cues, timing, policy):
+    """Offer one nearby whole-bar exit for an otherwise uncovered playlist arrival."""
+    from hyphy_engine.copilot_commands import HANDOFF_LEAD_BEATS, NoVerifiedHandoff, verified_outro
+    from hyphy_engine.playlists import preview_arrival_bpm
+
+    first = min(cues,key=lambda cue:cue['entryBeat'])
+    for bpm in (timing['bpm'],preview_arrival_bpm(timing,first)):
+        if bpm is None:
+            continue
+        target_span = timing['interval']*bpm/60
+        target = first['entryBeat']+target_span
+        # Test the full 16-beat overlap, even when the next fit may select eight.
+        try:
+            existing = verified_outro(cues,first['entryBeat']+16+HANDOFF_LEAD_BEATS,target,16,
+                                     allow_bar_shift=True)
+        except NoVerifiedHandoff:
+            continue
+        if (existing['exitBeat']-target)*60/bpm <= TIMED_CUE_FIT_SECONDS:
+            continue
+        span = round(target_span/4)*4
+        if (max(32,policy['blendBeats']) <= span < policy['spanBeats']
+                and policy['spanBeats']-span <= 16 and abs(span-target_span)*60/bpm <= TIMED_CUE_FIT_SECONDS):
+            return first, {**policy,'spanBeats':span}, bpm
+
+
+def measured_outros(source):
+    """Look up evidence for an already selected exit, including playlist-only proof."""
+    ordinary = source.get('cueCandidates', ())
+    optional = (source.get('playlistCadenceExit') or {}).get('cue')
+    return (*ordinary, optional) if optional else ordinary
+
+
 def window_stats(rows, start, end):
     if not (0 <= start < end) or end > rows[-1]['seconds'] + rows[-1]['duration'] + .05:
         raise ValueError('Cue window is outside the measured audio.')
@@ -1111,7 +1143,7 @@ def verify_receipts(report, *, read_features=None):
 def verified_overlap_end(analysis, track_id, window, *, extra_beats):
     end = window['endBeat']
     track = next((row for row in analysis.get('tracks', ()) if row['id'] == track_id), {})
-    for cue in track.get('cueCandidates', ()):
+    for cue in measured_outros(track):
         if cue['id'] != window['candidateId'] or cue.get('replayVerified') is not True:
             continue
         if cue['exitBeat'] <= window['mixAtBeat']:

@@ -4,11 +4,12 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from hyphy_engine import copilot_commands, cue_planner
+from hyphy_engine import ai_mix, copilot_commands, cue_planner, tempo_planner
 from hyphy_engine.background_analysis import OptionalCueBudgetReached
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.opening_successor import OpeningSuccessor
 from hyphy_engine.playback import PlaybackReadTimeout
+from hyphy_engine.playlists import cadence_for_preparation
 from test_cue_planner import fixture
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession
@@ -69,8 +70,30 @@ class PausedGridPeer:
             raise AssertionError(f'Unexpected native seek: {script}')
 
 
+class PlaylistGridPeer(PausedGridPeer):
+    def __init__(self, *, runway=True, misses_replay=False, foreign=False):
+        super().__init__(bpm=126.)
+        self.runway = runway
+        self.misses_replay = misses_replay
+        self.foreign = foreign
+        self.optional = False
+
+    @contextmanager
+    def optional_midtrack_cues(self):
+        self.optional = self.runway
+        try:yield self.runway
+        finally:self.optional = False
+
+    def query(self, script, kind=None):
+        observed = super().query(script,kind)
+        if (self.optional and self.stage=='replay' and abs(self.beat-140)<.03
+                and script=='deck 3 get_beatpos'):
+            if self.foreign:self.wrong_recording=True
+            if self.misses_replay:return observed+4
+        return observed
+
 class NativeCueAnchorTests(unittest.TestCase):
-    def measure(self, peer, seconds=30, *, silent_range=None, variable_tempo=False, **options):
+    def measure(self, peer, seconds=30, *, silent_range=None, variable_tempo=False, track_id=None, **options):
         rows, report, _ = fixture(count=1)
         if silent_range is not None:
             lo, hi = silent_range
@@ -78,10 +101,98 @@ class NativeCueAnchorTests(unittest.TestCase):
                 if lo<=row['seconds']<hi:
                     row.update(rmsDb=-70,lowDb=-75,highDb=-80)
         report['tracks'][0].update(duration=peer.duration,bpm=peer.bpm,variableTempo=variable_tempo)
+        if track_id is not None:
+            report['tracks'][0]['id'] = track_id
         track = {**report['tracks'][0], 'engine': {'selection_id': identity(peer.locator)}}
         session = DJSession(threading.Lock())
         with patch('hyphy_engine.cue_planner.measured_rows', return_value=rows), patch.object(session, 'sleep'):
             return session.measure_cues(peer, track, report['tracks'][0], peer.bpm, seconds, deck=3, **options)
+
+    def test_fixed_playlist_sixty_second_exit_adds_one_full_window_only_after_native_replay(self):
+        timing = {'playlistId':'fixture-playlist','index':6,'interval':60,'bpm':122.625}
+        existing = PlaylistGridPeer()
+        baseline = self.measure(existing,60,timed=True)
+        self.assertEqual((baseline[0]['entryBeat'],baseline[0]['exitBeat']), (16,144))
+        measured = PlaylistGridPeer()
+        result = self.measure(measured,60,timed=True,playlist_cadence=timing)
+        self.assertEqual(result[:-1],baseline)
+        self.assertEqual(measured.commands[:len(existing.commands)],existing.commands)
+        self.assertEqual(len(measured.commands)-len(existing.commands),8)
+        candidate=result[-1]
+        self.assertEqual((candidate['entryBeat'],candidate['exitBeat'],candidate['endBeat']), (16,140,204))
+        self.assertEqual(candidate['maxBlendBeats'],64)
+        self.assertEqual(candidate['playlistCadence'],{**timing,'entryCandidateId':baseline[0]['id']})
+        self.assertTrue(candidate['replayVerified'] and candidate['exitReplayVerified'])
+        self.assertEqual(len(candidate['bassBars']['exit']),16)
+        self.assertEqual(len(candidate['highBars']['exit']),16)
+        self.assertEqual(candidate['exit']['silentFraction'],0)
+        for peer in (PlaylistGridPeer(runway=False),PlaylistGridPeer(misses_replay=True)):
+            self.assertEqual(self.measure(peer,60,timed=True,playlist_cadence=timing),baseline)
+        with self.assertRaisesRegex(BridgeError,'recording changed'):
+            self.measure(PlaylistGridPeer(foreign=True),60,timed=True,playlist_cadence=timing)
+        already_fit = PlaylistGridPeer()
+        self.assertEqual(self.measure(already_fit,60,timed=True,playlist_cadence={**timing,'bpm':127}),baseline)
+        self.assertEqual(already_fit.commands,existing.commands)
+
+    def test_playlist_append_recompiled_at_a_slower_tempo_reuses_verified_earlier_exit(self):
+        # The exact current tail is already compiled at 126 BPM. A subsequent
+        # key recheck releases that future tail and compiles a real slower exit.
+        session = DJSession(threading.Lock())
+        samples, report, proposed = fixture(3,seconds=60)
+        records = [{**row,'bpm':bpm} for row,bpm in zip(report['tracks'],(126.,120.,122.))]
+        for record, source in zip(records,report['tracks']):
+            source['bpm'] = record['bpm']
+        new_source = report['tracks'].pop()
+        proposed['selections'].pop()
+        proposed['transitions'].pop()
+        proposed['transitions'][0]['blendBeats'] = 8
+        report.update(targetBpm=126.,entryCadence=[60],tempoVersion=tempo_planner.VERSION,
+                      frozenTempo=[{'trackId':row['id'],'fromBpm':126.,'toBpm':126.,'startOffsetBeats':4,
+                                    'durationBeats':0,'settleBeats':8,'maxPitchPercent':8}
+                                   for row in records[:2]],fingerprint=cue_planner.fingerprint(report['tracks']))
+        review = ai_mix.validate_plan(proposed,report,60)
+        previous = cue_planner.compile_plan(review,report,records[:2],60)
+        previous['applied'] = True
+        state = {**session.snapshot(),'order':records[:2],'executionPlan':previous,'analysis':report,'aiReview':review,
+                 'playlist':{'id':'fixture-playlist'},'playlistOwnsQueue':True,'active':True,'entryCadence':[60],
+                 'entryCadenceRevision':'fixture-clock-revision','secondsPerTrack':60,'mixStyle':'phrase'}
+        pending = {'tracks':records,'playlistId':'fixture-playlist','reason':'Prepare the exact successor.'}
+        timing = cadence_for_preparation(state,pending,records[-1],'fixture-playlist')
+        self.assertEqual(timing['bpm'],126)
+        self.assertTrue(timing['routePreview'])
+        new_peer = PlaylistGridPeer()
+        new_peer.bpm = 122.
+        cues = self.measure(new_peer,60,timed=True,track_id=records[-1]['id'],playlist_cadence=timing)
+        repaired = cues.pop()
+        proof = {**repaired.pop('playlistCadence'),'cue':repaired}
+        self.assertEqual((proof['bpm'],repaired['entryBeat'],repaired['exitBeat']), (122.625,16,140))
+        self.assertNotIn('routePreview',proof)
+        self.assertEqual(sum(command=='deck 3 goto +140' for command in new_peer.commands),1)
+        evolved = {**new_source,'bpm':122.,'variableTempo':False,'cueCandidates':cues,'playlistCadenceExit':proof}
+        order, prepared = session.fit_background_tracks(state,pending,records,[evolved],len(records)-1)
+        adopted = {**state,**prepared,'order':order,'index':2}
+        adopted['executionPlan']['applied'] = True
+        self.assertEqual(adopted['executionPlan']['tempoSchedule'][-1]['fromBpm'],126)
+        self.assertEqual(copilot_commands.retime(adopted,{'id':order[-1]['id'],'bpm':126,'beatPosition':42},
+                                                 8,entry_interval=60)['mixAtBeat'],144)
+
+        with patch.object(cue_planner,'read_scan',return_value=({'features':samples},'fixture')):
+            _, recompiled = session.refresh_key_plan(adopted,{**order[1],'camelot':'6A'},1)
+        recompiled['executionPlan']['applied'] = True
+        program = {**adopted,**recompiled}
+        schedule = program['executionPlan']['tempoSchedule']
+        self.assertEqual((schedule[1]['fromBpm'],schedule[1]['toBpm'],schedule[1]['durationBeats']), (126,122.625,108))
+        current = {'id':order[-1]['id'],'bpm':122.625,'beatPosition':42}
+        for state_at_mix, exit_beat in ((program,140), ({**program,'entryCadenceRevision':'changed'},144)):
+            window = copilot_commands.retime(state_at_mix,current,8,entry_interval=60)
+            self.assertEqual((window['mixAtBeat'],window['fadeBeats']), (exit_beat,8))
+
+        forecast_unusable = {**timing,'routePreview':{**timing['routePreview'],
+            'prefix':{**timing['routePreview']['prefix'],'fromBpm':200.}}}
+        no_projection = PlaylistGridPeer()
+        no_projection.bpm = 122.
+        ordinary = self.measure(no_projection,60,timed=True,track_id=records[-1]['id'],playlist_cadence=forecast_unusable)
+        self.assertEqual(ordinary,cues)
 
     def test_timed_variable_outros_add_nearer_exit_without_losing_original_windows(self):
         class VariableGridPeer(PausedGridPeer):

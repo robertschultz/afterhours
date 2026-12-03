@@ -5079,12 +5079,15 @@ class DJSession:
 
     def measure_cues(self,client,track,evidence,target_bpm,seconds,deck=1,isolated=None, *, timed=False,
                      first_successor_cadence=None,solo_opening_cadence=None,reserve_midtrack_outros=False,
-                     bass_predecessor=None):
+                     bass_predecessor=None,playlist_cadence=None):
         isolated=deck in (3,4) if isolated is None else isolated is True
         if deck not in ((1,2,3,4) if isolated else (1,)):raise ValueError('Cue analysis uses paused deck A or an isolated spare deck.')
         if solo_opening_cadence is not None and (not isolated or not timed or first_successor_cadence is not None):
             raise ValueError('The live opening cadence needs its own timed analysis on a muted spare.')
         optional_budget = getattr(client,'optional_midtrack_cues',None)
+        playlist_probe = (playlist_cadence is not None and timed and isolated and deck in (3,4)
+                          and evidence.get('variableTempo') is False and callable(optional_budget)
+                          and first_successor_cadence is None and solo_opening_cadence is None)
         bridge = (reserve_midtrack_outros and timed and isolated and evidence.get('variableTempo') is True
                   and first_successor_cadence is None and solo_opening_cadence is None
                   and callable(optional_budget))
@@ -5099,7 +5102,7 @@ class DJSession:
                 if not self.matches_recording(client, track, deck):
                     raise BridgeError('The recording changed during cue analysis.')
             except PlaybackReadTimeout as exc:
-                if not (optional and bridge):
+                if not (optional and (bridge or playlist_probe)):
                     raise
                 raise OptionalCueReadUnavailable() from exc
         if self.analysis_backend is not None:
@@ -5250,19 +5253,39 @@ class DJSession:
                     if early is not None:
                         break
             offsets = policy['offsets']
+            playlist_readbacks = {} if playlist_probe else None
             if first_successor_cadence is not None:
                 offsets = cue_planner.first_successor_offsets(
                     offsets,span,policy['blendBeats'],*first_successor_cadence)[:probe_budget]
             for offset in offsets:
                 if probe_budget is not None:
                     probe_budget -= 1
-                cue = measure_candidate(offset, policy)
+                cue = measure_candidate(offset, policy,readbacks=playlist_readbacks)
                 if cue is None:
                     continue
                 result.append(cue)
                 if first_successor_cadence is not None and len(result)==cue_planner.FIRST_SUCCESSOR_CUE_LIMIT:
                     break
             if result:
+                if playlist_probe and (probe:=cue_planner.fixed_playlist_exit_probe(result,playlist_cadence,policy)):
+                    primary, alternative, program_bpm = probe
+                    offset = int(primary['offsetBeats'])
+                    with optional_budget() as allowed:
+                        if allowed:
+                            try:
+                                cue = measure_candidate(offset,alternative,replay_exit=True,optional=True,
+                                                        readbacks=playlist_readbacks,later=True)
+                            except OptionalCueReadUnavailable:
+                                try:guard(optional=True)
+                                except (OptionalCueReadUnavailable,OptionalCueBudgetReached):pass
+                                cue = None
+                            except OptionalCueBudgetReached:
+                                cue = None
+                            if (cue is not None and all(cue['bassBars'].values()) and all(cue['highBars'].values())
+                                    and cue['entryBeat']==primary['entryBeat'] and cue['entrySeconds']==primary['entrySeconds']):
+                                scope = {key:value for key,value in playlist_cadence.items() if key!='routePreview'}
+                                result.append({**cue,'playlistCadence':{**scope,'bpm':program_bpm,
+                                                                         'entryCandidateId':primary['id']}})
                 if bass_predecessor and not isolated and not timed and evidence.get('variableTempo') is False:
                     prior_id, previous = bass_predecessor
                     probe = cue_planner.bass_entry_probe(evidence,rows,anchor,anchor_time,track['bpm'],
@@ -6451,7 +6474,7 @@ class DJSession:
             with self.lock:
                 report = self.state.get('analysis') or {}
                 record = next((item for item in report.get('tracks', []) if item['id'] == out_cue['trackId']), {})
-                out_cue = next((cue for cue in record.get('cueCandidates', [])
+                out_cue = next((cue for cue in cue_planner.measured_outros(record)
                                 if cue['id'] == window.get('candidateId')), None)
         return out_cue, in_cue
 

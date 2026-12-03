@@ -7775,6 +7775,7 @@ class DJSession:
                     first_cutoff = None
                     final_clocks = None
                     final_dispatch_clock = None
+                    final_start_beat_clock = None
                     incoming_overlap = planned['selections'][index+1]['maxBlendBeats']
                     extra_beats = min(1,max(0,incoming_overlap-fade_beats))
                     verified_fade_end = cue_planner.verified_overlap_end(
@@ -7996,7 +7997,7 @@ class DJSession:
 
                     @contextmanager
                     def short_fade_guard(fader, duration, leg):
-                        nonlocal first_cutoff, final_clocks, final_dispatch_clock
+                        nonlocal first_cutoff, final_clocks, final_dispatch_clock, final_start_beat_clock
                         # The last native beat read bounds the full requested leg.
                         # The first leg must end with enough room for the EQ gates.
                         end_beat = goal+4 if leg=='first' else verified_fade_end
@@ -8033,20 +8034,27 @@ class DJSession:
                                     self.handoff.short_fade['verifiedEndBeat'] = verified_fade_end
                                     final_clocks = clocks
                                     final_dispatch_clock = time.monotonic()
+                                    final_start_beat_clock = beat_at
+
+                    def healthy_overlap_route():
+                        return (as_bool(self.read(client,'internal_mixer'))
+                                and not any(as_bool(self.read(client,field))
+                                            for field in ('automix','eq_bypassed','mixer_bypassed'))
+                                and not any(as_bool(self.read(client,'load_error',deck)) for deck in (active,incoming)))
 
                     def observe_final_overlap(stage, fader, cutoff):
                         """Read two routed levels inside the time already reserved for the next poll."""
                         with short_budget(cutoff):
                             if not (self.matches_recording(client,track,active)
-                                    and self.matches_recording(client,expected,incoming)):
+                                    and self.matches_recording(client,expected,incoming)
+                                    and healthy_overlap_route()):
                                 return None
                             sampled_at = time.time()
                             outgoing_level = number(self.read(client,'signal_level',active),0,1)
                             incoming_level = number(self.read(client,'signal_level',incoming),0,1)
-                            if (not as_bool(self.read(client,'internal_mixer'))
-                                    or any(as_bool(self.read(client,field)) for field in ('automix','eq_bypassed','mixer_bypassed'))
-                                    or any(as_bool(self.read(client,'load_error',deck)) for deck in (active,incoming))):
+                            if not healthy_overlap_route():
                                 return None
+                            beat_at = time.monotonic()
                             beat = number(self.read(client,'beat_position',active),-10000,100000)
                             prove_pair(None,require_master=False,check_roster=True)
                             after_fader = number(self.read(client,'crossfader'),0,1)
@@ -8059,8 +8067,12 @@ class DJSession:
                         finally:
                             self.lock.release()
                         direction = stage['end']-stage['hold']
+                        start_beat = stage['finalStartBeat']
+                        projected = start_beat+(beat_at-final_start_beat_clock)*final_clocks[0]['bpm']/60
+                        previous = stage['finalOverlapSamples']
                         if (not .05<after_fader<.95 or (after_fader-fader)*direction<0
-                                or not stage['finalStartBeat']<beat<stage['finalStartBeat']+SHORT_EQ_FINAL_BEATS):
+                                or not start_beat<beat<start_beat+SHORT_EQ_FINAL_BEATS or abs(beat-projected)>.30
+                                or (previous and beat<=previous[-1]['outgoingBeat'])):
                             return None
                         return {'outgoingDeck':active,'incomingDeck':incoming,'outgoingId':track['id'],
                                 'incomingId':expected['id'],'meter':'signal_level','outgoingLevel':outgoing_level,

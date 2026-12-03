@@ -1255,7 +1255,7 @@ class SessionTests(unittest.TestCase):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-final-meter-verified')
 
     def test_short_eq_final_overlap_omits_unverified_samples_without_delaying_pause(self):
-        for fault in ('meter-timeout','foreign-recording','mixer-bypassed'):
+        for fault in ('meter-timeout','foreign-recording','mixer-bypassed','mixer-bypassed-before-meter','frozen-beat'):
             with self.subTest(fault=fault):
                 self.simulate_run(30,8,128,bpms=[120]*4,control=f'short-eq-final-meter-{fault}')
 
@@ -2571,8 +2571,12 @@ class SessionTests(unittest.TestCase):
             if script=='mixermode':return True
             if script=='pitch_lock':return flat_drift=='linked' and len(flat_observations)>1
             if script in ('fake_eq','fake_mixer'):
-                return (script=='fake_mixer' and final_meter_case=='mixer-bypassed' and bool(native_deadlines)
-                        and bool(final_meter_cutoffs) and native_deadlines[-1]==final_meter_cutoffs[-1])
+                if (script=='fake_mixer' and native_deadlines and native_deadlines[-1]<=now[0]+.056
+                        and s.handoff and (stage := s.handoff.short_fade) and stage['phase']=='finishing'):
+                    metered = bool(final_meter_cutoffs) and native_deadlines[-1]==final_meter_cutoffs[-1]
+                    return ((final_meter_case=='mixer-bypassed' and metered)
+                            or (final_meter_case=='mixer-bypassed-before-meter' and not metered))
+                return False
             _,deck,key=script.split(maxsplit=2);deck=int(deck)
             if (key=='get_filepath' and final_meter_case=='foreign-recording' and native_deadlines
                     and final_meter_cutoffs and native_deadlines[-1]==final_meter_cutoffs[-1]):
@@ -2588,6 +2592,9 @@ class SessionTests(unittest.TestCase):
                             (control=='stems-drop' and s.state['index']==0 and deck==2
                              and decks[0]['beatPosition']>=mix_at-9))
             if key=='get_beatpos':
+                if (final_meter_case=='frozen-beat' and native_deadlines and final_meter_cutoffs
+                        and native_deadlines[-1]==final_meter_cutoffs[-1]):
+                    return s.handoff.short_fade['finalStartBeat']+1
                 if (band_roster=='replacement' and deck==1 and not band_roster_reads and s.state['index']==0
                         and s.handoff and s.handoff.prepared_transport and not s.handoff.dispatched):
                     band_roster_reads.append(True)
@@ -4155,13 +4162,15 @@ class SessionTests(unittest.TestCase):
                 self.assertLess(treble['sampledAt'],row['completedAt'])
             if final_meter_case:
                 valid = final_meter_case=='verified'
-                self.assertEqual(len(final_meter_cutoffs),6 if final_meter_case=='meter-timeout' else 12)
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],
                                  ['deck 1 pause','deck 2 pause','deck 1 pause','deck 2 pause'])
                 for row,(incoming,outgoing) in zip(transitions,sync_sources,strict=True):
                     stage = row['shortFade']
                     samples = stage['finalOverlapSamples']
-                    self.assertEqual(len(samples),2 if valid else 0)
+                    if final_meter_case=='frozen-beat':
+                        self.assertLessEqual(len(samples),1,'A frozen clock cannot prove two distinct overlap points.')
+                    else:
+                        self.assertEqual(len(samples),2 if valid else 0)
                     self.assertLessEqual(row['completedAt']-stage['finalDispatchedAt'],1.08)
                     for sample in samples:
                         self.assertEqual((sample['outgoingDeck'],sample['incomingDeck']),(outgoing,incoming))
@@ -4173,6 +4182,8 @@ class SessionTests(unittest.TestCase):
                         self.assertTrue(stage['finalStartBeat']<sample['outgoingBeat']<stage['finalStartBeat']+2)
                         self.assertTrue(.05<sample['faderBefore']<.95 and .05<sample['crossfader']<.95)
                     self.assertEqual(samples,sorted(samples,key=lambda sample:sample['outgoingBeat']))
+                self.assertEqual(len(final_meter_cutoffs),
+                                 {'meter-timeout':6,'mixer-bypassed-before-meter':0}.get(final_meter_case,12))
             if final_runway:
                 self.assertEqual(len(final_runway_delay),1)
                 receipt = transitions[late_index]['shortFade']

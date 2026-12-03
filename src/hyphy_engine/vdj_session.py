@@ -1456,7 +1456,7 @@ class DJSession:
 
     @contextmanager
     def preparation_authority(self, authorize, *, failed_occupant=None, trace_first_successor=False,
-                              first_successor_target=None, confirm_load=None):
+                              first_successor_target=None, confirm_load=None, before_first_seek=None):
         """Fence provisional paused-deck writes on the current playback worker."""
         scope = self._preparation_authority
         previous = getattr(scope, 'authorize', None)
@@ -1464,11 +1464,13 @@ class DJSession:
         previous_trace = getattr(scope, 'trace_first_successor', False)
         previous_target = getattr(scope, 'first_successor_target', None)
         previous_confirmation = getattr(scope, 'confirm_load', None)
+        previous_seek_guard = getattr(scope, 'before_first_seek', None)
         scope.authorize = authorize
         scope.failed_occupant = failed_occupant or previous_occupant
         scope.trace_first_successor = trace_first_successor or previous_trace
         scope.first_successor_target = first_successor_target or previous_target
         scope.confirm_load = confirm_load or previous_confirmation
+        scope.before_first_seek = before_first_seek or previous_seek_guard
         try:
             authorize()
             yield
@@ -1478,6 +1480,7 @@ class DJSession:
             scope.trace_first_successor = previous_trace
             scope.first_successor_target = previous_target
             scope.confirm_load = previous_confirmation
+            scope.before_first_seek = previous_seek_guard
 
     @contextmanager
     def first_successor_load_span(self, stage, deck):
@@ -5640,7 +5643,13 @@ class DJSession:
             raise PausedTargetChanged('The paused recording changed during metadata recovery. No seek was sent.')
         # Compare recordings at the same grid anchor on every preparation, not
         # at a previous playback position elsewhere in a variable-tempo song.
-        self.execute(client, Action('seek_first_beat', deck))
+        seek_guard = getattr(self._preparation_authority,'before_first_seek',None) if keep_loaded else None
+        if seek_guard is None:
+            self.execute(client, Action('seek_first_beat', deck))
+        else:
+            with self.lock:
+                seek_guard()
+                self.execute(client, Action('seek_first_beat', deck))
         self.sleep(.15)
         deadline = clock() + 15
         previous = None
@@ -7257,7 +7266,7 @@ class DJSession:
                             and (not grid_change or timed_reserve_scope(self.state, self.folder) == cadence_scope)
                             and (not ordinary_scope or ordinary_scope == ordinary_tail_scope(self.state,self.folder)))
 
-                def prepare_current(operation,*args,first_successor=False,target_witness=None,**kwargs):
+                def prepare_current(operation,*args,first_successor=False,target_witness=None,before_first_seek=None,**kwargs):
                     scoped = (target_witness is not None or queued.get('timedScope') or
                               automatic_queue_revision(queued) and getattr(self.loader,'supports_scoped_load',False) is True)
                     if not scoped:
@@ -7286,7 +7295,8 @@ class DJSession:
                     trace = first_successor and os.getenv('HYPHY_FIRST_SUCCESSOR_TRACE')=='1'
                     with self.preparation_authority(require_continuation_revision,trace_first_successor=trace,
                                                     first_successor_target=opening_pair if first_successor else target_witness,
-                                                    confirm_load=confirm_continuation_load if target_witness is not None else None):
+                                                    confirm_load=confirm_continuation_load if target_witness is not None else None,
+                                                    before_first_seek=before_first_seek):
                         if not trace:
                             return operation(*args,**kwargs)
                         with self.first_successor_load_span('paused-cue-preparation',incoming):
@@ -7355,12 +7365,14 @@ class DJSession:
                             raise PausedTargetChanged('The verified first successor lost its exact preparation. No Load was sent.')
                     if cue_witness:
                         require_timed_cue_pair(cue_witness['clock'])
+                    seek_guard = (lambda: require_timed_cue_pair(cue_witness['clock'])) if cue_witness and keep_loaded else None
                     try:
                         with timing.span('incomingSetup'):
                             prepare_current(ready,client,next_track,incoming,target,index+1,override=candidate_plan,
                                             effective_tempo=current_flat_tempo,first_successor=early_successor,
                                             measured_rearm=early_successor or short_exit_target is not None,
-                                            keep_loaded=keep_loaded,target_witness=short_exit_target)
+                                            keep_loaded=keep_loaded,target_witness=short_exit_target,
+                                            before_first_seek=seek_guard)
                     except (CueGridOriginChanged, TrackMetadataChanged) as correction:
                         with self.lock:
                             if not revision_is_current():

@@ -1072,6 +1072,10 @@ class SessionTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue=mode)
 
+    def test_committed_cue_recovery_keeps_an_operator_seek_during_metadata_settle(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,
+                          rolling_rescue='moved-cue-committed-seek-during-settle')
+
     def test_changed_timed_successor_is_remeasured_before_the_handoff(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='metadata-recheck')
 
@@ -1843,7 +1847,9 @@ class SessionTests(unittest.TestCase):
         cue_recheck = bool(rolling_rescue and rolling_rescue.startswith('cue-'))
         moved_cue = bool(rolling_rescue and rolling_rescue.startswith('moved-cue'))
         committed_cue = bool(rolling_rescue and rolling_rescue.startswith('moved-cue-committed'))
+        committed_seek_during_settle = rolling_rescue == 'moved-cue-committed-seek-during-settle'
         refused_committed_cue = committed_cue and rolling_rescue != 'moved-cue-committed'
+        settling_seek = []
         cue_cadence_changed = rolling_rescue in ('cue-cadence','moved-cue-cadence')
         measured_cue = moved_cue or cue_recheck
         metadata_recheck = measured_cue or bool(rolling_rescue and rolling_rescue.startswith('metadata-'))
@@ -2475,6 +2481,22 @@ class SessionTests(unittest.TestCase):
             if committed_cue and rescue_load and keep_loaded:
                 self.assertEqual(decks[deck-1]['id'],track['id'])
                 self.assertTrue(decks[1]['playing'])
+                if committed_seek_during_settle:
+                    paused = decks[deck-1]
+
+                    def operator_seek(_peer, _seconds):
+                        paused['beatPosition'] += 32
+                        paused['position'] += 32*60/155
+                        settling_seek.append((paused['beatPosition'],paused['position']))
+
+                    def forbid_seek(_peer, action):
+                        settling_seek.append(action.kind)
+                        if action.kind != 'key_lock':
+                            raise AssertionError('A manual cue was about to be overwritten.')
+
+                    with (patch.object(s,'wait_observed',side_effect=operator_seek),
+                          patch.object(s,'execute',side_effect=forbid_seek)):
+                        return DJSession.analyze_deck(s,c,track,deck,keep_loaded=True)
             else:
                 loads.append((track['id'],deck))
             s.wait_observed(c,10 if rescue_load and rolling_rescue=='exhausted' else 5)
@@ -4188,6 +4210,16 @@ class SessionTests(unittest.TestCase):
                 state=s.snapshot()
                 if committed_cue:
                     self.assertEqual(loads,[('0',1),('1',2),('2',1)])
+                    if committed_seek_during_settle:
+                        job, = scan_jobs
+                        self.assertTrue(job.assert_fresh)
+                        self.assertEqual(state['phase'],'takeover',state['message'])
+                        self.assertEqual([row['id'] for row in state['order']],['0','1'])
+                        self.assertTrue(decks[1]['playing'])
+                        self.assertFalse(decks[0]['playing'])
+                        self.assertEqual(sync_sources,[(2,1)])
+                        self.assertEqual(settling_seek,['key_lock',(decks[0]['beatPosition'],decks[0]['position'])])
+                        return
                     self.assertEqual([row['id'] for row in state['order']],['0','1','2'],state['message'])
                     self.assertTrue(any('native tempo refined' in event['text'] for event in state['events']))
                     if refused_committed_cue:

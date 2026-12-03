@@ -43,6 +43,18 @@ TEMPO_RANGES = {
 }
 
 
+def seeded_selection(corpus, seed):
+    rng = Random(seed)
+    selection = []
+    for category in ('artist', 'title', 'genre', 'era', 'mood'):
+        matches = [key for key, row in corpus.items()
+                   if row.get('category', key.partition('-')[0]) == category]
+        if not matches:
+            raise ValueError(f'The fixture corpus has no {category} prompts for the seeded draw.')
+        selection.append(rng.choice(matches))
+    return selection
+
+
 def sources(case):
     from seeded_decks import fixture_recording
 
@@ -129,9 +141,10 @@ class Catalog:
         return [row for row in self.recordings if normalized(row.artists[0]) == normalized(name)][:limit]
 
     def search_genre(self, genre, *, limit, page):
-        from hyphy_engine.dj_discovery import normalized
+        from seeded_decks import fixture_genre_lookup_key
 
-        matches = [row for row in self.recordings if normalized(row.genres[0]) == normalized(genre)]
+        key = fixture_genre_lookup_key(genre)
+        matches = [row for row in self.recordings if fixture_genre_lookup_key(row.genres[0]) == key]
         return matches[page*limit:(page+1)*limit]
 
 
@@ -568,9 +581,10 @@ def main():
             parser.error('Mixed cadence requires timed opening.')
     selection = options.case or (list(corpus) if options.all else DEFAULT_CASES)
     if options.seed is not None:
-        rng = Random(options.seed)
-        selection = [rng.choice([key for key in corpus if key.startswith(prefix + '-')])
-                     for prefix in ('artist','title','genre','era','mood')]
+        try:
+            selection = seeded_selection(corpus, options.seed)
+        except ValueError as error:
+            parser.error(str(error))
     if missing := set(selection) - corpus.keys():
         parser.error('Unknown prompt IDs: ' + ', '.join(sorted(missing)))
     if options.worker:

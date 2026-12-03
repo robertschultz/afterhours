@@ -12,6 +12,13 @@ from hyphy_engine.dj_discovery import normalized
 from hyphy_engine.playback import Action, PlaybackError
 
 
+def fixture_genre_lookup_key(label):
+    """Apply fixed query aliases without changing authored row metadata."""
+    if normalized(label.replace('&', ' and ')) in ('christian and gospel', 'contemporary christian'):
+        return 'christian and gospel'
+    return normalized(label)
+
+
 def digest(value):
     return sha256(value.encode()).hexdigest()
 
@@ -327,8 +334,15 @@ class FixtureTransport:
         self.check_budget()
         self.audit.append({'kind': 'catalog-search', 'query': query, 'at': round(self.seconds, 4)})
         words = set(normalized(query).split())
-        matched = [(len(words & set(normalized(' '.join((row['title'], row['artist'], row['genre']))).split())), row)
-                   for row in self.rows]
+        genre_key = fixture_genre_lookup_key(query)
+
+        def match_score(row):
+            if genre_key == 'christian and gospel' and fixture_genre_lookup_key(row['genre']) == genre_key:
+                return len(words)
+            metadata = ' '.join((row['title'], row['artist'], row['genre']))
+            return len(words & set(normalized(metadata).split()))
+
+        matched = [(match_score(row), row) for row in self.rows]
         self.visible = [row for score, row in sorted(matched, key=lambda entry: -entry[0])
                         if score and score >= min(len(words), 2)]
         self.cursor = 0

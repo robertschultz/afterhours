@@ -786,7 +786,9 @@ class RollingQueue:
                     provider = timed_reserve_provider(order,scope[2])
                     history = self.native_genre_history(order,scope[2],provider,genre_brief,session.loader.namespace)
                     if history:
-                        genre_peers = related(history)
+                        _, window = discovery_genre_tempo(state,order)
+                        preferred = self.less_exposed_genre_anchors(history,order,window)
+                        genre_peers = related(history,preferred=preferred) if preferred else related(history)
                 elif (not timed_genres and (not direction_limit or direction_limit.kind == 'genre')
                         and callable(related) and order and scope[2]):
                     family = self.inferred_timed_style(state,order[-1],direction_limit)
@@ -2380,17 +2382,37 @@ class RollingQueue:
                    if previous.isdisjoint(credit(name))]
         return labels + artists
 
-    def native_genre_peer(self, history, relations, previous):
+    @staticmethod
+    def less_exposed_genre_anchors(history, order, window):
+        """Rank measured, tempo-compatible anchors by complete set exposure."""
+        exposure = Counter(name for row in order for name in credit(row.get('artist')))
+        low, high = window
+        return tuple(sorted((row for row in history if row.get('engineChecked') is True
+                    and finite(row.get('bpm')) and low <= row['bpm'] <= high),
+                    key=lambda row: max(exposure[name] for name in credit(row.get('artist')))))
+
+    def native_genre_peer(self, history, relations, previous, *, order, window):
         """Select a proven search lead without granting its suggested recording authority."""
         if not isinstance(relations,(list,tuple)):
-            return None
+            return None,None
         history_credits = set().union(*(credit(row.get('artist')) for row in history))
-        return next((edge for edge in relations if isinstance(edge,RelatedArtist) and edge.public_seed_id()
-                     and edge.artist_id not in self.related_artist_ids
-                     and normalized(edge.name) not in self.related_searched
-                     and normalized(edge.name) not in self.searched
-                     and credit(edge.name) and not credit(edge.name) & (previous | history_credits)
-                     and any(artist_matches(row,edge.anchor) for row in history)),None)
+        eligible = tuple(edge for edge in relations if isinstance(edge,RelatedArtist) and edge.public_seed_id()
+                         and edge.artist_id not in self.related_artist_ids
+                         and normalized(edge.name) not in self.related_searched
+                         and normalized(edge.name) not in self.searched
+                         and credit(edge.name) and not credit(edge.name) & (previous | history_credits))
+        played = set().union(*(credit(row.get('artist')) for row in order))
+        for anchor in self.less_exposed_genre_anchors(history,order,window):
+            if edge := next((edge for edge in eligible if artist_matches(anchor,edge.anchor)
+                             and not played & credit(edge.name)),None):
+                return edge,anchor
+        # Keep the prior cache order if no verified, less-exposed anchor has a new peer.
+        for edge in eligible:
+            if edge.preferred_only:
+                continue
+            if anchor := next((row for row in history if artist_matches(row,edge.anchor)),None):
+                return edge,anchor
+        return None,None
 
     def update_opening_genre_pages(self, scope, job):
         if scope != self.opening_genre_scope:
@@ -2609,11 +2631,10 @@ class RollingQueue:
                     if (peer_attempt is not None and self.related_attempt!=peer_attempt and len(opening_genres)==1
                             and not (resumed_attempt or direction_limit or requested_era(state)
                                      or trajectory or genre_redirect.active(state))):
-                        peer = self.native_genre_peer(history,relations,previous)
+                        peer,anchor = self.native_genre_peer(history,relations,previous,order=order,window=(low,high))
                         if peer:
                             peer_scope = timed_reserve_scope(session.state,session.folder)
-                            anchor = next(row for row in history if artist_matches(row,peer.anchor))
-                            peer_anchor = anchor['id'], ordinary_tail_catalog_witness(anchor)
+                            peer_anchor = anchor['id'], timed_reserve_catalog_witness(anchor), anchor.get('engineChecked')
                             terms.insert(0,peer.name)
         elif timed_set and not exact_subject:
             suggestions = DISCOVERY.hints(style, order, searched=self.searched) if style in HOUSE_STYLES else []
@@ -2851,7 +2872,8 @@ class RollingQueue:
                         if genre_peer and (timed_reserve_scope(current,session.folder)!=peer_scope
                                            or not genre_peer.public_seed_id()
                                            or not any(row['id']==peer_anchor[0]
-                                                      and ordinary_tail_catalog_witness(row)==peer_anchor[1]
+                                                      and timed_reserve_catalog_witness(row)==peer_anchor[1]
+                                                      and row.get('engineChecked')==peer_anchor[2]
                                                       for row in current['order'])):
                             raise RollingCatalogRevoked()
                         if (genre_page and len(opening_genres)==1 and tuple(row['id'] for row in order)==tuple(

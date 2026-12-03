@@ -473,7 +473,7 @@ class Handler(RuntimeStaticHandler):
                             options={'order_mode':data['orderMode']} if mode else {}
                             result = DJ_SESSION.load_playlist(data['path'],data['expected'],**options)
                         else:
-                            result = DJ_SESSION.start_playlist(data['expected'])
+                            result = DJ_AGENT.start_playlist(data['expected'])
                 elif action == 'start':
                     options={'rolling_queue':True} if data.get('rollingQueue') is True else {}
                     if 'entryCadence' in data:

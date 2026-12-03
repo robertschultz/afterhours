@@ -287,10 +287,15 @@ class Settings:
             except (ValueError, TypeError):
                 continue
 
+    def reorder_preference(self, session):
+        if session.get('playlistOwnsQueue'):
+            return self.state['allowReorder']
+        return (session.get('setlist') or {}).get('allowReorder', True)
+
     def expected(self, session, direction_revision):
         return {'sessionId': session.get('id'), 'revision': self.state['revision'],
                 'lead': lead(session), 'selectionEpoch': selection_epoch(session),
-                'allowReorder':(session.get('setlist') or {}).get('allowReorder',True),
+                'allowReorder': self.reorder_preference(session),
                 'directionRevision': direction_revision}
 
     def preference(self,change,session,now):
@@ -315,6 +320,8 @@ class Settings:
                 reorder=on
                 message=('Copilot can reorder future picks. Playing and prepared recordings stay protected.' if on else
                          'Your chosen queue order stays fixed. Prepared music keeps its order and timing.')
+                if session.get('playlistOwnsQueue'):
+                    message=f"Reordering {'enabled' if on else 'disabled'} for future sets. This playlist keeps its order."
             else:
                 if not plan:raise ValueError('This energy rule needs a timed night plan first.')
                 plan[{'warm':'warm','peak':'onePeak','dark':'darkLate'}[changed]]=on
@@ -327,8 +334,9 @@ class Settings:
 
     def rules(self,session):
         rows=[{'id':'reorder','group':'always','title':'Copilot can reorder future picks',
-               'detail':'Playing and prepared recordings stay protected.',
-               'on':(session.get('setlist') or {}).get('allowReorder',True)}]
+               'detail':('Applies to future sets. This playlist keeps its order.' if session.get('playlistOwnsQueue')
+                         else 'Playing and prepared recordings stay protected.'),
+               'on':self.reorder_preference(session)}]
         plan=self.state['plan']
         if plan:
             rows=[{'id':'warm','group':'words','title':'Warm, patient start','detail':'An energy target for future track choices.','on':plan['warm']},

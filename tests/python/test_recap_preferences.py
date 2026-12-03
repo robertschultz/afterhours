@@ -79,6 +79,26 @@ class RecapPreferencesTests(unittest.TestCase):
         self.assertFalse(context['discover']);self.assertFalse(context['allowReorder'])
         self.assertEqual(s.snapshot()['order'],before);self.assertTrue(s.snapshot()['active']);n.assert_not_called();p.assert_not_called()
 
+    def test_reorder_lesson_can_be_kept_and_dropped_during_a_locked_playlist(self):
+        clock, store, session, agent, native, provider = self.make()
+        effect = {'kind':'rule', 'value':{'id':'reorder','on':False}}
+        recap = self.recorded(clock, store, session, agent, [effect])
+        self.change(agent, 'rule', {'id':'reorder','on':True}, 'reorder-on')
+        session.active_playlist_id = 'saved-order'
+        session.update(playlist={'id':'saved-order','status':'ready'}, active=True, phase='playing',
+                       setlist={**session.state['setlist'], 'allowReorder':False})
+        order = copy.deepcopy(session.state['order'])
+
+        kept = self.change(agent, 'lesson', self.lesson_value(recap), 'keep-reorder')
+        self.assertFalse(kept['settings']['expected']['allowReorder'])
+        self.assertTrue(agent.settings.state['preferenceBase']['allowReorder'])
+        dropped = self.change(agent, 'lesson', self.lesson_value(recap, False), 'drop-reorder')
+        self.assertTrue(dropped['settings']['expected']['allowReorder'])
+        self.assertFalse(session.state['setlist']['allowReorder'])
+        self.assertEqual(session.state['order'], order)
+        native.assert_not_called()
+        provider.assert_not_called()
+
     def test_lesson_commands_are_stale_checked_idempotent_and_cannot_change_archived_effect(self):
         c,store,s,a,n,p=self.make();recap=self.recorded(c,store,s,a);value=self.lesson_value(recap)
         expected=a.snapshot()['settings']['expected'];first=self.change(a,'lesson',value,'keep',expected)

@@ -1460,7 +1460,7 @@ class DJAgent:
                         raise ValueError('That recap has no supported lesson with this identity.')
                     prospective=copy.deepcopy(self.settings.state)
                     effective=learned_preferences.adopt(prospective,archive,lesson,value['keep'],self.clock())
-                    if effective['allowReorder']!=(s.get('setlist') or {}).get('allowReorder',True):
+                    if not s.get('playlistOwnsQueue') and effective['allowReorder']!=self.settings.reorder_preference(s):
                         self.session.set_reorder_preference(effective['allowReorder'])
                     self.settings.state=prospective
                     self.session.standing_style=copy.deepcopy(effective['style'])
@@ -1470,7 +1470,8 @@ class DJAgent:
                     if reorder is not None:
                         if not hasattr(self.session,'set_reorder_preference'):
                             raise ValueError('Queue-order preferences need the updated engine.')
-                        self.session.set_reorder_preference(reorder)
+                        if not s.get('playlistOwnsQueue'):
+                            self.session.set_reorder_preference(reorder)
                     self.settings.state['plan']=plan
                     if changed:self.settings.state['ruleChanged'][changed]=self.clock()
                 learned_preferences.manual(self.settings.state,change)
@@ -1487,6 +1488,14 @@ class DJAgent:
                 if archive:self.session.archive_call('preference',change,self.settings.state['receipts'][-1])
                 self.save()
             return self.snapshot()
+
+    def start_playlist(self, expected):
+        """Save a newly edited standing policy before a playlist locks its queue."""
+        with self.lock, self.session.lock:
+            session = self.session.reconciliation_snapshot()
+            if self.settings.state['allowReorder'] != self.settings.reorder_preference(session):
+                self.save()
+            return self.session.start_playlist(expected)
 
     def record_track_feedback(self, track_id, preference, reason=''):
         if (not isinstance(track_id,str) or preference not in ('prefer','avoid','clear')
@@ -1522,7 +1531,7 @@ class DJAgent:
         session = self.session.snapshot()
         self.conversation_snapshot(session)
         self.settings.state['lead']=dj_settings.lead(session)
-        reorder=(session.get('setlist') or {}).get('allowReorder',True)
+        reorder=self.settings.reorder_preference(session)
         if reorder!=self.settings.state['allowReorder']:
             learned_preferences.manual(self.settings.state,{'kind':'rule','value':{'id':'reorder','on':reorder}})
             self.settings.state['revision']+=1
@@ -1660,7 +1669,7 @@ class DJAgent:
             if hasattr(self.session,'restore_lead_mode'):
                 self.session.restore_lead_mode(dj_settings.lead(previous))
             if hasattr(self.session,'set_reorder_preference'):
-                self.session.set_reorder_preference((previous.get('setlist') or {}).get('allowReorder',True))
+                self.session.set_reorder_preference(self.settings.reorder_preference(previous))
             self.remember(self.state['direction'],previous.get('order') or previous.get('candidates',[]),
                           'previous set' if previous.get('order') else 'previous search')
             self.generation+=1;self.seen_context=None
@@ -2378,7 +2387,8 @@ class DJAgent:
             self.curation.reconcile(s,self.playback_request,dj_settings.lead(s))
             if self.remember_played_pins(s):
                 self.save();s=reconciliation()
-            if self.settings.state['lead']!=dj_settings.lead(s) or self.settings.state['allowReorder']!=(s.get('setlist') or {}).get('allowReorder',True):
+            if (self.settings.state['lead']!=dj_settings.lead(s)
+                    or self.settings.state['allowReorder']!=self.settings.reorder_preference(s)):
                 self.save()
             request = self.playback_request
             startup = s.get('startup') or {}

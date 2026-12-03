@@ -210,6 +210,79 @@ class VirtualDJConnection:
     def status(self):
         return self.client.status()
 
+    def guarded_successor_pitch(self, selection_id, deck_count, *, beat, position_ms, bpm, pitch,
+                                original_bpm, ratio, dispatch):
+        """Apply one correction only to the unchanged, exact paused Deck B cue."""
+        from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+        from hyphy_engine.vdj_catalog import fixed_native_clock
+
+        limits = ((beat,-10_000,100_000), (position_ms,-3_600_000,3_600_000), (bpm,40,300),
+                  (pitch,0,1), (original_bpm,40,300), (ratio,.92,1.08))
+        if (type(deck_count) is not int or deck_count not in (2,4)
+                or any(type(value) not in (int,float) or not low<=value<=high for value,low,high in limits)):
+            raise PlaybackError('The exact paused tempo witness is unavailable. No pitch correction was sent.')
+        client = self.client
+        locator = client.query('deck 2 get_filepath','text')
+        # Native text equality ignores case. Only a fixed provider token and
+        # a numeric identifier can identify the exact recording in this guard.
+        if (not isinstance(locator,str) or catalog_reference(locator)[0] is None
+                or locator_digest(locator) != selection_id):
+            raise PlaybackError('The paused recording has no verified streaming pitch guard. No correction was sent.')
+
+        marker,slot = '$hpt','$hpl'
+        lookup = f"get_var '{marker}'"
+        look = f"get_var '{slot}'"
+        ready = 3*(secrets.randbelow(999_999)+1)
+        accepted,rejected = ready+1,ready+2
+        action = native_action(Action('set_pitch_ratio',2,(ratio,)))
+        command = f"{action} & set_var '{marker}' {accepted}"
+        forbidden = ['pitch_lock','automix','deck 2 deck_has_error']
+        forbidden.extend(f'deck {deck} play' for deck in range(2,deck_count+1))
+        required = [f'get_decks {deck_count}','deck 1 play','deck 2 loaded','param_equal `crossfader` 0%',
+                    f'param_equal `deck 2 get_filepath` `{look}`',
+                    f'param_equal `deck 2 get_beatpos` {fixed_native_clock(beat)}',
+                    f'param_equal `deck 2 get_time elapsed absolute` {fixed_native_clock(position_ms)}',
+                    f'param_equal `deck 2 get_bpm` {fixed_native_clock(bpm)}',
+                    f'param_equal `deck 2 get_bpm absolute` {fixed_native_clock(original_bpm)}',
+                    f'param_equal `deck 2 pitch` {fixed_native_clock(pitch*100)}%']
+        for condition in reversed(forbidden):
+            command = f'{condition} ? nothing : ( {command} )'
+        for condition in reversed(required):
+            command = f'{condition} ? ( {command} ) : nothing'
+        command = (f"( param_equal `{lookup}` {ready} ? "
+                   f"( set_var '{marker}' {rejected} & ( {command} ) ) : nothing )")
+        if len(command.encode('ascii'))+len('/vdj/') > NATIVE_SCRIPT_LIMIT:
+            raise PlaybackError('The exact paused tempo guard is too long. No pitch correction was sent.')
+
+        def receipt():
+            return str(client.query(lookup,'text')).removesuffix('.0')
+
+        try:
+            client.send_text(f"set_var '{slot}'",locator)
+            if client.query(look,'text') != locator:
+                raise PlaybackError('The paused recording guard could not be staged. No pitch correction was sent.')
+            client.send(f"set_var '{marker}' {ready}")
+            if receipt() != str(ready):
+                raise PlaybackError('The native pitch receipt could not be initialized. No pitch correction was sent.')
+            dispatch(command)
+            outcome = receipt()
+            if outcome == str(rejected):
+                raise PlaybackError('The paused successor changed before the native pitch correction. Your controls were kept.')
+            if outcome != str(accepted):
+                raise PlaybackError('The native pitch correction could not be confirmed. No correction was repeated.')
+        finally:
+            # Revoke before clearing the private operand, so a late duplicate
+            # cannot dispatch on the wrong recording after this call returns.
+            cleared = True
+            for name in (marker,slot):
+                try:
+                    client.send(f"set_var '{name}' 0")
+                    cleared = str(client.query(f"get_var '{name}'",'text')).removesuffix('.0')=='0' and cleared
+                except (PlaybackError,OSError):
+                    cleared = False
+            if not cleared:
+                raise PlaybackError('The native pitch guard could not be cleared. No correction was repeated.')
+
     def guarded_stream_switch(self, pair, ids, deck_count, *, promote=False, dispatch):
         """Start a paused successor, or route it after its clock is confirmed."""
         from hyphy_engine import deck_rotation

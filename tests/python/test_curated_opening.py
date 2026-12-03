@@ -2290,6 +2290,38 @@ class CuratedOpeningTests(unittest.TestCase):
                     self.assertEqual(self.agent.playback_request['status'],'failed')
                     self.assertIn('queue was kept',self.agent.playback_request['message'])
 
+    def test_semantic_replacement_preserves_a_changed_paused_deck(self):
+        for source in ('typed','voice'):
+            for change in ('manually cued','readback lost'):
+                with self.subTest(source=source,change=change):
+                    self.setUp()
+                    if source=='typed':
+                        self.agent.disable()
+                    prior = self.native_opening()
+                    another = self.native_opening('Manually cued','netsearch://bp38')
+                    def decks(track):
+                        return {'decks':[{'deck':1,'playing':False,'loaded':True,'id':track['id']},
+                                         {'deck':2,'playing':False,'loaded':False,'id':None}]}
+
+                    self.session.update(active=False,phase='stopped',order=[prior],candidates=[prior,another],
+                                        telemetry=decks(prior))
+                    previous_id = self.session.state['id']
+                    future = Future()
+                    with (patch('hyphy_engine.curated_opening.begin',return_value=future),
+                          patch('hyphy_engine.dj_agent.threading.Thread'),
+                          patch.object(self.session,'discover_more') as discover):
+                        self.agent.message('Give me Afro house and lean into live hand percussion.',
+                                           source=source,message_id='paused-deck-brief',approved=True,
+                                           approve_preparation=source=='typed')
+                        self.assertIs(self.agent.curated_job['future'],future)
+                        self.session.update(telemetry=decks(another) if change=='manually cued' else None)
+                        future.set_result(opening())
+                        self.agent.tick(force=True)
+                    discover.assert_not_called()
+                    self.assertEqual(self.session.state['id'],previous_id)
+                    self.assertEqual([row['id'] for row in self.session.state['order']],[prior['id']])
+                    self.assertEqual(self.agent.playback_request['status'],'failed')
+
     def test_release_range_constraint_uses_curator_through_talk(self):
         prompt = 'Start mixing house. Stick to tracks first released between 2005 and 2014.'
         with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),

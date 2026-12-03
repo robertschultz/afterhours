@@ -209,12 +209,16 @@ def terminal_queue_context(snapshot):
         return None
     control = snapshot.get('copilot') or {}
     setlist = snapshot.get('setlist') or {}
+    telemetry = snapshot.get('telemetry') or {}
+    decks = telemetry.get('decks') or ()
+    paused_recordings = (tuple((row.get('deck'), row.get('loaded'), row.get('id')) for row in decks)
+                         if decks else None)
     return (snapshot['id'], snapshot['phase'], snapshot.get('startedAt'), snapshot.get('endedAt'),
             snapshot.get('index'), (snapshot.get('executionPlan') or {}).get('id'),
             control.get('mode', 'leading'), control.get('selectionEpoch', 0),
             tuple(row['id'] for row in snapshot.get('order', ())),
             tuple(setlist.get('lockedIds', ())), setlist.get('allowReorder'),
-            tuple(sorted((setlist.get('sourceById') or {}).items())))
+            tuple(sorted((setlist.get('sourceById') or {}).items())), paused_recordings)
 
 
 def manual_playing_scope(snapshot):

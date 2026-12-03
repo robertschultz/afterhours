@@ -4564,8 +4564,10 @@ class QueuePlanningTests(unittest.TestCase):
 
                 observe()
                 fit = (Mock(return_value=False) if outcome=='fit-rejected' else session.fit_prepared_prefix)
-                cue_measurement = {'side_effect':cue_planner.NoMeasuredCue('The early exit is unavailable.')} if outcome=='decode-only' else {
-                    'return_value':evidence[4]['cueCandidates']}
+                cue_measurement = {'return_value':evidence[4]['cueCandidates']}
+                if outcome=='decode-only':
+                    cue_measurement = {'side_effect':BridgeError(
+                        f'No usable measured excerpt was found for {next_track["title"]}. Try another recording.')}
                 read_folder = {'id':locator_digest('beatport:') if outcome=='native-root' else folder}
                 with (patch('hyphy_engine.opening_successor.time',local_clock),
                       patch('hyphy_engine.opening_playback.time',local_clock),

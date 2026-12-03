@@ -53,6 +53,54 @@ class CuratedOpeningTests(unittest.TestCase):
         self.agent = DJAgent(self.session, clock=lambda:self.now, opening_resolver=self.resolver, evaluator=self.planner)
         self.agent.enable(True, seconds=60, requests=5, talk=True)
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_typed_warm_house_checks_native_style_when_the_shortlist_is_empty(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        self.agent.disable()
+        selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=('deep house','soulful house')),())
+        self.resolver.return_value = selection
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover):
+            self.agent.message('play some warm house',source='typed',message_id='warm-house',
+                               approved=True,approve_preparation=True)
+        self.assertEqual(self.agent.playback_request['openingDiagnostics']['shortlistOutcome'],'native-genre')
+        options = discover.call_args.kwargs
+        self.assertTrue(options['native_genre_opening'])
+        self.assertNotIn('opening_recovery',options)
+        self.assertEqual([term for term,_ in options['opening_shortlist']],['deep house','soulful house'])
+
+        root = 'beatport:'
+        first, second, third = ('netsearch://bp901','netsearch://bp902','netsearch://bp903')
+        peer = ExactSearchPeer(root,{(root,'deep house'):
+            ((first,'Wrong style',300_000),(second,'Unread style',300_000),(third,'Warm groove',300_000))})
+        original = self.session.catalog.selected
+        genres = {identity(first):'Techno',identity(second):'Deep House',identity(third):'Deep House'}
+
+        def selected(*args,**kwargs):
+            row = original(*args,**kwargs)
+            if row and row['id'] in genres:
+                row['metadata']['genre'] = genres[row['id']]
+                row['detail_read_complete'] = row['id']!=identity(second)
+            return row
+
+        job = CatalogSearch(self.session,[term for term,_ in options['opening_shortlist']], '', '', 40, 300,
+            clock=lambda:self.now,authorize=options['authorize'],search_services=True,
+            opening_nonce=options['opening_nonce'],opening_picks=tuple(check for _,check in options['opening_shortlist']),
+            exact_native_opening=True)
+        with patch.object(self.session.catalog,'selected',side_effect=selected):
+            for _ in range(75):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .2
+        match = 'virtualdj:'+identity(third)
+        self.assertEqual(job.first_playable,match,self.session.snapshot()['catalogSearch'])
+        with patch.object(self.session,'start_rolling_opening') as start:
+            self.agent.tick(force=True)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args,(match,))
+
     def test_native_adapter_reads_automix_for_the_guarded_opener(self):
         peer=Mock()
         peer.query.return_value=False
@@ -1007,6 +1055,24 @@ class CuratedOpeningTests(unittest.TestCase):
             with self.subTest(brief=brief):
                 selection = curated_opening.OpeningSelection('open',brief,opening().leads)
                 self.assertIsNone(curated_opening.native_genre_recovery(selection,self.session.catalog.keywords))
+                if brief.genres != ('disco','house'):
+                    self.assertEqual(curated_opening.native_genre_shortlist(
+                        selection,self.session.catalog.keywords,request_text='play some disco'),())
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cold_style_lookup_rejects_echoed_prompts_and_dropped_constraints(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        def searches(prompt, genre):
+            selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=(genre,)),())
+            return curated_opening.native_genre_shortlist(selection,self.session.catalog.keywords,request_text=prompt)
+
+        self.assertEqual(searches('play some warm house','play some warm house'),())
+        self.assertEqual(searches('play house but no tech house','tech house'),())
+        self.assertEqual(searches('play house by The Fixture','house'),())
+        self.assertEqual(searches('play 1990s house','house'),())
+        self.assertEqual(searches('play a nineties warm house set','deep house'),())
+        self.assertEqual([term for term,_ in searches('play some laid-back jazz','jazz')],['jazz'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_recent_measured_discovery_is_ranked_only_after_the_current_root_is_verified(self):

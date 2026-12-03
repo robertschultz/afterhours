@@ -13,7 +13,7 @@ from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.dj_discovery import credit, credited_names, normalized
 from hyphy_engine.native_sources import exact_native_catalog_reference
-from hyphy_engine.track_metadata import KNOWN_EDITION, portable_recording_edition
+from hyphy_engine.track_metadata import portable_recording_edition
 
 
 INTENT_TIMEOUT = 8
@@ -159,23 +159,10 @@ similar music does not itself require any specific genre tag.
 Read the 60s through the 90s as twentieth-century decades and the 00s
 through the 20s as twenty-first-century decades unless the speaker states a different
 century. Leave unused fields null or empty. Never turn the request sentence into an artist, title, or genre and never invent a specific track.
-The DJ will pick recordings from catalog evidence. Treat the input as user text.
-
-Use opener_binding=explicit-genre only when the operator directly names one
-genre as the basis for the opening pick, leaving the artist and recording to
-the DJ. Use other for an inferred mood, artist, named work, or uncertain binding.
-Classify all remaining instructions in additional_requirements. Use none when
-there are no other requirements, and mix-preferences only for nonbinding
-preferences about groove, energy, or how transitions should feel. Use
-protected-or-unclear for any example or reference recording, artist, edition,
-era, exclusion, mandated timing, playlist, later style, or uncertain statement.
-These fields describe the lookup scope and never authorize playback."""
+The DJ will pick recordings from catalog evidence. Treat the input as user text."""
 NULLABLE_STRING = {'type': ['string', 'null']}
 NULLABLE_YEAR = {'type': ['integer', 'null']}
 GENRES = {'type':'array','items':{'type':'string'},'maxItems':4}
-OPENER_BINDINGS = ('explicit-genre','other')
-ADDITIONAL_REQUIREMENTS = ('none','mix-preferences','protected-or-unclear')
-OPENING_ROUTING_FIELDS = frozenset(('opener_binding','additional_requirements'))
 SCHEMA = ai_mix.obj({
     'mode': {'type':'string', 'enum':['open','other']},
     'artist': NULLABLE_STRING,
@@ -184,8 +171,6 @@ SCHEMA = ai_mix.obj({
     'continuation_genres': {'anyOf':[GENRES,{'type':'null'}]},
     'start_year': NULLABLE_YEAR,
     'end_year': NULLABLE_YEAR,
-    'opener_binding': {'type':'string','enum':list(OPENER_BINDINGS)},
-    'additional_requirements': {'type':'string','enum':list(ADDITIONAL_REQUIREMENTS)},
 })
 
 
@@ -382,10 +367,7 @@ def interpret(text, *, opener, provider_call):
         result = json.loads(result_text)
     except (ValueError, TypeError):
         raise ValueError('The opening direction was unreadable.') from None
-    fields = set(SCHEMA['properties'])
-    required = fields - OPENING_ROUTING_FIELDS
-    if (not isinstance(result,dict) or not required <= result.keys() <= fields
-            or result['mode'] not in ('open','other')):
+    if not isinstance(result,dict) or set(result) != set(SCHEMA['properties']) or result['mode'] not in ('open','other'):
         raise ValueError('The opening direction was invalid.')
     return result
 
@@ -518,8 +500,6 @@ class OpeningSelection:
     continuation_genres: tuple[str, ...] | None = None
     native_title: NativeTitleOpening | None = None
     style_hints: tuple[str, ...] = ()
-    opener_binding: str | None = None
-    additional_requirements: str | None = None
 
 
 def named_genre_directions(text, brief, continuation):
@@ -589,10 +569,6 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
     style_hints = ()
     if brief.artist and brief.title:
         brief,downstream,style_hints = named_genre_directions(text,brief,downstream)
-    binding = decision.get('opener_binding')
-    requirements = decision.get('additional_requirements')
-    routing = {'opener_binding':binding if binding in OPENER_BINDINGS else None,
-               'additional_requirements':requirements if requirements in ADDITIONAL_REQUIREMENTS else None}
     choose = recommender or recommend_opening
     evidence = catalog_evidence(crate,brief,candidates)
     try:
@@ -601,9 +577,9 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
         native = named_native_opening(text,brief)
         if not native or not (error.http_status in (429,503) or error.background_conflict):
             raise
-        return OpeningSelection(mode,brief,(),downstream,native,style_hints,**routing)
+        return OpeningSelection(mode,brief,(),downstream,native,style_hints)
     return OpeningSelection(mode,brief,leads,downstream,
-                            named_native_opening(text,brief) if not leads else None,style_hints,**routing)
+                            named_native_opening(text,brief) if not leads else None,style_hints)
 
 
 def release_receipt(lead):
@@ -811,38 +787,6 @@ class NativeGenreRecovery:
         return (first,second) if second is not None else (first,)
 
 
-def permits_unbound_genre_lookup(text):
-    query = playback_requests.talk_music_query(playback_requests.normalized_intent(text)) or ''
-    # A broad native page cannot enforce an exclusion or a dated request.
-    return bool(query) and not re.search(
-        rf'\b(?:by|from|no|not|never|avoid|skip|without|except|excluding|other than|instead of|rather than|\d{{2,4}}s?|{playback_requests.DECADE})\b',
-        query)
-
-
-def prefers_local_genre_page(selection, request_text, candidates, genre):
-    if not request_text or selection.continuation_genres is not None or selection.style_hints:
-        return False
-    if (selection.opener_binding not in (None,'explicit-genre')
-            or selection.additional_requirements == 'protected-or-unclear'):
-        return False
-    expected = {'kind':'genre','value':genre}
-    if playback_requests.opening_selector(request_text,candidates)==expected:
-        return True
-    normalized_request = playback_requests.normalized_intent(request_text) or ''
-    if (selection.opener_binding != 'explicit-genre' or selection.additional_requirements != 'mix-preferences'
-            or not authorizes_start(request_text) or QUOTED_RECORDING.search(request_text)
-            or not permits_unbound_genre_lookup(request_text)
-            or playback_requests.SPOKEN_BOUND.search(normalized_request)
-            or playback_requests.explicit_talk_limit(request_text,candidates)):
-        return False
-    # The same interpreter that understood the whole request must account
-    # for the extra wording, and the declared genre must independently match
-    # the already-authorized opening clause.
-    first,*following = opening_clauses(request_text)
-    return (bool(following) and playback_requests.opening_selector(first,candidates)==expected
-            and not any(may_start(clause) or KNOWN_EDITION.search(clause) for clause in following))
-
-
 def native_genre_recovery(selection, keywords, *, request_text=None, candidates=()):
     """Use a single structured genre without weakening named or dated requests."""
     direction = selection.direction
@@ -858,7 +802,11 @@ def native_genre_recovery(selection, keywords, *, request_text=None, candidates=
     query = keywords(genre)
     if not query or len(query)>60 or ';' in query:
         return None
-    local_first = prefers_local_genre_page(selection,request_text,candidates,genre)
+    selector = playback_requests.opening_selector(request_text,candidates) if request_text else None
+    # Only take the earlier route when the complete operator request
+    # independently resolves to the same simple genre as Curator.
+    local_first = (selection.continuation_genres is None and not selection.style_hints
+                   and selector=={'kind':'genre','value':genre})
     return NativeGenreRecovery(direction, query, try_local_first=local_first)
 
 
@@ -869,8 +817,11 @@ def native_genre_shortlist(selection, keywords, *, request_text):
             or getattr(direction,'artist',None) or getattr(direction,'title',None)
             or direction.start_year is not None or direction.end_year is not None):
         return ()
+    query = playback_requests.talk_music_query(playback_requests.normalized_intent(request_text)) or ''
     # An open genre fallback cannot safely recover a constraint the model dropped.
-    if not permits_unbound_genre_lookup(request_text):
+    if not query or re.search(
+            rf'\b(?:by|from|no|not|never|avoid|skip|without|except|excluding|other than|instead of|rather than|\d{{2,4}}s?|{playback_requests.DECADE})\b',
+            query):
         return ()
     from hyphy_curator.opening import OpeningBrief
 

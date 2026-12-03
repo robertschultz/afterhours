@@ -1035,6 +1035,13 @@ class SessionTests(unittest.TestCase):
     def test_rolling_set_never_commits_or_dispatches_when_preload_exhausts_the_verified_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='exhausted')
 
+    def test_ordinary_rolling_preload_fit_rejection_keeps_playing_and_checks_another_recording(self):
+        for outcome in ('retry','pin','physical'):
+            with self.subTest(outcome=outcome):
+                self.doCleanups()
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue=f'preload-fit-{outcome}')
+
     def test_rolling_tail_continues_at_a_later_verified_shorter_exit(self):
         self.simulate_run(30,16,128,background=True,late_background=True,rolling_rescue='shorter-exit')
 
@@ -2125,6 +2132,8 @@ class SessionTests(unittest.TestCase):
         late_index = 1 if control=='short-eq-final-runway-b' else 0
         final_runway_delay = []
         ready_priority = rolling_rescue == 'ready-priority'
+        preload_fit = rolling_rescue.removeprefix('preload-fit-') if rolling_rescue and rolling_rescue.startswith('preload-fit-') else None
+        fit_refusals = []
         ordinary_metadata = bool(rolling_rescue and rolling_rescue.startswith('ordinary-metadata-'))
         if ordinary_metadata:
             rolling_rescue = rolling_rescue.removeprefix('ordinary-')
@@ -2202,10 +2211,12 @@ class SessionTests(unittest.TestCase):
                 track['bpm'] = bpm
         for track in pool:
             track['engine'] = {'selection_id':identity(track['id'])}
-        if ordinary_metadata or shorter_exit or later_rearm:
+        if ordinary_metadata or shorter_exit or later_rearm or preload_fit:
             s.folder = {'id':identity('folder')}
             for track in pool:
                 track['engine']['folder_id'] = s.folder['id']
+                if preload_fit:
+                    track['artist'] = f"Artist {track['id']}"
         s.update(candidates=pool);s.plan([t['id'] for t in pool],seconds=seconds)
         from test_cue_planner import fixture
         from hyphy_engine import ai_mix, cue_planner
@@ -2218,11 +2229,11 @@ class SessionTests(unittest.TestCase):
                 'entrySeconds':16*60/155,'introEndSeconds':48*60/155,
                 'exitBeat':80,'exitSeconds':80*60/155,'endBeat':112,'endSeconds':112*60/155})
             report['fingerprint']=cue_planner.fingerprint(report['tracks'])
-        if control == 'hold-go' or (late_background and (metadata_recheck or shorter_exit or
+        if control == 'hold-go' or (late_background and (metadata_recheck or shorter_exit or preload_fit or
                 rolling_rescue in (None, 'missing-end', 'changed-preload'))):
             extended=report['tracks'][1 if late_background else 0]
             later=copy.deepcopy(extended['cueCandidates'][0])
-            late_exit = 384 if tail or metadata_recheck or shorter_exit else 224 if rolling_rescue == 'changed-preload' else 192
+            late_exit = 384 if tail or metadata_recheck or shorter_exit or preload_fit else 224 if rolling_rescue == 'changed-preload' else 192
             late_span = 8 if shorter_exit else 32
             later.update(id='verified-later',entryBeat=128,exitBeat=late_exit,endBeat=late_exit+late_span,
                          entrySeconds=128*60/155,exitSeconds=late_exit*60/155,endSeconds=(late_exit+late_span)*60/155)
@@ -2588,6 +2599,15 @@ class SessionTests(unittest.TestCase):
                     decks[1]['controls']['durationMs'] = (decks[1]['position']+2)*1000
                 elif rolling_rescue=='shorter-exit-pinned':
                     s.update(setPins=['2'])
+            if preload_fit and s.state['index']==1:
+                pending = s.state.get('queuedUpdate') or {}
+                if pending.get('status')=='ready' and pending.get('rollingTrackId')=='2':
+                    evidence = pending['prepared']['analysis']['tracks'][1]
+                    evidence['cueCandidates'] = [cue for cue in evidence['cueCandidates'] if cue['id']!='verified-later']
+                    if preload_fit=='pin':
+                        s.update(setPins=['2'])
+                    elif preload_fit=='physical':
+                        decks[1]['controls']['durationMs'] = (decks[1]['position']+2)*1000
             t={'decks':copy.deepcopy(decks[:4 if four and not fixed_playlist else 2]),'crossfader':cross[0],'sampledAt':now[0]}
             if band_fade:
                 if in_band_release_proof and not band_spare_started:
@@ -2702,11 +2722,11 @@ class SessionTests(unittest.TestCase):
                     s.revise_queue(ids[:3], source='planner')
                     s.state['queuedUpdate']['rollingTrackId'] = '2'
                     return t
-                if shorter_exit or metadata_recheck or later_rearm:
+                if shorter_exit or metadata_recheck or later_rearm or preload_fit:
                     from hyphy_engine.vdj_discovery import timed_catalog_scope
                     s.revise_queue(ids[:3],source='planner')
                     s.state['queuedUpdate']['rollingTrackId'] = '2'
-                    if not ordinary_metadata:
+                    if not (ordinary_metadata or preload_fit):
                         s.state['queuedUpdate']['timedScope'] = timed_catalog_scope(s.state,s.folder)
                     return t
                 s.revise_queue(ids,mix_transitions=[{'fromId':a,'toId':b,'technique':'short-handoff',
@@ -3300,7 +3320,7 @@ class SessionTests(unittest.TestCase):
                     ids &= {'1','2'} if successor_tail else {'1'}
                     self.result = [row for row in copy.deepcopy(full_report['tracks']) if row['id'] in ids]
                 scan_jobs.append(self)
-                if metadata_recheck or shorter_exit or later_rearm:
+                if metadata_recheck or shorter_exit or later_rearm or preload_fit:
                     wanted = {track['id'] for track in tracks}
                     self.result = [row for row in self.result if row['id'] in wanted]
                     if metadata_updates and not measured_cue and '2' in wanted:
@@ -3345,7 +3365,7 @@ class SessionTests(unittest.TestCase):
                         raise AssertionError('A missing read authorized remeasurement.')
                     s.update(telemetry=saved)
                     return
-                ready_beat = 183 if shorter_exit else 121 if ready_priority else mix_at+(0 if rolling_rescue else 4)
+                ready_beat = 183 if shorter_exit or preload_fit else 121 if ready_priority else mix_at+(0 if rolling_rescue else 4)
                 self.done=(s.state['index']==1 and slack>=16
                            and (not late_background or decks[1]['beatPosition']>ready_beat))
                 if self.done and rolling_rescue == 'missing-end' and self.track_id == '2':
@@ -3387,6 +3407,23 @@ class SessionTests(unittest.TestCase):
             fn(Peer())
         if tail or rolling_rescue and rolling_rescue != 'missing-end':
             roller = self.enterContext(patch('hyphy_engine.rolling_queue.RollingQueue'))
+        if preload_fit:
+            def check_alternate_fit(session, slack, **_options):
+                pending = session.state.get('queuedUpdate') or {}
+                if pending.get('measuredFitBasis')!='preload-exit' or fit_refusals:
+                    return
+                from hyphy_engine.queue_eligibility import automatic_measured_fit_miss
+
+                self.assertEqual(automatic_measured_fit_miss(session.state),'2')
+                self.assertEqual(loads,[('0',1),('1',2)])
+                self.assertTrue(decks[1]['playing'])
+                self.assertFalse(decks[0]['playing'])
+                self.assertIsNone(session.availability.blocked('2'))
+                self.assertGreater(slack,16)
+                fit_refusals.append(pending['id'])
+                session.revise_queue(['0','1','3'],source='planner')
+                session.state['queuedUpdate']['rollingTrackId'] = '3'
+            roller.return_value.tick.side_effect = check_alternate_fit
         if tail=='missing':
             def observe_tail_retry_budget(session, slack, *, lookahead_seconds, tail_runway=0):
                 current = decks[1]
@@ -4514,6 +4551,22 @@ class SessionTests(unittest.TestCase):
                         self.assertGreaterEqual(receipts[-1]['timing']['mixAtBeat']
                                                 - receipts[-1]['timing']['cadenceSelection']['playheadBeat'],8)
                     return
+            elif preload_fit:
+                with patch.object(s.loader,'automatic_preparation_handle',return_value=object()):
+                    s.start(rolling_queue=True)
+                state = s.snapshot()
+                if preload_fit=='retry':
+                    self.assertEqual(len(fit_refusals),1,state['message'])
+                    self.assertEqual(loads,[('0',1),('1',2),('3',1)])
+                    self.assertEqual([(row['from'],row['to']) for row in state['transitions']],[('0','1'),('1','3')])
+                    self.assertTrue(all(row['verified'] for row in state['transitions']))
+                else:
+                    self.assertFalse(fit_refusals)
+                    self.assertEqual(state['phase'],'takeover')
+                    self.assertTrue(decks[1]['playing'])
+                    self.assertEqual(loads,[('0',1),('1',2)])
+                    self.assertNotIn('measuredFitMissId',state['queuedUpdate'])
+                return
             elif shorter_exit:
                 operator_edits = []
                 if short_exit_adoption:

@@ -4701,6 +4701,7 @@ class DJSession:
                     pending.pop('durationMissId', None)
                     pending.pop('exactLoadMissId', None)
                     pending.pop('measuredFitMissId', None)
+                    pending.pop('measuredFitBasis', None)
                     staged_ids = pending.get('rollingTrackIds') or [pending.get('rollingTrackId')]
                     fit_miss = None
                     if fitting and isinstance(exc,tempo_planner.TempoRouteError):
@@ -4760,6 +4761,7 @@ class DJSession:
             q.pop('durationMissId', None)
             q.pop('exactLoadMissId', None)
             q.pop('measuredFitMissId', None)
+            q.pop('measuredFitBasis', None)
             q.pop('metadataMissId', None)
             self.event('Background analysis retry requested. Playback keeps priority.','analysis')
             return self.snapshot()
@@ -7575,6 +7577,53 @@ class DJSession:
                             and state['setlist']['sourceById'].get(track_id)!='operator'
                             and unprotected_automatic_choice(state,current,track_id,keep_siblings=True))
 
+                def owns_paused_continuation(outgoing, paused):
+                    previous = self.state['transitions'][-1] if self.state['transitions'] else {}
+                    return (paused.get('loaded') is False and not paused.get('id')
+                            or index > 0 and paused.get('loaded') is True and previous.get('verified') is True
+                            and paused.get('id')==order[index-1]['id']==previous.get('from')
+                            and outgoing['id']==previous.get('to'))
+
+                def defer_unfittable_exit():
+                    if (_fixed_playlist is not None or not ordinary_scope or not self.native_analysis
+                            or early_successor or keep_loaded or cue_witness or next_recipe['fadeBeats']!=8):
+                        return False
+                    with self.lock:
+                        if (not exact_exit_authorized(self.state.get('queuedUpdate') or {})
+                                or self.background_job is not None):
+                            return False
+                    cutoff = time.monotonic()+1.25
+                    native_deadline = getattr(client,'native_deadline',None)
+                    try:
+                        with native_deadline(cutoff) if callable(native_deadline) else nullcontext():
+                            count = number(self.read(client,'deck_count'),2,4)
+                            if (count not in (2,4) or max(active,incoming)>count or as_bool(self.read(client,'automix'))
+                                    or any(as_bool(self.read(client,'playing',deck))
+                                           for deck in range(1,int(count)+1) if deck not in (active,incoming))):
+                                return False
+                            measured_at = time.monotonic()
+                            fresh = read_deck_clocks()
+                        with self.lock:
+                            live = self.state.get('queuedUpdate') or {}
+                            if (time.monotonic()>=cutoff or not revision_is_current() or not exact_exit_authorized(live)
+                                    or ordinary_tail_scope(self.state,self.folder)!=ordinary_scope
+                                    or self.background_job is not None):
+                                return False
+                            outgoing, paused = copilot_commands.playing_pair({**self.state,'telemetry':fresh})
+                            runway = min(self.recording_preparation_runway(outgoing['id'],outgoing),
+                                         copilot_commands.continuation_runway(self.state['analysis'],outgoing))
+                            if (outgoing['deck']!=active or paused['deck']!=incoming
+                                    or not owns_paused_continuation(outgoing,paused)
+                                    or runway-(time.monotonic()-measured_at)<16):
+                                return False
+                            message = f"{next_track['title']} did not fit the verified exit. The current track keeps playing."
+                            live.update(status='blocked',error=message,measuredFitMissId=next_track['id'],
+                                        measuredFitBasis='preload-exit')
+                            self.event(message,'queue',trackId=next_track['id'],stage='rolling-verified-exit-miss')
+                            return True
+                    except (BridgeError,OSError,ValueError):
+                        return False
+
                 def require_exact_exit_recording():
                     if (as_bool(self.read(client,'playing',incoming))
                             or not as_bool(self.read(client,'loaded',incoming))
@@ -7678,21 +7727,18 @@ class DJSession:
                     try:
                         choose_exit(outgoing)
                     except copilot_commands.NoVerifiedHandoff:
+                        if defer_unfittable_exit():
+                            return None
                         # Try the same measured recording before any Load or arm.
                         with self.lock:
                             if not revision_is_current():
                                 return None
                             live = self.state['queuedUpdate']
-                            previous = self.state['transitions'][-1] if self.state['transitions'] else {}
-                            owned_paused = (paused.get('loaded') is False and not paused.get('id')
-                                or index > 0 and paused.get('loaded') is True and previous.get('verified') is True
-                                and paused.get('id')==order[index-1]['id']==previous.get('from')
-                                and outgoing['id']==previous.get('to'))
                             if (early_successor or keep_loaded or not rows or next_recipe['fadeBeats']!=16
                                     or self.decks!=deck_rotation.TWO or not self.native_analysis or not (self.folder or {}).get('id')
                                     or next_recipe['technique']!='restrained-bass-swap'
                                     or len(tracks)!=index+2 or len(live['tracks'])!=len(tracks)
-                                    or not owned_paused or not exact_exit_authorized(live)
+                                    or not owns_paused_continuation(outgoing,paused) or not exact_exit_authorized(live)
                                     or getattr(self.loader,'supports_exact_automatic_preparation',False) is not True
                                     or getattr(self.loader,'supports_scoped_load',False) is not True
                                     or getattr(self.loader,'supports_atomic_target',False) is not True
@@ -7711,7 +7757,12 @@ class DJSession:
                         candidate_plan = {**short_plan,'applied':True}
                         candidate['executionPlan'] = candidate_plan
                         next_recipe = copy.deepcopy(short_plan['transitions'][index])
-                        choose_exit(outgoing)
+                        try:
+                            choose_exit(outgoing)
+                        except copilot_commands.NoVerifiedHandoff:
+                            if defer_unfittable_exit():
+                                return None
+                            raise
                         refined = True
                     self.verify_analysis_receipts({'tracks': prepared['analysis']['tracks'][index:index+2]})
                     with self.lock:

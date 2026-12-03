@@ -669,10 +669,12 @@ class RollingQueue:
             if (miss and pending.get('status')=='blocked' and miss in attempted
                     and (not state.get('resumeBlocked') or quarantined) and not session.background_job):
                 route_rejected = miss == fit_miss and not pending.get('catalogMissId')
+                exit_rejected = route_rejected and pending.get('measuredFitBasis') == 'preload-exit'
                 if route_rejected:
                     rejected = next(t for t in pending['tracks'] if t['id'] == miss)
                     self.measured_fit_misses.add(miss)
-                    self.measured_fit_works.update(work_credits(rejected)[0])
+                    if not exit_rejected:
+                        self.measured_fit_works.update(work_credits(rejected)[0])
                 else:
                     self.missed.add(miss)
                 exact_scan_miss = miss == scan_miss and miss in (
@@ -683,7 +685,8 @@ class RollingQueue:
                     if rejected:
                         self.missed_titles.add(song_identity(rejected)[0])
                 session.update(queuedUpdate=None,rollingQueue={'status':'searching'})
-                message = (f"{rejected['title']} did not fit the measured tempo route. Checking another recording."
+                message = (f"{rejected['title']} did not fit the verified exit. Checking another recording." if exit_rejected
+                           else f"{rejected['title']} did not fit the measured tempo route. Checking another recording."
                            if route_rejected else 'The next candidate did not prepare. Looking for another recording.')
                 session.event(message, 'queue', trackId=miss)
                 pending={}

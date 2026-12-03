@@ -1509,7 +1509,7 @@ class DJSession:
                                               'observedBpm':current['bpm']})
         return reading
 
-    def recover_solo_opening_tempo(self, client, ramp, reading, observed_at):
+    def recover_solo_opening_tempo(self, client, ramp, reading, observed_at, *, require_revision=None, committed_successor=None):
         """Keep a verified neutral-pitch opener playing through a small native grid refinement."""
         from hyphy_engine.opening_playback import (
             OPENING_CONFIRM_CLOCK_SLACK_SECONDS, OPENING_CONFIRM_GRID_SLACK_BEATS,
@@ -1535,13 +1535,15 @@ class DJSession:
             state = self.state
             startup = state.get('startup') or {}
             pending = state.get('queuedUpdate') or {}
+            order_ids = [row['id'] for row in state['order']]
+            expected_order = order_ids[:2] == [track_id,committed_successor] if committed_successor else order_ids == [track_id]
             if (time.monotonic() >= cutoff or self.tempo_ramp is not ramp
                     or (self.timed_play_retry_scope(),self._transport_generation) != scope
                     or not self.owns_timed_play_window(scope[0][0],pair)
                     or state['index'] != 0 or not startup_id or startup.get('id') != startup_id
                     or startup.get('status') != 'ready' or startup.get('deck') != 1
                     or startup.get('playingAt') != state.get('startedAt') or startup.get('openingId') != track_id
-                    or [row['id'] for row in state['order']] != [track_id]
+                    or not expected_order
                     or not (state.get('executionPlan') or {}).get('applied')
                     or dj_settings.lead(state) != 'all' or not state['setlist']['allowReorder']
                     or not state.get('rollingQueue') or state.get('resumeBlocked') or state.get('activeHandoff')
@@ -1549,6 +1551,8 @@ class DJSession:
                     or pending.get('cueChoices') or pending.get('source') == 'operator'
                     or (state.get('cadenceControl') or {}).get('status') == 'pending'):
                 raise failure()
+            if require_revision is not None:
+                require_revision()
 
         def clocks(frame):
             outgoing, paused = copilot_commands.playing_pair({**self.state,'telemetry':frame})
@@ -1612,8 +1616,67 @@ class DJSession:
                     else:
                         self.update(tempoControl={'status':'complete','targetBpm':target})
                 return fresh,next_begin
+        except TimedRefillRevoked:
+            raise
         except (BridgeError,OSError,ValueError) as exc:
             raise failure() from exc
+
+    def realign_solo_opening_successor(self, client, ramp, reading, observed_at, successor, cue,
+                                      prepared_bpm, prepared_cue, authorize, *, committed=False):
+        """Prove the opener and preserve the exact paused cue through a guarded pitch correction."""
+        from hyphy_engine.opening_playback import OPENING_SETTLEMENT_AGREEMENT_BPM, require_solo_opening_route
+
+        failure = tempo_planner.FlatTempoChanged
+        planned_cue = {'beat':cue['entryBeat'], 'position':cue['entrySeconds']}
+
+        def pair(frame):
+            return copilot_commands.playing_pair({**self.state,'order':[ramp.track,successor],'telemetry':frame})
+
+        outgoing,cued = pair(reading)
+        if (self.pair_decks!=(1,2) or (outgoing['deck'],cued['deck'])!=(1,2)
+                or cue.get('replayVerified') is not True or cue.get('trackId') != successor['id']
+                or not paused_cue_clock_matches(cued.get('beatPosition'),cued.get('position'),planned_cue,replay=True)
+                or not paused_cue_clock_matches(cued.get('beatPosition'),cued.get('position'),prepared_cue)):
+            raise PausedMetadataCueChanged('The paused cue changed during tempo verification. Your cue was kept.')
+        count = number(self.read(client,'deck_count'),2,4)
+        if count not in (2,4):
+            raise failure()
+        roster = range(1,int(count)+1)
+
+        def require_paused_cue(frame):
+            require_solo_opening_route(self,client,1,ramp.track['id'],roster,frame)
+            beat = number(self.read(client,'beat_position',2),-10000,100000)
+            position = number(self.read(client,'position_ms',2),-3600000,3600000)/1000
+            if (not paused_cue_clock_matches(beat,position,prepared_cue)
+                    or not as_bool(self.read(client,'loaded',2)) or as_bool(self.read(client,'playing',2))
+                    or not self.matches_recording(client,successor,2)):
+                raise PausedMetadataCueChanged('The paused cue changed during tempo verification. Your cue was kept.')
+
+        with self.lock:
+            authorize()
+        require_paused_cue(reading)
+        fresh,_ = self.recover_solo_opening_tempo(client,ramp,reading,observed_at,require_revision=authorize,
+                                                  committed_successor=successor['id'] if committed else None)
+        outgoing,cued = pair(fresh)
+        if abs(outgoing['bpm']-cued['bpm']) > .15:
+            def authorize_pitch():
+                with self.lock:
+                    authorize()
+                    require_paused_cue(fresh)
+                    if abs(number(self.read(client,'bpm',2),40,300)-prepared_bpm) > OPENING_SETTLEMENT_AGREEMENT_BPM:
+                        raise MixerControlChanged('The paused successor tempo changed. Your pitch was kept.')
+
+            with self.preparation_authority(authorize_pitch):
+                self.match_tempo(client,successor,2,ramp.row['toBpm'],guarded_pitch=True)
+            fresh = self.telemetry(client,clock_only=True)
+            outgoing,cued = pair(fresh)
+        require_paused_cue(fresh)
+        if (abs(outgoing['bpm']-ramp.row['toBpm']) > OPENING_SETTLEMENT_AGREEMENT_BPM
+                or abs(outgoing['bpm']-cued['bpm']) > .15):
+            raise failure()
+        with self.lock:
+            authorize()
+        return fresh,outgoing,cued
 
     def recover_flat_tempo_handoff(self,client,ramp,reading,window,entry_interval,elapsed_loop_seconds):
         """Adopt one verified solo drift when the cued deck is already aligned."""
@@ -6204,12 +6267,26 @@ class DJSession:
             return_to_verified_exit=False
             elapsed_loop_seconds = 0
             rolling_continuation = None
+            opening_successor_owner = None
             retimed_play_index = None
             retimed_play_authority = None
             retimed_play_later = False
             last_interrupted_foreground_revision = None
 
+            def opening_successor_eligible(draft, track_id):
+                state = self.state
+                policy = state['setlist']
+                return (single and not _manual_playing and index==0 and self.pair_decks==(1,2)
+                        and self.native_analysis and state.get('rollingQueue') and not state.get('resumeBlocked')
+                        and dj_settings.lead(state)=='all' and policy['allowReorder']
+                        and not state.get('tempoTargets') and draft.get('source')!='operator'
+                        and draft.get('sourceById',{}).get(track_id)!='operator'
+                        and policy['sourceById'].get(track_id)!='operator' and track_id not in policy['lockedIds']
+                        and track_id not in state.get('setPins',())
+                        and not any(draft.get(key) for key in ('cueChoices','mixTransitions','tempoTargets')))
+
             def prepare_rolling_continuation(reading, actual_entry, timing):
+                nonlocal opening_successor_owner
                 with self.lock:
                     pending = self.snapshot()
                     queued = pending.get('queuedUpdate') or {}
@@ -6313,6 +6390,14 @@ class DJSession:
                             or not paused_cue_clock_matches(cued.get('beatPosition'),cued.get('position'),clock,replay=True)):
                         raise PausedMetadataCueChanged('The recovered cue did not match the verified handoff. Your cue was kept.')
                     require_timed_cue_pair(clock,replay=True)
+
+                def require_successor_revision():
+                    current = self.state.get('queuedUpdate') or {}
+                    if (not revision_is_current() or current.get('status')!='ready'
+                            or (self.timed_play_retry_scope(),self._transport_generation)!=continuation_scope
+                            or not self.owns_timed_play_window(continuation_scope[0][0],(active,incoming))
+                            or not opening_successor_eligible(current,next_track['id'])):
+                        raise TimedRefillRevoked('The successor lost its tempo preparation authority.')
 
                 def recovery_is_current(grid_change):
                     return (revision_is_current()
@@ -6466,6 +6551,7 @@ class DJSession:
                     outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
                     if not confirm_tail_body(cued):
                         return None
+                    prepared_cue = {'beat':cued.get('beatPosition'), 'position':cued.get('position')}
                     choose_exit(outgoing)
                     with self.lock:
                         if not revision_is_current():
@@ -6483,10 +6569,23 @@ class DJSession:
                             require_recovered_cue(cued)
                         with timing.span('mixerArm'):
                             prepare_current(self.mixer.arm,client,active,incoming,next_recipe)
+                    observed_at = time.monotonic()
                     fresh = read_deck_clocks()
                     outgoing, cued = copilot_commands.playing_pair({**candidate, 'order': tracks, 'telemetry': fresh})
                     if not confirm_tail_body(cued):
                         return None
+                    ramp = self.tempo_ramp
+                    if (opening_successor_eligible(queued,next_track['id'])
+                            and ramp and ramp.row and ramp.done and not ramp.observed_flat
+                            and not ramp.row['durationBeats'] and not prepared['analysis'].get('tempoTargets')
+                            and abs(outgoing['bpm']-ramp.row['toBpm']) > .2):
+                        # The opener can refine its native grid during a slow
+                        # successor load. Settle it while the solo owner still
+                        # holds, then match only the exact paused successor.
+                        with timing.span('tempoRealign'):
+                            fresh,outgoing,cued = self.realign_solo_opening_successor(client,ramp,fresh,observed_at,
+                                next_track,candidate_plan['selections'][index+1],incoming_target,prepared_cue,
+                                require_successor_revision)
                     next_window = choose_exit(outgoing)
                     if cue_witness:
                         require_recovered_cue(cued)
@@ -6620,8 +6719,13 @@ class DJSession:
                                 tracks=[next_track if row['id']==next_track['id'] else row for row in live['tracks']])
                         else:
                             live.update(tracks=tracks, prepared=prepared)
+                    record_opening_successor = (len(self.state['order'])==1 and
+                        opening_successor_eligible(self.state['queuedUpdate'],next_track['id']))
                     with timing.span('queueAdoption'):
                         revised = self.adopt_queue(index, expected_revision=queued['id'])
+                    if revised and record_opening_successor:
+                        opening_successor_owner = (self.timed_play_retry_scope(),self._transport_generation,
+                                                   {'beat':cued['beatPosition'],'position':cued['position']})
                 if not revised:
                     return None
                 if self.mixer:
@@ -6964,7 +7068,28 @@ class DJSession:
                                     target=tempo_row['toBpm']
                                 else:
                                     interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor) if entry_cadence else None
-                                    t,window=self.recover_flat_tempo_handoff(client,ramp,t,window,interval,elapsed_loop_seconds)
+                                    if (opening_successor_owner is not None and not final and index==0
+                                            and abs(current['bpm']-next_deck['bpm']) > .15):
+                                        def require_committed_successor():
+                                            if ((self.timed_play_retry_scope(),self._transport_generation)!=opening_successor_owner[:2]
+                                                    or not self.owns_timed_play_window(opening_successor_owner[0][0],(active,incoming))
+                                                    or self.tempo_ramp is not ramp
+                                                    or not opening_successor_eligible(self.state.get('queuedUpdate') or {},expected['id'])):
+                                                raise tempo_planner.FlatTempoChanged()
+
+                                        self.mixer.validate_armed(client,check_stems=False)
+                                        t,current,_ = self.realign_solo_opening_successor(client,ramp,t,observed_at,
+                                            expected,planned['selections'][index+1],planned['tempoSchedule'][index+1]['fromBpm'],
+                                            opening_successor_owner[2],require_committed_successor,committed=True)
+                                        window = copilot_commands.retime(self.snapshot(),current,window['fadeBeats'],
+                                            entry_interval=interval,actual_entry=window,elapsed_loop_seconds=elapsed_loop_seconds,
+                                            minimum_exit_beat=goal,latest_beat=goal+min(16,current['bpm']*8/60),allow_bar_shift=True)
+                                        with self.lock:
+                                            require_committed_successor()
+                                            self.update(timing=dict(window),targetBeat=window['mixAtBeat'],
+                                                        segmentBeats=window['segmentBeats'],fadeBeats=window['fadeBeats'])
+                                    else:
+                                        t,window=self.recover_flat_tempo_handoff(client,ramp,t,window,interval,elapsed_loop_seconds)
                                     tempo_row=ramp.row
                                     target=tempo_row['toBpm']
                                     start_beat,goal=window['entryBeat'],window['mixAtBeat']

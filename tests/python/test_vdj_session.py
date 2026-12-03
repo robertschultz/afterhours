@@ -1538,6 +1538,19 @@ class SessionTests(unittest.TestCase):
             with self.subTest(readback=readback):
                 self.simulate_run(30,8,128,control='solo-flat-'+readback,background=True)
 
+    def test_solo_opening_tempo_step_during_successor_setup_preserves_the_paused_cue(self):
+        self.simulate_run(30,8,128,control='solo-flat-successor',background=True)
+
+    def test_solo_opening_tempo_step_after_cached_successor_adopts_uses_the_same_cue(self):
+        for change in ('','-cue','-manual-pitch'):
+            with self.subTest(change=change):
+                self.simulate_run(30,8,128,control='solo-flat-successor-adopted'+change,background=True)
+
+    def test_solo_opening_tempo_step_leaves_an_operator_cue_and_pitch_untouched(self):
+        for change in ('cue','pitch'):
+            with self.subTest(change=change):
+                self.simulate_run(30,8,128,control='solo-flat-successor-'+change,background=True)
+
     def test_recovered_pitch_write_is_native_guarded_if_pitch_link_changes_during_dispatch(self):
         from hyphy_engine.playback import Reading
         from hyphy_engine.virtualdj_playback import VirtualDJConnection
@@ -1567,9 +1580,12 @@ class SessionTests(unittest.TestCase):
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False,ordinary_mixer=False):
         """Deterministic peer simulation; this does not play or assess music."""
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
-        solo_drift = control in ('solo-flat-drift','solo-flat-borderline','solo-flat-transient')
+        solo_successor_drift = bool(control and control.startswith('solo-flat-successor'))
+        adopted_successor_drift = bool(control and control.startswith('solo-flat-successor-adopted'))
+        solo_drift = solo_successor_drift or control in ('solo-flat-drift','solo-flat-borderline','solo-flat-transient')
         settled_opening_bpm = {'solo-flat-borderline':154.805,'solo-flat-transient':155.}.get(control,154.725)
         solo_proof_reads = []
+        successor_step = []
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
         band_spare = control.removeprefix('band-fade-spare-') if control and control.startswith('band-fade-spare-') else None
@@ -1772,7 +1788,7 @@ class SessionTests(unittest.TestCase):
         scan_jobs=[]
         master=[selected_spare or 1];sync_sources=[]
         from hyphy_engine import deck_rotation
-        numbers=deck_rotation.FOUR if four or physical_band_layout else deck_rotation.TWO
+        numbers=deck_rotation.FOUR if four or physical_band_layout or solo_successor_drift else deck_rotation.TWO
         controls={n:{'eq_low_freq':.5,'eq_mid_freq':.5,'eq_high_freq':.5,'level':1,'stem Vocal':.5,'stem Instru':.5} for n in numbers}
         decks=[{'deck':n,'loaded':True,'playing':False,'id':'','bpm':155,'beatPosition':64,'phase':0,'level':.2,'sync':True} for n in numbers]
         changed_assignments = set()
@@ -1803,6 +1819,7 @@ class SessionTests(unittest.TestCase):
             supports_source_signal = control=='short-eq-source-loss' or loop_fallback or timed_retry=='bass-rescope'
             supports_continuous_loops = loop_fallback
             supports_pre_fader_signal = pre_fader
+            supports_guarded_pitch = solo_successor_drift
             def status(self):return {'automix':False,'decks':decks[:2]}
             def send(self,script):return send(self,script)
             def query(self,script,kind=None):return query(self,script,kind)
@@ -1908,16 +1925,23 @@ class SessionTests(unittest.TestCase):
             if flat_drift=='matched-background' and s.state['index']==3:
                 s.update(rollingQueue=None)  # End the finite witness after the staged queue adopts.
             if solo_drift and s.state['phase']=='playing':
-                if s.state['index']==0 and s.state.get('timing'):
+                if (s.state['index']==0 and s.state.get('timing')
+                        and (len(s.state['order'])>1 if adopted_successor_drift else not solo_successor_drift or loads)):
                     rate = settled_opening_bpm
-                    if (control!='solo-flat-drift' and len(s.state['order'])==1
+                    if (not solo_successor_drift and control!='solo-flat-drift' and len(s.state['order'])==1
                             and not kwargs.get('clock_only')):
                         rate = 154.795
                     decks[0]['bpm'] = rate
+                    if adopted_successor_drift and not successor_step:
+                        successor_step.append(now[0])
+                        if control.endswith('-cue'):
+                            decks[1]['beatPosition'] += .06
+                        elif control.endswith('-manual-pitch'):
+                            decks[1]['bpm'] = 155.08
                 elif s.state['index']==1:
                     s.update(rollingQueue=None)
                 for row in decks:
-                    rate = 155 if row['deck']==1 else row['bpm']
+                    rate = 155 if row['deck']==1 or solo_successor_drift else row['bpm']
                     row['position'] = row['beatPosition'] * 60 / rate
             if flat_drift and s.state['phase']=='playing' and s.state['index']==0 and s.state.get('timing'):
                 if not flat_observations:
@@ -2100,8 +2124,9 @@ class SessionTests(unittest.TestCase):
             return t
         def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False,measured_rearm=False,keep_loaded=False):
             if solo_drift:
+                initial_bpm = 155 if solo_successor_drift else settled_opening_bpm
                 self.assertEqual((track['id'],deck,target,guarded_pitch),
-                                 ('1',2,settled_opening_bpm,control!='solo-flat-transient'))
+                                 ('1',2,initial_bpm,not solo_successor_drift and control!='solo-flat-transient'))
             if shorter_exit and track['id']=='2':
                 self.assertTrue(measured_rearm)
                 self.assertEqual(s._preparation_authority.first_successor_target,[2,1,'0',True])
@@ -2152,6 +2177,8 @@ class SessionTests(unittest.TestCase):
             if cue:self.assertEqual(cue['trackId'],track['id'])
             else:self.assertTrue(quick_insert)
             decks[deck-1].update(id=track['id'],bpm=target,playing=False,beatPosition=cue['entryBeat'] if cue else 64)
+            if solo_successor_drift:
+                decks[deck-1]['loaded'] = True
             if ordinary_metadata:
                 decks[deck-1].update(title=track['title'],artist=track.get('artist'))
             if overlap_failure:
@@ -2233,6 +2260,9 @@ class SessionTests(unittest.TestCase):
         def send(c,script):
             sent.append((script,now[0],copy.deepcopy(decks)))
             if script=='crossfader 0%':cross[0]=0
+            elif solo_successor_drift and script.startswith('pitch_lock ? nothing : deck 2 play ? nothing : deck 2 pitch '):
+                self.assertFalse(decks[1]['playing'])
+                decks[1]['bpm'] = pool[1]['bpm'] * float(script.split()[-1].rstrip('%')) / 100
             elif short_exit_settle and script=='deck 1 master_tempo on':pass
             elif short_exit_settle and script=='deck 1 goto_first_beat':
                 raise BridgeError('The fixture observed an unexpected Seek after the operator edit.')
@@ -2304,6 +2334,9 @@ class SessionTests(unittest.TestCase):
             if script=='automix' and solo_drift:
                 solo_proof_reads.append(now[0])
                 self.assertLessEqual(len(solo_proof_reads),12,'Solo tempo checks starved the rolling queue')
+                if control=='solo-flat-successor-cue' and len(solo_proof_reads)==2:
+                    decks[1]['beatPosition'] += .06
+                    decks[1]['position'] += .06*60/155
                 return False
             if script=='get_decks':
                 if rolling_rescue=='moved-cue-seek-during-adoption-read' and final_cue_frames and not physical_claims:
@@ -2345,6 +2378,7 @@ class SessionTests(unittest.TestCase):
                             (control=='stems-drop' and s.state['index']==0 and deck==2
                              and decks[0]['beatPosition']>=mix_at-9))
             if key=='get_beatpos':return decks[deck-1]['beatPosition']
+            if solo_successor_drift and key=='get_time elapsed absolute':return decks[deck-1]['position']*1000
             if later_timed_retry and key=='loop':
                 return deck==1 and (timed_retry=='later-loop' or (later_final_change=='loop' and bool(later_changed)))
             if later_timed_retry and key=='get_time elapsed absolute':
@@ -2523,7 +2557,8 @@ class SessionTests(unittest.TestCase):
                 return 111.3 if flat_drift=='pitch-limit' and flat_observations else pool[int(decks[deck-1]['id'])]['bpm']
             if key=='get_filepath':return decks[deck-1]['id']
             if key=='pitch_range':return .08
-            if key=='pitch' and solo_drift and deck==1:return .5
+            if key=='pitch' and solo_drift and deck==1:return .502 if control=='solo-flat-successor-pitch' else .5
+            if key=='is_fluid' and solo_successor_drift:return deck==1
             if key=='loop' and solo_drift:return False
             if key=='pitch':return .5+(decks[deck-1]['bpm']/pool[int(decks[deck-1]['id'])]['bpm']-1)/.16
             if (bass_retry in ('low-timeout','low-late') and bass_retry_waits and not bass_read_cutoffs
@@ -3136,12 +3171,38 @@ class SessionTests(unittest.TestCase):
                     return decks[deck-1]['id'] if field=='recording_id' else original_read(client,field,deck,argument)
 
                 s.update(order=pool[:1],index=-1,analysis=None,executionPlan=None,aiReview=None)
+                rejected_solo = {
+                    'solo-flat-successor-cue':'paused cue changed',
+                    'solo-flat-successor-pitch':'Tempo changed outside the prepared route',
+                    'solo-flat-successor-adopted-cue':'paused cue changed',
+                    'solo-flat-successor-adopted-manual-pitch':'paused successor tempo changed',
+                }.get(control)
                 with (patch('hyphy_engine.opening_playback.start_and_prepare',side_effect=open_solo),
                       patch.object(s,'read',side_effect=read)):
-                    s.start(immediate=True,rolling_queue=True,startup_id='a'*32,_single_rolling_opener=True)
+                    if rejected_solo:
+                        with self.assertRaisesRegex(BridgeError,rejected_solo):
+                            s.start(immediate=True,rolling_queue=True,startup_id='a'*32,_single_rolling_opener=True)
+                    else:
+                        s.start(immediate=True,rolling_queue=True,startup_id='a'*32,_single_rolling_opener=True)
                 state = s.snapshot()
                 self.assertTrue(scan_jobs)
                 self.assertEqual([row['id'] for row in scan_jobs[0].tracks],['1'])
+                pitch_writes = [cmd for cmd,_,_ in sent if re.search(r'deck [12] pitch ',cmd)]
+                if rejected_solo:
+                    self.assertEqual(pitch_writes,[])
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertFalse(decks[1]['playing'])
+                    self.assertEqual(sync_sources,[])
+                    self.assertEqual([row['id'] for row in state['order']],['0','1'] if adopted_successor_drift else ['0'])
+                    if control.endswith('-manual-pitch'):
+                        self.assertEqual(decks[1]['bpm'],155.08)
+                    return
+                if solo_successor_drift:
+                    pitch, = pitch_writes
+                    self.assertTrue(pitch.startswith('pitch_lock ? nothing : deck 2 play ? nothing : '))
+                    events = [event['kind'] for event in state['events']]
+                    aligned,adopted = events.index('tempo-aligned'),events.index('queue-applied')
+                    self.assertLess(adopted,aligned) if adopted_successor_drift else self.assertLess(aligned,adopted)
                 self.assertEqual([(row['from'],row['to']) for row in state['transitions']],[('0','1')])
                 self.assertEqual(state['transitions'][0]['tempoPlan']['toBpm'],settled_opening_bpm)
                 self.assertEqual(state['executionPlan']['tempoSchedule'][0]['toBpm'],155)

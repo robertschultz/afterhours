@@ -1401,6 +1401,104 @@ class SessionTests(unittest.TestCase):
                 self.simulate_run(30,8,128,bpms=[120]*4,control='flat-drift-'+evidence,
                                   background=evidence=='matched-background')
 
+    def test_solo_opening_tempo_recovery_requires_native_settlement_and_current_authority(self):
+        from hyphy_engine.tempo_planner import FlatTempoChanged, TempoRamp
+
+        cases = ('settled','transient','unstable','pitch','linked','automix','spare','wrong-side',
+                 'changed-cue','seek','stalled','native-mismatch','too-large','no-runway','revoked','operator')
+        for case in cases:
+            with self.subTest(case=case):
+                session = DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                session.mixer = Mock()
+                session.pair_decks = (1,2)
+                track = {'id':'opened'}
+                target = 127.46811676
+                settled = 127.19335175
+                row = {'toBpm':target,'fromBpm':target,'startOffsetBeats':4,'durationBeats':0}
+                applied = {'id':'sole-opening-plan','applied':True,'orderIds':[track['id']],'tempoSchedule':[row]}
+                analysis = {'tracks':[{'id':track['id'],'duration':200,
+                    'cueCandidates':[{'exitBeat':230,'endBeat':260,'maxBlendBeats':16,'replayVerified':True}]}]}
+                session.update(active=True,phase='playing',index=0,order=[track],executionPlan=applied,
+                               analysis=analysis,startedAt=99.0,rollingQueue={'status':'ready'},
+                               startup={'id':'operator-request','status':'ready','deck':1,'openingId':track['id'],'playingAt':99.0},
+                               queuedUpdate={'id':'current-draft','status':'analyzing',
+                                             'source':'operator' if case=='operator' else 'planner'})
+                ramp = session.tempo_ramp = TempoRamp(Mock(),Mock())
+                ramp.arm(track,1,row,0)
+                clock = [100.]
+                observations = []
+
+                def frame(bpm,elapsed=0,paused='existing'):
+                    return {'decks':[
+                        {'deck':1,'id':track['id'],'loaded':True,'playing':True,
+                         'bpm':bpm,'position':45+elapsed,'beatPosition':96+elapsed*settled/60},
+                        {'deck':2,'id':paused,'loaded':True,'playing':False}],
+                        'sampledAt':clock[0],'crossfader':0}
+
+                def telemetry(_client, *, clock_only):
+                    self.assertTrue(clock_only)
+                    observations.append(clock[0])
+                    second = len(observations)==2
+                    bpm = { 'transient':target, 'too-large':127.081,
+                            'unstable':settled + (.08 if second else 0)}.get(case,settled)
+                    elapsed = (0 if case=='stalled' else clock[0]-99.97) + (8 if case=='seek' and second else 0)
+                    if case=='revoked' and second:
+                        session._transport_generation += 1
+                    return frame(bpm,elapsed,'operator-cue' if case=='changed-cue' and second else 'existing')
+
+                def read(_client, field, deck=None, argument=None):
+                    if field=='playing':
+                        return deck==1 or (case=='spare' and deck==3 and len(observations)==2)
+                    return {'deck_count':4,'automix':case=='automix','crossfader':0,
+                            'crossfader_side':case!='wrong-side','recording_id':track['id'],
+                            'original_bpm':target if case in ('transient','native-mismatch') else 127.081
+                                if case=='too-large' else settled+(.08 if case=='unstable' and len(observations)==2 else 0),
+                            'pitch_slider':.52 if case=='pitch' else .49999997,
+                            'linked_pitch':case=='linked','loop_active':False}[field]
+
+                def wait(seconds):
+                    clock[0] += seconds
+
+                client = Mock()
+                client.native_deadline.side_effect = lambda _:nullcontext()
+                if case=='no-runway':
+                    analysis['tracks'][0]['cueCandidates'].clear()
+                with (patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:clock[0]),
+                      patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:clock[0]),
+                      patch.object(session,'telemetry',side_effect=telemetry),patch.object(session,'read',side_effect=read),
+                      patch.object(session,'execute') as execute,patch.object(session,'sleep',side_effect=wait)):
+                    initial = frame(settled)
+                    with self.assertRaises(FlatTempoChanged):
+                        ramp.tick(client,initial['decks'][0],initial['decks'][1])
+                    if case not in ('settled','transient'):
+                        with self.assertRaises(FlatTempoChanged):
+                            session.recover_solo_opening_tempo(client,ramp,initial,99.97)
+                        self.assertFalse(ramp.observed_flat)
+                    else:
+                        result, sampled_at = session.recover_solo_opening_tempo(client,ramp,initial,99.97)
+                        self.assertEqual(len(observations),2)
+                        self.assertEqual(sampled_at,observations[-1])
+                        if case=='settled':
+                            self.assertEqual(ramp.observed_tempo_for_flat_row(row),settled)
+                            self.assertEqual(session.state['tempoControl']['basis'],'verified-solo-opening-tempo')
+                            self.assertEqual(session.state['events'][-1]['stage'],'solo-opening-tempo-settled')
+                            with self.assertRaises(FlatTempoChanged):
+                                session.recover_solo_opening_tempo(client,ramp,result,clock[0])
+                            self.assertEqual(len(observations),2)
+                        else:
+                            self.assertFalse(ramp.observed_flat)
+                            self.assertEqual(ramp.tick(client,result['decks'][0],result['decks'][1])['targetBpm'],target)
+                    execute.assert_not_called()
+                ramp.send.assert_not_called()
+                self.assertEqual(session.state['executionPlan'],applied)
+                self.assertEqual(session.state['queuedUpdate']['id'],'current-draft')
+
+    def test_solo_opening_settles_and_passes_native_tempo_to_the_first_handoff(self):
+        for readback in ('drift','borderline','transient'):
+            with self.subTest(readback=readback):
+                self.simulate_run(30,8,128,control='solo-flat-'+readback,background=True)
+
     def test_recovered_pitch_write_is_native_guarded_if_pitch_link_changes_during_dispatch(self):
         from hyphy_engine.playback import Reading
         from hyphy_engine.virtualdj_playback import VirtualDJConnection
@@ -1430,6 +1528,9 @@ class SessionTests(unittest.TestCase):
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False,ordinary_mixer=False):
         """Deterministic peer simulation; this does not play or assess music."""
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
+        solo_drift = control in ('solo-flat-drift','solo-flat-borderline','solo-flat-transient')
+        settled_opening_bpm = {'solo-flat-borderline':154.805,'solo-flat-transient':155.}.get(control,154.725)
+        solo_proof_reads = []
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
         band_fade = control in ('band-fade','band-fade-silent')
@@ -1746,6 +1847,18 @@ class SessionTests(unittest.TestCase):
                 overlap_failed.append(now[0])
             if flat_drift=='matched-background' and s.state['index']==3:
                 s.update(rollingQueue=None)  # End the finite witness after the staged queue adopts.
+            if solo_drift and s.state['phase']=='playing':
+                if s.state['index']==0 and s.state.get('timing'):
+                    rate = settled_opening_bpm
+                    if (control!='solo-flat-drift' and len(s.state['order'])==1
+                            and not kwargs.get('clock_only')):
+                        rate = 154.795
+                    decks[0]['bpm'] = rate
+                elif s.state['index']==1:
+                    s.update(rollingQueue=None)
+                for row in decks:
+                    rate = 155 if row['deck']==1 else row['bpm']
+                    row['position'] = row['beatPosition'] * 60 / rate
             if flat_drift and s.state['phase']=='playing' and s.state['index']==0 and s.state.get('timing'):
                 if not flat_observations:
                     decks[0]['bpm']=120.4
@@ -1888,6 +2001,9 @@ class SessionTests(unittest.TestCase):
                 insertions.append('3')
             if background and not revised[0] and s.state['phase']=='playing':
                 revised[0]=True;ids=['0','1','2','3']
+                if solo_drift:
+                    s.revise_queue(ids[:2],source='planner')
+                    return t
                 if tail:
                     if tail!='missing':
                         s.revise_queue(ids[:3],source='planner')
@@ -1920,6 +2036,9 @@ class SessionTests(unittest.TestCase):
                     s.state['queuedUpdate']['timedScope']=timed_catalog_scope(s.state,s.folder)
             return t
         def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False,measured_rearm=False,keep_loaded=False):
+            if solo_drift:
+                self.assertEqual((track['id'],deck,target,guarded_pitch),
+                                 ('1',2,settled_opening_bpm,control!='solo-flat-transient'))
             if shorter_exit and track['id']=='2':
                 self.assertTrue(measured_rearm)
                 self.assertEqual(s._preparation_authority.first_successor_target,[2,1,'0',True])
@@ -2117,6 +2236,10 @@ class SessionTests(unittest.TestCase):
                     head,amount=command.rsplit(' ',1);_,deck,key=head.split(maxsplit=2)
                     controls[int(deck)][key]=float(amount.rstrip('%'))/100
         def query(c,script,kind=None):
+            if script=='automix' and solo_drift:
+                solo_proof_reads.append(now[0])
+                self.assertLessEqual(len(solo_proof_reads),12,'Solo tempo checks starved the rolling queue')
+                return False
             if script=='get_decks':
                 if rolling_rescue=='moved-cue-seek-during-adoption-read' and final_cue_frames and not physical_claims:
                     seek_prepared_cue(1)
@@ -2283,9 +2406,13 @@ class SessionTests(unittest.TestCase):
             if key=='loaded':return decks[deck-1]['loaded']
             if key=='deck_has_error':return decks[deck-1].get('error',False)
             if key=='get_bpm absolute':
+                if solo_drift and deck==1:
+                    return 154.800 if control=='solo-flat-borderline' else settled_opening_bpm
                 return 111.3 if flat_drift=='pitch-limit' and flat_observations else pool[int(decks[deck-1]['id'])]['bpm']
             if key=='get_filepath':return decks[deck-1]['id']
             if key=='pitch_range':return .08
+            if key=='pitch' and solo_drift and deck==1:return .5
+            if key=='loop' and solo_drift:return False
             if key=='pitch':return .5+(decks[deck-1]['bpm']/pool[int(decks[deck-1]['id'])]['bpm']-1)/.16
             if (bass_retry in ('low-timeout','low-late') and bass_retry_waits and not bass_read_cutoffs
                     and deck==1 and key=='eq_low_freq' and 'in_low' not in s.mixer.done):
@@ -2304,6 +2431,8 @@ class SessionTests(unittest.TestCase):
             def __init__(self,session,revision,tracks,cache):
                 self.revision=revision;self.tracks=tracks;self.cache={};self.done=False;self.error=None
                 self.result=copy.deepcopy(full_report['tracks'][3 if changed_preload else 2:])
+                if solo_drift:
+                    self.result = copy.deepcopy(full_report['tracks'][1:2])
                 scan_jobs.append(self)
                 if metadata_recheck or shorter_exit:
                     wanted = {track['id'] for track in tracks}
@@ -2319,6 +2448,9 @@ class SessionTests(unittest.TestCase):
             def invalidate_cached_recording(self, track_id):
                 self.cache.pop(track_id,None)
             def step(self,c,slack):
+                if solo_drift:
+                    self.done = slack >= 16
+                    return
                 current = s.state.get('queuedUpdate') or {}
                 if takeover_during_scan and current.get('metadataRecheckId')=='2' and not physical_claims:
                     physical_claims.append(len(sent))
@@ -2861,6 +2993,49 @@ class SessionTests(unittest.TestCase):
                 controls[2].update(eq_low_freq=.5,eq_mid_freq=.5)
                 from hyphy_engine.vdj_mixing import TransitionMixer
                 TransitionMixer(s.q,s.send).preflight(Peer())
+                return
+            elif solo_drift:
+                from hyphy_engine.opening_playback import measured_plan
+                from hyphy_engine.vdj_mixing import TransitionMixer
+
+                def open_solo(session,client,order,*,startup_id,opening_variety,single,rolling):
+                    self.assertTrue(single and rolling)
+                    self.assertEqual([row['id'] for row in order],['0'])
+                    first = decks[0]
+                    selected = full_report['tracks'][0]['cueCandidates'][0]
+                    first.update(id='0',beatPosition=selected['entryBeat'],position=selected['entrySeconds'])
+                    decks[1].update(loaded=False,id=None)
+                    startup = {'id':startup_id,'status':'ready','deck':1,'openingId':'0','playingAt':now[0],
+                               'entryBeat':first['beatPosition'],'entrySeconds':first['position'],'targetBpm':155}
+                    prepared = measured_plan({**session.snapshot(),'startup':startup},order,
+                                             full_report['tracks'][:1],first,lead_seconds=0)
+                    prepared['executionPlan']['applied'] = True
+                    session.mixer = TransitionMixer(session.q,session.send)
+                    session.mixer.preflight(client)
+                    first['playing'] = True
+                    session.update(**prepared,phase='playing',index=0,startedAt=now[0],startup=startup)
+                    reading = telemetry(client)
+                    window = cue_planner.execution_window(prepared['executionPlan']['selections'][0],
+                                                          first['beatPosition'],0,final=True)
+                    return order,prepared['executionPlan'],reading,window
+
+                original_read = s.read
+                def read(client,field,deck=None,argument=None):
+                    return decks[deck-1]['id'] if field=='recording_id' else original_read(client,field,deck,argument)
+
+                s.update(order=pool[:1],index=-1,analysis=None,executionPlan=None,aiReview=None)
+                with (patch('hyphy_engine.opening_playback.start_and_prepare',side_effect=open_solo),
+                      patch.object(s,'read',side_effect=read)):
+                    s.start(immediate=True,rolling_queue=True,startup_id='a'*32,_single_rolling_opener=True)
+                state = s.snapshot()
+                self.assertTrue(scan_jobs)
+                self.assertEqual([row['id'] for row in scan_jobs[0].tracks],['1'])
+                self.assertEqual([(row['from'],row['to']) for row in state['transitions']],[('0','1')])
+                self.assertEqual(state['transitions'][0]['tempoPlan']['toBpm'],settled_opening_bpm)
+                self.assertEqual(state['executionPlan']['tempoSchedule'][0]['toBpm'],155)
+                settlements = [event for event in state['events'] if event.get('stage')=='solo-opening-tempo-settled']
+                self.assertEqual(len(settlements),int(control!='solo-flat-transient'))
+                self.assertFalse(any('deck 1 pitch' in command for command,_,_ in sent))
                 return
             elif flat_drift:
                 from hyphy_engine.tempo_planner import FlatTempoChanged

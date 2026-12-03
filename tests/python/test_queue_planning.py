@@ -1691,6 +1691,36 @@ class QueuePlanningTests(unittest.TestCase):
                             executionPlan={'id':'measured', 'applied':True, 'targetBpm':124, 'tempoSchedule':route})
         return order, edition, distinct, route
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_ordinary_measured_refill_uses_whole_set_artist_exposure(self):
+        session = self.session
+        frequent = 'Familiar Artist'
+        order = [catalog_track(f'exposure-{index}', f'Record {index}', frequent if index in {0, 2, 4}
+                               else f'Artist {index}') for index in range(10)]
+        popular = catalog_track('exposure-popular', 'One more from a familiar artist', frequent)
+        fresh = catalog_track('exposure-fresh', 'A new artist', 'Independent Artist', bpm=126)
+        incompatible = {**fresh, 'camelot':'11B'}
+        route = tempo_planner.estimate(order, seconds=60)
+        curator = HyphyCuratorRefill(enabled=True)
+        roller = RollingQueue(curator)
+        if roller.artist_concentration is None:
+            self.skipTest('installed Curator predates the whole-set signal')
+
+        for available, expected in (([popular, fresh], fresh), ([popular], popular),
+                                    ([popular, incompatible], popular)):
+            with self.subTest(available=len(available), expected=expected['artist']):
+                session.update(candidates=[*order, *available], order=order, index=7, active=True,
+                               phase='playing', startedAt=1, secondsPerTrack=60, mixStyle='phrase',
+                               rollingQueue={'status':'ready'}, queuedUpdate=None,
+                               executionPlan={'id':'measured','applied':True,'targetBpm':125,'tempoSchedule':route})
+                with patch.object(curator, 'related_artists', return_value=()), \
+                     patch.object(curator, 'hints', return_value=()):
+                    roller.tick(session, 35)
+                draft = session.state['queuedUpdate']
+                self.assertEqual(draft['rollingTrackId'], expected['id'])
+                self.assertEqual(draft['protectedIds'], [row['id'] for row in order[:9]])
+                self.assertEqual(session.state['order'], order)
+
     def test_rolling_refill_after_256_heard_tracks_validates_only_the_tempo_suffix(self):
         for heard in (256,257,720):
             with self.subTest(heard=heard):
@@ -6022,6 +6052,32 @@ class QueuePlanningTests(unittest.TestCase):
         self.assertEqual(draft['protectedIds'],[native[key]['id'] for key in ('a','b')])
         proof=next(event['musicEvidence'] for event in self.session.state['events'] if 'musicEvidence' in event)
         self.assertEqual(proof['recentCreditOverlap'],[])
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_timed_native_refill_prefers_less_exposed_artist_without_requiring_it(self):
+        labels = 'abcdefghij'
+        frequent = 'Familiar Artist'
+        rows = [{**track(key),'artist':frequent if key in 'ace' else f'Artist {key}'} for key in labels]
+        rows.extend(({**track('popular'),'artist':frequent}, {**track('fresh'),'artist':'Independent Artist'}))
+        native = self.timed_set(labels,rows=rows,seen=('popular','fresh'),index=len(labels)-1)
+        prefix = [native[key]['id'] for key in labels]
+        popular, fresh = native['popular'], native['fresh']
+        roller = RollingQueue(HyphyCuratorRefill(enabled=True))
+        if roller.artist_concentration is None:
+            self.skipTest('installed Curator predates the whole-set signal')
+
+        for candidates, expected in (([popular,fresh],fresh), ([popular],popular)):
+            with self.subTest(available=len(candidates)):
+                self.session.update(queuedUpdate=None)
+                with patch('hyphy_engine.rolling_queue.rank_candidates',
+                           return_value=(candidates,{row['id']:{} for row in candidates})):
+                    roller.tick(self.session,20)
+                draft = self.session.state['queuedUpdate']
+                self.assertEqual(draft['rollingTrackId'],expected['id'])
+                self.assertEqual(draft['protectedIds'],prefix)
+                proof = next(event['musicEvidence'] for event in reversed(self.session.state['events']) if 'musicEvidence' in event)
+                self.assertEqual(proof['recentCreditOverlap'],[])
+                self.assertEqual(proof['wholeSetArtistPenalty']>0,expected is popular)
 
     def test_timed_alternating_artists_give_exact_related_supply_one_bounded_opportunity(self):
         for outcome in ('exact','related','expired','existing-exact','owned-recent-exact','owned-recent-related','owned-recent-unresolved',

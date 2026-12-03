@@ -1,5 +1,6 @@
 """Optional background discovery for the native rolling queue."""
 
+from collections import Counter
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -437,6 +438,17 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
                  for row in plan.selections[len(order):])
 
 
+def curator_artist_concentration():
+    """Find the optional whole-set ranking signal at the Curator boundary."""
+    try:
+        from hyphy_curator import curation
+    except ModuleNotFoundError as error:
+        if error.name != 'hyphy_curator':
+            raise
+        return None
+    return getattr(curation,'artist_concentration_penalty',None)
+
+
 def propose_native_genre(order, genres, *, folder, tempo, max_shift, candidates=(), crate=None,
                          excluded=(), unavailable_ids=(), constraints=PlaybackConstraints()):
     """Offer same-genre native observations as bounded search leads."""
@@ -470,8 +482,11 @@ def propose_native_genre(order, genres, *, folder, tempo, max_shift, candidates=
         records = tuple(replace(track,genres=tuple(dict.fromkeys(
             evidence for tag in track.genres for evidence in rolling_native_genre_tags(brief.genres,tag))))
             for track in records if track.ref[0] == source)
+    concentration = curator_artist_concentration()
+    appearances = Counter(name for row in order for name in credit(row.get('artist'))) if concentration else None
     ranked = sorted((track for track in records if eligible(track)), key=lambda track: (
         not camelot_compatible(order[-1].get('camelot'), track.camelot),
+        concentration(appearances, credit(', '.join(track.artists)), len(order)) if concentration else 0,
         abs(track.bpm - tempo) if valid_bpm(tempo) else 0,
     ))
     return tuple({'artist':', '.join(track.artists), 'title':track.title, 'version':track.version,

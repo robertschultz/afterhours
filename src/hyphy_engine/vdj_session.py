@@ -7810,7 +7810,8 @@ class DJSession:
                                        for deck in physical_decks if deck not in (active,incoming))
                                 or not all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck)))
                                            for deck in (active,incoming))
-                                or abs(number(self.read(client,'crossfader'),0,1)-fader)>(.001 if endpoint_retry else .005)):
+                                or (fader is not None and abs(number(self.read(client,'crossfader'),0,1)-fader)
+                                    > (.001 if endpoint_retry else .005))):
                             raise MixerControlChanged('The playing pair or crossfader changed during the short EQ handoff.')
 
                     def read_short_phase(deck):
@@ -8033,6 +8034,39 @@ class DJSession:
                                     final_clocks = clocks
                                     final_dispatch_clock = time.monotonic()
 
+                    def observe_final_overlap(stage, fader, cutoff):
+                        """Read two routed levels inside the time already reserved for the next poll."""
+                        with short_budget(cutoff):
+                            if not (self.matches_recording(client,track,active)
+                                    and self.matches_recording(client,expected,incoming)):
+                                return None
+                            sampled_at = time.time()
+                            outgoing_level = number(self.read(client,'signal_level',active),0,1)
+                            incoming_level = number(self.read(client,'signal_level',incoming),0,1)
+                            if (not as_bool(self.read(client,'internal_mixer'))
+                                    or any(as_bool(self.read(client,field)) for field in ('automix','eq_bypassed','mixer_bypassed'))
+                                    or any(as_bool(self.read(client,'load_error',deck)) for deck in (active,incoming))):
+                                return None
+                            beat = number(self.read(client,'beat_position',active),-10000,100000)
+                            prove_pair(None,require_master=False,check_roster=True)
+                            after_fader = number(self.read(client,'crossfader'),0,1)
+                        if not self.lock.acquire(blocking=False):
+                            return None
+                        try:
+                            require_short_retry_scope('final routed overlap')
+                            if time.monotonic()>=cutoff:
+                                return None
+                        finally:
+                            self.lock.release()
+                        direction = stage['end']-stage['hold']
+                        if (not .05<after_fader<.95 or (after_fader-fader)*direction<0
+                                or not stage['finalStartBeat']<beat<stage['finalStartBeat']+SHORT_EQ_FINAL_BEATS):
+                            return None
+                        return {'outgoingDeck':active,'incomingDeck':incoming,'outgoingId':track['id'],
+                                'incomingId':expected['id'],'meter':'signal_level','outgoingLevel':outgoing_level,
+                                'incomingLevel':incoming_level,'faderBefore':fader,'crossfader':after_fader,
+                                'outgoingBeat':beat,'sampledAt':sampled_at,'readCompletedAt':time.time()}
+
                     def await_short_endpoint():
                         """Observe the issued tail without replaying or changing any control."""
                         stage = self.handoff.short_fade
@@ -8042,6 +8076,8 @@ class DJSession:
                         finish_by = min(deadline,settle_by+.5)
                         stage['endpointReadRetries'] = 0
                         stage['outgoingTreble'] = {'status':'unverified'}
+                        stage['finalOverlapSamples'] = []
+                        overlap_attempted = set()
                         treble_attempted = False
                         retry_master = None
                         while time.monotonic()<finish_by:
@@ -8100,6 +8136,8 @@ class DJSession:
                                 continue  # Restart the complete read-only proof on fresh clocks.
                             if at_endpoint:
                                 return proof, cutoff, retry_master
+                            next_poll = min(settle_by,time.monotonic()+.08)
+                            sampled_overlap = False
                             # One read within the still-audible fade, bracketed by
                             # actual fader readback in the intended direction.
                             travel = (fader-stage['hold'])/(endpoint-stage['hold'])
@@ -8120,10 +8158,24 @@ class DJSession:
                                                 'status':'verified' if treble <= SHORT_EQ_TREBLE_MAX else 'above-target',
                                                 'deck':active,'value':treble,'crossfader':after_fader,'sampledAt':time.time(),
                                             }
+                            if callable(native_budget) and .05<fader<.95:
+                                overlap_cutoff = min(next_poll-.005,time.monotonic()+.055,arrival-.08)
+                                for point, (low,high) in enumerate(((.18,.36),(.40,.64))):
+                                    if point in overlap_attempted or not low<=travel<=high or time.monotonic()>=overlap_cutoff:
+                                        continue
+                                    overlap_attempted.add(point)
+                                    sampled_overlap = True
+                                    try:
+                                        sample = observe_final_overlap(stage,fader,overlap_cutoff)
+                                    except (BridgeError,OSError,ValueError):
+                                        continue  # Keep incomplete evidence out of the verified receipt.
+                                    if sample is not None:
+                                        stage['finalOverlapSamples'].append(sample)
                             remaining = settle_by-time.monotonic()
                             if remaining<=0:
                                 raise MixerControlChanged('The short crossfade did not reach its verified endpoint. No outgoing Pause was sent.')
-                            self.sleep(min(.08,remaining))
+                            sleep_for = max(0,next_poll-time.monotonic()) if sampled_overlap else .08
+                            self.sleep(min(sleep_for,remaining))
                         raise BridgeError('Short crossfade endpoint readback timed out during playback. No outgoing Pause was sent.')
 
                     def record_short_hold(exc, samples=()):

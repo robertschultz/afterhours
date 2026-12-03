@@ -1251,6 +1251,14 @@ class SessionTests(unittest.TestCase):
     def test_short_eq_fade_waits_for_confirmed_frequency_controls(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq')
 
+    def test_short_eq_final_overlap_captures_both_routed_decks_in_both_directions(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-final-meter-verified')
+
+    def test_short_eq_final_overlap_omits_unverified_samples_without_delaying_pause(self):
+        for fault in ('meter-timeout','foreign-recording','mixer-bypassed'):
+            with self.subTest(fault=fault):
+                self.simulate_run(30,8,128,bpms=[120]*4,control=f'short-eq-final-meter-{fault}')
+
     def test_measured_band_fade_can_release_and_pause_both_ways(self):
         self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade')
 
@@ -1728,6 +1736,9 @@ class SessionTests(unittest.TestCase):
         endpoint_retry = (control.removeprefix('short-eq-endpoint-recheck-')
                           if short_eq and control.startswith('short-eq-endpoint-recheck-') else None)
         endpoint_meter_reads = []
+        final_meter_case = (control.removeprefix('short-eq-final-meter-')
+                            if short_eq and control.startswith('short-eq-final-meter-') else None)
+        final_meter_cutoffs = []
         deferred_worker = []
         bass_read_cutoffs = []
         first_bass_cutoffs = []
@@ -2519,6 +2530,7 @@ class SessionTests(unittest.TestCase):
                 return 4 if physical_takeover else len(decks)
             if script=='automix' and moved_cue:
                 return bool(physical_claims) and rolling_rescue=='moved-cue-automix-during-scan'
+            if script=='automix':return False
             if script in ('deck 3 play','deck 4 play') and physical_takeover:
                 return script=='deck 3 play' and bool(physical_claims) and 'spare' in rolling_rescue
             if (band_spare=='pause-readback' and script=='deck 1 play' and not band_spare_started
@@ -2558,8 +2570,13 @@ class SessionTests(unittest.TestCase):
                 return cross[0]
             if script=='mixermode':return True
             if script=='pitch_lock':return flat_drift=='linked' and len(flat_observations)>1
-            if script in ('fake_eq','fake_mixer'):return False
+            if script in ('fake_eq','fake_mixer'):
+                return (script=='fake_mixer' and final_meter_case=='mixer-bypassed' and bool(native_deadlines)
+                        and bool(final_meter_cutoffs) and native_deadlines[-1]==final_meter_cutoffs[-1])
             _,deck,key=script.split(maxsplit=2);deck=int(deck)
+            if (key=='get_filepath' and final_meter_case=='foreign-recording' and native_deadlines
+                    and final_meter_cutoffs and native_deadlines[-1]==final_meter_cutoffs[-1]):
+                return 'foreign-fixture-recording'
             if key=='masterdeck':
                 if endpoint_retry=='foreign-after-roles' and deck==2 and len(endpoint_meter_reads)==2:
                     decks[0]['id']='3'
@@ -2604,6 +2621,16 @@ class SessionTests(unittest.TestCase):
                     return (position%1)/4
                 return decks[deck-1]['phase']/4
             if key=='get_vu_meter':
+                if final_meter_case and s.handoff and (stage := s.handoff.short_fade) and stage['phase']=='finishing':
+                    travel = (cross[0]-stage['hold'])/(stage['end']-stage['hold'])
+                    if 0<travel<.67 and native_deadlines and native_deadlines[-1]<=now[0]+.056:
+                        cutoff = native_deadlines[-1]
+                        final_meter_cutoffs.append(cutoff)
+                        if final_meter_case=='meter-timeout':
+                            from hyphy_engine.dj_bridge import BridgeDeadlineReached
+                            sleep(cutoff-now[0])
+                            raise BridgeDeadlineReached('Optional routed meter missed its slot.')
+                        return .024 if deck==s.mixer.outgoing else .08
                 if band_receipt=='late-sample' and band_receipt_changes and deck==2:
                     sleep(.26)
                 if endpoint_retry and deck==2 and endpoint_attempts and s.state['index']==0:
@@ -3622,7 +3649,7 @@ class SessionTests(unittest.TestCase):
                 if lead_late_mutation:
                     self.assertEqual(lead_probe_routed,[True])
                 return
-            elif short_eq and lead_retry is None and bass_retry!='transient' and treble_retry not in ('transient','mid-delayed') and endpoint_retry!='transient' and control not in ('short-eq','short-eq-treble-lag','short-eq-treble-unsettled',
+            elif short_eq and final_meter_case is None and lead_retry is None and bass_retry!='transient' and treble_retry not in ('transient','mid-delayed') and endpoint_retry!='transient' and control not in ('short-eq','short-eq-treble-lag','short-eq-treble-unsettled',
                                                'short-eq-treble-expired','short-eq-endpoint-timeout-once','short-eq-prefader-intro',
                                                'short-eq-final-runway-a','short-eq-final-runway-b'):
                 from hyphy_engine.playback import PlaybackError
@@ -4126,6 +4153,26 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue(.05<treble['crossfader']<.95)
                 self.assertGreater(treble['sampledAt'],stage['finalDispatchedAt'])
                 self.assertLess(treble['sampledAt'],row['completedAt'])
+            if final_meter_case:
+                valid = final_meter_case=='verified'
+                self.assertEqual(len(final_meter_cutoffs),6 if final_meter_case=='meter-timeout' else 12)
+                self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],
+                                 ['deck 1 pause','deck 2 pause','deck 1 pause','deck 2 pause'])
+                for row,(incoming,outgoing) in zip(transitions,sync_sources,strict=True):
+                    stage = row['shortFade']
+                    samples = stage['finalOverlapSamples']
+                    self.assertEqual(len(samples),2 if valid else 0)
+                    self.assertLessEqual(row['completedAt']-stage['finalDispatchedAt'],1.08)
+                    for sample in samples:
+                        self.assertEqual((sample['outgoingDeck'],sample['incomingDeck']),(outgoing,incoming))
+                        self.assertEqual((sample['outgoingId'],sample['incomingId']),(row['from'],row['to']))
+                        self.assertEqual((sample['meter'],sample['outgoingLevel'],sample['incomingLevel']),
+                                         ('signal_level',.024,.08))
+                        self.assertTrue(stage['finalDispatchedAt']<sample['sampledAt']<=sample['readCompletedAt']
+                                        <row['completedAt'])
+                        self.assertTrue(stage['finalStartBeat']<sample['outgoingBeat']<stage['finalStartBeat']+2)
+                        self.assertTrue(.05<sample['faderBefore']<.95 and .05<sample['crossfader']<.95)
+                    self.assertEqual(samples,sorted(samples,key=lambda sample:sample['outgoingBeat']))
             if final_runway:
                 self.assertEqual(len(final_runway_delay),1)
                 receipt = transitions[late_index]['shortFade']

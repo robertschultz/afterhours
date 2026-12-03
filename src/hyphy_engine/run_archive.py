@@ -54,6 +54,31 @@ def handoff_recording(interval, catalog):
     return row
 
 
+def cadence_selection(evidence):
+    """Copy a bounded timing decision from the verified playback receipt."""
+    timing = evidence.get('timing')
+    selection = timing.get('cadenceSelection') if isinstance(timing, dict) else None
+    if not isinstance(selection, dict):
+        return None
+    stage = selection.get('stage')
+    guard = selection.get('earliestExitGuard')
+    required = ('playheadBeat', 'targetBeat', 'leadMinimumBeat', 'earliestExitBeat', 'selectedExitBeat')
+    if (not isinstance(stage, str) or not re.fullmatch(r'[a-z-]{1,32}', stage)
+            or guard not in ('playhead-lead', 'explicit-minimum', 'tempo-settle')
+            or not all(finite(selection.get(key)) for key in required)):
+        return None
+    result = {'stage': stage, 'earliestExitGuard': guard, **{key: selection[key] for key in required}}
+    for key in ('explicitMinimumBeat', 'tempoMinimumBeat', 'latestExitBeat'):
+        if finite(selection.get(key)):
+            result[key] = selection[key]
+    for key in ('requestedEntryInterval', 'plannedEntryInterval', 'elapsedLoopSeconds'):
+        if finite(timing.get(key)):
+            result[key] = timing[key]
+    if finite(evidence.get('observedStartBeat')):
+        result['observedStartBeat'] = evidence['observedStartBeat']
+    return result
+
+
 def metadata(row):
     if not isinstance(row,dict) or not is_recording_id(row.get('id')):return None
     result={'id':row['id'],'title':str(row.get('title') or 'Untitled recording')[:300],
@@ -298,9 +323,12 @@ class RunArchive:
             identifier=hashlib.sha256(key.encode()).hexdigest()[:24]
             if any(row['id']==identifier for row in run['landed']):return
             at=run['durationSeconds']
-            run['landed'].append({'id':identifier,'track':{k:track[k] for k in ('id','title','artist','artworkUrl') if k in track},
+            landed = {'id':identifier,'track':{k:track[k] for k in ('id','title','artist','artworkUrl') if k in track},
                 'start':track['start'],'end':max(track['start'],at),'why':'The incoming recording and crossfader endpoint were confirmed.',
-                'basis':'native handoff verification', **({'playbackEvidence': playback} if playback else {})})
+                'basis':'native handoff verification', **({'playbackEvidence': playback} if playback else {})}
+            if selection := cadence_selection(evidence):
+                landed['cadenceSelection'] = selection
+            run['landed'].append(landed)
             self._moment(at,'Handoff confirmed · '+track['title']+'.','native handoff verification')
             self.pending=self._copy();self.condition.notify_all()
 

@@ -7449,6 +7449,22 @@ class DJSession:
                                 prove_pair(stage['hold'],check_roster=True)
                             return retry['retry']
 
+                    def lead_dispatch_cutoff(cutoff, last_beat):
+                        pair = ((active,outgoing_reading,goal), (incoming,incoming_reading,entries[incoming]))
+                        tempos = [number(self.read(client,'bpm',deck),40,300) for deck,_,_ in pair]
+                        if (abs(tempos[0]-tempos[1])>SHORT_EQ_TEMPO_TOLERANCE_BPM
+                                or any(abs(bpm-row['bpm'])>SHORT_EQ_TEMPO_TOLERANCE_BPM
+                                       for bpm,(_,row,_) in zip(tempos,pair,strict=True))):
+                            raise MixerControlChanged('The tempo changed before the incoming lead ramp.')
+                        for bpm,(deck,row,origin) in zip(tempos,pair,strict=True):
+                            sampled_at = time.monotonic()
+                            beat = number(self.read(client,'beat_position',deck),-10000,100000)
+                            projected = row['beatPosition']+(sampled_at-row['phaseClock'])*row['bpm']/60
+                            if beat<row['beatPosition']-.05 or abs(beat-projected)>.30:
+                                raise MixerControlChanged('The playhead moved before the incoming lead ramp.')
+                            cutoff = min(cutoff,sampled_at+(origin+last_beat-beat)*60/bpm)
+                        return cutoff
+
                     def recheck_routed_treble(first, cutoff, last_beat):
                         # A quiet routed reading can be brief while the incoming
                         # bands finish their ramps. Never substitute a source meter.
@@ -7868,10 +7884,12 @@ class DJSession:
                                         require_treble_scope()
                                     if lead_rechecked:
                                         require_short_retry_scope('incoming lead signal')
-                                        if (receipt['status']=='verified' and
-                                                not (self.matches_recording(client,track,active)
-                                                     and self.matches_recording(client,expected,incoming))):
-                                            raise MixerControlChanged('The recording changed before the incoming lead ramp.')
+                                        if receipt['status']=='verified':
+                                            if not (self.matches_recording(client,track,active)
+                                                    and self.matches_recording(client,expected,incoming)):
+                                                raise MixerControlChanged('The recording changed before the incoming lead ramp.')
+                                            cutoff = lead_dispatch_cutoff(cutoff,lead_last)
+                                            require_short_retry_scope('incoming lead signal')
                                     if retrying_bass and name=='in_low':
                                         short_fade['incomingBassRetry']['retry'] = receipt
                                     if receipt['status']!='verified':
@@ -7894,7 +7912,8 @@ class DJSession:
                                                 raise MixerControlChanged('The playhead moved during the bass signal recheck.')
                                     if time.monotonic()>=cutoff:
                                         raise BridgeError(f'The short EQ step {name} missed its timing window. No late EQ was sent.')
-                                    yield
+                                    with short_budget(cutoff) if lead_rechecked else nullcontext():
+                                        yield
                                     if name=='out_low':
                                         short_fade['earlyInputProof'] = receipt
 

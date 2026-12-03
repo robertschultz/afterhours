@@ -1331,7 +1331,7 @@ class SessionTests(unittest.TestCase):
 
     def test_short_eq_lead_recheck_stays_on_hold_without_current_proof(self):
         for case in ('persistent','zero','missing','late','insufficient','owner','master','spare','fader','cue','eq','stop',
-                     'automix','identity','phase'):
+                     'automix','identity','phase','late-both-cues','late-window','late-tempo'):
             with self.subTest(case=case):
                 self.simulate_run(30,8,128,bpms=[123]*4,control=f'short-eq-lead-retry-{case}',four=case=='spare')
 
@@ -1555,6 +1555,7 @@ class SessionTests(unittest.TestCase):
                       if short_eq and control.startswith('short-eq-lead-retry-') else None)
         lead_retry_reads = []
         lead_probe_routed = []
+        lead_late_mutation = lead_retry in ('identity','late-both-cues','late-window','late-tempo')
         treble_retry = (control.removeprefix('short-eq-routed-treble-')
                         if short_eq and control.startswith('short-eq-routed-treble-') else None)
         treble_initial = []
@@ -2274,9 +2275,18 @@ class SessionTests(unittest.TestCase):
             if script in ('deck 3 play','deck 4 play') and physical_takeover:
                 return script=='deck 3 play' and bool(physical_claims) and 'spare' in rolling_rescue
             if script=='crossfader':
-                if lead_retry=='identity' and len(lead_retry_reads)==2 and not lead_probe_routed:
+                if lead_late_mutation and len(lead_retry_reads)==2 and not lead_probe_routed:
                     lead_probe_routed.append(True)
-                    decks[1]['id']='3'
+                    if lead_retry=='identity':
+                        decks[1]['id']='3'
+                    elif lead_retry=='late-tempo':
+                        for deck in decks[:2]:
+                            deck['bpm']+=.30
+                    else:
+                        if lead_retry=='late-window':
+                            sleep(.08)
+                        for deck in decks[:2]:
+                            deck['beatPosition']+=8 if lead_retry=='late-both-cues' else .29
                 if (control=='short-eq-early-end' and s.handoff and s.handoff.short_fade
                         and s.handoff.short_fade['phase']=='finishing'):
                     cross[0]=1
@@ -3266,7 +3276,7 @@ class SessionTests(unittest.TestCase):
                     statuses = {'persistent':'signal-quiet','missing':'meter-unavailable','phase':'phase-unverified'}
                     if lead_retry in statuses:
                         self.assertEqual(proof['retry']['status'],statuses[lead_retry])
-                if lead_retry=='identity':
+                if lead_late_mutation:
                     self.assertEqual(lead_probe_routed,[True])
                 return
             elif short_eq and lead_retry is None and bass_retry!='transient' and treble_retry not in ('transient','mid-delayed') and endpoint_retry!='transient' and control not in ('short-eq','short-eq-treble-lag','short-eq-treble-unsettled',

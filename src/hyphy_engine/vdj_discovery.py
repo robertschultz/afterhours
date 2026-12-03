@@ -27,7 +27,7 @@ OPENING_GENRE_RECOVERY_ROWS = 8
 OPENING_GENRE_RESERVE_SECONDS = 12
 LOCAL_GENRE_OPENING_SECONDS = 4.5
 OPENING_ALTERNATE_ROOT_MIN_SECONDS = 5
-MAX_OPENING_ATTEMPTS = 10  # Three ranks, two cache probes and up to two genre roots.
+MAX_OPENING_ATTEMPTS = 11  # Three ranks, two cache probes, an early page and up to two genre roots.
 OPENING_DIAGNOSTIC_PROVIDERS = frozenset(source.id for source in SOURCES.values())
 CACHED_OPENING_SECONDS = 5
 CACHED_OPENING_FIRST_SECONDS = CACHED_OPENING_SECONDS / 2
@@ -141,6 +141,8 @@ class CatalogSearch:
         self.opening_exclude_id=opening_exclude_id
         self.opening_previous_order=opening_previous_order
         self.local_genre_deadline=None
+        self.local_genre_attempted=False
+        self.deferred_cached_opening=None
         self.recovery_rows=None
         self.genre_opening_header_roots=set()
         self.first_playable=None
@@ -456,9 +458,19 @@ class CatalogSearch:
 
     def begin_local_genre_probe(self):
         now = self.clock()
-        if (not self.can_reserve_genre_opening() or not self.opening_recovery.try_local_first
-                or self.deadline-now < OPENING_GENRE_RESERVE_SECONDS+LOCAL_GENRE_OPENING_SECONDS):
+        cache_runway = max(0,self.cached_opening_deadline-now) if self.cached_opening_deadline is not None else 0
+        if (self.local_genre_attempted or not self.can_reserve_genre_opening()
+                or not self.opening_recovery.try_local_first
+                or self.deadline-now < OPENING_GENRE_RESERVE_SECONDS+LOCAL_GENRE_OPENING_SECONDS+cache_runway):
             return False
+        if self.cached_opening_terms:
+            # Pause the already-admitted alternate's clock while the local
+            # page runs. Its term remains ahead of the public ranks.
+            self.deferred_cached_opening=(self.cached_opening_terms,cache_runway)
+            self.cached_opening_terms=0
+            self.cached_opening_deadline=None
+            self.cached_opening_attempt_deadline=None
+        self.local_genre_attempted=True
         self.local_genre_deadline=now+LOCAL_GENRE_OPENING_SECONDS
         self.term_index=len(self.terms)
         self.terms=[*self.terms,self.opening_recovery.query]
@@ -482,7 +494,7 @@ class CatalogSearch:
                 self.cached_opening_deadline = None
             self.terms = self.terms[skip:]
             self.opening_picks = self.opening_picks[skip:]
-            if self.cached_opening_deadline is None and self.begin_local_genre_probe():
+            if self.begin_local_genre_probe():
                 self.restart_opening_query()
                 return
         else:
@@ -506,13 +518,11 @@ class CatalogSearch:
         recovery = self.opening_recovery
         if recovery is None or self.term_index!=0:
             return False
-        local_first = recovery.try_local_first and self.can_reserve_genre_opening()
         session = self.session
         try:
             tracks = recovery.cached_picks(session.crate,root['id'],root['provider'],session.availability,
                                            accepts_candidate=self.accepts_manual_cached_track if self.opening_exclude_id else None,
-                                           alternate=not local_first and self.opening_exclude_id is None
-                                           and self.opening_previous_order is None)
+                                           alternate=self.opening_exclude_id is None and self.opening_previous_order is None)
             if self.opening_exclude_id:
                 self.manual_cached_candidate = tracks[0] if tracks else None
             choices = []
@@ -528,7 +538,7 @@ class CatalogSearch:
         self.opening_picks = (*(lambda row, track_id=track_id: row['id']==track_id and recovery.accepts(row,cached=True)
                                for _,track_id in choices), *self.opening_picks)
         self.cached_opening_terms = len(choices)
-        self.cached_opening_deadline = min(self.deadline,now+(CACHED_OPENING_FIRST_SECONDS if local_first else CACHED_OPENING_SECONDS))
+        self.cached_opening_deadline = min(self.deadline,now+CACHED_OPENING_SECONDS)
         self.cached_opening_attempt_deadline = (min(self.cached_opening_deadline,now+CACHED_OPENING_FIRST_SECONDS)
                                                 if len(choices)>1 else self.cached_opening_deadline)
         return True
@@ -606,9 +616,14 @@ class CatalogSearch:
             self.terms = self.terms[:-1]
             self.term_index = 0
             self.local_genre_deadline = None
+            if self.deferred_cached_opening is not None:
+                self.cached_opening_terms,cache_runway = self.deferred_cached_opening
+                self.cached_opening_deadline=min(self.deadline,self.clock()+cache_runway)
+                self.cached_opening_attempt_deadline=self.cached_opening_deadline
+                self.deferred_cached_opening=None
             self.recovery_rows = None
             self.restart_opening_query()
-            self.publish('searching','No verified opener on the first genre page. Checking ranked recordings.')
+            self.publish('searching','No verified opener on the first genre page. Checking the remaining ranked recordings.')
         elif track_id := self.admit_manual_cached_opening(client,authorize):
             self.first_playable = track_id
             self.finish('A recently measured recording in the requested genre is ready for a muted playback check.',

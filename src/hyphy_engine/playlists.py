@@ -35,6 +35,63 @@ def check_path(path):
     return path
 
 
+def cadence_for_preparation(snapshot, pending, track, playlist_id):
+    """A future fixed-playlist arrival may inherit only the proven flat tempo."""
+    from hyphy_engine.cue_planner import cadence_interval
+
+    order = snapshot['order']
+    index = len(order)
+    plan = snapshot.get('executionPlan') or {}
+    rows = plan.get('tempoSchedule') or ()
+    cadence = snapshot.get('entryCadence')
+    if (not playlist_id or not snapshot.get('playlistOwnsQueue') or not snapshot['active']
+            or (snapshot.get('playlist') or {}).get('id') != playlist_id
+            or pending.get('playlistId') != playlist_id or pending.get('playlistDeparture')
+            or [row['id'] for row in pending['tracks']] != [row['id'] for row in order]+[track['id']]
+            or not plan.get('applied') or not index or len(rows) != index
+            or rows[-1]['trackId'] != order[-1]['id'] or rows[-1]['durationBeats']
+            or rows[-1]['fromBpm'] != rows[-1]['toBpm'] or not cadence):
+        return None
+    interval = cadence_interval(cadence,index,snapshot.get('entryCadenceAnchor',0))
+    if interval != 60:
+        return None
+    row = rows[-1]
+    bpm = row['toBpm']
+    limit = row['maxPitchPercent']/100
+    if not track['bpm']*(1-limit) <= bpm <= track['bpm']*(1+limit):
+        return None
+    timing = {'playlistId':playlist_id,'index':index,'interval':interval,'bpm':bpm,
+              'cadenceRevision':snapshot.get('entryCadenceRevision')}
+    selections = plan.get('selections') or ()
+    transitions = plan.get('transitions') or ()
+    if (track['bpm'] < bpm and index>=2 and len(selections)==index and len(transitions)==index-1
+            and all(cue.get('replayVerified') is True and cue.get('trackId')==row['id']
+                    for cue,row in zip(selections[-2:],order[-2:]))
+            and rows[-2]['trackId']==order[-2]['id'] and rows[-2]['toBpm']==bpm):
+        # An exact tail arrival can be recompiled after preparation. Preview
+        # only a feasible earlier bar, using two already measured arrivals.
+        # The preview grants no authority to modify the compiled tempo.
+        timing['routePreview'] = {'tracks':[*order[-2:],track], 'cues':selections[-2:],
+                                  'transitions':transitions[-1:], 'prefix':rows[-2]}
+    return timing
+
+
+def preview_arrival_bpm(timing, arrival):
+    """Reuse the scheduler to project, but never adopt, a different tail finish."""
+    preview = timing.get('routePreview')
+    if not preview:
+        return None
+    prefix = preview['prefix']
+    try:
+        rows = tempo_planner.schedule(preview['tracks'],[*preview['cues'],arrival],
+            [*preview['transitions'],{'fadeBeats':16}],opening=prefix['fromBpm'],
+            limit=prefix['maxPitchPercent'],frozen=[prefix])
+    except ValueError:
+        return None
+    bpm = rows[-1]['fromBpm']
+    return bpm if bpm < timing['bpm'] else None
+
+
 def usable_departure_exit(recording_id, candidate, selection, blend, goal):
     # VirtualDJ binds raw cues to their parent report; a raw cue has no trackId.
     if (not recording_id or recording_id!=selection.get('trackId') or not isinstance(candidate,dict)

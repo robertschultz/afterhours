@@ -13,7 +13,7 @@ from hyphy_engine.background_analysis import BackgroundAnalysis
 from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.opening_playback import measured_plan
-from hyphy_engine.playlists import FixedPlaylist, loaded_scope, playlist_context
+from hyphy_engine.playlists import FixedPlaylist, cadence_for_preparation, loaded_scope, playlist_context
 from hyphy_engine.vdj_session import DJSession, RecordingLookupIncomplete
 from test_cue_planner import fixture
 
@@ -82,6 +82,128 @@ class SavedPlaylistLoadPeer:
 
 
 class PlaylistPlaybackTests(unittest.TestCase):
+
+    def test_fixed_playlist_sixty_second_optional_exit_is_scoped_to_the_exact_arrival(self):
+        bpm = 122.625
+        track_id = recording(8)['id']
+        ordinary = {'id':'ordinary-exit','trackId':track_id,'replayVerified':True,
+                    'entryBeat':16,'entrySeconds':8,'exitBeat':144,'exitSeconds':72,
+                    'endBeat':208,'endSeconds':104,'maxBlendBeats':64}
+        extra = {**ordinary,'id':'verified-beat-140','exitReplayVerified':True,
+                 'exitBeat':140,'exitSeconds':70,'endBeat':204,'endSeconds':102,
+                 'bassBars':{'exit':[[-14,-20,0.]]*16},'highBars':{'exit':[-24]*16}}
+        source = {'id':track_id,'variableTempo':False,'cueCandidates':[ordinary],'playlistCadenceExit':{
+            'playlistId':'playlist','index':1,'interval':60,'bpm':bpm,'entryCandidateId':ordinary['id'],'cue':extra}}
+        row = {'trackId':track_id,'fromBpm':bpm,'toBpm':bpm,'startOffsetBeats':4,
+               'durationBeats':0,'settleBeats':8,'maxPitchPercent':8}
+        plan = {'applied':True,'selections':[{},ordinary], 'tempoSchedule':[{},row]}
+        snapshot = {'index':1,'playlistOwnsQueue':True,'playlist':{'id':'playlist'},
+                    'executionPlan':plan,'analysis':{'tracks':[source]},'entryCadence':[60]}
+        current = {'id':track_id,'beatPosition':45,'bpm':bpm}
+
+        for blend in (8,16):
+            with self.subTest(blend=blend):
+                chosen = copilot_commands.retime(snapshot,current,blend,entry_interval=60)
+                self.assertEqual((chosen['candidateId'],chosen['mixAtBeat'],chosen['fadeBeats']),
+                                 (extra['id'],140,blend))
+                self.assertAlmostEqual(chosen['plannedEntryInterval'],60.672782874618)
+                self.assertEqual(chosen['cadenceSelection']['selectedExitSource'],'playlist-replay-verified-cadence')
+                self.assertEqual(cue_planner.verified_overlap_end(snapshot['analysis'],track_id,chosen,extra_beats=4),
+                                 140+blend+4)
+        for edit in (
+            {'playlistOwnsQueue':False}, {'playlist':{'id':'other'}}, {'entryCadence':[30]},
+            {'entryCadence':[30,60],'entryCadenceAnchor':1},
+        ):
+            with self.subTest(edit=edit):
+                window = copilot_commands.retime({**snapshot,**edit},current,16,entry_interval=60)
+                self.assertEqual(window['mixAtBeat'],144)
+                self.assertAlmostEqual(window['plannedEntryInterval'],62.629969419)
+        for scope_edit, cue_edit in (({'entryCandidateId':'another-entry'},{}), ({},{'exitReplayVerified':False}),
+                                     ({},{'entryBeat':12}), ({},{'endBeat':148}), ({'bpm':125.},{}),
+                                     ({},{'highBars':{}}), ({},{'bassBars':{}})):
+            with self.subTest(scope=scope_edit,cue=cue_edit):
+                wrong = {**source,'playlistCadenceExit':{**source['playlistCadenceExit'],**scope_edit,
+                                                        'cue':{**extra,**cue_edit}}}
+                window = copilot_commands.retime({**snapshot,'analysis':{'tracks':[wrong]}},current,16,entry_interval=60)
+                self.assertEqual(window['mixAtBeat'],144)
+        late = copilot_commands.retime(snapshot,{**current,'beatPosition':133},16,entry_interval=60)
+        self.assertEqual(late['mixAtBeat'],144)
+        ordinary_already_fits = {**source,'cueCandidates':[{**ordinary,'exitBeat':140,'exitSeconds':70}]}
+        preserved = copilot_commands.retime({**snapshot,'analysis':{'tracks':[ordinary_already_fits]}},
+                                             current,16,entry_interval=60)
+        self.assertEqual(preserved['candidateId'],ordinary['id'])
+
+        reserved = {**ordinary,'id':'exact-reserved-exit','exitReplayVerified':True,
+                    'exitBeat':164,'exitSeconds':82,'endBeat':228,'endSeconds':114}
+        ramp = {**row,'durationBeats':36,'toBpm':124}
+        reserved_plan = {**plan,'tempoSchedule':[{},ramp],'playlistDepartureExits':{track_id:reserved['id']}}
+        reserved_source = {**source,'cueCandidates':[ordinary,reserved]}
+        reserved_state = {**snapshot,'executionPlan':reserved_plan,
+                          'analysis':{'tracks':[reserved_source],'playlistDepartureExits':{track_id:reserved['id']}}}
+        exact_window = copilot_commands.retime(reserved_state,current,16,entry_interval=60,
+                                                minimum_exit_beat=164,latest_beat=164)
+        self.assertEqual((exact_window['candidateId'],exact_window['mixAtBeat']), (reserved['id'],164))
+
+    def test_optional_cadence_scope_requires_one_exact_playlist_append_and_inherited_flat_tempo(self):
+        prior,next_track = recording(1,bpm=123),recording(2,bpm=126)
+        row = {'trackId':prior['id'],'fromBpm':122.625,'toBpm':122.625,'durationBeats':0,'maxPitchPercent':8}
+        plan = {'applied':True,'tempoSchedule':[row]}
+        pending = {'playlistId':'playlist','tracks':[prior,next_track]}
+        for mode in ('saved','smart-shuffle'):
+            with self.subTest(mode=mode):
+                snapshot = {'order':[prior],'active':True,'playlistOwnsQueue':True,'executionPlan':plan,
+                            'playlist':{'id':'playlist','orderMode':mode},'entryCadence':[30,60]}
+                self.assertEqual(cadence_for_preparation(snapshot,pending,next_track,'playlist'),
+                                 {'playlistId':'playlist','index':1,'interval':60,'bpm':122.625,'cadenceRevision':None})
+                for changes in ({'playlistOwnsQueue':False}, {'entryCadenceAnchor':1},
+                                {'executionPlan':{**plan,'tempoSchedule':[{**row,'durationBeats':36}]}}):
+                    self.assertIsNone(cadence_for_preparation({**snapshot,**changes},pending,next_track,'playlist'))
+                self.assertIsNone(cadence_for_preparation(snapshot,{**pending,'playlistDeparture':True},next_track,'playlist'))
+                self.assertIsNone(cadence_for_preparation(snapshot,pending,{**next_track,'bpm':150},'playlist'))
+                self.assertIsNone(cadence_for_preparation(snapshot,pending,next_track,'foreign'))
+
+    def test_background_fixed_playlist_witness_stays_out_of_direct_replay_cache(self):
+        previous, track = recording(1,bpm=123),recording(2,bpm=126)
+        records = [previous,track]
+        playlist = FixedPlaylist.create(playlist_id='fixture-cadence',folder=FOLDER,records=records,
+                                        session_id=self.session.state['id'],loaded_scope=loaded_scope(self.session.state))
+        self.session.fixed_playlist = playlist
+        self.session.active_playlist_id = playlist.id
+        pending = {'id':'fixture-revision','tracks':records,'playlistId':playlist.id}
+        self.session.update(order=[previous],candidates=records,active=True,phase='playing',queuedUpdate=pending,
+                            playlist=playlist.status(),entryCadence=[30,60],secondsPerTrack=60,
+                            executionPlan={'applied':True,'tempoSchedule':[{
+                                'trackId':previous['id'],'fromBpm':122.625,'toBpm':122.625,
+                                'durationBeats':0,'maxPitchPercent':8}]})
+        samples, report, _ = fixture(1,seconds=60)
+        evidence = {**report['tracks'][0],'id':track['id'],'bpm':track['bpm'],'variableTempo':False}
+        ordinary = evidence['cueCandidates'][0]
+        scope = {'playlistId':playlist.id,'index':1,'interval':60,'bpm':122.625,'cadenceRevision':None}
+        optional = {**ordinary,'id':'playlist-only-native-proof','exitReplayVerified':True,
+                    'playlistCadence':{**scope,'entryCandidateId':ordinary['id']}}
+        job = BackgroundAnalysis(self.session,pending['id'],[track],deck=3)
+        job.authorize = Mock()
+        with (patch.object(DJSession,'analyze_deck',return_value=track),
+              patch('hyphy_engine.background_analysis.track_analysis',return_value={'tracks':[evidence]}),
+              patch('hyphy_engine.background_analysis.scan_track') as scan,
+              patch.object(DJSession,'measure_cues',return_value=[copy.deepcopy(ordinary),optional]) as measure):
+            job.run()
+            self.assertEqual(measure.call_args.kwargs['playlist_cadence'],scope)
+            scan.assert_not_called()
+        self.assertIsNone(job.error)
+        self.assertEqual(job.result[0]['playlistCadenceExit']['cue']['id'],optional['id'])
+        self.assertEqual(job.result[0]['cueCandidates'],[ordinary])
+        self.assertNotIn('playlistCadenceExit',job.cache[track['id']])
+
+        replay = BackgroundAnalysis(self.session,pending['id'],[track],cache=job.cache,deck=3)
+        replay.authorize = Mock()
+        with (patch.object(cue_planner,'measured_rows',return_value=samples),
+              patch.object(DJSession,'analyze_deck') as analyze, patch.object(DJSession,'measure_cues') as measure):
+            replay.run()
+            analyze.assert_not_called()
+            measure.assert_not_called()
+        self.assertIsNone(replay.error)
+        self.assertNotIn('playlistCadenceExit',replay.result[0])
     def setUp(self):
         self.session=DJSession(threading.Lock())
         self.addCleanup(self.session.crate.close)

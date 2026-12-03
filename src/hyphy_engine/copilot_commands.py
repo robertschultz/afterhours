@@ -385,6 +385,28 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
     selected = verified_outro(candidates, earliest, target, blend,
                               allow_bar_shift=not final and (entry_interval is not None or continuation or allow_bar_shift),
                               latest_beat=latest_beat, selected_cue_id=cue['id'],media_window=media_window)
+    extra = source.get('playlistCadenceExit')
+    if (extra and source.get('variableTempo') is False and snapshot.get('playlistOwnsQueue')
+            and not final and not playlist_media and departure is None
+            and minimum_exit_beat is None and latest_beat is None and not elapsed_loop_seconds
+            and index < len(rows) and not rows[index]['durationBeats'] and index == extra['index']
+            and extra['playlistId'] == (snapshot.get('playlist') or {}).get('id')
+            and extra.get('cadenceRevision') == snapshot.get('entryCadenceRevision')
+            and entry_interval == extra['interval'] == cue_planner.cadence_interval(
+                snapshot.get('entryCadence'),index,snapshot.get('entryCadenceAnchor',0))
+            and extra['bpm'] == rows[index]['fromBpm'] == rows[index]['toBpm']
+            and abs(current['bpm']-extra['bpm']) <= .15 and cue['id'] == extra['entryCandidateId']
+            and (selected['exitBeat']-target)*60/current['bpm'] > cue_planner.TIMED_CUE_FIT_SECONDS):
+        alternative = extra['cue']
+        if (alternative.get('exitReplayVerified') is True and alternative.get('replayVerified') is True
+                and (alternative.get('bassBars') or {}).get('exit')
+                and (alternative.get('highBars') or {}).get('exit')
+                and alternative['entryBeat'] == entry_beat == cue['entryBeat']
+                and alternative['entrySeconds'] == entry['entrySeconds'] == cue['entrySeconds']
+                and min(alternative['maxBlendBeats'],alternative['endBeat']-alternative['exitBeat']+1e-4) >= blend
+                and earliest <= alternative['exitBeat'] < selected['exitBeat']
+                and abs(alternative['exitBeat']-target)*60/current['bpm'] <= cue_planner.TIMED_CUE_FIT_SECONDS):
+            selected = alternative
     window = cue_planner.execution_window(selected, position, fade_beats, final)
     window.update(entryBeat=entry_beat, entrySeconds=entry['entrySeconds'],
                   segmentBeats=window['endBeat']-entry_beat,
@@ -402,6 +424,8 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         selection = {'stage':cadence_stage,'playheadBeat':position,'targetBeat':target,
                      'leadMinimumBeat':lead_minimum,'earliestExitBeat':earliest,'earliestExitGuard':guard,
                      'selectedExitBeat':selected['exitBeat']}
+        if extra and selected is extra['cue']:
+            selection['selectedExitSource'] = 'playlist-replay-verified-cadence'
         if minimum_exit_beat is not None:
             selection['explicitMinimumBeat'] = minimum_exit_beat
         if tempo_minimum is not None:

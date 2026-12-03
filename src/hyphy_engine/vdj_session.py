@@ -351,6 +351,7 @@ class DJSession:
         self._voice_stop_request = threading.local()
         self._transport_generation = 0
         self.solo_opening_recovery = None
+        self._held_solo_opening = None
         self._draft_failure_scope = None
         self._draft_failure_ids = ()
         self._voice_stop_admission = None
@@ -2844,6 +2845,7 @@ class DJSession:
             self.state['copilot']['held'] = False
             if not pause:
                 self._transport_generation += 1
+                self._held_solo_opening = None
                 self._voice_stop = None
                 self._voice_stop_confirmation = None
                 if self.state['copilot']['mode']!='off':
@@ -2857,7 +2859,13 @@ class DJSession:
                     self.state.update(phase='takeover', message='You have control. Individual deck transport is available; audio is unchanged.', updated=time.time())
                     return self.snapshot()
                 if playback_requests.solo_opening_held(state):
-                    self._launch(self.verify_held_solo_opening, 'stopping', wait_for_control=True)
+                    admitted = self._voice_stop_clock() if voice else None
+                    requested_at = time.time()
+                    self._launch(lambda client:self.verify_held_solo_opening(
+                        client,voice_digest=voice[0] if voice else None,requested_at=requested_at),
+                        'stopping',wait_for_control=True)
+                    if voice:
+                        self._voice_stop_admission=(voice[0],previous_generation,self._transport_generation,admitted)
                     self.state['message'] = 'Checking whether every physical deck is paused…'
                     return self.snapshot()
                 def stop_idle(client):
@@ -2872,11 +2880,16 @@ class DJSession:
             self.state['message'] = 'Stopping…' if pause else 'Handing control back…'
         return self.snapshot()
 
-    def verify_held_solo_opening(self, client):
-        """Release a solo Play hold only after Stop proves every physical deck paused."""
+    def verify_held_solo_opening(self, client, *, voice_digest=None, requested_at):
+        """Stop the exact held recording, or verify a manual pause without touching a foreign deck."""
+        from hyphy_engine.virtualdj_playback import StalledOpeningCleanupUnconfirmed
+
+        with self.lock:
+            transport_generation = self._transport_generation
+            witness = self._held_solo_opening
+            snapshot=self.snapshot()
         try:
             count=number(self.read(client,'deck_count'),2,4)
-            snapshot=self.snapshot()
             cleanup=merge_cleanup_pending(snapshot.get('cleanupPending'))
 
             def paused():
@@ -2885,19 +2898,53 @@ class DJSession:
                         and all(self.read(client,'playing',deck) in (False,0) for deck in range(1,int(count)+1)))
 
             clear=getattr(client,'clear_service_opening_scratch',None)
-            if not paused() or not callable(clear):
+            if not callable(clear):
                 raise BridgeError('The physical decks or opening guard could not be verified.')
             clear()
-            if cleanup.get('openingPauseScratch'):
+            stopped = None
+            startup=snapshot.get('startup') or {}
+            if not paused():
+                pause=getattr(client,'guarded_held_opening_pause',None)
+                if (not witness or witness['count']!=count or witness['sessionId']!=snapshot['id']
+                        or witness['startupId']!=startup.get('id') or witness['recordingId']!=startup.get('openingId')
+                        or startup.get('status')!='playback-held' or cleanup.get('openingPauseScratch')
+                        or cleanup.get('unknown') or not callable(pause)):
+                    raise BridgeError('The exact playing opening is no longer owned.')
+
+                def dispatch(command):
+                    nonlocal stopped
+                    with self.lock:
+                        self.check()
+                        if (self.state['id']!=witness['sessionId'] or self._transport_generation!=transport_generation
+                                or self.state['phase']!='stopping' or self._held_solo_opening is not witness
+                                or (self.state.get('startup') or {}).get('id')!=witness['startupId']):
+                            raise BridgeError('The command no longer owns the exact playing opening.')
+                        self._held_solo_opening=None
+                        stopped={'deck':1,'recordingId':witness['recordingId'],'dispatchedAt':time.time()}
+                        self.send(client,command)
+
+                if not pause(witness,cutoff=time.monotonic()+1.4,dispatch=dispatch):
+                    raise BridgeError('The exact playing opening changed before Stop.')
+            if not stopped:
+                # A previous moving Pause may still be in flight. The durable
+                # solo hold survives even if its scratch error was never saved.
                 clear_stalled=getattr(client,'clear_stalled_opening_scratch',None)
                 if not callable(clear_stalled) or not paused():
                     raise BridgeError('The paused opening guard could not be verified.')
-                clear_stalled()
-            frame=self.telemetry(client)
-            if any(row.get('playing') is not False for row in frame['decks']) or not paused():
-                raise BridgeError('The physical decks changed during the Stop check.')
+                clear_stalled(pause_only=not cleanup.get('openingPauseScratch',False))
+            frame=self.telemetry(client,clock_only=True)
+            cutoff = time.monotonic()+.25
+            deadline = getattr(client,'native_deadline',None)
+            with deadline(cutoff) if callable(deadline) else nullcontext():
+                if (any(row.get('playing') is not False for row in frame['decks'])
+                        or stopped and self.read(client,'recording_id',1)!=stopped['recordingId']
+                        or not paused() or time.monotonic()>=cutoff):
+                    raise BridgeError('The physical decks changed during the Stop check.')
+            confirmed_at=time.time()
             with self.lock:
                 self.check()
+                if self._transport_generation!=transport_generation or self.state['id']!=snapshot['id']:
+                    raise BridgeError('The opening Stop no longer owns this session.')
                 pending=merge_cleanup_pending(self.state['cleanupPending'])
                 if self.solo_opening_recovery:
                     self.solo_opening_recovery.clear_solo_opening()
@@ -2908,11 +2955,31 @@ class DJSession:
                 startup=self.state.get('startup')
                 if startup:
                     startup.update(status='playback-paused',pauseVerified=True)
-                self.state.update(phase='stopped',endedAt=time.time(),resumeBlocked=bool(remaining),
+                    if stopped:
+                        startup['playbackStop']={**stopped,'checkedPhysicalDecks':list(range(1,int(count)+1)),
+                                                 'confirmedAt':confirmed_at}
+                ended_at=time.time()
+                if voice_digest and stopped:
+                    self.state['voiceStop'] = {
+                        **self._voice_stop_scope(),'source':'voice','status':'paused','basis':'held-solo-opening',
+                        'requestIdDigest':voice_digest,'requestedAt':requested_at,'dispatchedAt':stopped['dispatchedAt'],
+                        'confirmedAt':startup['playbackStop']['confirmedAt'],'endedAt':ended_at,
+                        'pausedDecks': startup['playbackStop']['checkedPhysicalDecks'],
+                    }
+                    self._voice_stop_confirmation=(voice_digest,transport_generation,self._voice_stop_clock())
+                self._held_solo_opening=None
+                self.state.update(phase='stopped',endedAt=ended_at,resumeBlocked=bool(remaining),
                                   cleanupPending=pending if remaining else None,
                                   message='VirtualDJ confirmed every physical deck is paused.')
-        except (BridgeError,OSError,ValueError):
-            self.update(phase='takeover', message='Stop could not verify the opener is paused. Pause any playing decks in VirtualDJ and try again.')
+        except (BridgeError,OSError,ValueError) as exc:
+            with self.lock:
+                if self._transport_generation==transport_generation and self.state['id']==snapshot['id']:
+                    if isinstance(exc,StalledOpeningCleanupUnconfirmed):
+                        self.remember_cleanup_failure('stalled-opener-guard',None)
+                        message='Stop could not clear the native opening Pause guard. Check the decks in VirtualDJ and try again.'
+                    else:
+                        message='Stop could not verify the opener is paused. Pause any playing decks in VirtualDJ and try again.'
+                    self.update(phase='takeover', message=message)
 
     def discover(self, query, artist='', genre='', bpm_min=40, bpm_max=300):
         terms = search_terms(query, self.catalog)

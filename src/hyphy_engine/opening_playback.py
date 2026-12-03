@@ -48,6 +48,14 @@ class SoloOpeningUnconfirmed(BridgeError):
     """A solo native Play was sent without a confirmed opening clock."""
 
 
+class OpeningBeatGridChanged(BridgeError):
+    """An exact playing sample had an incompatible beat coordinate."""
+
+    def __init__(self, seconds, sample_from, sample_to, bpm):
+        super().__init__('The opening beat grid changed while verifying playback. No second Play was sent.')
+        self.clock = (seconds,sample_from,sample_to,bpm)
+
+
 class OpeningAlternateRevoked(OpeningHandoffHeld):
     """Only the optional pick lost authority. The original handoff still owns the slot."""
 
@@ -185,7 +193,7 @@ def confirm_started(session, client, deck, track_id, entry_beat, *, stalled_entr
         min_beats = max(0,elapsed_advance-skew)*min(bpm,previous_bpm or bpm)/60-OPENING_CONFIRM_GRID_SLACK_BEATS
         max_beats = max(0,elapsed_advance+skew)*max(bpm,previous_bpm or bpm)/60+OPENING_CONFIRM_GRID_SLACK_BEATS
         if beat_advance>max_beats or beat_advance < -OPENING_CONFIRM_GRID_SLACK_BEATS:
-            raise BridgeError('The opening beat grid changed while verifying playback. No second Play was sent.')
+            raise OpeningBeatGridChanged(seconds,before_read,after_read,bpm)
         if (sampled_after_play and before_read>previous_end and beat_advance>=min_beats
                 and elapsed_advance>OPENING_STALL_SECONDS_LIMIT and seconds>stalled_entry+OPENING_STALL_SECONDS_LIMIT
                 and beat_advance>OPENING_CONFIRM_BEAT_ADVANCE and beat>entry_beat+OPENING_CONFIRM_BEAT_ADVANCE):
@@ -891,6 +899,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                     raise BridgeError('VirtualDJ did not start the opening. Checkpoint cleanup remains unresolved.') from exc
         if (single and (play_dispatch is not None or play_acknowledged) and not pause_verified
                 and not isinstance(exc,OpeningDispatchRefused)):
+            witness = None
             exact_playing = False
             if play_acknowledged:
                 with suppress(BridgeError,OSError,ValueError):
@@ -898,6 +907,23 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                     limit = getattr(client,'native_deadline',None)
                     with limit(cutoff) if callable(limit) else nullcontext():
                         frame = s.telemetry(client)
+                        if isinstance(exc,OpeningBeatGridChanged) and not as_bool(s.read(client,'loop_active',1)):
+                            sample_from = time.monotonic()
+                            position = number(s.read(client,'position_ms',1),-3_600_000,86_400_000)
+                            sample_to = time.monotonic()
+                            bpm = number(s.read(client,'bpm',1),40,300)
+                            seconds, fault_from, fault_to, fault_bpm = exc.clock
+                            advance = position/1000-seconds
+                            if (seconds>startup['entrySeconds']+OPENING_STALL_SECONDS_LIMIT
+                                    and abs(bpm-fault_bpm)<=OPENING_TEMPO_GUARD_BPM
+                                    and max(0,sample_from-fault_to-OPENING_STALL_SECONDS_LIMIT)<=advance
+                                        <=sample_to-fault_from+OPENING_STALL_SECONDS_LIMIT):
+                                witness = {
+                                    'sessionId':snapshot['id'],'startupId':startup['id'],'recordingId':first['id'],
+                                    'selectionId':first['engine']['selection_id'],'folderId':folder_id,
+                                    'count':len(single_roster),'entrySeconds':startup['entrySeconds'],
+                                    'sampleFrom':sample_from,'sampleTo':sample_to,'positionMs':position,'bpm':bpm,
+                                }
                         require_solo_opening_route(s,client,1,first['id'],single_roster,frame)
                         if frame['decks'][0].get('id')!=first['id'] or s.read(client,'recording_id',1)!=first['id']:
                             raise BridgeError('The opening recording changed before the hold could be verified.')
@@ -912,6 +938,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
                 status = 'playback-held' if exact_playing else 'playback-unconfirmed'
                 startup.update(status=status,deck=1,playDispatchedAt=play_dispatch,
                                playAcknowledged=play_acknowledged)
+                s._held_solo_opening = witness if exact_playing else None
                 s.remember_cleanup_failure('solo-opening',None)
                 s.update(startup=copy.deepcopy(startup))
             raise SoloOpeningUnconfirmed(

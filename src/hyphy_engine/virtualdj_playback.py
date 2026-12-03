@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from itertools import count
 import math
 import secrets
+import time
 from hyphy_engine.paths import setting
 
 from hyphy_engine.catalog import is_digest, locator_digest, recording_id
@@ -565,7 +566,6 @@ class VirtualDJConnection:
     def guarded_stalled_opening_pause(self, *, selection_id, folder_id, deck_count, beat, position_ms,
                                       cutoff, dispatch, frozen_level=None):
         """Pause addressed Deck A once if its exact admitted source is still frozen."""
-        from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
         from hyphy_engine.vdj_catalog import fixed_native_clock
 
         if (type(deck_count) is not int or deck_count not in (2,4)
@@ -581,16 +581,12 @@ class VirtualDJConnection:
                 or client.query('get_browsed_folder_path','text')!=root):
             return False
 
-        marker,slot = STALLED_OPENER_SCRATCH
-        look = f"get_var '{slot}'"
-        ready = 3*(secrets.randbelow(999_999)+1)
-        accepted,rejected = ready+1,ready+2
-        command = f"deck 1 pause & set_var '{marker}' {accepted}"
+        _,slot = STALLED_OPENER_SCRATCH
         forbidden = ['automix','fake_mixer','crossfader_disable','crossfader_hamster','deck 1 loop']
         forbidden.extend(f'deck {deck} play' for deck in range(2,deck_count+1))
         required = [f'get_decks {deck_count}', 'mixermode','deck 1 play',"deck 1 cross_assign 'left'",
                     'param_equal `crossfader` 0%', f'param_equal `get_browsed_folder_path` "{root}"',
-                    f'param_equal `deck 1 get_filepath` `{look}`',
+                    f"param_equal `deck 1 get_filepath` `get_var '{slot}'`",
                     f'param_equal `deck 1 get_beatpos` {fixed_native_clock(beat)}',
                     f'param_equal `deck 1 get_time elapsed absolute` {fixed_native_clock(position_ms)}']
         if frozen_level is None:
@@ -598,13 +594,51 @@ class VirtualDJConnection:
                             for meter in ('get_vu_meter','get_level','deck 1 get_level'))
         else:
             required.append(f'param_equal `deck 1 get_vu_meter` {fixed_native_clock(frozen_level*100)}%')
-        for condition in reversed(forbidden):
-            command = f'{condition} ? nothing : ( {command} )'
-        for condition in reversed(required):
-            command = f'{condition} ? ( {command} ) : nothing'
-        command = (f"( param_equal `get_var '{marker}'` {ready} ? "
-                   f"( set_var '{marker}' {rejected} & ( {command} ) ) : nothing )")
-        if len(command.encode('ascii'))+len('/vdj/') > NATIVE_SCRIPT_LIMIT:
+        return self._dispatch_guarded_opening_pause(locator,required,forbidden,cutoff,dispatch)
+
+    def guarded_held_opening_pause(self, witness, *, cutoff, dispatch):
+        """Condition a requested Pause on the exact solo recording and a fresh moving clock."""
+        client = self.client
+        locator = client.query('deck 1 get_filepath','text')
+        source,_ = catalog_reference(locator) if isinstance(locator,str) else (None,None)
+        root = {'beatport':'beatport:', 'apple-music':'applemusic:'}.get(source.id) if source else None
+        count = witness['count']
+        if (count not in (2,4) or not root or locator_digest(root)!=witness['folderId']
+                or locator_digest(locator)!=witness['selectionId']):
+            return False
+        _,slot = STALLED_OPENER_SCRATCH
+        required = [f'get_decks {count}','mixermode','deck 1 play',"deck 1 cross_assign 'left'",
+                    'param_equal `crossfader` 0%',
+                    f"param_equal `deck 1 get_filepath` `get_var '{slot}'`",
+                    'param_equal `deck 1 pitch` 50%']
+        forbidden = ['automix','fake_mixer','crossfader_disable','crossfader_hamster','deck 1 loop',
+                     *(f'deck {deck} play' for deck in range(2,count+1))]
+        return self._dispatch_guarded_opening_pause(locator,required,forbidden,cutoff,dispatch,witness)
+
+    def _dispatch_guarded_opening_pause(self, locator, required, forbidden, cutoff, dispatch, moving=None):
+        from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+        from hyphy_engine.opening_playback import (
+            OPENING_CONFIRM_CLOCK_SLACK_SECONDS, OPENING_STALL_SECONDS_LIMIT, OPENING_TEMPO_GUARD_BPM,
+        )
+        from hyphy_engine.vdj_catalog import fixed_native_clock
+
+        client = self.client
+        marker,slot = STALLED_OPENER_SCRATCH
+        look = f"get_var '{slot}'"
+        nonce = secrets.randbelow(999_999) if moving is None else next(SERVICE_OPENING_NONCES)%SERVICE_OPENING_NONCE_RANGE
+        ready = 3*(nonce+1)
+        accepted,rejected = ready+1,ready+2
+
+        def guarded_command():
+            command = f"deck 1 pause & set_var '{marker}' {accepted}"
+            for condition in reversed(forbidden):
+                command = f'{condition} ? nothing : ( {command} )'
+            for condition in reversed(required):
+                command = f'{condition} ? ( {command} ) : nothing'
+            return (f"( param_equal `get_var '{marker}'` {ready} ? "
+                    f"( set_var '{marker}' {rejected} & ( {command} ) ) : nothing )")
+
+        if moving is None and len(('/vdj/'+guarded_command()).encode('ascii'))>NATIVE_SCRIPT_LIMIT:
             return False
 
         def receipt():
@@ -623,12 +657,47 @@ class VirtualDJConnection:
                 client.send(f"set_var '{marker}' {ready}")
                 if receipt()!=str(ready) or client.query('deck 1 get_filepath','text')!=locator:
                     return False
-                dispatch(command)
+                if moving is None:
+                    dispatch(guarded_command())
+                else:
+                    bpm = client.query('deck 1 get_bpm')
+                    if (type(bpm) not in (int,float) or not 40<=bpm<=300
+                            or abs(bpm-moving['bpm'])>OPENING_TEMPO_GUARD_BPM):
+                        return False
+                    sampled_from = time.monotonic()
+                    clock_slack = OPENING_CONFIRM_CLOCK_SLACK_SECONDS
+                    window = .2
+                    clock_cutoff = sampled_from+window
+                    with client.native_deadline(clock_cutoff):
+                        position_script = 'deck 1 get_time elapsed absolute'
+                        beat_script = 'deck 1 get_beatpos'
+                        position = client.query(position_script)
+                        beat = client.query(beat_script)
+                        sampled_to = time.monotonic()
+                        if (sampled_to>=clock_cutoff
+                                or type(position) not in (int,float) or not -3_600_000<=position<=86_400_000
+                                or type(beat) not in (int,float) or not -10_000<=beat<=100_000
+                                or position/1000<=moving['entrySeconds']+clock_slack):
+                            return False
+                        advance = (position-moving['positionMs'])/1000
+                        if (advance<=OPENING_STALL_SECONDS_LIMIT
+                                or not sampled_from-moving['sampleTo']-clock_slack
+                                    <=advance<=sampled_to-moving['sampleFrom']+clock_slack):
+                            return False
+                        for term,value,growth in ((position_script,position,1000*window),
+                                                  (beat_script,beat,bpm*window/60)):
+                            lower = fixed_native_clock(math.floor(value*100_000)/100_000)
+                            upper = fixed_native_clock(math.ceil((value+growth)*100_000)/100_000)
+                            forbidden.extend((f'{term} & param_smaller {lower}',f'{term} & param_bigger {upper}'))
+                        command = guarded_command()
+                        if len(('/vdj/'+command).encode('ascii'))>NATIVE_SCRIPT_LIMIT or time.monotonic()>=clock_cutoff:
+                            return False
+                        dispatch(command)
                 outcome = receipt()
                 if outcome==str(rejected):
                     return False
                 if outcome!=str(accepted):
-                    raise PlaybackError('The stalled opening Pause was not confirmed. No command was repeated.')
+                    raise PlaybackError('The exact opening Pause was not confirmed. No command was repeated.')
                 return client.query('deck 1 get_filepath','text')==locator
         finally:
             if staged:

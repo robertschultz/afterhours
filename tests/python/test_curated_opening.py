@@ -2003,7 +2003,7 @@ class CuratedOpeningTests(unittest.TestCase):
                 'catalog':{'provider':'beatport','track_id':locator.removeprefix('netsearch://bp')},
                 'engine':{'selection_id':digest,'folder_id':identity('beatport:')}}
 
-    def rejected_curated_session(self, *, attempts=(), witnessed=True):
+    def rejected_curated_session(self, *, attempts=(), witnessed=True, selection=None):
         track=self.native_opening()
         identifier=track['id']
         request_id='stream-opening'
@@ -2017,7 +2017,10 @@ class CuratedOpeningTests(unittest.TestCase):
         self.session.update(active=False,phase='error',order=[track],candidates=[track],startup=receipt,
                             lastError='Native stream rejected before Play.',startedAt=None)
         self.agent.state['messages']=[{'role':'user','id':request_id,'source':'voice','text':'Play a house set.'}]
-        self.agent.curated_opening_match=(nonce,(),opening())
+        selection = selection or opening()
+        shortlist = curated_opening.shortlist(selection,self.session.catalog.keywords,
+                                              qualify_ranked=self.session.catalog.ranked_opening_keywords)
+        self.agent.curated_opening_match=(nonce,shortlist,selection)
         self.agent.playback_request={'id':request_id,'sessionId':self.session.state['id'],
             'revision':self.agent.state['revision'],'status':'starting','source':'voice','freshQueue':True,
             'curatedOpening':True,'firstRecordSearch':nonce,'firstRecordEpoch':0,
@@ -2052,6 +2055,22 @@ class CuratedOpeningTests(unittest.TestCase):
         self.now=19
         with self.assertRaisesRegex(BridgeError,'replacement opening lookup timed out'):
             options['authorize']()
+
+    def test_rejected_ranked_genre_opener_keeps_qualified_queries_and_diagnostics(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        selection = curated_opening.OpeningSelection('open', OpeningBrief(genres=('house',)), opening().leads)
+        rejected = self.rejected_curated_session(selection=selection)
+        with patch.object(self.session,'discover_more') as discover:
+            self.agent.tick(force=True)
+        candidates = discover.call_args.kwargs['opening_shortlist']
+        self.assertEqual([term for term,_ in candidates],['Exact opener The Fixture','An alternate Another Artist'])
+        self.assertEqual(candidates[0][1].rejection(rejected),'rejectedOpening')
+        alternate = {**self.native_opening('An alternate','netsearch://bp12'),
+                     'artist':'Another Artist','remix':None,'genre':'House'}
+        check = candidates[1][1]
+        self.assertTrue(check(alternate))
+        self.assertEqual(check.rejection({**alternate,'artist':'Wrong Artist'}),'artistCredit')
 
     def test_rejected_start_fails_closed_after_play_or_changed_control_and_budget(self):
         for failure in ('unconfirmed','post-play','epoch','expired','exhausted','new-operator'):

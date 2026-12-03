@@ -656,8 +656,11 @@ def record_matches(lead, direction, track):
 class RankedOpeningMatch:
     lead: object
     direction: object
+    excluded_ids: frozenset[str] = frozenset()
 
     def rejection(self, track):
+        if track.get('id') in self.excluded_ids:
+            return 'rejectedOpening'
         return ranked_recording_rejection(self.lead, self.direction, track)
 
     def __call__(self, track):
@@ -668,9 +671,9 @@ def shortlist(selection, keywords, *, request_text=None, qualify_ranked=None):
     """Build native lookups from ranked leads or the current exact request."""
     ranked = []
     direction = selection.direction
-    qualify = (callable(qualify_ranked) and direction is not None
-               and direction.genres and not (direction.artist or direction.title)
-               and direction.start_year is None and direction.end_year is None)
+    qualify = (callable(qualify_ranked) and getattr(direction, 'genres', ())
+               and not (getattr(direction, 'artist', None) or getattr(direction, 'title', None))
+               and getattr(direction, 'start_year', None) is None and getattr(direction, 'end_year', None) is None)
     for lead in selection.leads:
         query = keywords(lead.title, *lead.artists)
         if qualify and lead.artists:
@@ -685,6 +688,17 @@ def shortlist(selection, keywords, *, request_text=None, qualify_ranked=None):
         if query and len(query)<=160 and ';' not in query:
             ranked.append((query,selection.native_title.accepts))
     return tuple(ranked)
+
+
+def exclude_rejected_openings(shortlist, rejected):
+    searches = []
+    for term, check in shortlist:
+        if isinstance(check, RankedOpeningMatch):
+            predicate = replace(check, excluded_ids=check.excluded_ids | rejected)
+        else:
+            predicate = lambda row, check=check: row.get('id') not in rejected and check(row)
+        searches.append((term, predicate))
+    return tuple(searches)
 
 
 def native_genre_tags(tag):

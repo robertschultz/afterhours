@@ -3220,7 +3220,7 @@ class DJAgent:
             self.playback_request.update(manualPlaying=manual_playing,manualContext=job['controlContext'],
                 manualOrderIds=job['manualOrderIds'],
                 manualWitness=job['manualWitness'],manualLead=job['lead'],message='Finding the requested set while your track plays.')
-        self.curated_opening_match=(nonce,tuple(predicate for _,predicate in searches),opening)
+        self.curated_opening_match=(nonce,searches,opening)
         recovery=None if genre_seed else curated_opening.native_genre_recovery(opening,self.session.catalog.keywords)
         try:
             self.session.discover_more(None,opening_shortlist=searches,
@@ -3399,7 +3399,7 @@ class DJAgent:
             else:
                 native_genre = (request.get('openingDiagnostics') or {}).get('shortlistOutcome') == 'native-genre'
                 matched=((not (match[2].native_title or native_genre) or (track.get('engine') or {}).get('folder_id')==folder)
-                         and any(predicate(track) for predicate in match[1]))
+                         and any(predicate(track) for _,predicate in match[1]))
         elif track and not curated:
             matched=self.matches_first_record(request,candidates,track)
         if not matched:
@@ -4384,11 +4384,7 @@ class DJAgent:
             return False
         excluded = {*rejected, track_id}
         native_genre = (request.get('openingDiagnostics') or {}).get('shortlistOutcome') == 'native-genre'
-        options = (curated_opening.native_genre_shortlist(match[2],self.session.catalog.keywords,
-                                                        request_text=latest['text']) if native_genre else
-                   curated_opening.shortlist(match[2],self.session.catalog.keywords,request_text=latest['text']))
-        searches = tuple((term, lambda row, check=check: row['id'] not in excluded and check(row))
-                         for term, check in options)
+        searches = curated_opening.exclude_rejected_openings(match[1],excluded)
         if not searches:
             return False
 
@@ -4446,7 +4442,7 @@ class DJAgent:
                 request['stalledRecoveryGranted'] = True
             request.pop('startupId',None)
             (request.get('openingDiagnostics') or {}).pop('native',None)
-            self.curated_opening_match=(nonce,tuple(check for _,check in searches),match[2])
+            self.curated_opening_match=(nonce,searches,match[2])
             self.session.event(('The opening clock did not advance. Checking the next verified recording.' if stalled
                                 else 'Opening stream rejected before Play. Checking another provider or recording.'),
                                'queue-skipped',trackId=track_id,

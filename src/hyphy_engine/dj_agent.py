@@ -3230,6 +3230,8 @@ class DJAgent:
         recovery=None if genre_seed else curated_opening.native_genre_recovery(
             opening,self.session.catalog.keywords,
             request_text=None if manual or manual_playing else latest['text'],candidates=snapshot['candidates'])
+        if recovery and recovery.try_local_first:
+            diagnostics['localGenrePageEligible'] = True
         try:
             self.session.discover_more(None,opening_shortlist=searches,
                 opening_nonce=nonce, search_services=True,

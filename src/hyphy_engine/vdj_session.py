@@ -9544,6 +9544,18 @@ class DJSession:
                             raise
                     if self.handoff.play_receipt and (cue_proof:=self.handoff.play_receipt.get('incomingCueProof')):
                         evidence['incomingCueProof'] = cue_proof
+                    if self.native_analysis and rolling and _fixed_playlist is None and fade_beats == SHORT_EQ_FADE_BEATS:
+                        # Retain the actual route behind these already-sampled deck
+                        # meters. A standard fade can succeed with native stems,
+                        # a first-signal gate, or without guarded preparation.
+                        evidence['shortBlend'] = {
+                            'mode': 'short-eq' if staged_eq else 'measured-bands' if staged_band else 'standard',
+                            'preparedPlay': prepared_handoff is not None,
+                            'leadControl': self.mixer.lead_mode if self.mixer else None,
+                            'preFadeSignalGate': (band_meter or 'source_signal_level') if gate is not None else None,
+                        }
+                        if staged_eq:
+                            evidence['shortBlend']['earlyInputMeter'] = early_meter
                     evidence['verified'] = True
                     self.state['transitions'].append(evidence)
                 self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])

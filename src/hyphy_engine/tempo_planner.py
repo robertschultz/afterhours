@@ -232,12 +232,14 @@ class TempoRamp(PlaybackAutomation):
         self.q=q;self.send=send;self.event=event;self.running=False;self.done=False
         self.row=None;self.samples=[];self.reserved_exit=None;self.reserved_owner=None
         self.observed_flat=False;self.original_target=None
+        self.opening_refinements=0;self.opening_successor_committed=False
     def arm(self,track,deck,row,entry):
         self.track=track;self.deck=deck;self.row=dict(row);self.entry=entry
         self.running=False;self.done=not row['durationBeats'];self.samples=[]
         self.reserved_exit=None;self.reserved_owner=None
         self.observed_flat=False
         self.original_target=row['toBpm']
+        self.opening_refinements=0;self.opening_successor_committed=False
 
     def accept_observed_flat(self, current):
         bpm=current['bpm']
@@ -259,7 +261,9 @@ class TempoRamp(PlaybackAutomation):
             self.cancel(client);raise BridgeError('The other deck started during a solo tempo ramp. Scheduling stopped.')
         if self.done:
             if abs(current['bpm']-row['toBpm'])>.2:
-                if not row['durationBeats'] and not self.observed_flat:raise FlatTempoChanged()
+                if (not row['durationBeats'] and (not self.observed_flat
+                        or self.opening_successor_committed and self.opening_refinements==1)):
+                    raise FlatTempoChanged()
                 raise BridgeError('Tempo changed outside the prepared route. Take over or prepare again.')
             result={'status':'complete','targetBpm':row['toBpm']}
             if self.observed_flat:

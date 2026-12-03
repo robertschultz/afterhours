@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from importlib.util import find_spec
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, patch
 
@@ -3944,34 +3945,51 @@ class QueuePlanningTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_explicit_genre_reserve_prefers_the_measured_less_exposed_anchor(self):
-        for preferred_eligible in (True,False):
-            with self.subTest(preferred_eligible=preferred_eligible):
-                if not preferred_eligible:
+        for scenario in ('preferred ready','preferred cold','no measured preference'):
+            with self.subTest(scenario=scenario):
+                if scenario!='preferred ready':
                     self.setUp()
                 session,native,ids,_,roller = self.generic_timed_reserve(committed_count=4,explicit=True,genre='Disco')
                 self.addCleanup(session.crate.close)
-                curator = roller.hyphy_curator
-                curator.hints.return_value = ()
+                preferred_eligible = scenario!='no measured preference'
                 a,b,f,g = session.state['order']
                 order = [
                     {**a,'artist':'Frequent Artist','engineChecked':preferred_eligible},
-                    {**b,'bpm':155. if preferred_eligible else 110.,'engineChecked':True},
+                    {**b,'artist':'New Artist, New Collaborator, Third Artist',
+                     'bpm':155. if preferred_eligible else 110.,'engineChecked':True},
                     {**f,'bpm':110.,'engineChecked':True},
                     {**g,'artist':'Frequent Artist, Frequent Collaborator','engineChecked':preferred_eligible},
                 ]
                 session.update(order=order,index=2,telemetry={'sampledAt':time.time(),'crossfader':0.,'decks':[
                     {'deck':1,'id':ids[2],'playing':True,'loaded':True},
                     {'deck':2,'id':ids[3],'playing':False,'loaded':True}]})
-                frequent = self.genre_peer(native['d']['artist'],'Frequent Artist')
-                fresh = self.genre_peer(native['e']['artist'],b['artist'])
-                out_of_tempo = self.genre_peer('Out of Tempo Peer',f['artist'])
-                # The existing cache may return already available results in another order.
-                curator.related_artists.return_value = (frequent,out_of_tempo,fresh)
+                frequent = self.genre_peer(native['d']['artist'],order[0]['artist'])
+                fresh = self.genre_peer(native['e']['artist'],order[1]['artist'])
+                cached = {frequent.anchor:frequent}
+                if scenario=='preferred ready':
+                    cached[fresh.anchor] = fresh
+
+                def view(name):
+                    edge = cached.get(name)
+                    if edge is None:
+                        return SimpleNamespace(status='missing',radio=None)
+                    radio = SimpleNamespace(source_url=edge.source_url,observed_at=edge.observed_at,
+                                            related_artists=((edge.artist_id,edge.name),))
+                    return SimpleNamespace(status='ready',radio=radio)
+
+                cache = Mock(get=Mock(side_effect=view))
+                curator = HyphyCuratorRefill(enabled=True,artist_relations=cache,clock=lambda:100.)
+                curator.relation_requested_at = 100.
+                curator.hints = Mock(return_value=())
+                roller.hyphy_curator = curator
                 roller.tick(session,45,lookahead_seconds=45)
                 reserve = session.catalog_job
-                self.assertEqual(reserve.terms,[fresh.name if preferred_eligible else frequent.name])
-                if preferred_eligible:
-                    self.assertEqual(curator.related_artists.call_args.args[0][0]['id'],b['id'])
+                self.assertEqual(reserve.terms,[fresh.name if scenario=='preferred ready' else frequent.name])
+                reads = [call.args[0] for call in cache.get.call_args_list]
+                self.assertEqual(reads[:4],[order[3]['artist'],frequent.anchor,'Frequent Collaborator',f['artist']])
+                self.assertEqual(reads[4:],[fresh.anchor] if preferred_eligible else [])
+                cache.refresh.assert_not_called()
+                if scenario=='preferred ready':
                     self.assertTrue(reserve.rolling_accepts(native['e']))
                     self.assertFalse(reserve.rolling_accepts({**native['e'],'genre':'Tech House'}))
                     reserve.authorize()

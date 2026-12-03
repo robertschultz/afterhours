@@ -416,6 +416,26 @@ class HyphyCuratorRefillTests(unittest.TestCase):
         self.assertEqual(refill.related_artists(anchors),(
             RelatedArtist('Related Band','peer','https://example.test/public-artist','Original Artist'),))
 
+    def test_related_artist_exploration_uses_only_the_existing_refresh_slot(self):
+        names = ('Original','Legacy Two','Legacy Three','Legacy Four','Preferred')
+        anchors = [{'artist':name} for name in names]
+        ready = SimpleNamespace(status='ready',radio=SimpleNamespace(
+            source_url='https://example.test/public-artist',related_artists=(('peer','Related Band'),)))
+        missing = SimpleNamespace(status='missing',radio=None)
+        for ready_names,expected in (((), 'Original'),(('Original',), 'Preferred'), (names[:4],None)):
+            with self.subTest(ready_names=ready_names):
+                cache = Mock(get=Mock(side_effect=lambda name:ready if name in ready_names else missing))
+                refill = HyphyCuratorRefill(enabled=True,artist_relations=cache,clock=lambda:100.)
+                with patch('hyphy_engine.hyphy_curator_refill.Thread',
+                           side_effect=lambda *,target,**_:Mock(start=Mock(side_effect=target),is_alive=lambda:False)):
+                    results = refill.related_artists(anchors,preferred=anchors[-1:])
+                    refill.related_artists(anchors,preferred=anchors[-1:])
+                if expected is None:
+                    cache.refresh.assert_not_called()
+                else:
+                    cache.refresh.assert_called_once_with(expected)
+                self.assertEqual(tuple(edge.anchor for edge in results),('Original',) if ready_names else ())
+
     def test_current_flag_takes_precedence_over_previous_setting(self):
         for flags, expected in [
             ({}, False),

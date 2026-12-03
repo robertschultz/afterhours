@@ -788,7 +788,7 @@ class RollingQueue:
                     if history:
                         _, window = discovery_genre_tempo(state,order)
                         preferred = self.less_exposed_genre_anchors(history,order,window)
-                        genre_peers = related((*preferred, *(row for row in history if row not in preferred)))
+                        genre_peers = related(history,preferred=preferred) if preferred else related(history)
                 elif (not timed_genres and (not direction_limit or direction_limit.kind == 'genre')
                         and callable(related) and order and scope[2]):
                     family = self.inferred_timed_style(state,order[-1],direction_limit)
@@ -2408,6 +2408,8 @@ class RollingQueue:
                 return edge,anchor
         # Keep the prior cache order if no verified, less-exposed anchor has a new peer.
         for edge in eligible:
+            if edge.preferred_only:
+                continue
             if anchor := next((row for row in history if artist_matches(row,edge.anchor)),None):
                 return edge,anchor
         return None,None

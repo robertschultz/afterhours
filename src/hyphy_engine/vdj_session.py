@@ -26,7 +26,7 @@ from hyphy_engine.track_metadata import musical_key, remember_work, repeats_work
 from hyphy_engine.catalog import (CatalogTemporarilyUnavailable, is_digest, locator_digest as identity,
                                   recording_digest, search_terms as split_search_terms)
 from hyphy_engine.vdj_mixing import (
-    NativeHandoff, TransitionMixer, MixerControlChanged,
+    BandReleaseInputUnverified, NativeHandoff, TransitionMixer, MixerControlChanged,
     ShortEQControlUnverified, ShortEQEndpointUnverified, ShortEQInputUnverified,
     BAND_FADE_FINAL_BEATS,
     SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, SHORT_EQ_TEMPO_TOLERANCE_BPM, SHORT_EQ_TREBLE_MAX,
@@ -2932,7 +2932,7 @@ class DJSession:
                 self.update(phase='error',message=message,lastError=message)
                 self.event(message,'error')
             else:
-                if isinstance(exc,(ShortEQControlUnverified,ShortEQEndpointUnverified,ShortEQInputUnverified,
+                if isinstance(exc,(BandReleaseInputUnverified,ShortEQControlUnverified,ShortEQEndpointUnverified,ShortEQInputUnverified,
                                    PausedMetadataCueChanged)):
                     message = str(exc)+' Automatic mixing is paused.'
                 elif str(exc).startswith('Deck tempos moved'):
@@ -6741,15 +6741,18 @@ class DJSession:
         if any(as_bool(self.read(client, 'playing', deck)) for deck in decks if deck not in pair):
             raise MixerControlChanged('Another physical deck started during the measured handoff.')
 
-    def prove_band_fade_route(self, client, pair, ids, decks, fader, *, endpoint=False, previous=None):
-        """Read the addressed pair's routed meter, internal mixer, and native bar clocks."""
-        outgoing, incoming = pair
+    def require_band_mix_route(self, client, pair, *, require_outgoing_master):
+        outgoing, _ = pair
         if (not as_bool(self.read(client, 'internal_mixer'))
                 or as_bool(self.read(client, 'mixer_bypassed')) or as_bool(self.read(client, 'eq_bypassed'))
-                or (not endpoint and not as_bool(self.read(client, 'master_deck', outgoing)))
+                or (require_outgoing_master and not as_bool(self.read(client, 'master_deck', outgoing)))
                 or any(as_bool(self.read(client, 'load_error', deck)) for deck in pair)
                 or not all(as_bool(self.read(client, 'crossfader_side', deck, deck_rotation.side(deck))) for deck in pair)):
             raise MixerControlChanged('The measured overlap routing changed. No final fade or outgoing Pause was sent.')
+
+    def prove_band_fade_route(self, client, pair, ids, decks, fader, *, endpoint=False, previous=None):
+        """Read the addressed pair's routed meter, internal mixer, and native bar clocks."""
+        self.require_band_mix_route(client, pair, require_outgoing_master=not endpoint)
         observed = self.telemetry(client, clock_only=True)
         out, inc = (observed['decks'][deck-1] for deck in pair)
         if ((out.get('id'), inc.get('id')) != ids or not all(d.get('playing') for d in (out, inc))
@@ -8887,6 +8890,7 @@ class DJSession:
                     band_end = window['endBeat']
                     native_budget = getattr(client, 'native_deadline', None)
                     band_previous = None
+                    band_release_cutoff = None
 
                     def band_budget(cutoff):
                         return native_budget(cutoff) if callable(native_budget) else nullcontext()
@@ -9501,7 +9505,8 @@ class DJSession:
                     if staged_eq and short_eq_progress>=4.5:
                         interval = .045
                     retrying_bass = bass_retry is not None and 'in_low' not in self.mixer.done
-                    self.sleep(bass_retry[0] if retrying_bass else interval)
+                    retrying_band_release = staged_band and band_release_cutoff is not None
+                    self.sleep(bass_retry[0] if retrying_bass else .05 if retrying_band_release else interval)
                     read_started = time.monotonic()
                     try:
                         if retrying_bass:
@@ -9509,6 +9514,13 @@ class DJSession:
                                 raise BridgeError('The short EQ step in_low missed its timing window. No late EQ was sent.')
                             with short_budget(bass_cutoff):
                                 t = self.telemetry(client,clock_only=True)
+                        elif retrying_band_release:
+                            with band_budget(band_release_cutoff):
+                                require_band_mix()
+                                self.require_band_mix_route(client, band_pair, require_outgoing_master=False)
+                                t = self.telemetry(client,clock_only=True)
+                                self.require_band_spares_paused(client, band_pair, physical_decks)
+                                require_band_mix()
                         else:
                             t = self.telemetry(client, clock_only=True) if incoming_loop or staged_eq or staged_band else self.telemetry(client)
                         incoming_reading, outgoing_reading = t['decks'][incoming-1], t['decks'][active-1]
@@ -9530,10 +9542,44 @@ class DJSession:
                                                                     for old,new in zip(band_previous,clocks,strict=True)):
                                 raise MixerControlChanged('The native playhead moved outside the measured blend.')
                             band_previous = clocks
-                            routed_phase = self.mixer.band_signal_proof(incoming_reading,outgoing_reading)
-                            routed_input = routed_phase is not None and travel >= .08 and outgoing_reading['level'] >= .01
-                            if stage['phase'] == 'finishing' and routed_phase is None:
-                                raise MixerControlChanged('Routed incoming playback was lost during release. No outgoing Pause was sent.')
+                            if stage['phase'] == 'finishing':
+                                observed = self.mixer.band_signal_observation(incoming_reading,outgoing_reading)
+                                observation = {**observed, 'crossfader':t['crossfader'],
+                                               'outgoingBeat':outgoing_reading['beatPosition']}
+                                if retrying_band_release:
+                                    recheck = stage['releaseSignalRecheck']
+                                    recheck['retry'] = observation
+                                    first = recheck['first']
+                                    span = stage['end']-stage['hold']
+                                    travel_since_first = (t['crossfader']-first['crossfader'])/span
+                                    elapsed_beats = outgoing_reading['beatPosition']-first['outgoingBeat']
+                                    if (time.monotonic()>=band_release_cutoff
+                                            or not -.015 <= travel_since_first <= elapsed_beats/BAND_FADE_FINAL_BEATS+.12
+                                            or not -.01 <= (t['crossfader']-stage['hold'])/span <= 1.01):
+                                        raise MixerControlChanged('The measured crossfade changed during the release signal recheck.')
+                                    band_release_cutoff = None
+                                if observed['status'] != 'verified':
+                                    if (observed['status']=='signal-quiet' and outgoing_reading['level']>=.01
+                                            and 'releaseSignalRecheck' not in stage):
+                                        require_band_mix()
+                                        # Recheck early enough to leave meaningful outgoing
+                                        # fader travel if the signal still cannot be confirmed.
+                                        now = time.monotonic()
+                                        release_travel = (t['crossfader']-stage['hold'])/(stage['end']-stage['hold'])
+                                        last_safe = BAND_FADE_FINAL_BEATS*.55
+                                        beats_left = min(stage['finalStartBeat']+last_safe-outgoing_reading['beatPosition'],
+                                                         last_safe-BAND_FADE_FINAL_BEATS*release_travel)
+                                        cutoff = min(deadline, now+.22, read_started+beats_left*60/outgoing_reading['bpm'])
+                                        if now+.05<cutoff:
+                                            stage['releaseSignalRecheck'] = {'first':observation}
+                                            band_release_cutoff = cutoff
+                                            continue
+                                    stage['releaseSignalHold'] = observation
+                                    raise BandReleaseInputUnverified(observed)
+                                aligned_signal = True
+                            else:
+                                aligned_signal = self.mixer.band_signal_proof(incoming_reading,outgoing_reading) is not None
+                            routed_input = aligned_signal and travel >= .08 and outgoing_reading['level'] >= .01
 
                             @contextmanager
                             def band_step_guard(name, last_beat):

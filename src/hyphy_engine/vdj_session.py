@@ -1227,6 +1227,11 @@ class DJSession:
                 raise
         # A refusal or an unowned incoming band must surface before Load.
         TransitionMixer(None,None).preflight(client)
+        count=read_playback(client,Reading('deck_count'))
+        if (type(count) not in (int,float) or count not in (2,4)
+                or any(read_playback(client,Reading('playing',deck)) not in (False,0)
+                       for deck in range(1,int(count)+1))):
+            raise BridgeError('Every physical deck must remain paused before the next Load.')
         if self.landed_eq_scope()!=scope or self.state['active']:
             raise BridgeError('The held mixer owner changed. No recording was loaded.')
         self._landed_eq=None

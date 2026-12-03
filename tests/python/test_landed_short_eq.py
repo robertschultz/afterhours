@@ -34,6 +34,7 @@ class Peer:
         self.cancelled = []
         self.before_guard = None
         self.before_dispatch = None
+        self.after_eq = None
         self.drop_receipt = False
         self.fail_clear = False
 
@@ -98,6 +99,8 @@ class Peer:
             self.bands[out-1][band]=.5
             self.changed.append((out,band,.5))
         self.scratch[marker]=ready if self.drop_receipt else ready+1
+        if self.after_eq:
+            self.after_eq()
 
 
 class LandedShortEQTests(unittest.TestCase):
@@ -201,6 +204,17 @@ class LandedShortEQTests(unittest.TestCase):
                 s.start(immediate=True)
         load.assert_not_called()
         self.assertEqual(peer.bands[1]['eq_mid_freq'],.46875)
+
+    def test_a_spare_start_after_restore_still_blocks_the_next_load(self):
+        s,peer=self.held()
+        original=s.state['id']
+        peer.bands[1]['eq_mid_freq']=.5
+        peer.after_eq=lambda:peer.physical.__setitem__(3,True)
+        with self.assertRaisesRegex(FreshSetBlocked,'Every physical deck'):
+            s.new_set()
+        self.assertTrue(peer.physical[3])
+        self.assertEqual(s.state['id'],original)
+        self.assertEqual(peer.changed,[(1,'eq_low_freq',.5),(1,'eq_mid_freq',.5)])
 
     def test_uncertain_native_scratch_can_only_be_revoked_after_restart(self):
         s,peer=self.held()

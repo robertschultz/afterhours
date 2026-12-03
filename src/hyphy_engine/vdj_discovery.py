@@ -389,6 +389,13 @@ class CatalogSearch:
                 and self.can_reserve_genre_opening()
                 and self.clock() >= self.deadline - OPENING_GENRE_RESERVE_SECONDS)
 
+    def has_alternate_genre_root(self):
+        return (self.recovery_rows == {} and self.can_reserve_genre_opening()
+                and self.service_index == self.first_verified_root and len(self.service_roots) > 1)
+
+    def genre_root_cutoff(self):
+        return self.deadline - OPENING_ALTERNATE_ROOT_MIN_SECONDS - SERVICE_ROOT_NAVIGATION_SECONDS
+
     def restart_opening_query(self):
         self.folder = None
         self.phase = 'begin'
@@ -514,8 +521,7 @@ class CatalogSearch:
         return track['id']
 
     def finish_opening_recovery(self, client, authorize, *, timed_out=False):
-        if (not timed_out and not self.recovery_rows and self.can_reserve_genre_opening()
-                and self.service_index == self.first_verified_root and len(self.service_roots) > 1
+        if (not timed_out and self.has_alternate_genre_root()
                 and self.deadline - self.clock() >= OPENING_ALTERNATE_ROOT_MIN_SECONDS):
             self.end_opening_attempt()
             self.service_index = (self.service_index + 1) % len(self.service_roots)
@@ -636,6 +642,13 @@ class CatalogSearch:
                 elif self.retry_at is None:self.finish('Search window ended. Keeping the recordings already found.',
                                                       opening_outcome='deadline')
                 else:self.catalog_unavailable()
+                return
+            if self.phase in ('settle','read') and self.genre_reserve_due():
+                self.next_ranked_opening_search()
+                return
+            if (self.phase in ('settle','read') and self.has_alternate_genre_root()
+                    and now >= self.genre_root_cutoff()):
+                self.finish_opening_recovery(client,authorize)
                 return
             if self.cached_opening_attempt_deadline is not None and now>=self.cached_opening_attempt_deadline:
                 self.end_opening_attempt('deadline')
@@ -768,8 +781,10 @@ class CatalogSearch:
         empty_row = False
         opening_read_deadline = None
         if self.can_reserve_genre_opening() and self.cached_opening_deadline is None:
-            reserve = OPENING_GENRE_RESERVE_SECONDS if self.recovery_rows is None else 0
-            opening_read_deadline = self.deadline - reserve
+            if self.recovery_rows is None:
+                opening_read_deadline = self.deadline - OPENING_GENRE_RESERVE_SECONDS
+            else:
+                opening_read_deadline = self.genre_root_cutoff() if self.has_alternate_genre_root() else self.deadline
         try:
             native_deadline = getattr(client,'native_deadline',None)
             budget = (native_deadline(opening_read_deadline)
@@ -781,6 +796,11 @@ class CatalogSearch:
             if self.opening_attempt is not None:
                 self.opening_attempt['issue'] = 'unavailable'
             if abandon_cached_probe():return
+            if self.has_alternate_genre_root():
+                with guard:
+                    authorize()
+                    self.finish_opening_recovery(client,authorize)
+                return
             raise
         except (BridgeDeadlineReached, PlaybackReadTimeout) as error:
             if self.opening_attempt is not None:

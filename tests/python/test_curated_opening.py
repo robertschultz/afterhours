@@ -1012,8 +1012,8 @@ class CuratedOpeningTests(unittest.TestCase):
                 self.now += 3.2
                 return None
             if peer.folder == apple and job.position == 1:
-                self.now += 3.5
-                raise PlaybackReadTimeout('Apple result read timed out')
+                self.now = peer.cutoff if peer.cutoff is not None else job.deadline
+                raise PlaybackReadTimeout('Apple result read reached its native deadline')
             return native_selected(*args, **kwargs)
 
         with patch.object(self.session.catalog,'selected',side_effect=selected):

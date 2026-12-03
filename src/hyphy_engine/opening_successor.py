@@ -15,6 +15,8 @@ from hyphy_engine.track_metadata import finite_number
 
 
 POST_OPENER_GRACE_SECONDS = 2.5
+CUE_CARRY_SECONDS = 6
+CUE_CARRY_YIELD_SECONDS = .45  # Leave one native read timeout before the original cutoff.
 SPARE_RELEASE_SECONDS = 1.25
 ISOLATION_READ_SECONDS = .35
 LOOKUP_POLL_SECONDS = .2
@@ -70,6 +72,9 @@ class OpeningSuccessor:
         self.scope = None
         self.pool = None
         self.cutoff = None
+        self.early_cutoff = None
+        self.carry_cutoff = None
+        self.carry_started = False
         self.track = None
         self.source = None
         self.next_lookup = 0
@@ -160,6 +165,50 @@ class OpeningSuccessor:
                     or self.pool.only_deck not in self.session.preparation_decks()):
                 raise BridgeError('The first successor no longer owns its silent preparation window.')
 
+    def decoded_child(self):
+        child = next(iter(self.pool.jobs),None) if self.pool else None
+        if child and not child.error and child.owned and child.loaded==self.track['engine']['selection_id']:
+            proof = child.verified_opening_decode
+            if (isinstance(proof,VerifiedOpeningDecode) and child.deck==self.pool.only_deck
+                    and proof.selection_id==child.loaded and self.claimed_at<=proof.verified_at<=time.time()):
+                return child
+
+    def require_carry_route(self, client):
+        from hyphy_engine.opening_playback import require_solo_opening_route
+
+        s = self.session
+        require_solo_opening_route(s,client,self.startup['deck'],self.startup['openingId'],range(1,5),s.state['telemetry'])
+        if s.catalog.folder(client)['id']!=self.scope[1][0][2]:
+            raise BridgeError('The native catalog changed during the retained first successor’s cues.')
+
+    def continue_cues(self, client, current, physical_runway, observed_at):
+        """Resume the same exact spare only with a still-usable measured exit."""
+        s = self.session
+        with s.lock:
+            self.authorize()
+            remaining = copilot_commands.continuation_runway(s.state['analysis'],current)
+            cutoff = min(self.carry_cutoff,observed_at+min(physical_runway,remaining)-self.lead)
+        deadline = getattr(client,'native_deadline',None)
+        if time.monotonic()>=cutoff or not callable(deadline):
+            return False
+        with deadline(cutoff):
+            child = self.decoded_child()
+            if child is None:
+                return False
+            self.require_carry_route(client)
+            guard_isolation(client,child.deck)
+            if s.read(client,'selection_id',child.deck)!=child.loaded:
+                raise BridgeError('The retained first successor changed before its cues could continue.')
+        with s.lock:
+            self.authorize()
+            if time.monotonic()>=cutoff:
+                return False
+            self.cutoff = cutoff
+            self.carry_started = True
+            s.event('Continuing the verified first successor’s cues on its existing muted deck.', 'analysis',
+                    stage='first-successor-cues-continued',trackId=self.track['id'],deck=child.deck)
+        return True
+
     def step(self, client, opener_pool, current, physical_runway, *, observed_at, window=None):
         if self.finished:
             if (self.measurement is not None or self.decode_reuse is not None) and not self.observe_program_clock(current):
@@ -177,17 +226,53 @@ class OpeningSuccessor:
             # Preserve two full bars for native handoff checks, plus time to
             # close the silent spare and authorize the normal paused load.
             self.lead = max(8, copilot_commands.HANDOFF_LEAD_BEATS*60/bpm+3)
-        nominal = self.scope[1][1][0] - max(0,current['position']-self.startup['entrySeconds'])
+        interval = self.scope[1][1][0]
+        nominal = interval - max(0,current['position']-self.startup['entrySeconds'])
         if window is not None:
             nominal = min(nominal,(window['mixAtBeat']-current['beatPosition'])*60/current['bpm'])
         cutoff = observed_at + min(nominal,physical_runway) - self.lead
-        self.cutoff = cutoff if self.cutoff is None else min(self.cutoff,cutoff)
+        if self.early_cutoff is None:
+            self.early_cutoff = self.cutoff = cutoff
+        elif not self.carry_started and (window is None or self.carry_cutoff is None):
+            self.early_cutoff = min(self.early_cutoff,cutoff)
+        if self.carry_cutoff is None:
+            self.cutoff = min(self.cutoff,self.early_cutoff)
+        elif not self.carry_started:
+            self.carry_cutoff = min(self.carry_cutoff,self.early_cutoff+CUE_CARRY_SECONDS)
+            self.cutoff = min(self.cutoff,self.carry_cutoff)
         if physical_runway < 12 or not self.observe_program_clock(current):
             self.close(client,retain_decode=False)
             return
-        if time.monotonic() >= self.cutoff:
+        now = time.monotonic()
+        if (self.carry_cutoff is None and window is None and self.startup['deck']==1
+                and interval==30 and callable(getattr(client,'native_deadline',None))
+                and self.decoded_child()):
+            # Time spent finishing the independent opener must not restart a
+            # verified decoder. Park at the original lead without servicing
+            # queued native commands until a measured outgoing exit exists.
+            self.carry_cutoff = self.early_cutoff+CUE_CARRY_SECONDS
+            self.cutoff = self.carry_cutoff
+        if now >= self.cutoff:
             self.close(client)
             return
+        if self.carry_cutoff is not None and not self.carry_started and now+CUE_CARRY_YIELD_SECONDS>=self.early_cutoff:
+            if window is None:
+                return
+            try:
+                if not self.continue_cues(client,current,physical_runway,observed_at):
+                    self.close(client)
+                    return
+            except (BridgeError,OSError,ValueError):
+                self.close(client,retain_decode=False)
+                return
+        if self.carry_started:
+            # A subsequent live sample may contract physical or measured
+            # runway. An already resumed cue job never receives extra time.
+            remaining = copilot_commands.continuation_runway(self.session.state['analysis'],current)
+            self.cutoff = min(self.cutoff,observed_at+min(physical_runway,remaining)-self.lead)
+            if now>=self.cutoff:
+                self.close(client)
+                return
         if not self.program_clock_advances():
             return
         try:
@@ -200,6 +285,7 @@ class OpeningSuccessor:
 
     def step_pool(self, client, opener_pool, physical_runway):
         native_deadline = getattr(client,'native_deadline',None)
+        service_cutoff = self.cutoff if self.carry_started else min(self.cutoff,self.early_cutoff)
         if self.pool is None:
             # Hold the opener's spare until its exact Load has settled. The
             # successor never competes for the opener's deck or browser.
@@ -217,7 +303,7 @@ class OpeningSuccessor:
                 candidate = self.rolling.opening_successor_lead(self.session,self.scope)
             if candidate is None:
                 return
-            with native_deadline(self.cutoff) if callable(native_deadline) else nullcontext():
+            with native_deadline(service_cutoff) if callable(native_deadline) else nullcontext():
                 if as_bool(self.session.read(client,'loop_active',self.startup['deck'])):
                     self.finished = True
                     return
@@ -228,7 +314,7 @@ class OpeningSuccessor:
                 following_cadence=(self.following_interval(),self.scope[5]))
             self.session.event('Verifying the first successor on the other muted spare.','analysis',
                                stage='first-successor-decode-started',trackId=self.track['id'],source=self.source)
-        with native_deadline(self.cutoff) if callable(native_deadline) else nullcontext():
+        with native_deadline(service_cutoff) if callable(native_deadline) else nullcontext():
             self.pool.step(client,physical_runway)
             if not self.pool.done:
                 return
@@ -252,8 +338,12 @@ class OpeningSuccessor:
         return bool(self.pool and any(child.loaded for child in self.pool.jobs))
 
     def opener_ready(self):
-        if self.cutoff is not None:
-            self.cutoff = min(self.cutoff,time.monotonic()+POST_OPENER_GRACE_SECONDS)
+        if self.cutoff is None:
+            return
+        grace = time.monotonic()+POST_OPENER_GRACE_SECONDS
+        if self.carry_cutoff is None or grace<self.early_cutoff-CUE_CARRY_YIELD_SECONDS:
+            self.carry_cutoff = None
+            self.cutoff = min(self.early_cutoff,grace)
 
     def close(self, client, *, retain_decode=True):
         if self.finished:
@@ -334,10 +424,17 @@ class OpeningSuccessor:
         native_deadline = getattr(client,'native_deadline',None)
         try:
             with native_deadline(deadline) if callable(native_deadline) else nullcontext():
-                observe()
+                received_at = time.monotonic()
+                observed, physical = observe()
+                if self.carry_started:
+                    self.require_carry_route(client)
                 if as_bool(self.session.read(client,'loop_active',self.startup['deck'])):
+                    if self.carry_started:
+                        self.decode_reuse = None
                     return
         except (BridgeError,OSError,ValueError):
+            if self.carry_started:
+                self.decode_reuse = None
             return
         s = self.session
         with s.lock:
@@ -349,6 +446,10 @@ class OpeningSuccessor:
                 return
             current, paused = copilot_commands.playing_pair(s.state)
             if type(paused.get('loaded')) is not bool or not self.observe_program_clock(current):
+                return
+            if self.carry_started and (current!=observed or time.monotonic()-received_at+self.lead>=min(
+                    physical,copilot_commands.continuation_runway(s.state['analysis'],current))):
+                self.decode_reuse = None
                 return
             previous_candidates = s.state['candidates']
             provider = self.scope[1][-1]

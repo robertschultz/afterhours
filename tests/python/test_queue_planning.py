@@ -4470,7 +4470,7 @@ class QueuePlanningTests(unittest.TestCase):
         import queue
         from types import SimpleNamespace
         from hyphy_engine import copilot_commands, cue_planner, deck_rotation
-        from hyphy_engine.background_analysis import BackgroundAnalysis
+        from hyphy_engine.background_analysis import BackgroundAnalysis, VerifiedOpeningDecode
         from hyphy_engine.opening_playback import OpeningHandoffHeld, prepare_rolling_opener
         from hyphy_engine.vdj_session import Cancelled
         from test_analysis_cleanup import CleanupPeer
@@ -4483,7 +4483,8 @@ class QueuePlanningTests(unittest.TestCase):
                         'release-clock-jump','initially-frozen','frozen-program','frozen-position','frozen-beat',
                         'early-native-loop','native-loop-at-release','unknown-loop-at-release',
                         'next-cadence-unproven','no-following-reserve','inverse-cadence','inverse-cadence-revoked',
-                        'decode-only'):
+                        'decode-only','carry-cues','carry-no-exit','carry-native-root','carry-peer-play','carry-expired',
+                        'carry-peer-during-release','carry-stop'):
             with self.subTest(outcome=outcome):
                 if outcome!='verified':
                     self.setUp()
@@ -4491,9 +4492,10 @@ class QueuePlanningTests(unittest.TestCase):
                 four_decks = outcome=='four-deck-rotation'
                 working = outcome.startswith('working-')
                 inverse = outcome.startswith('inverse-cadence')
+                carry = outcome.startswith('carry-')
                 first_interval, following_interval = (60,30) if inverse else (30,60)
                 stalled = outcome in ('initially-frozen','frozen-program','frozen-position','frozen-beat')
-                opening_deck = 1 if four_decks else 2
+                opening_deck = 1 if four_decks or carry else 2
                 if four_decks:
                     session.decks = deck_rotation.FOUR
                 folder = locator_digest('applemusic:')
@@ -4526,8 +4528,18 @@ class QueuePlanningTests(unittest.TestCase):
                     opening_exit = 64+first_interval*2
                     cue.update(entryBeat=64,entrySeconds=32,exitBeat=opening_exit,exitSeconds=opening_exit/2,
                                endBeat=opening_exit+32,endSeconds=opening_exit/2+16)
+                    if deck==3 and carry:
+                        if outcome=='carry-no-exit':
+                            cue.update(maxBlendBeats=8,endBeat=opening_exit+8,endSeconds=opening_exit/2+4)
+                        else:
+                            later = {**cue,'id':'carry-later-outro'}
+                            for field in ('entryBeat','exitBeat','endBeat'):
+                                later[field] += 64
+                            for field in ('entrySeconds','introEndSeconds','exitSeconds','endSeconds'):
+                                later[field] += 32
+                            row['cueCandidates'].append(later)
                     if deck==4:
-                        if outcome=='decode-only':
+                        if outcome=='decode-only' or carry:
                             row['energyMap'].update(reportDigest='4'*64,verification='two-stable-scans-and-native-sound-end')
                         cue.update(introEndSeconds=48,exitBeat=128,exitSeconds=64,endBeat=160,endSeconds=80,
                                    spanBeats=64,maxBlendBeats=32)
@@ -4602,6 +4614,9 @@ class QueuePlanningTests(unittest.TestCase):
                         if (outcome=='release-clock-jump' and script=='deck 4 play'
                                 and any(deck==4 for deck,_,_ in trace)):
                             release_seek = True
+                        if (outcome=='carry-peer-during-release' and script=='deck 4 play'
+                                and any(deck==4 for deck,_,_ in trace)):
+                            self.values['deck 3 play'] = True
                         if (outcome in ('native-loop-at-release','unknown-loop-at-release') and script=='deck 4 play'
                                 and any(deck==4 for deck,_,_ in trace)):
                             at_release = True
@@ -4619,6 +4634,9 @@ class QueuePlanningTests(unittest.TestCase):
                         return super().query(script,kind)
 
                 peer = DeadlinePeer()
+                if carry:
+                    peer.values.update({'deck 1 play':True,'deck 1 get_filepath':opener_url,
+                                        "deck 1 cross_assign 'left'":True,'crossfader':0,'automix':False})
                 if outcome=='occupied':
                     peer.values.update({'deck 4 loaded':True,'deck 4 get_filepath':'/Fixture/Operator.flac'})
                 trace = []
@@ -4636,6 +4654,10 @@ class QueuePlanningTests(unittest.TestCase):
                             session.cancel.set()
                         elif outcome=='working-pinned':
                             session.update(setPins=[next_track['id']])
+                    if outcome=='carry-peer-play' and session.state['startup']['status']=='ready':
+                        peer.values['deck 3 play'] = True
+                    if outcome=='carry-stop' and session.state['startup']['status']=='ready':
+                        session.cancel.set()
                     changed_clock = 8 <= elapsed[0] < 8.2
                     seeking = release_seek or changed_clock and outcome in ('playhead-jump','after-measurement-jump')
                     beat_jump = changed_clock and outcome=='beat-jump'
@@ -4651,7 +4673,7 @@ class QueuePlanningTests(unittest.TestCase):
                                'position':32+position_seconds+(4 if seeking else 0),
                                'beatPosition':64+2*beat_seconds+(8 if seeking or beat_jump else 0)}
                     paused = {'deck':3-opening_deck,'id':prior['id'],'playing':False,'loaded':True}
-                    decks = [current,paused] if four_decks else [paused,current]
+                    decks = [current,paused] if opening_deck==1 else [paused,current]
                     if four_decks:
                         decks.extend({'deck':deck,'playing':False,'loaded':peer.values[f'deck {deck} loaded']}
                                      for deck in (3,4))
@@ -4682,7 +4704,8 @@ class QueuePlanningTests(unittest.TestCase):
                     children.append(job)
                     identity = tracks[0]['engine']['selection_id']
                     started = elapsed[0]
-                    complete = (6 if outcome=='fast-opener' else 19.36) if deck==3 else (
+                    complete = (6 if outcome=='fast-opener' else 22.08 if carry else 19.36) if deck==3 else (
+                        50 if outcome=='carry-expired' else 23.5 if carry else
                         20.7 if outcome=='late' else 4 if outcome=='after-measurement-jump' else 19.4)
 
                     def native_slice(client, runway, kind, script, argument):
@@ -4708,6 +4731,12 @@ class QueuePlanningTests(unittest.TestCase):
                             return
                         if job.loaded is None and elapsed[0]-started >= (.04 if stalled else 1.8):
                             job.loaded = identity  # Simulated exact post-Load native reply.
+                        if carry and deck==4 and job.verified_opening_decode is None and elapsed[0]>=12.92:
+                            job.verified_opening_decode = VerifiedOpeningDecode(identity,'4'*64,238,240,local_clock.time(),2)
+                        if carry and deck==4 and elapsed[0]>=22 and elapsed[0]-started < complete:
+                            # A pending muted cue operation must not run before
+                            # the verified opener and completed native lease.
+                            self.assertEqual(session.state['startup']['status'],'ready')
                         if elapsed[0]-started < complete:
                             return
                         result = native_slice(client,runway,'send',f'deck {deck} effect_button 1 1',None)
@@ -4739,7 +4768,7 @@ class QueuePlanningTests(unittest.TestCase):
                 if outcome=='decode-only':
                     cue_measurement = {'side_effect':BridgeError(
                         f'No usable measured excerpt was found for {next_track["title"]}. Try another recording.')}
-                read_folder = {'id':locator_digest('beatport:') if outcome=='native-root' else folder}
+                read_folder = {'id':locator_digest('beatport:') if outcome in ('native-root','carry-native-root') else folder}
                 with (patch('hyphy_engine.opening_successor.time',local_clock),
                       patch('hyphy_engine.opening_playback.time',local_clock),
                       patch('hyphy_engine.preparation_pool.BackgroundAnalysis',side_effect=child),
@@ -4755,7 +4784,7 @@ class QueuePlanningTests(unittest.TestCase):
                       patch.object(roller,'prefetch_opening_hints',side_effect=ready_lookup),
                       patch.object(session,'sleep',side_effect=lambda seconds:elapsed.__setitem__(0,elapsed[0]+seconds))):
                     args = session,peer,session.snapshot(),startup,[first],observe,roller
-                    if outcome=='stop':
+                    if outcome in ('stop','carry-stop'):
                         with self.assertRaises(Cancelled):
                             prepare_rolling_opener(*args)
                     elif outcome=='unsafe-pending-load':
@@ -4770,11 +4799,15 @@ class QueuePlanningTests(unittest.TestCase):
                 self.assertEqual([row['id'] for row in session.state['order']],[first['id']])
                 pending = session.state['queuedUpdate']
                 if outcome in ('verified','cleanup-window','working-catalog','working-synced','initially-frozen',
-                               'inverse-cadence'):
+                               'inverse-cadence','carry-cues'):
                     self.assertEqual([deck for deck,_ in loads],[3,4])
                     self.assertLess(loads[1][1],trace[0][1])
                     self.assertEqual([sample[2] for sample in trace],['analyzing','ready'])
-                    self.assertLess(trace[1][1],22)
+                    if carry:
+                        self.assertGreater(trace[1][1],22)
+                        self.assertLess(trace[1][1],28)
+                    else:
+                        self.assertLess(trace[1][1],22)
                     self.assertGreater(trace[0][1]+19.4,30)
                     self.assertEqual(pending['status'],'ready')
                     self.assertEqual(pending['rollingTrackId'],next_track['id'])
@@ -4785,10 +4818,13 @@ class QueuePlanningTests(unittest.TestCase):
                     compiled = pending['prepared']['executionPlan']
                     proposed = {**session.snapshot(),**pending['prepared'],
                                 'executionPlan':{**compiled,'applied':True}}
-                    current = session.state['telemetry']['decks'][1]
+                    current = session.state['telemetry']['decks'][opening_deck-1]
                     scheduled = copilot_commands.retime(proposed,current,compiled['transitions'][0]['fadeBeats'],
                                     entry_interval=first_interval,actual_entry=window,continuation=True)
-                    self.assertEqual(scheduled['plannedEntryInterval'],first_interval)
+                    if carry:
+                        self.assertGreaterEqual(scheduled['plannedEntryInterval'],first_interval)
+                    else:
+                        self.assertEqual(scheduled['plannedEntryInterval'],first_interval)
                     incoming = compiled['selections'][1]
                     next_window = copilot_commands.retime({**proposed,'index':1},
                         {'id':next_track['id'],'bpm':compiled['tempoSchedule'][1]['toBpm'],
@@ -4803,7 +4839,7 @@ class QueuePlanningTests(unittest.TestCase):
                     self.assertFalse(cue_planner.cached_cue_preparation(scoped,first_interval,True))
                     self.assertNotIn(next_track['id'],session.analysis_cache)
                     self.assertTrue(copilot_commands.continuation_runway(
-                        pending['prepared']['analysis'],session.state['telemetry']['decks'][1]))
+                        pending['prepared']['analysis'],session.state['telemetry']['decks'][opening_deck-1]))
                     scan.assert_called_once()
                     self.assertEqual(release_timeout_charged,outcome=='cleanup-window')
                     if release_timeout_charged:
@@ -4818,7 +4854,8 @@ class QueuePlanningTests(unittest.TestCase):
                     if outcome not in ('stale-receipt','fit-rejected','native-root',
                                        'working-changed-at-release','after-measurement-jump','release-clock-jump',
                                        'native-loop-at-release','unknown-loop-at-release',
-                                       'next-cadence-unproven','no-following-reserve','inverse-cadence-revoked','decode-only'):
+                                       'next-cadence-unproven','no-following-reserve','inverse-cadence-revoked','decode-only',
+                                       'carry-peer-during-release'):
                         scan.assert_not_called()
                     if outcome in ('after-measurement-jump','release-clock-jump'):
                         scan.assert_called_once()
@@ -4854,8 +4891,16 @@ class QueuePlanningTests(unittest.TestCase):
                     [decode] = [event for event in session.state['events']
                                 if event.get('stage')=='first-successor-decode-verified']
                     self.assertEqual((decode['trackId'],decode['deck'],decode['decodePasses']),(next_track['id'],4,2))
+                elif outcome in ('carry-no-exit','carry-expired'):
+                    self.assertEqual((reuse.track_id,reuse.deck),(next_track['id'],4))
                 else:
                     self.assertIsNone(reuse)
+                if carry:
+                    continuation = [event for event in session.state['events']
+                                    if event.get('stage')=='first-successor-cues-continued']
+                    self.assertEqual(len(continuation),int(outcome in ('carry-cues','carry-expired','carry-peer-during-release')))
+                    self.assertEqual(len([deck for deck,_ in loads if deck==4]),1)
+                    self.assertEqual(cues.call_count,int(outcome in ('carry-cues','carry-peer-during-release')))
                 if outcome=='fast-opener':
                     self.assertLess(elapsed[0],9)
                 if four_decks:

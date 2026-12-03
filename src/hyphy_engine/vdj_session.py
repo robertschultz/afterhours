@@ -5990,9 +5990,10 @@ class DJSession:
     def refresh_key_plan(self, snapshot, track, index):
         """Re-fit only a native key revision; retain measured cues and tempo."""
         old=snapshot['order'][index]
+        previous=snapshot.get('executionPlan') or {}
         if (old['id']!=track['id'] or abs(track['bpm']-old['bpm'])>.15
                 or track.get('camelot')==old.get('camelot') or not track.get('camelot')
-                or not (snapshot.get('executionPlan') or {}).get('applied')):
+                or not previous.get('applied')):
             raise TrackMetadataChanged(track)
         order=copy.deepcopy(snapshot['order']);order[index]=copy.deepcopy(track)
         source=next(copy.deepcopy(r) for r in snapshot['analysis']['tracks'] if r['id']==track['id'])
@@ -6000,6 +6001,35 @@ class DJSession:
         prepared=cue_planner.complete_background_queue(snapshot,order,[source],
             'Native key refined on the paused incoming deck; measured cues and the playing route are preserved.',index,
             tempo_targets=snapshot.get('tempoTargets'))
+        report=snapshot['analysis']
+        fitted_prefix=report.get('frozenTempo') or []
+        refreshed=prepared['executionPlan']
+        if (snapshot.get('active') and snapshot.get('rollingQueue') and not snapshot.get('playlistOwnsQueue')
+                and report.get('entryCadence') and report['entryCadence']==snapshot.get('entryCadence')
+                and not snapshot.get('tempoTargets') and not report.get('tempoTargets')
+                and old['bpm']==track['bpm'] and index<len(fitted_prefix)
+                and fitted_prefix==(previous.get('tempoSchedule') or [])[:len(fitted_prefix)]
+                and refreshed['selections']==previous['selections']
+                and [row['fadeBeats'] for row in refreshed['transitions']]==
+                    [row['fadeBeats'] for row in previous['transitions']]):
+            policy=snapshot.get('setlist') or {}
+            staged=(snapshot.get('queuedUpdate') or {}).get('sourceById',{})
+            sources=policy.get('sourceById',{})
+            locked=set(policy.get('lockedIds',())) | set(snapshot.get('setPins',()))
+            affected={row['id'] for row in order[index:len(fitted_prefix)+1]}
+            if not affected & locked and all('operator' not in (sources.get(t),staged.get(t))
+                                             and 'planner' in (sources.get(t),staged.get(t)) for t in affected):
+                # Key changes still rebuild every recipe. Revalidate already
+                # fitted tempo rows only when the measured timing stays the same.
+                candidate={**prepared['analysis'],'frozenTempo':copy.deepcopy(fitted_prefix)}
+                try:
+                    fitted=cue_planner.compile_plan(prepared['aiReview'],candidate,order,
+                                                    snapshot['secondsPerTrack'],snapshot['mixStyle'])
+                except ValueError:
+                    pass
+                else:
+                    if fitted['tempoSchedule']==previous['tempoSchedule']:
+                        prepared.update(analysis=candidate,executionPlan=fitted)
         self.verify_analysis_receipts(prepared['analysis'])
         return order,prepared
 

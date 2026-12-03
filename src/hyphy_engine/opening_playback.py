@@ -112,11 +112,12 @@ def measured_plan(snapshot, order, measured, current, lead_seconds=28):
     return prepared
 
 
-def timed_opening_window(prepared, current, actual_entry, interval, fade_beats):
+def timed_opening_window(prepared, current, actual_entry, interval, fade_beats, *, pair_ready=False):
     """Retiming never seeks the opening or shortens the verified fade."""
     try:
         return copilot_commands.retime({**prepared,'index':0},current,fade_beats,
-                                       entry_interval=interval,actual_entry=actual_entry)
+                                       entry_interval=interval,actual_entry=actual_entry,
+                                       cadence_stage='opening-pair-ready' if pair_ready else 'opening-started')
     except copilot_commands.NoVerifiedHandoff as exc:
         raise OpeningHandoffHeld(str(exc)) from exc
 

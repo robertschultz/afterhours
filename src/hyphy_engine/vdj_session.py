@@ -895,7 +895,7 @@ class DJSession:
                     entry_interval=receipt['intervals'][0], actual_entry=window,
                     elapsed_loop_seconds=elapsed_loop_seconds,
                     minimum_exit_beat=max(minimum, reserved) if reserved is not None else minimum,
-                    latest_beat=reserved)
+                    latest_beat=reserved,cadence_stage='operator-cadence')
                 if changed['mixAtBeat'] <= minimum or abs(changed['plannedEntryInterval'] - receipt['intervals'][0]) > 2:
                     raise ValueError('No verified full blend fits the requested interval.')
             except ValueError as error:
@@ -1829,7 +1829,8 @@ class DJSession:
                 goal=window['mixAtBeat']
                 repaired=copilot_commands.retime(snapshot,current,window['fadeBeats'],
                     entry_interval=entry_interval,actual_entry=window,elapsed_loop_seconds=elapsed_loop_seconds,
-                    minimum_exit_beat=goal,latest_beat=goal+min(16,current['bpm']*8/60),allow_bar_shift=True)
+                    minimum_exit_beat=goal,latest_beat=goal+min(16,current['bpm']*8/60),allow_bar_shift=True,
+                    cadence_stage='tempo-realignment')
                 with self.lock:
                     authorize()
                     before=ramp.row['toBpm']
@@ -1888,7 +1889,7 @@ class DJSession:
         expected_ids=[row['id'] for row in expected]
         fade_beats=plan['transitions'][index]['fadeBeats']
         options={'entry_interval':cue_planner.cadence_interval(cadence,index,cadence_anchor),
-                 'elapsed_loop_seconds':elapsed_loop_seconds}
+                 'elapsed_loop_seconds':elapsed_loop_seconds,'cadence_stage':'tempo-ramp'}
         selected_window=None
 
         def fit_exit(beat):
@@ -6212,7 +6213,7 @@ class DJSession:
                     return None
                 try:
                     replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
-                        latest_beat=goal+min(16,outgoing['bpm']*8/60),**options)
+                        latest_beat=goal+min(16,outgoing['bpm']*8/60),cadence_stage='play-window-retry',**options)
                 except copilot_commands.NoVerifiedHandoff:
                     if interval is None or not self.later_exit_allowed():
                         return None
@@ -6235,7 +6236,8 @@ class DJSession:
                     replacement = copilot_commands.retime(self.snapshot(),outgoing,fade,
                         latest_beat=observed+physical*rate-fade-TIMED_PLAY_WINDOW_BEATS,
                         dispatch_slack_beats=TIMED_PLAY_WINDOW_BEATS,
-                        minimum_exit_beat=observed+age*rate+copilot_commands.HANDOFF_LEAD_BEATS,**options)
+                        minimum_exit_beat=observed+age*rate+copilot_commands.HANDOFF_LEAD_BEATS,
+                        cadence_stage='later-play-window-retry',**options)
             with self.lock:
                 if not owns_retry() or (later and not self.later_exit_allowed()):
                     return None
@@ -6796,7 +6798,8 @@ class DJSession:
                         return copilot_commands.retime(candidate, outgoing, fade,
                             entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor) if entry_cadence else None,
                             actual_entry=actual_entry, elapsed_loop_seconds=elapsed_loop_seconds, continuation=True,
-                            minimum_exit_beat=self.tempo_ramp.reserved_exit if self.tempo_ramp else None,latest_beat=latest)
+                            minimum_exit_beat=self.tempo_ramp.reserved_exit if self.tempo_ramp else None,latest_beat=latest,
+                            cadence_stage='rolling-continuation')
 
                 def read_deck_clocks():
                     with timing.span('deckClockReadback'):
@@ -7332,7 +7335,8 @@ class DJSession:
                         if abs(current['bpm']-target)>.15 or abs(cued['bpm']-target)>.15:
                             raise MixerControlChanged('Deck tempos moved after alignment. No transition was sent.')
                         try:
-                            resume_window=timed_opening_window(opening,current,resume_window,entry_cadence[0],recipe['fadeBeats'])
+                            resume_window=timed_opening_window(opening,current,resume_window,entry_cadence[0],recipe['fadeBeats'],
+                                                               pair_ready=True)
                         except OpeningHandoffHeld:
                             self.update(startup={**opening['startup'],'status':'handoff-held'})
                             raise
@@ -7342,7 +7346,8 @@ class DJSession:
                             resume_window = copilot_commands.retime(self.snapshot(), current, recipe['fadeBeats'],
                                 entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor),
                                 elapsed_loop_seconds=elapsed_loop_seconds,
-                                minimum_exit_beat=reserved_exit,latest_beat=reserved_exit)
+                                minimum_exit_beat=reserved_exit,latest_beat=reserved_exit,
+                                cadence_stage='prepared-pair')
                         except ValueError as exc:
                             if reserved_exit is not None and isinstance(exc,copilot_commands.NoVerifiedHandoff):
                                 raise RollingContinuationHeld(str(exc)) from exc
@@ -7555,7 +7560,8 @@ class DJSession:
                                             require_committed_successor,prepared_window=window)
                                         window = copilot_commands.retime(self.snapshot(),current,window['fadeBeats'],
                                             entry_interval=interval,actual_entry=window,elapsed_loop_seconds=elapsed_loop_seconds,
-                                            minimum_exit_beat=goal,latest_beat=goal+min(16,current['bpm']*8/60),allow_bar_shift=True)
+                                            minimum_exit_beat=goal,latest_beat=goal+min(16,current['bpm']*8/60),allow_bar_shift=True,
+                                            cadence_stage='opening-tempo-realignment')
                                         with self.lock:
                                             require_committed_successor()
                                             self.update(timing=dict(window),targetBeat=window['mixAtBeat'],
@@ -7733,7 +7739,7 @@ class DJSession:
                                 window=copilot_commands.retime(self.snapshot(),current,recipe['fadeBeats'],
                                     entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor),actual_entry=window,
                                     latest_beat=goal+min(16,current['bpm']*8/60),
-                                    elapsed_loop_seconds=elapsed_loop_seconds)
+                                    elapsed_loop_seconds=elapsed_loop_seconds,cadence_stage='mixer-readback-retry')
                             except ValueError as exc:
                                 raise BridgeError('Mixer checks missed the transition window. '+str(exc)) from exc
                             retried_mixer_window=True
@@ -8904,7 +8910,8 @@ class DJSession:
                         def next_exit(reading, fade, *, final=False):
                             return copilot_commands.retime(self.snapshot(),reading,fade,final,
                                 entry_interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor),
-                                actual_entry=window,elapsed_loop_seconds=elapsed_loop_seconds,continuation=True)
+                                actual_entry=window,elapsed_loop_seconds=elapsed_loop_seconds,continuation=True,
+                                cadence_stage='stream-recovery')
 
                         t = self.telemetry(client,clock_only=True)
                         current = t['decks'][active-1]

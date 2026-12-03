@@ -254,7 +254,7 @@ def verified_outro(candidates, earliest, target, blend, *, allow_bar_shift, late
 
 def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, actual_entry=None,
            latest_beat=None, elapsed_loop_seconds=0, continuation=False, minimum_exit_beat=None,
-           allow_bar_shift=False, dispatch_slack_beats=0):
+           allow_bar_shift=False, dispatch_slack_beats=0, cadence_stage='measured-exit'):
     """Earliest verified exit with lead time, preserving the actual entry.
 
     A different candidate supplies only its measured exit region. The track is
@@ -271,7 +271,8 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
     position = current.get('beatPosition')
     if type(position) not in (int, float) or not math.isfinite(position):
         raise ValueError('The native beat position is unavailable.')
-    earliest = position+HANDOFF_LEAD_BEATS
+    lead_minimum = position+HANDOFF_LEAD_BEATS
+    earliest = lead_minimum
     if minimum_exit_beat is not None:
         earliest = max(earliest, minimum_exit_beat)
     if continuation and entry_interval is None and actual_entry and 'mixAtBeat' in actual_entry:
@@ -280,12 +281,14 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         earliest = max(earliest, actual_entry['mixAtBeat'])
     entry = actual_entry or cue
     rows = plan.get('tempoSchedule') or []
+    tempo_minimum = None
     if index < len(rows):
         row = rows[index]
         # A pending physical ramp uses its compiled entry. A stable opening
         # may already have started before the cue that supplies its outro.
         ramp_entry = cue['entryBeat'] if row['durationBeats'] else entry['entryBeat']
-        earliest = max(earliest, ramp_entry+row['startOffsetBeats']+row['durationBeats']+row['settleBeats'])
+        tempo_minimum = ramp_entry+row['startOffsetBeats']+row['durationBeats']+row['settleBeats']
+        earliest = max(earliest, tempo_minimum)
     source = next((t for t in (snapshot.get('analysis') or {}).get('tracks', []) if t['id'] == current['id']), {})
     if entry_interval is None:
         target = earliest
@@ -305,8 +308,20 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
                   basis='operator-steered-measured-exit', originalCandidateId=cue['id'])
     if entry_interval is not None:
         position_seconds = (selected['exitBeat'] - entry['entryBeat']) * 60 / current['bpm']
+        guard = 'playhead-lead'
+        if earliest > lead_minimum:
+            guard = 'explicit-minimum' if earliest == minimum_exit_beat else 'tempo-settle'
+        selection = {'stage':cadence_stage,'playheadBeat':position,'targetBeat':target,
+                     'leadMinimumBeat':lead_minimum,'earliestExitBeat':earliest,'earliestExitGuard':guard,
+                     'selectedExitBeat':selected['exitBeat']}
+        if minimum_exit_beat is not None:
+            selection['explicitMinimumBeat'] = minimum_exit_beat
+        if tempo_minimum is not None:
+            selection['tempoMinimumBeat'] = tempo_minimum
+        if latest_beat is not None:
+            selection['latestExitBeat'] = latest_beat
         window.update(basis='cadence-measured-exit', requestedEntryInterval=entry_interval,
-                      plannedEntryInterval=position_seconds + elapsed_loop_seconds)
+                      plannedEntryInterval=position_seconds + elapsed_loop_seconds,cadenceSelection=selection)
         if elapsed_loop_seconds:
             window['elapsedLoopSeconds'] = elapsed_loop_seconds
     elif continuation:

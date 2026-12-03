@@ -177,9 +177,11 @@ class OpeningSuccessor:
         from hyphy_engine.opening_playback import require_solo_opening_route
 
         s = self.session
-        require_solo_opening_route(s,client,self.startup['deck'],self.startup['openingId'],range(1,5),s.state['telemetry'])
         if s.catalog.folder(client)['id']!=self.scope[1][0][2]:
             raise BridgeError('The native catalog changed during the retained first successor’s cues.')
+        if as_bool(s.read(client,'loop_active',self.startup['deck'])):
+            raise BridgeError('A native loop started during the retained first successor’s cues.')
+        require_solo_opening_route(s,client,self.startup['deck'],self.startup['openingId'],range(1,5),s.state['telemetry'])
 
     def continue_cues(self, client, current, physical_runway, observed_at):
         """Resume the same exact spare only with a still-usable measured exit."""
@@ -195,10 +197,10 @@ class OpeningSuccessor:
             child = self.decoded_child()
             if child is None:
                 return False
-            self.require_carry_route(client)
             guard_isolation(client,child.deck)
             if s.read(client,'selection_id',child.deck)!=child.loaded:
                 raise BridgeError('The retained first successor changed before its cues could continue.')
+            self.require_carry_route(client)
         with s.lock:
             self.authorize()
             if time.monotonic()>=cutoff:
@@ -255,6 +257,7 @@ class OpeningSuccessor:
         if now >= self.cutoff:
             self.close(client)
             return
+        recheck_carry = self.carry_started
         if self.carry_cutoff is not None and not self.carry_started and now+CUE_CARRY_YIELD_SECONDS>=self.early_cutoff:
             if window is None:
                 return
@@ -276,6 +279,11 @@ class OpeningSuccessor:
         if not self.program_clock_advances():
             return
         try:
+            if recheck_carry:
+                # A previously valid muted job has no right to continue when
+                # a physical deck or the native provider changes later.
+                with client.native_deadline(self.cutoff):
+                    self.require_carry_route(client)
             self.step_pool(client,opener_pool,physical_runway)
         except BridgeDeadlineReached:
             self.close(client,retain_decode=time.monotonic()>=self.cutoff)
@@ -428,9 +436,7 @@ class OpeningSuccessor:
                 observed, physical = observe()
                 if self.carry_started:
                     self.require_carry_route(client)
-                if as_bool(self.session.read(client,'loop_active',self.startup['deck'])):
-                    if self.carry_started:
-                        self.decode_reuse = None
+                elif as_bool(self.session.read(client,'loop_active',self.startup['deck'])):
                     return
         except (BridgeError,OSError,ValueError):
             if self.carry_started:

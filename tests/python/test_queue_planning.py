@@ -4484,7 +4484,7 @@ class QueuePlanningTests(unittest.TestCase):
                         'early-native-loop','native-loop-at-release','unknown-loop-at-release',
                         'next-cadence-unproven','no-following-reserve','inverse-cadence','inverse-cadence-revoked',
                         'decode-only','carry-cues','carry-no-exit','carry-native-root','carry-peer-play','carry-expired',
-                        'carry-peer-during-release','carry-stop'):
+                        'carry-peer-during-release','carry-peer-at-loop-read','carry-peer-between-slices','carry-stop'):
             with self.subTest(outcome=outcome):
                 if outcome!='verified':
                     self.setUp()
@@ -4617,6 +4617,9 @@ class QueuePlanningTests(unittest.TestCase):
                         if (outcome=='carry-peer-during-release' and script=='deck 4 play'
                                 and any(deck==4 for deck,_,_ in trace)):
                             self.values['deck 3 play'] = True
+                        if (outcome=='carry-peer-at-loop-read' and script==f'deck {opening_deck} loop'
+                                and any(deck==4 for deck,_,_ in trace)):
+                            self.values['deck 3 play'] = True
                         if (outcome in ('native-loop-at-release','unknown-loop-at-release') and script=='deck 4 play'
                                 and any(deck==4 for deck,_,_ in trace)):
                             at_release = True
@@ -4655,6 +4658,8 @@ class QueuePlanningTests(unittest.TestCase):
                         elif outcome=='working-pinned':
                             session.update(setPins=[next_track['id']])
                     if outcome=='carry-peer-play' and session.state['startup']['status']=='ready':
+                        peer.values['deck 3 play'] = True
+                    if outcome=='carry-peer-between-slices' and elapsed[0]>=23:
                         peer.values['deck 3 play'] = True
                     if outcome=='carry-stop' and session.state['startup']['status']=='ready':
                         session.cancel.set()
@@ -4855,7 +4860,7 @@ class QueuePlanningTests(unittest.TestCase):
                                        'working-changed-at-release','after-measurement-jump','release-clock-jump',
                                        'native-loop-at-release','unknown-loop-at-release',
                                        'next-cadence-unproven','no-following-reserve','inverse-cadence-revoked','decode-only',
-                                       'carry-peer-during-release'):
+                                       'carry-peer-during-release','carry-peer-at-loop-read'):
                         scan.assert_not_called()
                     if outcome in ('after-measurement-jump','release-clock-jump'):
                         scan.assert_called_once()
@@ -4898,9 +4903,12 @@ class QueuePlanningTests(unittest.TestCase):
                 if carry:
                     continuation = [event for event in session.state['events']
                                     if event.get('stage')=='first-successor-cues-continued']
-                    self.assertEqual(len(continuation),int(outcome in ('carry-cues','carry-expired','carry-peer-during-release')))
+                    resumed = ('carry-cues','carry-expired','carry-peer-during-release',
+                               'carry-peer-at-loop-read','carry-peer-between-slices')
+                    self.assertEqual(len(continuation),int(outcome in resumed))
                     self.assertEqual(len([deck for deck,_ in loads if deck==4]),1)
-                    self.assertEqual(cues.call_count,int(outcome in ('carry-cues','carry-peer-during-release')))
+                    self.assertEqual(cues.call_count,int(outcome in ('carry-cues','carry-peer-during-release',
+                                                                   'carry-peer-at-loop-read')))
                 if outcome=='fast-opener':
                     self.assertLess(elapsed[0],9)
                 if four_decks:

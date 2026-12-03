@@ -1,5 +1,6 @@
 """Choose a conservative bass handoff from verified arrangement measurements."""
 import math
+from statistics import median
 
 
 MEASURED_BASS_SWAP = 'measured-bass-entry'
@@ -21,6 +22,15 @@ def _usable(bar):
     rms, bass, silence = _bar_values(bar)
     return (all(type(value) in (int, float) and math.isfinite(value) for value in (rms, bass, silence))
             and -42 <= rms <= 0 and -120 <= bass <= 0 and 0 <= silence <= .05)
+
+
+def bass_transfer_gap(outgoing, incoming):
+    """Compare the two bars on each side of a four-bar bass transfer."""
+    left = (outgoing.get('bassBars') or {}).get('exit', ())[:2]
+    right = (incoming.get('bassBars') or {}).get('entry', ())[2:4]
+    if len(left) != 2 or len(right) != 2 or not all(map(_usable, (*left, *right))):
+        return math.inf
+    return abs(median(_bar_values(bar)[1] for bar in right) - median(_bar_values(bar)[1] for bar in left))
 
 
 def arrangement_swap(outgoing_bars, incoming_bars, fade_beats):

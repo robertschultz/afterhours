@@ -11,6 +11,7 @@ import json
 import math
 import statistics
 from hyphy_engine import measured_blend, tempo_planner
+from hyphy_engine.bass_swap import bass_transfer_gap, support_swap_for_cues, swap_for_cues
 
 from hyphy_engine.audio_analysis import read_scan
 from hyphy_engine.vdj_mixing import SHORT_EQ_FADE_BEATS, transition_recipe
@@ -22,6 +23,9 @@ SOLO_OPENING_CUE_SCOPE = 'solo-opening'
 FIRST_SUCCESSOR_CUE_LIMIT = 4
 FIRST_SUCCESSOR_PROBE_LIMIT = 6
 TIMED_CUE_FIT_SECONDS = 2
+BASS_CUE_IMPROVEMENT_DB = 4
+BASS_CUE_MIN_RUNWAY_BEATS = 128
+BASS_CUE_BODY_REDUCTIONS = (16, 32)
 
 
 @dataclass(frozen=True)
@@ -261,6 +265,47 @@ def bass_bars(rows, start, end, beats):
             for bar in _bar_features(rows, start, end, beats)]
 
 
+def cue_supports_bass(outgoing, incoming):
+    args = (outgoing, incoming, outgoing['exitBeat'], incoming['entryBeat'], 16)
+    return bool(swap_for_cues(*args) or support_swap_for_cues(*args))
+
+
+def supported_bass_gap(outgoing, incoming):
+    if support_swap_for_cues(outgoing, incoming, outgoing['exitBeat'], incoming['entryBeat'], 16):
+        return bass_transfer_gap(outgoing, incoming)
+    return math.inf
+
+
+def bass_entry_probe(evidence, rows, anchor, anchor_time, bpm, target_bpm, seconds, span, outgoing, current):
+    """Shortlist one handoff from audio; admission still needs native replay."""
+    if span < BASS_CUE_MIN_RUNWAY_BEATS or not outgoing:
+        return None
+    pairs = [(left, right) for left in outgoing for right in current]
+    if any(cue_supports_bass(left, right) for left, right in pairs):
+        return None
+    baseline = min((bass_transfer_gap(left, right) for left, right in pairs), default=math.inf)
+    if not math.isfinite(baseline):
+        return None
+    seen = {cue['offsetBeats'] for cue in current}
+    period = 60 / bpm
+    choices = []
+    for reduction in BASS_CUE_BODY_REDUCTIONS:
+        policy = propose_offsets(evidence, rows, anchor_time, bpm, target_bpm, seconds, span_beats=span-reduction)
+        for offset in policy['offsets']:
+            if offset in seen:
+                continue
+            at = anchor_time + offset * period
+            incoming = {'entryBeat': anchor + offset,
+                        'bassBars': {'entry': bass_bars(rows, at, at + 16 * period, 16)}}
+            gap = min(supported_bass_gap(left, incoming) for left in outgoing)
+            if gap + BASS_CUE_IMPROVEMENT_DB <= baseline:
+                choices.append((gap, reduction, offset, policy))
+    if not choices:
+        return None
+    _, _, offset, policy = min(choices, key=lambda row: row[:3])
+    return offset, policy, baseline
+
+
 def _cue_bands(rows, entry, intro_end, exit_at, end, beats):
     local = {'entry':_bar_features(rows, entry, intro_end, beats),
              'exit':_bar_features(rows, exit_at, end, beats)}
@@ -357,6 +402,61 @@ def attach_candidates(report, candidates, seconds, target_bpm, tempo_targets=Non
     return result
 
 
+def prefer_supported_bass_cues(review, report, order, seconds, style):
+    """Adjust only un-applied four-bar requests and recompile the whole result."""
+    if review.get('decision') != 'propose' or review.get('appliedToPlayback'):
+        return report, review
+    revised_report = copy.deepcopy(report)
+    tracks = revised_report['tracks']
+    selections = copy.deepcopy(review['selections'])
+    transitions = copy.deepcopy(review['transitions'])
+    adjustments = {}
+    for index, transition in enumerate(transitions, 1):
+        option = tracks[index].get('bassCueAlternative')
+        if not option or transition['blendBeats'] != 16 or transition['technique'] == 'short-handoff':
+            continue
+        outgoing = next(c for c in tracks[index-1]['cueCandidates'] if c['id']==selections[index-1]['candidateId'])
+        current = next(c for c in tracks[index]['cueCandidates'] if c['id']==selections[index]['candidateId'])
+        option['bassMatchOriginalCueId'] = current['id']
+        if not bass_choice_valid(outgoing, current, option, tracks[index-1]['id']):
+            continue
+        before, after = bass_transfer_gap(outgoing, current), bass_transfer_gap(outgoing, option)
+        adjustments[option['id']] = {'fromId':tracks[index-1]['id'],'toId':tracks[index]['id'],
+                                     'originalCueId':current['id'],'modelReason':transition['reason']}
+        tracks[index]['cueCandidates'].append(tracks[index].pop('bassCueAlternative'))
+        note = f'The replay-verified cue at {option["entrySeconds"]:.3f}s narrows the measured bass gap from {before:.1f} to {after:.1f} dB.'
+        selections[index] = {**selections[index], 'candidateId':option['id'], 'reason':note}
+        transition['reason'] = note
+    if not adjustments:
+        return report, review
+    revised_report['fingerprint'] = fingerprint(tracks)
+    revised = {**review, 'selections':selections, 'transitions':transitions, 'bassCueAdjustments':adjustments,
+               'analysisFingerprint':revised_report['fingerprint'],
+               'summary':'The plan uses replay-verified cues and closer measured bass levels for the adjusted handoffs. Listening is still needed to judge phrasing.'}
+    try:
+        compile_plan(revised, revised_report, order, seconds, style)
+    except ValueError:
+        return report, review
+    return revised_report, revised
+
+
+def bass_choice_valid(outgoing, original, alternative, predecessor_id):
+    if (original is None or alternative.get('bassMatchFromTrackId') != predecessor_id
+            or alternative.get('replayVerified') is not True or alternative.get('exitReplayVerified') is not True
+            or original.get('bassMatchFromTrackId') or cue_supports_bass(outgoing, original)
+            or original['spanBeats']-alternative['spanBeats'] not in BASS_CUE_BODY_REDUCTIONS):
+        return False
+    if (abs(alternative['exitBeat']-original['exitBeat']) > .15
+            or abs(alternative['exitSeconds']-original['exitSeconds']) > .2
+            or abs(alternative['endBeat']-original['endBeat']) > .15
+            or abs(alternative['endSeconds']-original['endSeconds']) > .2):
+        return False
+    base_gap = bass_transfer_gap(outgoing, original)
+    return (math.isfinite(base_gap)
+            and supported_bass_gap(outgoing, alternative) + BASS_CUE_IMPROVEMENT_DB <= base_gap
+            and measured_blend.band_profile(outgoing, alternative, 16) is not None)
+
+
 def compile_plan(review, report, order, seconds, style='phrase'):
     if style != 'phrase':
         raise ValueError('Choose genre-aware EQ mixing before applying an analyzed plan.')
@@ -383,6 +483,8 @@ def compile_plan(review, report, order, seconds, style='phrase'):
         if not source.get('energyMap') or source['energyMap'].get('coverage')!=1:
             raise ValueError('The whole-track analysis is no longer available.')
         cues.append({'trackId':track['id'],'reason':selected.get('reason',''),**copy.deepcopy(cue)})
+    if cues[0].get('bassMatchFromTrackId'):
+        raise ValueError('A paired bass cue cannot open a set.')
     recipes=[]
     for i,(row,a,b) in enumerate(zip(transitions,order,order[1:])):
         if row.get('fromId')!=a['id'] or row.get('toId')!=b['id']:
@@ -396,6 +498,14 @@ def compile_plan(review, report, order, seconds, style='phrase'):
             raise ValueError('The AI requested an unsupported technique.')
         if technique=='short-handoff' and beats>16:
             raise ValueError('A short handoff must use four bars or less.')
+        incoming = cues[i+1]
+        paired_bass = incoming.get('bassMatchFromTrackId')
+        if paired_bass:
+            original = next((cue for cue in report['tracks'][i+1]['cueCandidates']
+                             if cue['id']==incoming.get('bassMatchOriginalCueId')),None)
+            if (beats!=16 or technique=='short-handoff'
+                    or not bass_choice_valid(cues[i],original,incoming,a['id'])):
+                raise ValueError('The paired bass cue cannot fit this handoff.')
         label={'bass-swap':'Bass swap','restrained-bass-swap':'Restrained bass swap','short-handoff':'Short handoff'}[technique]
         # Preserve the paid model response. Local execution policy bounds it;
         # key compatibility alone must never authorize competing lead parts.
@@ -406,6 +516,10 @@ def compile_plan(review, report, order, seconds, style='phrase'):
                       basis='AI selection from measured native cue candidates')
         if technique != 'short-handoff' and (profile := measured_blend.band_profile(cues[i],cues[i+1],beats)):
             recipe['bandProfile'] = profile
+        if paired_bass:
+            audit = (review.get('bassCueAdjustments') or {}).get(incoming['id'],{})
+            recipe.update(basis='Local paired bass selection and reviewed native cue plan',
+                          cueSelectionSource='local-measured-bass', modelReason=audit.get('modelReason',''))
         recipes.append(recipe)
     result={'version':VERSION,'analysisFingerprint':report['fingerprint'],
             'secondsBetweenEntries':seconds,'orderIds':ids,'targetBpm':report['targetBpm'],
@@ -448,7 +562,7 @@ def window_choices(choices, ids, evidence, protected, transitions):
             at=ids.index(track)
             beside=[transitions[i] for i in (at-1,at) if 0<=i<len(transitions) and isinstance(transitions[i],dict)]
             limit=(cue or {}).get('maxBlendBeats')
-            if not cue:reason='That is not one of this recording’s measured windows.'
+            if not cue or cue.get('bassMatchFromTrackId'):reason='That is not one of this recording’s measured windows.'
             elif cue.get('replayVerified') is not True:reason='That window has not passed replay verification.'
             elif type(limit) is not int:reason=UNFIT
             elif any(type(b.get('blendBeats')) is int and b['blendBeats']>limit for b in beside):
@@ -704,7 +818,8 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
         source=evidence.get(track['id'])
         if not source:raise ValueError('A queued recording is not measured yet.')
         previous=picked.get(track['id']) or selected.get(track['id'])
-        candidates=[c for c in source.get('cueCandidates',[]) if c.get('replayVerified')]
+        candidates=[c for c in source.get('cueCandidates',[]) if c.get('replayVerified')
+                    and (not c.get('bassMatchFromTrackId') or previous and c['id']==previous['candidateId'])]
         if not candidates:raise ValueError('No replay-verified cue for a queued recording.')
         cue=next((c for c in candidates if previous and c['id']==previous['candidateId']),None)
         can_fit_tail = (fit_provisional_tail and cadence and snapshot.get('rollingQueue')

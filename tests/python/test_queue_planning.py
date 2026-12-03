@@ -4,6 +4,9 @@ from contextlib import contextmanager, nullcontext
 from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from importlib.util import find_spec
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import time
 from types import SimpleNamespace
@@ -19,6 +22,7 @@ from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.vdj_discovery import CatalogSearch, RollingCatalogRevoked
 from hyphy_engine.vdj_session import DJSession, TimedRefillRevoked
+from test_contributor_credit_refill import role_credit
 from test_dj_agent import decision, settled
 
 
@@ -6134,6 +6138,44 @@ class QueuePlanningTests(unittest.TestCase):
                 proof = next(event['musicEvidence'] for event in reversed(self.session.state['events']) if 'musicEvidence' in event)
                 self.assertEqual(proof['recentCreditOverlap'],[])
                 self.assertEqual(proof['wholeSetArtistPenalty']>0,expected is popular)
+
+    @unittest.skipUnless(find_spec('hyphy_curator.contributor_evidence') if find_spec('hyphy_curator') else False,
+                         'optional Curator contributor support is unavailable')
+    def test_timed_candidate_staging_preserves_exact_contributor_ranking_and_playlist_ownership(self):
+        labels = 'abcdefghij'
+        alternate = ('repeat', 'fresh')
+        rows = []
+        for number, key in enumerate((*labels, *alternate), 100):
+            row = catalog_track(f'netsearch://bp{number}', f'Work {number}', f'Artist {number}')
+            rows.append({**row,'id':key,'catalog':{'provider':'beatport','track_id':str(number)}})
+        native = self.timed_set(labels,rows=rows,seen=alternate,index=len(labels)-1)
+        repeated, fresh = (native[key] for key in alternate)
+        with TemporaryDirectory() as directory:
+            evidence = Path(directory)/'credits.json'
+            evidence.write_text(json.dumps({'schema_version':1,'credits':[role_credit('100'),role_credit('110')]}))
+            with patch.dict('os.environ',{'HYPHY_ENGINE_CURATOR_CONTRIBUTOR_EVIDENCE':str(evidence)}):
+                curator = HyphyCuratorRefill(enabled=True,artist_relations=Mock())
+            roller = RollingQueue(curator)
+            order = [native[key] for key in labels]
+            roller.tick(self.session,20)
+            self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],repeated['id'])
+            self.session.update(queuedUpdate=None)
+            curator.contributor_credits.refresh()
+            with patch.object(curator.contributor_credits,'refresh',
+                              side_effect=AssertionError('Never read role files on the native worker.')):
+                roller.tick(self.session,20)
+                self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],fresh['id'])
+                for bpm, camelot in ((130,'2B'), (133,'8A')):
+                    with self.subTest(bpm=bpm, camelot=camelot):
+                        poorer_fit = {**fresh,'bpm':bpm,'camelot':camelot}
+                        self.session.update(queuedUpdate=None,candidates=[*order,repeated,poorer_fit])
+                        roller.tick(self.session,20)
+                        self.assertEqual(self.session.state['queuedUpdate']['rollingTrackId'],repeated['id'])
+                self.session.update(queuedUpdate=None)
+                self.session.active_playlist_id = 'fixed-fixture'
+                roller.tick(self.session,20)
+                self.assertIsNone(self.session.state['queuedUpdate'])
+                self.assertEqual(self.session.state['order'],order)
 
     def test_timed_alternating_artists_give_exact_related_supply_one_bounded_opportunity(self):
         for outcome in ('exact','related','expired','existing-exact','owned-recent-exact','owned-recent-related','owned-recent-unresolved',

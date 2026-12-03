@@ -8,6 +8,7 @@ import re
 
 from hyphy_engine import copilot_commands, curated_opening, deck_rotation, dj_settings, genre_redirect, genre_trajectory, tempo_planner
 from hyphy_engine.catalog import DiscoveryHints, NoDiscovery, locator_digest, recording_id
+from hyphy_engine.contributor_credits import ContributorCreditCache, EMPTY_CONTRIBUTORS, exact_ref
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.hyphy_curator_refill import (CHRISTIAN_GENRES, DIRECTED_GENRES, EXPLICIT_ROTATION_LIMIT, GENRE_REDIRECT,
     RelatedArtist, curated_artist_name, curator_artist_concentration, hint_key, opening_style_hints, requested_era, requested_opening_genres,
@@ -579,6 +580,8 @@ class RollingQueue:
         artist_tail_runway = slack if tail_runway is None else tail_runway
         tail_runway = 0 if tail_runway is None else tail_runway
         with session.lock:
+            if isinstance(getattr(session, 'active_playlist_id', None), str):
+                return
             if session.retire_stale_queue_revision():
                 return
             state = session.state
@@ -903,6 +906,8 @@ class RollingQueue:
                 if (ordinary_exposure is not None and preferred_credit
                         and candidate['id'] not in pins and candidate['id'] not in operator_deferred):
                     musical_cost += self.artist_concentration(ordinary_exposure, names, len(order))
+                    if contributor_exposure:
+                        musical_cost += contributors.penalty(exact_ref(candidate), contributor_exposure)
                 member = genre_trajectory.genre_label(candidate.get('genre')) if trajectory else None
                 outside_target = bool(trajectory and member not in trajectory['genres'])
                 phase_rotation = bool(trajectory and not (distinct and camelot_compatible(tail.get('camelot'), candidate.get('camelot'))))
@@ -973,6 +978,11 @@ class RollingQueue:
                     or trajectory or redirect or crate_only_redirect) and ordinary_curator_allowed(state)
                     and not timed_direction_limit(state.get('agentDirection'), ())):
                 ordinary_exposure = Counter(name for row in order for name in credit(row.get('artist')))
+            cache = getattr(self.hyphy_curator, 'contributor_credits', None)
+            contributors = cache.current if isinstance(cache, ContributorCreditCache) else EMPTY_CONTRIBUTORS
+            contributor_exposure = (contributors.exposure(order)
+                                    if contributors.by_recording and (rotate_artists or ordinary_exposure is not None)
+                                    else None)
             tail_retry = self.ordinary_tail_retry
             if (tail_retry and tail_retry.index == state['index']
                     and (not tail_retry.closed or ordinary_tail_scope(session.state,session.folder)==tail_retry.scope)):
@@ -1049,9 +1059,15 @@ class RollingQueue:
                         archive_runway=min(slack,archive_runway),eligible=eligible,lease=lease)
                     native_curator_ids = {track['id'] for track in live_candidates}
                 candidates = live_candidates
-                candidates, facts = rank_candidates(candidates, style, order[-5:], order[-5:], lambda track: (
-                    0 if track['id'] in live_matches else 1,
-                    transition_cost(tail, track, {}) + (0 if track.get('engineChecked') else 3)),
+
+                def preferred(track):
+                    identity = track['id']
+                    fit = transition_cost(tail, track, {}) + (0 if track.get('engineChecked') else 3)
+                    if contributor_exposure and identity not in pins and identity not in operator_deferred:
+                        fit += contributors.penalty(exact_ref(track), contributor_exposure)
+                    return (0 if identity in live_matches else 1), fit
+
+                candidates, facts = rank_candidates(candidates, style, order[-5:], order[-5:], preferred,
                     set_slot=set_slot(str(state.get('agentDirection') or '')),style_hints=style_hints)
             elif trajectory:
                 allowed = {*trajectory['genres'],*trajectory['fallbackGenres']}

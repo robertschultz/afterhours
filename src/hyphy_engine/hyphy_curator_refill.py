@@ -14,6 +14,7 @@ from time import monotonic
 
 from hyphy_engine import dj_settings, genre_redirect, tempo_planner
 from hyphy_engine.catalog import recording_digest
+from hyphy_engine.contributor_credits import ContributorCreditCache, EMPTY_CONTRIBUTORS
 from hyphy_engine.curation_feedback import playback_feedback_scope
 from hyphy_engine.native_sources import exact_native_catalog_reference, native_recording_id
 from hyphy_engine.native_sources import linked_apple_recording as linked_apple_recording
@@ -361,7 +362,7 @@ def infer_artist_set_direction(seed, now, memory, constraints):
 
 def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackConstraints(), phase_genres=(),
             requested_artist=None, infer_artist_genre=False, receipt=None, observed_genre=None,
-            named_native_fallback=False):
+            named_native_fallback=False, contributor_credits=EMPTY_CONTRIBUTORS):
     """Translate the full existing queue into a Hyphy Curator continuation brief."""
     from hyphy_curator.catalog import ArtistRadio, Recording
     from hyphy_curator.curation import GENRE_FAMILIES, Selection, SetBrief, SetDirection, SetProposal
@@ -411,9 +412,14 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
     prefix = SetProposal(brief, tuple(selections), 4 * 150, direction)
     curator = memory.curator(brief, radio)
     feedback = PlaybackFeedback(unavailable_recordings=constraints.unavailable_recordings)
+    contributor_options = {}
+    if contributor_credits.by_recording:
+        evidence = contributor_credits.for_curator(order, (row.recording.ref for row in selections))
+        if evidence:
+            contributor_options['contributor_evidence'] = evidence
     plan, attempts = curator.refill(
         now, prefix=prefix, max_new_tracks=4, search_budget=2-len(profile_attempts), excluded_queries=excluded,
-        playback_feedback=feedback,
+        playback_feedback=feedback, **contributor_options,
     )
     fallback_genres = genres if named_native_fallback and style else ()
     if not fallback_genres and observed_genre and not (infer_artist_genre and memory.artist_direction):
@@ -421,7 +427,7 @@ def propose(order, style, neighbors, *, memory, excluded, constraints=PlaybackCo
     if len(plan.selections)==len(order) and fallback_genres and not phase_genres:
         observed = SetDirection('native-rolling-genre',fallback_genres,brief.target_bpm)
         plan, _ = curator.refill(now,prefix=replace(prefix,direction=observed),max_new_tracks=4,search_budget=0,
-                                 excluded_queries=excluded,playback_feedback=feedback)
+                                 excluded_queries=excluded,playback_feedback=feedback,**contributor_options)
     attempts = (*profile_attempts, *attempts)
     if receipt is not None:
         try:
@@ -451,7 +457,8 @@ def curator_artist_concentration():
 
 
 def propose_native_genre(order, genres, *, folder, tempo, max_shift, candidates=(), crate=None,
-                         excluded=(), unavailable_ids=(), constraints=PlaybackConstraints()):
+                         excluded=(), unavailable_ids=(), constraints=PlaybackConstraints(),
+                         contributor_credits=EMPTY_CONTRIBUTORS):
     """Offer same-genre native observations as bounded search leads."""
     from hyphy_curator.curation import valid_bpm
     from hyphy_curator.opening import OpeningBrief, opening_genre_matches
@@ -485,10 +492,11 @@ def propose_native_genre(order, genres, *, folder, tempo, max_shift, candidates=
             for track in records if track.ref[0] == source)
     concentration = curator_artist_concentration()
     appearances = Counter(name for row in order for name in credit(row.get('artist'))) if concentration else None
+    contributors = contributor_credits.exposure(order) if contributor_credits.by_recording else Counter()
     ranked = sorted((track for track in records if eligible(track)), key=lambda track: (
         not camelot_compatible(order[-1].get('camelot'), track.camelot),
         concentration(appearances, credit(', '.join(track.artists)), len(order)) if concentration else 0,
-        abs(track.bpm - tempo) if valid_bpm(tempo) else 0,
+        (abs(track.bpm - tempo) if valid_bpm(tempo) else 0) + contributor_credits.penalty(track.ref, contributors),
     ))
     return tuple({'artist':', '.join(track.artists), 'title':track.title, 'version':track.version,
                   'native_reference':track.ref, 'genres':track.genres} for track in ranked[:3])
@@ -536,6 +544,7 @@ def propose_era(order, era, *, tempo, max_shift, candidates=(), crate=None, excl
 class HyphyCuratorRefill:
     def __init__(self, lookup=propose, *, enabled=None, clock=monotonic, wall_clock=None, artist_relations=None):
         self.enabled = setting('HYPHY_CURATOR', os.getenv('AFTERHOURS_ALGORHYTHM')) == '1' if enabled is None else enabled
+        self.contributor_credits = ContributorCreditCache(setting('CURATOR_CONTRIBUTOR_EVIDENCE') if self.enabled else None)
         self.lookup = lookup
         self.clock = clock
         self.wall_clock = wall_clock or (lambda: datetime.now(timezone.utc))
@@ -619,7 +628,7 @@ class HyphyCuratorRefill:
 
     def pending_hints(self, state, order, style):
         """Whether this set has requested hints it hasn't consumed yet."""
-        if (not self.enabled or self.requested_native_only or self.pending_key is None
+        if (not self.enabled or state.get('playlistOwnsQueue') or self.requested_native_only or self.pending_key is None
                 or not 0 <= self.clock() - self.requested_at < PENDING_LOOKUP_SECONDS):
             return False
         key = hint_key(state, order, style)
@@ -643,7 +652,7 @@ class HyphyCuratorRefill:
         """Read exact native leads, optionally using None before a current ranking completes."""
         pending = None if report_pending else ()
         command = ((state.get('copilot') or {}).get('command') or {}).get('id')
-        if (not self.enabled or not self.key or self.key[0] != hint_key(state,order,style)
+        if (not self.enabled or state.get('playlistOwnsQueue') or not self.key or self.key[0] != hint_key(state,order,style)
                 or self.requested_command != command
                 or self.future is None or not self.future.done()):
             return pending
@@ -680,7 +689,7 @@ class HyphyCuratorRefill:
     def ready_archive_native_hints(self, state, order, *, scope, provider, crate, max_shift, excluded_ids):
         """Return ranked exact archived facts only from a completed discovery worker."""
         genres = requested_opening_genres(state)
-        if not self.enabled or not order or len(genres)!=1 or not scope:
+        if not self.enabled or state.get('playlistOwnsQueue') or not order or len(genres)!=1 or not scope:
             return ()
         lookup = self.archive_native_lookup
         now = self.clock()
@@ -707,7 +716,8 @@ class HyphyCuratorRefill:
                 # Catalog snapshots default to playback_verified=False. Exact
                 # availability evidence supplies exclusions for this lookup.
                 leads = propose_native_genre(order,genres,folder=folder,tempo=tempo,max_shift=max_shift,
-                                             candidates=native_rows,unavailable_ids=excluded_ids,constraints=constraints)
+                                             candidates=native_rows,unavailable_ids=excluded_ids,constraints=constraints,
+                                             contributor_credits=self.contributor_credits.refresh())
                 wanted = {}
                 for lead in leads:
                     ref = lead['native_reference']
@@ -736,7 +746,7 @@ class HyphyCuratorRefill:
         age = self.clock() - self.requested_at
         command = ((state.get('copilot') or {}).get('command') or {}).get('id')
         plan = (state.get('executionPlan') or {}).get('id')
-        if (not self.enabled or self.requested_native_only or self.pending_key != key
+        if (not self.enabled or state.get('playlistOwnsQueue') or self.requested_native_only or self.pending_key != key
                 or self.requested_command != command or self.requested_plan != plan
                 or not PENDING_LOOKUP_SECONDS <= age < float('inf')):
             return None
@@ -761,7 +771,7 @@ class HyphyCuratorRefill:
         era = requested_era(state)
         genres = requested_opening_genres(state)
         artist_scope = unqualified_artist(state)
-        if not self.enabled or not order or not (style or era or artist_scope):
+        if not self.enabled or state.get('playlistOwnsQueue') or not order or not (style or era or artist_scope):
             return ()
         key = hint_key(state, order, style)
         _, _, constraints = key
@@ -876,10 +886,14 @@ class HyphyCuratorRefill:
                                        crate=crate, excluded=excluded, unavailable_ids=unavailable,
                                        constraints=constraints)
                 else:
+                    credits = self.contributor_credits.refresh()
+                    credit_options = {'contributor_credits':credits} if credits.by_recording else {}
                     rows = propose_native_genre(snapshot, genres, folder=folder, tempo=tempo, max_shift=max_shift,
                         candidates=candidates, crate=crate, excluded=excluded, unavailable_ids=unavailable,
-                        constraints=constraints) if genres else ()
+                        constraints=constraints, **credit_options) if genres else ()
                     if not rows and not renewing_native:
+                        if self.lookup is propose:
+                            phase_options.update(credit_options)
                         rows = self.lookup(snapshot, style, neighbor_snapshot, memory=memory, excluded=excluded,
                                            constraints=constraints, **phase_options)
                 future.set_result(rows)

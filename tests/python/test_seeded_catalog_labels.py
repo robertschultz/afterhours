@@ -12,6 +12,20 @@ sys.path.insert(0,str(ROOT/'tests/eval'))
 from seeded_decks import FixtureTransport, fixture_recording
 
 
+class SeededSelectionTests(unittest.TestCase):
+    def test_draw_uses_category_for_generated_ids_and_supports_legacy_ids(self):
+        with patch.object(sys, 'path', [str(ROOT / 'scripts'), *sys.path]):
+            select = runpy.run_path(str(ROOT / 'scripts/eval-seeded-sets.py'))['seeded_selection']
+
+        corpus = {f'fresh-{category}-001': {'category': category}
+                  for category in ('artist', 'title', 'genre', 'era')}
+        corpus['mood-legacy'] = {}
+        self.assertEqual(select(corpus, 42), list(corpus))
+        del corpus['fresh-title-001']
+        with self.assertRaisesRegex(ValueError, 'no title prompts'):
+            select(corpus, 42)
+
+
 class SeededCatalogLabelTests(unittest.TestCase):
     def setUp(self):
         self.rows = [

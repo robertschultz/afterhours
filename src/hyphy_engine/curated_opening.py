@@ -758,6 +758,34 @@ def native_genre_recovery(selection, keywords):
     return NativeGenreRecovery(direction, query)
 
 
+def native_genre_shortlist(selection, keywords, *, request_text):
+    """Start a cold style lookup with structured genres, even without ranked leads."""
+    direction = selection.direction
+    if (selection.mode != 'open' or not getattr(direction,'genres',())
+            or getattr(direction,'artist',None) or getattr(direction,'title',None)
+            or direction.start_year is not None or direction.end_year is not None):
+        return ()
+    query = playback_requests.talk_music_query(playback_requests.normalized_intent(request_text)) or ''
+    # An open genre fallback cannot safely recover a constraint the model dropped.
+    if not query or re.search(
+            r'\b(?:by|from|no|not|never|avoid|skip|without|except|excluding|other than|instead of|rather than|\d{2,4}s?)\b', query):
+        return ()
+    from hyphy_curator.opening import OpeningBrief
+
+    if not isinstance(direction, OpeningBrief):
+        return ()
+    searches = {}
+    for genre in direction.genres:
+        if genre not in playback_requests.SIMPLE_STYLES:
+            continue
+        scoped = replace(selection, direction=replace(direction, genres=(genre,)))
+        recovery = native_genre_recovery(scoped, keywords)
+        if recovery is not None and recovery.query not in searches:
+            searches[recovery.query] = recovery.accepts
+    # Catalog discovery accepts at most three ordered terms.
+    return tuple(searches.items())[:3]
+
+
 def begin(work):
     future = Future()
 

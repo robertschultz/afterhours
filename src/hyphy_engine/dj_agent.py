@@ -3151,13 +3151,17 @@ class DJAgent:
         if literal := job.get('literalOpening'):
             opening = curated_opening.restrict_literal_opening(opening,literal)
         searches=curated_opening.shortlist(opening,self.session.catalog.keywords,request_text=latest['text'])
+        genre_seed = () if searches or literal else curated_opening.native_genre_shortlist(
+            opening,self.session.catalog.keywords,request_text=latest['text'])
+        searches = searches or genre_seed
         if not searches:
             self.fail_curated_opening(job['id'],'No catalog-backed opening matched that direction.',
                                      diagnostics={**diagnostics, 'shortlistOutcome':'no-match'})
             return True
         native_title = opening.native_title is not None
-        diagnostics.update(shortlistOutcome='native-exact-title' if native_title else 'ranked',
-                           rankedSearches=len(searches))
+        diagnostics.update(shortlistOutcome=('native-genre' if genre_seed else
+                           'native-exact-title' if native_title else 'ranked'),
+                           rankedSearches=0 if genre_seed else len(searches))
         if manual_playing:
             try:
                 copilot_commands.check_context(snapshot,job['controlContext'])
@@ -3188,7 +3192,8 @@ class DJAgent:
             'firstRecordSearch':nonce, 'firstRecordEpoch':dj_settings.selection_epoch(snapshot),
             'firstRecordDeadline':self.clock()+35,
             'curatedOpening':True, 'openingDiagnostics':diagnostics,
-            'message':('Checking the exact requested recording in VirtualDJ.' if native_title else
+            'message':('Checking the requested styles in VirtualDJ.' if genre_seed else
+                       'Checking the exact requested recording in VirtualDJ.' if native_title else
                        'Verifying the top opening recordings in VirtualDJ.'),
         }
         if manual_playing:
@@ -3196,12 +3201,13 @@ class DJAgent:
                 manualOrderIds=job['manualOrderIds'],
                 manualWitness=job['manualWitness'],manualLead=job['lead'],message='Finding the requested set while your track plays.')
         self.curated_opening_match=(nonce,tuple(predicate for _,predicate in searches),opening)
-        recovery=curated_opening.native_genre_recovery(opening,self.session.catalog.keywords)
+        recovery=None if genre_seed else curated_opening.native_genre_recovery(opening,self.session.catalog.keywords)
         try:
             self.session.discover_more(None,opening_shortlist=searches,
                 opening_nonce=nonce, search_services=True,
                 authorize=self.general_catalog_authority(snapshot,manual_playing=manual_playing),
                 **({'exact_native_opening':True} if native_title else {}),
+                **({'native_genre_opening':True} if genre_seed else {}),
                 **({'manual_playing':manual_playing} if manual_playing else {}),
                 **({'opening_recovery':recovery} if recovery else {}))
         except (OSError,ValueError,BridgeError) as error:
@@ -3228,6 +3234,7 @@ class DJAgent:
                 self.curated_opening_match=None
             request.update(status='cancelled',message=message)
             if current_revision:
+                self.release_typed_opening_turn(request)
                 self.state.update(status='idle',message=message)
             self.save()
             return True
@@ -3272,11 +3279,23 @@ class DJAgent:
             }
         self.awaiting_catalog=False
         self.curated_opening_match=None
+        self.release_typed_opening_turn(self.playback_request)
         self.playback_request.update(status='failed', message=message)
         if diagnostics is not None:
             self.playback_request['openingDiagnostics'] = diagnostics
         self.state.update(status='error',message=message)
         self.save()
+
+    def release_typed_opening_turn(self, request):
+        allowance = self._operator_allowance
+        if (request.get('source') == 'typed' and request.get('revision') == self.state['revision']
+                and self._external_allowance is None and allowance.text_turn and not allowance.talk):
+            allowance.remaining = 0
+            allowance.deadline = 0
+            self.turn_budget = 0
+            if (self.preparation_grant or {}).get('revision') == request['revision']:
+                self.preparation_grant = None
+            self.auto_prepare_turn = False
 
     def direct_opening_query(self, text, snapshot, query, artist):
         selector=playback_requests.opening_selector(text,snapshot.get('candidates',()))
@@ -3358,7 +3377,8 @@ class DJAgent:
                 matched=bool(recovery and (track.get('engine') or {}).get('folder_id')==folder
                              and recovery.accepts(track,cached=cached))
             else:
-                matched=((not match[2].native_title or (track.get('engine') or {}).get('folder_id')==folder)
+                native_genre = (request.get('openingDiagnostics') or {}).get('shortlistOutcome') == 'native-genre'
+                matched=((not (match[2].native_title or native_genre) or (track.get('engine') or {}).get('folder_id')==folder)
                          and any(predicate(track) for predicate in match[1]))
         elif track and not curated:
             matched=self.matches_first_record(request,candidates,track)
@@ -3633,6 +3653,8 @@ class DJAgent:
         else:self.remaining=0
         self.awaiting_catalog=False;self.catalog_curation=None
         if self.playback_request and self.playback_request['status']=='choosing':
+            if self.playback_request.get('curatedOpening'):
+                self.release_typed_opening_turn(self.playback_request)
             self.playback_request.update(status='failed',message=message)
         self.state.update(status='error',message=message);self.save()
 
@@ -4205,6 +4227,8 @@ class DJAgent:
                 any(deck.get('playing') and deck.get('id')==opening.get('openingId')
                     for deck in (session.get('telemetry') or {}).get('decks',[]))):
             request.update(status='playing',message=session['message'])
+            if request.get('curatedOpening'):
+                self.release_typed_opening_turn(request)
             if request['revision']==self.state['revision']:
                 self.state.update(status='playing',message=session['message'])
             self.save()
@@ -4221,6 +4245,8 @@ class DJAgent:
                 self.state.update(status='held' if session['phase'] == 'takeover' else 'idle', message=message)
         else:
             return
+        if request.get('curatedOpening'):
+            self.release_typed_opening_turn(request)
         self.save()
 
     def reserve_playback_review(self):
@@ -4336,9 +4362,12 @@ class DJAgent:
                 or not self.settings.state['discover'] or now>=cutoff):
             return False
         excluded = {*rejected, track_id}
+        native_genre = (request.get('openingDiagnostics') or {}).get('shortlistOutcome') == 'native-genre'
+        options = (curated_opening.native_genre_shortlist(match[2],self.session.catalog.keywords,
+                                                        request_text=latest['text']) if native_genre else
+                   curated_opening.shortlist(match[2],self.session.catalog.keywords,request_text=latest['text']))
         searches = tuple((term, lambda row, check=check: row['id'] not in excluded and check(row))
-                         for term, check in curated_opening.shortlist(match[2],self.session.catalog.keywords,
-                                                                   request_text=latest['text']))
+                         for term, check in options)
         if not searches:
             return False
 
@@ -4404,6 +4433,7 @@ class DJAgent:
             try:
                 self.session.discover_more(None,opening_shortlist=searches,opening_nonce=nonce,
                                            search_services=True,authorize=authorize_retry,
+                                           **({'native_genre_opening':True} if native_genre else {}),
                                            **({'exact_native_opening':True} if match[2].native_title else {}))
             except (OSError,ValueError,BridgeError) as exc:
                 self.curated_opening_match=None
@@ -4420,6 +4450,8 @@ class DJAgent:
         s=self.session.snapshot()
         def fail(message):
             self.curated_opening_match=None
+            if request.get('curatedOpening'):
+                self.release_typed_opening_turn(request)
             request.update(status='failed',message=message)
             self.state.update(status='error',message=message);self.save();return True
         try:self._external_for(request)
@@ -4472,6 +4504,8 @@ class DJAgent:
                     return True
                 self.curated_opening_match=None
                 request.update(status='playing',message=s.get('message','Music is playing.'))
+                if request.get('curatedOpening') and s.get('curatorOpeningGenres'):
+                    self.release_typed_opening_turn(request)
                 self.curation.reconcile(s,request,dj_settings.lead(s))
                 self.state.update(status='playing',message=request['message']);self.save()
             elif not s.get('active') and s.get('phase') not in ('loading','preparing'):

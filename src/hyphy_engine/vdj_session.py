@@ -2574,7 +2574,7 @@ class DJSession:
                       external_request_id=None,authorize=None,finish=None,opening_nonce=None,required_folder=None,
                       opening_ready=None, search_services=False, opening_match=False, opening_pick=None,
                       opening_shortlist=(), opening_recovery=None, manual_playing=None, *, exact_native_opening=False,
-                      _replace_catalog=None):
+                      native_genre_opening=False, _replace_catalog=None):
         # Curator may suggest exact search leads but never supplies a recording
         # handle. Keep these ordered separately from ordinary catalog requests.
         if opening_recovery is not None and (not opening_shortlist
@@ -2582,6 +2582,8 @@ class DJSession:
             raise ValueError('Genre recovery requires a guarded curated shortlist.')
         if exact_native_opening and (not opening_shortlist or len(opening_shortlist)!=1 or opening_recovery):
             raise ValueError('An exact native opening requires a single guarded recording search.')
+        if native_genre_opening and (not opening_shortlist or exact_native_opening or opening_recovery):
+            raise ValueError('A native genre opening requires a guarded genre shortlist.')
         if opening_shortlist:
             if (query is not None or not isinstance(opening_shortlist, tuple)
                     or not 1 <= len(opening_shortlist) <= 3 or not search_services or required_folder is not None
@@ -2626,7 +2628,7 @@ class DJSession:
                                                and not self.state['active'] and (manual_playing or not self.state['order'])),
                               opening_match=opening_match,opening_pick=opening_pick,
                               opening_picks=tuple(pick for _, pick in opening_shortlist),
-                              **({'exact_native_opening':True} if exact_native_opening else {}),
+                              **({'exact_native_opening':True} if exact_native_opening or native_genre_opening else {}),
                               **({'opening_exclude_id':manual_playing['id'],
                                   'opening_previous_order':tuple(row['id'] for row in self.state['order'])}
                                  if manual_playing else {}),

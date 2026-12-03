@@ -723,6 +723,7 @@ class VirtualDJRecordingLoader:
         return (dispatch or connection.send)(f"deck {deck} play ? nothing : deck {deck} load")
 
     def dispatch_restored(self, connection, deck, handle, digest, scope, target, *, before_dispatch,
-                          dispatch=None, require_empty=False):
+                          dispatch=None, require_empty=False, atomic_target=None):
         return dispatch_exact_load(connection, deck, handle, digest, scope, target,
-                                   before_dispatch=before_dispatch, dispatch=dispatch, require_empty=require_empty)
+                                   before_dispatch=before_dispatch, dispatch=dispatch, require_empty=require_empty,
+                                   atomic_target=atomic_target)

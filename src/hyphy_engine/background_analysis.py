@@ -387,6 +387,8 @@ class BackgroundAnalysis:
         if type(deck) is not int or deck not in (1,2,3,4):raise ValueError("Preparation needs a spare deck.")
         self.deck=deck
         self.session=session;self.revision=revision;self.tracks=copy.deepcopy(tracks)
+        with session.lock:
+            self.playlist_owner=session.active_playlist_id if session.has_running_playlist() else None
         self.cache=copy.deepcopy(cache or {});self.pending=queue.Queue(maxsize=1)
         self.cancelled=threading.Event();self.done=False;self.error=None;self.analysis_timed_out=False;self.result=[]
         self.catalog_miss=None
@@ -628,6 +630,7 @@ class BackgroundAnalysis:
                 elif kind=='load':
                     if arg['browserEpoch']!=self.browser_epoch:raise CatalogInterrupted('Catalog navigation yielded to the playing set.')
                     track=arg['track']
+                    playlist_owner=arg.get('playlistOwner')
                     self.session.availability.require_track(track)
                     def latch():
                         self.check()
@@ -640,13 +643,24 @@ class BackgroundAnalysis:
                         self.load_dispatches+=1
                     loader = self.session.loader
                     dispatch = {'before_dispatch':latch}
-                    if self.authorize is not None:
+                    if self.authorize is not None or playlist_owner is not None:
                         if getattr(loader,'supports_scoped_load',False) is not True:
                             raise BridgeError('The recording loader cannot guard a provisional timed Load.')
                         dispatch={'before_dispatch':None,'dispatch':lambda command: self.send(client,command,before=latch)}
+                    if playlist_owner is not None:
+                        def dispatch_prepared(command):
+                            with self.session.lock:
+                                self.session.playlist_load_handle(track,owner=playlist_owner)
+                                return self.send(client,command,before=latch)
+
+                        dispatch={'before_dispatch':None,'dispatch':dispatch_prepared}
                     recording,target=arg.get('located') or (None,None)
+                    if playlist_owner is not None and recording is None:
+                        raise BridgeError('The saved playlist lost its exact Load handle.')
                     if recording is not None:
-                        if self.exact_preparation:
+                        if playlist_owner is not None:
+                            dispatch['atomic_target']=target
+                        elif self.exact_preparation:
                             dispatch['require_empty'] = True
                         try:
                             loader.dispatch_restored(client,self.deck,recording,track['engine']['selection_id'],
@@ -692,11 +706,18 @@ class BackgroundAnalysis:
 
     def load(self,helper,client,track,deck):
         self.session.availability.require_track(track)
-        for attempt in range(1 if self.exact_preparation else 3):
+        playlist_load=self.session.playlist_load_handle(track,owner=self.playlist_owner)
+        for attempt in range(1 if self.exact_preparation or playlist_load else 3):
             epoch=self.browser_epoch
             dispatches=self.load_dispatches
             try:
-                if self.exact_preparation:
+                if playlist_load:
+                    owner,handle=playlist_load
+                    target=helper.loader.paused_target(client,deck)
+                    if target['loaded'] and target['selectionId']!=self.loaded:
+                        raise BridgeError('The paused playlist preparation deck changed. No Load was sent.')
+                    located=(handle,target)
+                elif self.exact_preparation:
                     try:
                         target=helper.loader.paused_target(client,deck,require_empty=True)
                     except AutomaticSpareOccupied:
@@ -706,10 +727,10 @@ class BackgroundAnalysis:
                 else:
                     located=helper.locate_for_load(client,track,deck,prefer_restored=True)
                 self.request('load','',{'track':track,'browserEpoch':epoch,'folderId':helper.folder['id'],
-                                        'located':located})
+                                        'located':located, **({'playlistOwner':owner} if playlist_load else {})})
                 break
             except BridgeError as exc:
-                if (self.exact_preparation or isinstance(exc,LoadCleanupUnconfirmed) or self.load_dispatches!=dispatches
+                if (playlist_load or self.exact_preparation or isinstance(exc,LoadCleanupUnconfirmed) or self.load_dispatches!=dispatches
                         or epoch==self.browser_epoch or attempt==2):raise
                 self.check()
         deadline=self.clock()+20

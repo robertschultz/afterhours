@@ -3201,6 +3201,39 @@ class DJSession:
         self.state['candidates']=list(rows.values())
         self.crate.remember(tracks,source='playlist')
 
+    def require_playlist_handle(self, playlist, track):
+        self.require_recording_identity(track)
+        locator=getattr(self.loader,'automatic_preparation_handle',None)
+        provider=playlist.folder.get('provider')
+        track_provider=(track.get('catalog') or {}).get('provider')
+        if ((track.get('engine') or {}).get('folder_id')!=playlist.folder['id']
+                or provider and track_provider and provider!=track_provider
+                or getattr(self.loader,'supports_scoped_load',False) is not True
+                or getattr(self.loader,'supports_atomic_target',False) is not True
+                or not callable(locator) or (handle:=locator(track)) is None):
+            raise RecordingLookupIncomplete('The saved playlist recording has no verified exact load handle.')
+        return handle
+
+    def playlist_load_handle(self, track, *, owner=None):
+        """Admit only an exact recording in the owned, committed or staged playlist prefix."""
+        with self.lock:
+            playlist=self.fixed_playlist
+            if owner is None and not self.has_running_playlist():
+                return None
+            if (not self.has_running_playlist() or playlist is None or not playlist.owns(self.state)
+                    or owner is not None and owner!=playlist.id or self.cancel.is_set()
+                    or (self.folder or {}).get('id')!=playlist.folder['id']
+                    or not playlist.order_matches(self.state['order'])):
+                raise RecordingLookupIncomplete('The saved playlist changed before exact loading.')
+            order=self.state['order']
+            pending=self.state.get('queuedUpdate') or {}
+            if (pending.get('playlistId')==playlist.id and pending.get('status') in ('needs-analysis','analyzing','ready')
+                    and self.queue_revision_authorized(pending)):
+                order=pending['tracks']
+            if not any(row['id']==track['id'] for row in order):
+                raise RecordingLookupIncomplete('The recording is outside the prepared saved playlist order.')
+            return playlist.id,self.require_playlist_handle(playlist,track)
+
     def start_playlist(self,expected):
         from hyphy_engine.playlists import PLAYLIST_MAX_TEMPO_SHIFT, loaded_scope
 
@@ -3217,6 +3250,10 @@ class DJSession:
                 raise ValueError('Enable automatic mixing before starting the saved playlist.')
             if playlist.timing is not None and playlist.timing!=self.playlist_timing():
                 raise ValueError('Mix timing changed. Load the playlist again to refresh Smart Shuffle.')
+            for position,track in enumerate(playlist.tracks,1):
+                try:self.require_playlist_handle(playlist,track)
+                except RecordingLookupIncomplete as error:
+                    raise ValueError(f'Playlist recording {position} has no verified exact load handle.') from error
             before={**state,'events':state['events'].copy()}
             previous_assets=self.catalog_job,self.dig_job,self.folder
             previous_playlist_id=self.active_playlist_id
@@ -5152,6 +5189,7 @@ class DJSession:
     def load(self, client, track, deck, *, reuse_selected=False, measured_rearm=False, stalled_occupant=None,
              stalled_cue=None):
         self.availability.require_track(track)
+        playlist_load=self.playlist_load_handle(track)
         authorize = getattr(self._preparation_authority, 'authorize', None)
         failed_occupant = getattr(self._preparation_authority, 'failed_occupant', None)
         first_successor_target = getattr(self._preparation_authority, 'first_successor_target', None)
@@ -5170,6 +5208,21 @@ class DJSession:
                 dispatch['expected_occupant'] = failed_occupant[1]
         restored = None
         folder = self.folder['id']
+        if playlist_load is not None:
+            owner,handle=playlist_load
+            if (failed_occupant or first_successor_target is not None
+                    or stalled_occupant is not None or stalled_cue is not None):
+                raise PausedTargetChanged('A replacement attempt cannot change the saved playlist order.')
+            target=self.loader.paused_target(client,deck)
+            restored=(handle,target)
+            dispatch['atomic_target']=target
+
+            def dispatch_playlist(script):
+                with self.lock:
+                    self.playlist_load_handle(track,owner=owner)
+                    return self.send(client,script)
+
+            dispatch['dispatch']=dispatch_playlist
         if stalled_occupant is not None or stalled_cue is not None:
             restore_handle = getattr(self.loader,'automatic_preparation_handle',None)
             if (deck!=1 or authorize is None or measured_rearm or failed_occupant or first_successor_target is not None
@@ -5207,7 +5260,7 @@ class DJSession:
                     return self.send(client,script)
 
             dispatch['dispatch'] = dispatch_first_successor
-        if measured_rearm:
+        if measured_rearm and restored is None:
             self.check()
             self.require_recording_identity(track)
             # A retained, measured route can use its existing exact locator.

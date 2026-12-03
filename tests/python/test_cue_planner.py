@@ -198,6 +198,63 @@ class CueTests(unittest.TestCase):
         state['queuedUpdate'] = queued
         return state,order,queued
 
+    def test_ramp_adjustment_protects_downstream_exits_that_fit_both_clock_previews(self):
+        order = [{'id': name, 'cueCandidates': []} for name in ('active', 'next', 'tail')]
+        route = [{'trackId': 'active', 'fromBpm': 117, 'toBpm': 118, 'durationBeats': 32,
+                  'startOffsetBeats': 20, 'maxPitchPercent': 8},
+                 {'trackId': 'next', 'durationBeats': 0}, {'trackId': 'tail', 'durationBeats': 0}]
+        plan = {'tempoSchedule': route, 'selections': [], 'transitions': [], 'targetBpm': 117}
+        report = {'tracks': order, 'entryCadence': [30, 60]}
+
+        def compile_candidate(*_args, frozen):
+            return [*frozen, *route[len(frozen):]]
+
+        for original_wall_error, adjusted_wall_error, allowed in (
+            (2.16, 2.19, True), (1.95, 2.19, False), (2.16, float('inf'), False),
+        ):
+            with self.subTest(original=original_wall_error, adjusted=adjusted_wall_error):
+                def preview(plan, index, *_args, wall_clock, **_options):
+                    shortened = plan['tempoSchedule'][0]['durationBeats'] < 32
+                    if index == 0:
+                        return (1.1 if wall_clock else .7) if shortened else (2.7 if wall_clock else .8)
+                    if shortened:
+                        return adjusted_wall_error if wall_clock else 2.03
+                    return original_wall_error if wall_clock else 2.0
+
+                with (patch.object(cp.tempo_planner, 'schedule', side_effect=compile_candidate),
+                      patch.object(cp, '_verified_cadence_error', side_effect=preview)):
+                    prefix = cp._cadence_tempo_prefix(plan, report, order, eligible={'active'},
+                                                      retained=set(), anchor=0)
+                if allowed:
+                    self.assertIsNotNone(prefix)
+                    self.assertEqual([(row['durationBeats'], row['toBpm']) for row in prefix], [(28, 117.875)])
+                else:
+                    self.assertIsNone(prefix)
+
+    def test_ramp_adjustment_preserves_a_late_but_measured_downstream_exit(self):
+        def cue(track_id, exit_beat):
+            return {'trackId': track_id, 'id': f'{track_id}-{exit_beat}', 'entryBeat': 0,
+                    'entrySeconds': 0, 'exitBeat': exit_beat, 'exitSeconds': exit_beat / 2,
+                    'endBeat': exit_beat + 16, 'endSeconds': (exit_beat + 16) / 2,
+                    'maxBlendBeats': 16, 'replayVerified': True}
+
+        order = [{'id': name, 'title': name, 'bpm': bpm} for name, bpm in
+                 [('played', 118), ('active', 118), ('next', 119), ('tail', 120)]]
+        exits = [[cue('played', 120)], [cue('active', 60), cue('active', 64)],
+                 [cue('next', 64)], [cue('tail', 120)]]
+        selections = [rows[0] for rows in exits]
+        fades = [{'fadeBeats': 16}] * 3
+        frozen = [{'trackId': 'played', 'fromBpm': 118, 'toBpm': 118, 'durationBeats': 0,
+                   'startOffsetBeats': 4, 'settleBeats': 8, 'maxPitchPercent': 8}]
+        route = cp.tempo_planner.schedule(order, selections, fades, 118, frozen=frozen)
+        plan = {'targetBpm': 118, 'selections': selections, 'transitions': fades, 'tempoSchedule': route}
+        report = {'entryCadence': [60, 30, 30], 'frozenTempo': frozen,
+                  'tracks': [{**track, 'cueCandidates': cues} for track, cues in zip(order, exits)]}
+        downstream = cp._verified_cadence_error(plan, 2, exits[2], 30, ramp_margin=2, wall_clock=True)
+        self.assertAlmostEqual(downstream, 2.1594763421)
+        self.assertIsNone(cp._cadence_tempo_prefix(plan, report, order, eligible={'active', 'next'},
+                                                 retained=set(), anchor=0))
+
     def test_rolling_tempo_keeps_verified_cadence_without_changing_a_protected_route(self):
         for policy in ('automatic','frozen','explicit tempo','unverified exit','tempo incompatible',
                        'outside short cadence','operator choice','downstream operator','downstream pinned'):

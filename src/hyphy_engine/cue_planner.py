@@ -568,6 +568,18 @@ def _cadence_tempo_prefix(plan, report, order, *, eligible, retained, anchor):
         return _verified_cadence_error({**plan,'tempoSchedule':candidate},index,exits[order[index]['id']],interval,
                                       ramp_margin=tempo_planner.LATE_START_TOLERANCE_BEATS,wall_clock=wall_clock)
 
+    def previews(candidate, index):
+        return cadence_error(candidate,index),cadence_error(candidate,index,wall_clock=True)
+
+    def preserves_downstream_exits(candidate, index):
+        for downstream in range(index+1,len(order)-1):
+            before, after = previews(route,downstream),previews(candidate,downstream)
+            if max(before) <= TIMED_CUE_FIT_SECONDS < max(after):
+                return False
+            if any(math.isfinite(old) and not math.isfinite(new) for old,new in zip(before,after)):
+                return False
+        return True
+
     for index, track in enumerate(order[frozen:-1],start=frozen):
         row = route[index]
         if track['id'] not in eligible or not row['durationBeats']:
@@ -592,15 +604,13 @@ def _cadence_tempo_prefix(plan, report, order, *, eligible, retained, anchor):
                                                    row['maxPitchPercent'],frozen=[*route[:index],replacement])
             except ValueError:
                 continue
-            if any(cadence_error(candidate,index,wall_clock=clock) > TIMED_CUE_FIT_SECONDS for clock in (False,True)):
+            if max(previews(candidate,index)) > TIMED_CUE_FIT_SECONDS:
                 continue
             # Keep any downstream locked or operator tempo row exactly as compiled.
             if any(row['trackId'] in retained and row != candidate[i] for i,row in enumerate(route)):
                 continue
-            # A local improvement cannot push another measured handoff outside cadence.
-            if any(cadence_error(route,i,wall_clock=clock) <= TIMED_CUE_FIT_SECONDS
-                   < cadence_error(candidate,i,wall_clock=clock)
-                   for i in range(index+1,len(order)-1) for clock in (False,True)):
+            # Keep a measured exit available even if it already misses cadence.
+            if not preserves_downstream_exits(candidate,index):
                 continue
             route,through = candidate,index+1
             break

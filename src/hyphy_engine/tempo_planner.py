@@ -69,6 +69,10 @@ def finite(value, low, high):
         raise ValueError('Invalid tempo plan value.')
     return float(value)
 
+def required_ramp_beats(change):
+    # Allow floating-point noise at an exact bar boundary.
+    return math.ceil((abs(change)-1e-6)/(BPM_PER_BEAT*4))*4 if abs(change)>.02 else 0
+
 def protected_handoff_tempo(state, order=None):
     """Tempo and pitch limit the exact applied route promises to a new recording."""
     recorded = state.get('order') or ()
@@ -172,7 +176,7 @@ def schedule(order, cues, transitions, opening=None, limit=8, targets=None, froz
         # Native BPM readings are floats. Rounding a target to six decimals
         # can put an exact bar-length ramp a fraction of a micro-BPM above
         # its boundary; do not invent another four beats for that noise.
-        ramp_beats=math.ceil((abs(change)-1e-6)/(BPM_PER_BEAT*4))*4 if abs(change)>.02 else 0
+        ramp_beats=required_ramp_beats(change)
         if ramp_beats==0:target=bpm
         if ramp_beats>beats:raise ValueError('Tempo ramp exceeds the available measured body.')
         rows.append({'trackId':track['id'],'fromBpm':round(bpm,6),'toBpm':target,

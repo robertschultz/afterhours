@@ -44,6 +44,8 @@ class VoiceStopRequests:
             'scope': run_scope(session),
             'generation': generation,
             'phase': session.get('phase'),
+            'heldSolo': ((session.get('startup') or {}).get('status')=='playback-held'
+                         and session.get('phase')=='takeover'),
             'startId': (playback_request or {}).get('id'),
             'priorReceipt': session.get('voiceStop'),
             'digest': digest,
@@ -88,7 +90,8 @@ class VoiceStopRequests:
             if (idle and phase == 'stopped' and receipt and receipt != request['priorReceipt']
                   and confirmation and confirmation[:2] == (request['digest'], request['generation'])
                   and request['admittedAt'] is not None and request['admittedAt'] <= confirmation[2] < request['deadline']
-                  and started is not None and startup_id and direct_id is None
+                  and (started is not None or request.get('heldSolo') is True and receipt.get('basis')=='held-solo-opening')
+                  and startup_id and direct_id is None
                   and receipt.get('source') == 'voice' and receipt.get('status') == 'paused'
                   and receipt.get('requestIdDigest') == request['digest']
                   and (receipt.get('sessionId'), receipt.get('startedAt'), receipt.get('startupId'))

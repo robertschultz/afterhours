@@ -974,6 +974,36 @@ class SessionTests(unittest.TestCase):
     def test_timed_grid_remeasurement_discards_reads_from_an_old_cadence(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='cue-cadence')
 
+    def test_independently_ready_timed_successor_remeasures_a_non_bar_cue_move(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='moved-cue')
+
+    def test_repeated_non_bar_cue_move_uses_another_recording(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='moved-cue-repeat')
+
+    def test_moved_cue_recovery_requires_unchanged_paused_recording_and_a_numeric_clock(self):
+        for reason in ('missing','wrong-deck','cadence','foreign-during-scan','missing-during-scan','seek-during-scan'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='moved-cue-'+reason)
+
+    def test_moved_cue_recovery_keeps_same_recording_seeks_before_stamping(self):
+        for reason in ('before-stamp','beat-before-stamp','before-restamp'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='moved-cue-'+reason)
+
+    def test_moved_cue_recovery_rechecks_physical_spares_before_mutation_and_adoption(self):
+        for reason in ('spare-during-scan','spare-after-preparation','spare-before-adoption','automix-during-scan'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='moved-cue-'+reason)
+
+    def test_recovered_timed_cue_keeps_same_recording_seeks_before_arm_or_adoption(self):
+        for reason in ('seek-after-preparation','seek-before-adoption','seek-during-adoption-read'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='moved-cue-'+reason)
+
     def test_rolling_set_never_commits_or_dispatches_when_preload_exhausts_the_verified_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='exhausted')
 
@@ -1377,14 +1407,32 @@ class SessionTests(unittest.TestCase):
         shorter_exit = bool(rolling_rescue and rolling_rescue.startswith('shorter-exit'))
         short_exit_settle = rolling_rescue in ('shorter-exit-replaced-after-load','shorter-exit-pin-after-load')
         short_exit_adoption = rolling_rescue in ('shorter-exit-replaced-before-adoption','shorter-exit-pin-before-adoption')
-        changed_during_rescan = rolling_rescue == 'metadata-replacement-during-scan'
-        missing_during_rescan = rolling_rescue == 'metadata-missing-read'
+        seek_during_rescan = rolling_rescue == 'moved-cue-seek-during-scan'
+        changed_during_rescan = (seek_during_rescan or rolling_rescue in
+                                 ('metadata-replacement-during-scan','moved-cue-foreign-during-scan'))
+        missing_during_rescan = rolling_rescue in ('metadata-missing-read','moved-cue-missing-during-scan')
         rescan_interruptions = []
         cue_recheck = bool(rolling_rescue and rolling_rescue.startswith('cue-'))
-        metadata_recheck = cue_recheck or bool(rolling_rescue and rolling_rescue.startswith('metadata-'))
-        metadata_fallback = rolling_rescue in ('metadata-halftime','metadata-repeat','cue-repeat')
-        metadata_revoked = rolling_rescue in ('metadata-stop','metadata-finite','metadata-wrong-deck','cue-wrong-deck')
-        recovery_basis = 'native-cue-grid-changed' if cue_recheck else 'native-metadata-changed'
+        moved_cue = bool(rolling_rescue and rolling_rescue.startswith('moved-cue'))
+        cue_cadence_changed = rolling_rescue in ('cue-cadence','moved-cue-cadence')
+        measured_cue = moved_cue or cue_recheck
+        metadata_recheck = measured_cue or bool(rolling_rescue and rolling_rescue.startswith('metadata-'))
+        seek_before_stamp = rolling_rescue in ('moved-cue-before-stamp','moved-cue-beat-before-stamp','moved-cue-before-restamp')
+        seek_before_restamp = rolling_rescue == 'moved-cue-before-restamp'
+        unstamped_seek = []
+        takeover_during_scan = rolling_rescue in ('moved-cue-spare-during-scan','moved-cue-automix-during-scan')
+        prepared_seek = rolling_rescue in ('moved-cue-seek-after-preparation','moved-cue-seek-before-adoption',
+                                           'moved-cue-seek-during-adoption-read')
+        physical_takeover = takeover_during_scan or prepared_seek or rolling_rescue in (
+            'moved-cue-spare-after-preparation','moved-cue-spare-before-adoption')
+        physical_claims = []
+        final_cue_frames = []
+        metadata_fallback = seek_before_restamp or rolling_rescue in (
+            'metadata-halftime','metadata-repeat','cue-repeat','moved-cue-repeat')
+        metadata_revoked = rolling_rescue in ('metadata-stop','metadata-finite','metadata-wrong-deck','cue-wrong-deck',
+                                              'moved-cue-missing','moved-cue-wrong-deck')
+        recovery_basis = ('native-paused-cue-moved' if moved_cue else
+                          'native-cue-grid-changed' if cue_recheck else 'native-metadata-changed')
         metadata_updates = []
         metadata_declines = []
         stale_cue_read = []
@@ -1654,12 +1702,21 @@ class SessionTests(unittest.TestCase):
                     # preserves the audio timestamp at the same verified cue.
                     beat = deck['beatPosition'] - deck.get('gridFixtureOffset',0)
                     deck.update(position=beat*60/155,controls={})
-            if rolling_rescue=='cue-cadence' and len(stale_cue_read)==1 and kwargs.get('clock_only'):
+            if cue_cadence_changed and len(stale_cue_read)==1 and kwargs.get('clock_only'):
                 s.update(entryCadenceRevision='new-cadence')
                 native = copy.deepcopy(decks)
                 native[0]['id'] = '3'
                 stale_cue_read.append('returned')
                 return {'decks':native,'crossfader':cross[0],'sampledAt':now[0]}
+            if (rolling_rescue in ('moved-cue-spare-before-adoption','moved-cue-seek-before-adoption',
+                                  'moved-cue-seek-during-adoption-read') and not final_cue_frames
+                    and len(loads)==4 and s.mixer and (s.mixer.outgoing,s.mixer.incoming)==(2,1)
+                    and (s.state.get('queuedUpdate') or {}).get('status')=='ready'):
+                final_cue_frames.append(True)
+                if rolling_rescue=='moved-cue-seek-before-adoption':
+                    seek_prepared_cue(1)
+                elif rolling_rescue=='moved-cue-spare-before-adoption':
+                    physical_claims.append(len(sent))
             if (ready_priority and s.state['index']==1 and ('2',1) not in loads
                     and (s.state.get('queuedUpdate') or {}).get('status') == 'ready'):
                 clock_only = kwargs.get('clock_only', False)
@@ -1794,11 +1851,11 @@ class SessionTests(unittest.TestCase):
                 raise TrackMetadataChanged({**track,'camelot':'1A'})
             rescue_load = rolling_rescue and not changed_preload and track['id']=='2' and s.state['index']==1
             if rescue_load:
-                if ordinary_metadata:
-                    self.assertEqual(keep_loaded, bool(metadata_updates))
+                if ordinary_metadata or moved_cue:
+                    self.assertEqual(keep_loaded, bool(metadata_updates) and not cue_cadence_changed)
                 self.assertEqual([row['id'] for row in s.state['order']], ['0','1'])
                 self.assertEqual(s.state['queuedUpdate']['status'], 'ready')
-                if rolling_rescue=='cue-cadence' and len(stale_cue_read)==2:
+                if cue_cadence_changed and len(stale_cue_read)==2:
                     self.assertEqual(s.state['queuedUpdate']['id'], stale_cue_read[0])
                     self.assertNotIn('metadataRecheckId', s.state['queuedUpdate'])
                     stale_cue_read.append('kept')
@@ -1823,8 +1880,42 @@ class SessionTests(unittest.TestCase):
                 decks[deck-1]['error'] = False
             if metadata_recheck and rescue_load and len(metadata_updates)<(2 if metadata_fallback and rolling_rescue!='metadata-halftime' else 1):
                 from hyphy_engine.vdj_session import CueGridOriginChanged, TrackMetadataChanged
-                checked_bpm = 155 if cue_recheck else 77.1 if rolling_rescue=='metadata-halftime' else 146 if metadata_updates else 150
+                checked_bpm = 155 if measured_cue else 77.1 if rolling_rescue=='metadata-halftime' else 146 if metadata_updates else 150
                 metadata_updates.append({**track,'bpm':checked_bpm,'engineChecked':True})
+                if moved_cue:
+                    from hyphy_engine.vdj_session import PausedCueMoved
+                    read = s.read
+                    paused = decks[deck-1]
+                    paused['beatPosition'] = cue['entryBeat'] + .8
+                    paused['position'] = cue['entrySeconds'] + .29
+                    paused['gridFixtureOffset'] = paused['beatPosition'] - paused['position']*155/60
+
+                    def misaligned(peer, field, native_deck=None, argument=None):
+                        if field == 'beat_position':
+                            return paused['beatPosition']
+                        if field == 'position_ms':
+                            if rolling_rescue == 'moved-cue-missing':
+                                return None
+                            if rolling_rescue == 'moved-cue-wrong-deck':
+                                decks[deck-1]['id']='3'
+                            return paused['position'] * 1000
+                        return read(peer,field,native_deck,argument)
+
+                    with (patch.object(s,'analyze_deck',return_value=metadata_updates[-1]),
+                          patch.object(s,'execute'),patch.object(s,'read',side_effect=misaligned)):
+                        if cue_cadence_changed:
+                            stale_cue_read.append(s.state['queuedUpdate']['id'])
+                        try:
+                            return DJSession.prepare_deck(s,c,track,deck,target,cue={**cue,'seekCalibration':None})
+                        except PausedCueMoved:
+                            if seek_before_stamp and (len(metadata_updates)==2 if seek_before_restamp else True):
+                                paused['beatPosition'] += 24
+                                if rolling_rescue == 'moved-cue-beat-before-stamp':
+                                    paused['gridFixtureOffset'] += 24
+                                else:
+                                    paused['position'] += 24*60/155
+                                unstamped_seek.append((len(sent),paused['beatPosition'],paused['position']))
+                            raise
                 if rolling_rescue=='metadata-stop':
                     s.stop(expected={'sessionId':s.state['id'],'startedAt':s.state['startedAt']})
                 elif rolling_rescue=='metadata-finite':
@@ -1850,6 +1941,17 @@ class SessionTests(unittest.TestCase):
             if rolling_rescue=='grid' and rescue_load:
                 from hyphy_engine.vdj_session import CueGridOriginChanged
                 raise CueGridOriginChanged(track, 8)
+            if rolling_rescue=='moved-cue-spare-after-preparation' and rescue_load and keep_loaded:
+                physical_claims.append(len(sent))
+            if rolling_rescue=='moved-cue-seek-after-preparation' and rescue_load and keep_loaded:
+                seek_prepared_cue(deck)
+
+        def seek_prepared_cue(deck):
+            paused = decks[deck-1]
+            paused['beatPosition'] += 24
+            paused['position'] = (paused['beatPosition']-paused.get('gridFixtureOffset',0))*60/155
+            physical_claims.append(len(sent))
+
         def send(c,script):
             sent.append((script,now[0],copy.deepcopy(decks)))
             if script=='crossfader 0%':cross[0]=0
@@ -1915,7 +2017,14 @@ class SessionTests(unittest.TestCase):
                     head,amount=command.rsplit(' ',1);_,deck,key=head.split(maxsplit=2)
                     controls[int(deck)][key]=float(amount.rstrip('%'))/100
         def query(c,script,kind=None):
-            if script=='get_decks':return len(decks)
+            if script=='get_decks':
+                if rolling_rescue=='moved-cue-seek-during-adoption-read' and final_cue_frames and not physical_claims:
+                    seek_prepared_cue(1)
+                return 4 if physical_takeover else len(decks)
+            if script=='automix' and moved_cue:
+                return bool(physical_claims) and rolling_rescue=='moved-cue-automix-during-scan'
+            if script in ('deck 3 play','deck 4 play') and physical_takeover:
+                return script=='deck 3 play' and bool(physical_claims) and 'spare' in rolling_rescue
             if script=='crossfader':
                 if (control=='short-eq-early-end' and s.handoff and s.handoff.short_fade
                         and s.handoff.short_fade['phase']=='finishing'):
@@ -1936,6 +2045,7 @@ class SessionTests(unittest.TestCase):
                             (control=='stems-drop' and s.state['index']==0 and deck==2
                              and decks[0]['beatPosition']>=mix_at-9))
             if key=='get_beatpos':return decks[deck-1]['beatPosition']
+            if key=='get_time elapsed absolute' and moved_cue:return decks[deck-1]['position']*1000
             if key=='get_beat_bar':
                 if control=='short-eq-prefader-intro' and s.state['phase']=='mixing':
                     position = now[0]*2+.01  # This peer's synced deck phase advances with its shared clock.
@@ -2087,8 +2197,11 @@ class SessionTests(unittest.TestCase):
                 if metadata_recheck or shorter_exit:
                     wanted = {track['id'] for track in tracks}
                     self.result = [row for row in self.result if row['id'] in wanted]
-                    if metadata_updates and not cue_recheck and '2' in wanted:
+                    if metadata_updates and not measured_cue and '2' in wanted:
                         self.result[0].update(bpm=150)
+                    if moved_cue and (session.state['queuedUpdate'] or {}).get('metadataRecheckId')=='2':
+                        from hyphy_engine.preparation_pool import fresh_queue_recording_ids
+                        self.assert_fresh = fresh_queue_recording_ids(session.state['queuedUpdate']) == {'2'}
                 if rolling_rescue == 'missing-end':
                     self.track_id = tracks[0]['id']
                     self.result = [row for row in self.result if row['id'] == self.track_id]
@@ -2096,13 +2209,18 @@ class SessionTests(unittest.TestCase):
                 self.cache.pop(track_id,None)
             def step(self,c,slack):
                 current = s.state.get('queuedUpdate') or {}
+                if takeover_during_scan and current.get('metadataRecheckId')=='2' and not physical_claims:
+                    physical_claims.append(len(sent))
                 if ((changed_during_rescan or missing_during_rescan) and not rescan_interruptions
                         and current.get('metadataRecheckId')=='2' and self.revision==current['id']):
                     self.assert_was_remeasuring = current['status']=='analyzing'
                     self.commands_at_interruption = len(sent)
                     rescan_interruptions.append(self.revision)
                     if changed_during_rescan:
-                        decks[0].update(id='operator-cue',title='Operator cue')
+                        if seek_during_rescan:
+                            decks[0]['beatPosition'] += 12
+                        else:
+                            decks[0].update(id='operator-cue',title='Operator cue')
                         telemetry(c, clock_only=True)
                         return
                     saved = s.state['telemetry']
@@ -2966,6 +3084,32 @@ class SessionTests(unittest.TestCase):
             elif metadata_recheck:
                 s.start(rolling_queue=True,entry_cadence=None if ordinary_metadata else [30,60])
                 state=s.snapshot()
+                if seek_before_stamp:
+                    (cut,beat,position), = unstamped_seek
+                    self.assertEqual(len(scan_jobs),1+seek_before_restamp,state['message'])
+                    self.assertEqual(state['phase'],'takeover')
+                    self.assertEqual([row['id'] for row in state['order']],['0','1'])
+                    self.assertEqual((decks[0]['id'],decks[0]['beatPosition'],decks[0]['position']),('2',beat,position))
+                    self.assertTrue(decks[1]['playing'])
+                    self.assertEqual(sync_sources,[(2,1)])
+                    self.assertTrue(all('repeat_stop' in command for command,_,_ in sent[cut:]), sent[cut:])
+                    self.assertEqual(sum(event.get('basis')==recovery_basis for event in state['events']),int(seek_before_restamp))
+                    self.assertFalse(metadata_declines)
+                    return
+                if physical_takeover:
+                    cut, = physical_claims
+                    self.assertEqual(len(scan_jobs),2,state['message'])
+                    self.assertEqual(state['phase'],'takeover')
+                    self.assertEqual([row['id'] for row in state['order']],['0','1'])
+                    self.assertEqual(sync_sources,[(2,1)])
+                    self.assertTrue(decks[1]['playing'])
+                    self.assertEqual(len(loads),3 if takeover_during_scan else 4)
+                    self.assertTrue(all('repeat_stop' in command for command,_,_ in sent[cut:]), sent[cut:])
+                    if prepared_seek:
+                        self.assertIn('cue',state['message'].lower())
+                        self.assertEqual(decks[0]['id'],'2')
+                        self.assertGreater(decks[0]['beatPosition'],80)
+                    return
                 if changed_during_rescan:
                     self.assertEqual(len(scan_jobs),2,state['message'])
                     self.assertEqual(rescan_interruptions,[scan_jobs[1].revision])
@@ -2975,7 +3119,7 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual([row['id'] for row in state['order']],['0','1'])
                     after = sent[scan_jobs[1].commands_at_interruption:]
                     self.assertTrue(all('repeat_stop' in cmd for cmd,_,_ in after), after)
-                    self.assertEqual(decks[0]['id'],'operator-cue')
+                    self.assertEqual(decks[0]['id'],'2' if seek_during_rescan else 'operator-cue')
                     self.assertTrue(decks[1]['playing'])
                     self.assertEqual(loads,[('0',1),('1',2),('2',1)])
                     self.assertTrue(any('Your recording was kept' in event.get('reason','')
@@ -2991,9 +3135,10 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(loads,[('0',1),('1',2),('2',1)])
                     self.assertFalse(any(event.get('basis')==recovery_basis for event in terminal['events']))
                     expected_phase = {'metadata-stop':'stopped','metadata-finite':'completed',
-                                      'metadata-wrong-deck':'error','cue-wrong-deck':'takeover'}
+                                      'metadata-wrong-deck':'error','cue-wrong-deck':'takeover',
+                                      'moved-cue-missing':'error','moved-cue-wrong-deck':'error'}
                     self.assertEqual(terminal['phase'], expected_phase[rolling_rescue])
-                    self.assertEqual(decks[1]['playing'],rolling_rescue.endswith('wrong-deck'))
+                    self.assertEqual(decks[1]['playing'],rolling_rescue.endswith('wrong-deck') or moved_cue)
                     if rolling_rescue=='metadata-stop':
                         self.assertEqual(terminal['scopedStop']['status'],'paused')
                     elif rolling_rescue=='metadata-wrong-deck':
@@ -3006,10 +3151,10 @@ class SessionTests(unittest.TestCase):
                     return
                 next_id = '3' if metadata_fallback else '2'
                 retried = rolling_rescue!='metadata-halftime'
-                rescanned = retried and rolling_rescue!='cue-cadence'
+                rescanned = retried and not cue_cadence_changed
                 self.assertEqual(len(scan_jobs),1+int(rescanned)+int(metadata_fallback),state['message'])
                 self.assertEqual([row['id'] for row in state['order']],['0','1',next_id],state['message'])
-                self.assertEqual(state['order'][-1]['bpm'],155 if metadata_fallback or cue_recheck else 150)
+                self.assertEqual(state['order'][-1]['bpm'],155 if metadata_fallback or measured_cue else 150)
                 self.assertEqual([(row['from'],row['to']) for row in state['transitions']],[('0','1'),('1',next_id)])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd=='deck 1 play'],['deck 1 play'])
                 self.assertEqual(loads,[('0',1),('1',2),('2',1)]+[('2',1)]*retried+[('3',1)]*metadata_fallback)
@@ -3019,7 +3164,12 @@ class SessionTests(unittest.TestCase):
                 if cue_recheck:
                     changes = [event for event in state['events'] if event.get('basis')==recovery_basis]
                     self.assertEqual([event['gridOffsetBeats'] for event in changes], [8] * (rescanned+metadata_fallback))
-                if rolling_rescue=='cue-cadence':
+                if moved_cue:
+                    if rescanned:
+                        self.assertTrue(scan_jobs[1].assert_fresh)
+                    changes = [event for event in state['events'] if event.get('basis')==recovery_basis]
+                    self.assertEqual([(row['beatDelta'],row['secondsDelta']) for row in changes],[(.8,.29)]*(rescanned+metadata_fallback))
+                if cue_cadence_changed:
                     self.assertEqual(stale_cue_read[1:], ['returned','kept'])
                 return
             elif changed_preload:

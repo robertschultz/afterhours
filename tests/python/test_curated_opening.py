@@ -1038,12 +1038,15 @@ class CuratedOpeningTests(unittest.TestCase):
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_genre_recovery_reselects_one_proven_header_row_within_its_catalog_scope(self):
+        from threading import Thread
         from hyphy_curator.opening import OpeningBrief
         from hyphy_engine.playback import PlaybackReadTimeout
 
         apple, beatport = 'applemusic:', 'beatport:'
         track = 'netsearch://ap523'
-        for outcome in ('verified','zero','unreadable-count','still-unselected','changed-root','new-request','expired'):
+        alternate = 'netsearch://bp524'
+        for outcome in ('verified','zero','unreadable-count','still-unselected','other-provider',
+                        'changed-root','new-request','changed-job','expired'):
             with self.subTest(outcome=outcome):
                 session = DJSession(Lock(), client_factory=self.session.factory)
                 self.addCleanup(session.crate.close)
@@ -1054,6 +1057,7 @@ class CuratedOpeningTests(unittest.TestCase):
                 job = CatalogSearch(session,['Wider shortlist'], '', '',40,300,clock=lambda:self.now,
                     authorize=lambda:None, search_services=True, opening_nonce='scoped-header',
                     opening_picks=(lambda row:False,), opening_recovery=recovery)
+                session.catalog_job = job
                 count_checks = []
                 scrolled = []
                 clock = self
@@ -1071,11 +1075,12 @@ class CuratedOpeningTests(unittest.TestCase):
                             self.cutoff = earlier
 
                     def send(self, script):
-                        if script.startswith('browser_window ') and self.folder==apple and self.rows:
+                        if script.startswith('browser_window ') and self.rows:
                             self.at_header = True
                         if script=='browser_scroll +1' and self.at_header:
                             scrolled.append((self.folder,self.cutoff))
-                            self.at_header = outcome=='still-unselected'
+                            self.at_header = (outcome=='still-unselected'
+                                              or outcome=='other-provider' and self.folder==apple)
                             self.commands.append((self.folder,script))
                             return
                         if script.startswith('search '):
@@ -1090,7 +1095,16 @@ class CuratedOpeningTests(unittest.TestCase):
                             if outcome=='changed-root':
                                 self.folder = beatport
                             elif outcome=='new-request':
-                                session.state['catalogSearch']['openingNonce'] = 'replacement'
+                                def revoke():
+                                    with session.lock:
+                                        session.state['catalogSearch']['openingNonce'] = 'replacement'
+
+                                operator = Thread(target=revoke,daemon=True)
+                                operator.start()
+                                operator.join(.5)
+                                clock.assertFalse(operator.is_alive(),'A native read blocked request revocation.')
+                            elif outcome=='changed-job':
+                                session.catalog_job = object()
                             elif outcome=='expired':
                                 clock.now = self.cutoff
                             return 0 if outcome=='zero' else len(self.rows)
@@ -1100,7 +1114,11 @@ class CuratedOpeningTests(unittest.TestCase):
                             return 'Soulful House'
                         return super().query(script,kind)
 
-                peer = HeaderPeer(apple,{(apple,'soulful house'):((track,'Warm Fixture',300_000,'Fixture Artist'),)})
+                rows = {(apple,'soulful house'):((track,'Warm Fixture',300_000,'Fixture Artist'),)}
+                if outcome=='other-provider':
+                    rows[(beatport,'soulful house')] = ((alternate,'Second Fixture',300_000,'Fixture Artist'),)
+                peer = HeaderPeer(apple, rows)
+
                 def exercise():
                     for _ in range(100):
                         job.step(peer)
@@ -1109,19 +1127,22 @@ class CuratedOpeningTests(unittest.TestCase):
                         self.now += .25
                     self.fail('The bounded genre opening search did not complete.')
 
-                if outcome in ('changed-root','new-request'):
+                if outcome in ('changed-root','new-request','changed-job'):
                     with self.assertRaisesRegex(BridgeError,'changed'):
                         exercise()
                 else:
                     exercise()
-                self.assertEqual(count_checks,[(apple,job.genre_root_cutoff())])
-                expected_scroll = [(apple,job.genre_root_cutoff())] if outcome in ('verified','still-unselected') else []
+                witnesses = [(apple,job.genre_root_cutoff())]
+                if outcome=='other-provider':
+                    witnesses.append((beatport,job.deadline))
+                self.assertEqual(count_checks,witnesses)
+                expected_scroll = witnesses if outcome in ('verified','still-unselected','other-provider') else []
                 self.assertEqual(scrolled,expected_scroll)
-                identifier = 'virtualdj:'+identity(track)
-                self.assertEqual(job.first_playable,identifier if outcome=='verified' else None)
-                self.assertEqual([row['id'] for row in session.state['candidates']],
-                                 [identifier] if outcome=='verified' else [])
-                if outcome=='verified':
+                picked = {'verified':track,'other-provider':alternate}.get(outcome)
+                identifier = 'virtualdj:'+identity(picked) if picked else None
+                self.assertEqual(job.first_playable,identifier)
+                self.assertEqual([row['id'] for row in session.state['candidates']],[identifier] if identifier else [])
+                if identifier:
                     self.assertEqual(session.positions[identifier]['position'],0)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')

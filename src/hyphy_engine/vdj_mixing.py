@@ -810,7 +810,7 @@ class TransitionMixer(PlaybackAutomation):
             raise BridgeError('Mixer setting was not confirmed; it was not replayed.')
         return actual
 
-    def arm(self, client, outgoing, incoming, recipe, *, timed_rolling=False):
+    def arm(self, client, outgoing, incoming, recipe, *, guarded_short=False):
         self.arm_readback = None
         self.short_midrange_dispatch = None
         if as_bool(self.read_field(client, 'playing', incoming)):
@@ -830,8 +830,6 @@ class TransitionMixer(PlaybackAutomation):
             raise BridgeError('Incoming vocal/instrument controls changed; restore them before preparing a mix.')
         band_meter = self.band_meter(client)
         self.band_profile = band_profile_for_recipe(recipe) if band_meter else None
-        guarded_short = (timed_rolling and recipe['fadeBeats'] == SHORT_EQ_FADE_BEATS
-                         and band_meter == 'pre_fader_signal_level')
         # Prepared stem controls alone do not verify an audible overlap. The
         # short guarded path checks both routed decks before releasing the mix.
         stems = not guarded_short and all(self.stems_ready(client, deck) for deck in (outgoing,incoming))

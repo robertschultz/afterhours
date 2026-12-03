@@ -7184,11 +7184,13 @@ class DJSession:
                         cadence.get('id'),cadence.get('status'))
 
             def arm_session_mixer(mixer_client, outgoing, incoming, recipe, *, analyzed):
-                timed_rolling = (self.native_analysis and analyzed and rolling is not None
-                                 and _fixed_playlist is None and bool(entry_cadence)
-                                 and loop_strategy == 'none'
-                                 and callable(getattr(mixer_client,'native_deadline',None)))
-                return self.mixer.arm(mixer_client,outgoing,incoming,recipe,timed_rolling=timed_rolling)
+                if (self.native_analysis and analyzed and rolling is not None
+                        and _fixed_playlist is None and entry_cadence and loop_strategy == 'none'
+                        and callable(getattr(mixer_client,'native_deadline',None))
+                        and recipe['fadeBeats'] == SHORT_EQ_FADE_BEATS
+                        and self.mixer.band_meter(mixer_client) == 'pre_fader_signal_level'):
+                    return self.mixer.arm(mixer_client,outgoing,incoming,recipe,guarded_short=True)
+                return self.mixer.arm(mixer_client,outgoing,incoming,recipe)
 
             def prepare_rolling_continuation(reading, actual_entry, timing):
                 nonlocal opening_successor_owner

@@ -427,18 +427,13 @@ class MixerTests(unittest.TestCase):
         self.assertFalse(any('stem ' in script for script in sent))
 
     def test_short_timed_rolling_prefers_guarded_eq_even_when_stems_are_ready(self):
-        for timed, beats, pre_meter, source_meter, expected in (
-                (True, 8, True, False, 'frequency-eq'),
-                (False, 8, True, False, 'stems'),
-                (True, 16, True, False, 'stems'),
-                (True, 8, True, True, 'stems'),
-                (True, 8, False, False, 'stems')):
-            with self.subTest(timed=timed, beats=beats, pre_meter=pre_meter, source_meter=source_meter):
+        for guarded, expected in ((True, 'frequency-eq'), (False, 'stems')):
+            with self.subTest(guarded=guarded):
                 mixer, values, sent = self.mixer(stems=True)
-                recipe = {**transition_recipe(track(),track()), 'fadeBeats':beats}
-                client = SimpleNamespace(supports_pre_fader_signal=pre_meter,supports_source_signal=source_meter)
+                recipe = {**transition_recipe(track(),track()), 'fadeBeats':8}
+                client = SimpleNamespace(supports_pre_fader_signal=True,supports_source_signal=False)
                 before = values[1].copy()
-                mixer.arm(client,1,2,recipe,timed_rolling=timed)
+                mixer.arm(client,1,2,recipe,guarded_short=guarded)
                 self.assertEqual(recipe['leadControl'],expected)
                 self.assertEqual(values[1],before)
                 if expected=='frequency-eq':

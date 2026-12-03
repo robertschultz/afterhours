@@ -45,7 +45,8 @@ def better_exit(outgoing, incoming, candidates, beats):
     best = None
     score = baseline - 2
     for cue in candidates:
-        if (cue['id'] == outgoing['id'] or cue.get('maxBlendBeats',0) != outgoing['maxBlendBeats']
+        if (cue['id'] == outgoing['id'] or cue.get('bassMatchFromTrackId')
+                or cue.get('maxBlendBeats',0) != outgoing['maxBlendBeats']
                 or cue.get('anchorBeat') != outgoing.get('anchorBeat')
                 or cue['exitBeat']-outgoing['entryBeat'] < max(32,outgoing['maxBlendBeats'])
                 or cue['exitSeconds'] < outgoing['introEndSeconds']

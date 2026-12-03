@@ -509,6 +509,7 @@ class DJSession:
         with self.lock:
             selected = {key: self.state[key] for key in fields if key in self.state}
             selected['catalogFolder'] = self.folder
+            selected['playlistOwnsQueue'] = self.active_playlist_id is not None
             selected['draftPreparationMissIds'] = self.draft_preparation_misses()
             plan = self.state.get('executionPlan')
             if plan:

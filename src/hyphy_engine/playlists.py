@@ -1,13 +1,14 @@
 """A saved playlist supplies recordings in order to the measured playback worker."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import copy
 
 from hyphy_engine.dj_bridge import BridgeError
 
 
 MAX_PLAYLIST_RECORDINGS = 500
+PLAYLIST_ORDER_MODES = ('saved','smart-shuffle')
 
 
 def playlist_context(state):
@@ -40,6 +41,8 @@ class FixedPlaylist:
     ids: tuple
     session_id: str
     loaded_scope: tuple
+    order_mode: str = 'saved'
+    timing: tuple | None = None
 
     # Playlist rows are already exact native records. There are no related
     # tracks, Curator recommendations, or public-reference lookups to archive.
@@ -65,9 +68,15 @@ class FixedPlaylist:
                 raise ValueError(f'Playlist recording {position} has no supported BPM. Its sequence was kept.')
         return cls(playlist_id,folder['name'],copy.deepcopy(folder),tracks,ids,session_id,loaded_scope)
 
+    def shuffled(self, tracks, timing):
+        ids=tuple(track['id'] for track in tracks)
+        if len(ids)!=len(self.ids) or set(ids)!=set(self.ids):
+            raise ValueError('Smart Shuffle did not preserve every playlist recording.')
+        return replace(self,tracks=tracks,ids=ids,order_mode='smart-shuffle',timing=timing)
+
     def status(self, phase='ready', *, position=0, message=''):
         return {'id':self.id, 'name':self.name, 'count':len(self.tracks),
-                'status':phase, 'position':position, 'message':message}
+                'status':phase, 'position':position, 'message':message,'orderMode':self.order_mode}
 
     def owns(self, state):
         return state['id']==self.session_id and (state.get('playlist') or {}).get('id')==self.id

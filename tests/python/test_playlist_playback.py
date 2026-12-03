@@ -38,7 +38,7 @@ class PlaylistPlaybackTests(unittest.TestCase):
         self.read=self.enterContext(patch.object(self.session,'read',side_effect=lambda peer,verb,deck=None:
                                                 deck if verb=='deck_number' else self.statuses[verb]))
 
-    def load(self, reader):
+    def load(self, reader, **options):
         session=self.session
         def inline(work, phase, *, on_read_exit):
             session.state.update(active=True,phase=phase)
@@ -48,7 +48,7 @@ class PlaylistPlaybackTests(unittest.TestCase):
                 session.state['active']=False
         with (patch.object(session.catalog,'read_playlist',side_effect=reader) as catalog,
               patch.object(session,'_launch',side_effect=inline)):
-            result=session.load_playlist(PATH,playlist_context(session.state))
+            result=session.load_playlist(PATH,playlist_context(session.state),**options)
             catalog.assert_called_once()
         return result
 
@@ -63,7 +63,8 @@ class PlaylistPlaybackTests(unittest.TestCase):
         result=self.load(lambda peer,path,**kwargs:(FOLDER,self.rows))
         self.assertEqual(result['playlist'],{'id':result['playlist']['id'],'name':'Winter Test','count':3,
                                             'status':'ready','position':0,'ownsQueue':False,
-                                            'message':'Ready to mix the saved playlist in order.'})
+                                            'orderMode':'saved','message':'Ready to mix the saved playlist in order.'})
+        self.assertEqual(result['playlistOrderModes'],['saved','smart-shuffle'])
         self.assertFalse(result['playlistOwnsQueue'])
         self.assertEqual(result['order'],[self.prior])
         self.assertEqual(result['phase'],'stopped')
@@ -116,6 +117,40 @@ class PlaylistPlaybackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'matching paused playlist'):
             session.start_playlist(expected)
         self.assertEqual(session.state['order'],[recording(92)])
+
+    def test_smart_shuffle_freezes_all_exact_recordings_before_explicit_start(self):
+        session=self.session
+        source=[recording(i,bpm=122+i%6) for i in range(1,18)]
+        ready=self.load(lambda *args,**kwargs:(FOLDER,source),order_mode='smart-shuffle')
+        self.assertEqual(ready['playlist']['status'],'ready')
+        self.assertEqual(ready['playlist']['orderMode'],'smart-shuffle')
+        self.assertEqual(ready['playlist']['count'],len(source))
+        self.assertEqual(ready['order'],[self.prior])
+        chosen=session.fixed_playlist
+        self.assertNotEqual(chosen.ids,tuple(row['id'] for row in source))
+        self.assertCountEqual(chosen.ids,[row['id'] for row in source])
+        self.native.send.assert_not_called()
+
+        expected={'sessionId':ready['id'],'playlistId':ready['playlist']['id']}
+        previous_cadence=session.standing_mix_cadence
+        session.standing_mix_cadence='test-60'
+        with self.assertRaisesRegex(ValueError,'Mix timing changed'):
+            session.start_playlist(expected)
+        session.standing_mix_cadence=previous_cadence
+        with patch.object(session,'start',return_value={'phase':'loading'}):
+            session.start_playlist(expected)
+        self.assertEqual(session.snapshot()['playlist']['orderMode'],'smart-shuffle')
+        self.assertEqual([row['id'] for row in session.state['order']],list(chosen.ids[:2]))
+
+    def test_smart_shuffle_refuses_unroutable_metadata_and_leaves_prior_set_intact(self):
+        source=[recording(1,bpm=90),recording(2,bpm=170),recording(3,bpm=270)]
+        result=self.load(lambda *args,**kwargs:(FOLDER,source),order_mode='smart-shuffle')
+        self.assertEqual(result['playlist']['status'],'error')
+        self.assertEqual(result['playlist']['orderMode'],'smart-shuffle')
+        self.assertIn('fits the whole playlist',result['playlist']['message'])
+        self.assertFalse(result['playlistOwnsQueue'])
+        self.assertEqual(result['order'],[self.prior])
+        self.native.send.assert_not_called()
 
     def test_new_previews_and_failed_start_preserve_previous_playlist_ownership(self):
         session=self.session

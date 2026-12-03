@@ -9,7 +9,7 @@ from concurrent.futures import Future
 from threading import Lock
 from unittest.mock import Mock, patch
 
-from hyphy_engine import curated_opening
+from hyphy_engine import curated_opening, playback_requests
 from hyphy_engine.dj_agent import DJAgent, context_key
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.vdj_catalog import identity
@@ -53,11 +53,377 @@ class CuratedOpeningTests(unittest.TestCase):
         self.agent = DJAgent(self.session, clock=lambda:self.now, opening_resolver=self.resolver, evaluator=self.planner)
         self.agent.enable(True, seconds=60, requests=5, talk=True)
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_typed_warm_house_checks_native_style_when_the_shortlist_is_empty(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        self.agent.disable()
+        selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=('deep house','soulful house')),())
+        self.resolver.return_value = selection
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover):
+            self.agent.message('play some warm house',source='typed',message_id='warm-house',
+                               approved=True,approve_preparation=True)
+        self.assertEqual(self.agent.playback_request['openingDiagnostics']['shortlistOutcome'],'native-genre')
+        options = discover.call_args.kwargs
+        self.assertTrue(options['native_genre_opening'])
+        self.assertNotIn('opening_recovery',options)
+        self.assertEqual([term for term,_ in options['opening_shortlist']],['deep house','soulful house'])
+
+        root = 'beatport:'
+        first, second, third = ('netsearch://bp901','netsearch://bp902','netsearch://bp903')
+        peer = ExactSearchPeer(root,{(root,'deep house'):
+            ((first,'Wrong style',300_000),(second,'Unread style',300_000),(third,'Warm groove',300_000))})
+        original = self.session.catalog.selected
+        genres = {identity(first):'Techno',identity(second):'Deep House',identity(third):'Deep House'}
+
+        def selected(*args,**kwargs):
+            row = original(*args,**kwargs)
+            if row and row['id'] in genres:
+                row['metadata']['genre'] = genres[row['id']]
+                row['detail_read_complete'] = row['id']!=identity(second)
+            return row
+
+        job = CatalogSearch(self.session,[term for term,_ in options['opening_shortlist']], '', '', 40, 300,
+            clock=lambda:self.now,authorize=options['authorize'],search_services=True,
+            opening_nonce=options['opening_nonce'],opening_picks=tuple(check for _,check in options['opening_shortlist']),
+            exact_native_opening=True)
+        with patch.object(self.session.catalog,'selected',side_effect=selected):
+            for _ in range(75):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .2
+        match = 'virtualdj:'+identity(third)
+        self.assertEqual(job.first_playable,match,self.session.snapshot()['catalogSearch'])
+        with patch.object(self.session,'start_rolling_opening') as start:
+            self.agent.tick(force=True)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args,(match,))
+
     def test_native_adapter_reads_automix_for_the_guarded_opener(self):
         peer=Mock()
         peer.query.return_value=False
         self.assertIs(VirtualDJConnection(peer).read(Reading('automix')),False)
         peer.query.assert_called_once_with('automix','bool')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_outage_opens_only_the_exact_named_recording_from_verified_service_root(self):
+        from hyphy_curator.musicbrainz import MusicBrainzDeferred
+
+        text = ('Start the set with “One More Time” by Daft Punk. '
+                'After that, find other artists who work in the same pocket.')
+        decision = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                    'start_year':None,'end_year':None}
+        self.resolver.side_effect = lambda command,*_: curated_opening.resolve(command,(),None,
+            interpreter=Mock(return_value=decision),recommender=Mock(side_effect=MusicBrainzDeferred(1,503)))
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover):
+            self.agent.message(text,source='voice',message_id='native-exact-outage',approved=True)
+        options = discover.call_args.kwargs
+        (term, check), = options['opening_shortlist']
+        self.assertEqual(term,'One More Time')
+        self.assertTrue(options['exact_native_opening'])
+        beatport, apple, child = 'beatport:', 'applemusic:', 'beatport:/Top 100'
+        peer = ExactSearchPeer(child,{
+            (beatport,term):(('netsearch://bp10','One More Time (Club Mix)',300_000,'Daft Punk'),
+                            ('netsearch://bp11','One More Time',300_000,'Different Artist')),
+            (apple,term):(('netsearch://ap20','One More Time',30_000,'Daft Punk'),
+                         ('netsearch://ap21','One More Time',300_000,'Daft Punk'),
+                         ('netsearch://ap22','One More Time',300_000,'Daft Punk')),
+        })
+        job = CatalogSearch(self.session,[term],'','',40,300,clock=lambda:self.now,
+            authorize=options['authorize'],search_services=True,opening_nonce=options['opening_nonce'],
+            opening_picks=(check,),exact_native_opening=True)
+        selected = self.session.catalog.selected
+
+        def read_row(*args,**kwargs):
+            reading = selected(*args,**kwargs)
+            if reading and reading['id']==identity('netsearch://ap21'):
+                reading['detail_read_complete'] = False
+            return reading
+
+        with patch.object(self.session.catalog,'selected',side_effect=read_row):
+            for _ in range(100):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .15
+        self.assertTrue(job.done)
+        self.assertEqual([(folder,script) for folder,script in peer.commands if script.startswith('search ')],
+                         [(beatport,f'search "{term}"'),(apple,f'search "{term}"')])
+        self.assertTrue(all(script.startswith(('search ','browser_')) for _,script in peer.commands))
+        self.assertEqual(job.matched,1)
+        expected='virtualdj:'+identity('netsearch://ap22')
+        self.assertEqual(self.session.state['catalogSearch']['firstPlayableId'],expected)
+
+        with patch.object(self.session,'start_rolling_opening') as start:
+            self.agent.tick(force=True)
+        start.assert_called_once()
+        self.assertEqual(start.call_args.args,(expected,))
+        self.assertEqual(start.call_args.kwargs['expected_folder'],identity(apple))
+        self.assertEqual(self.agent.playback_request['openingRecovery'],'native-exact-title')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_named_native_outage_proof_rejects_unbound_or_constrained_requests(self):
+        from hyphy_curator.musicbrainz import MusicBrainzDeferred
+
+        decision = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                    'start_year':None,'end_year':None}
+        named = 'Start the set with One More Time by Daft Punk.'
+        for text, resolved in (
+                ('Play something by Daft Punk.',decision),
+                ('Play One More Time by Daft Punk.',decision),
+                (named,{**decision,'artist':'Different Artist'}),
+                (named,{**decision,'title':'Aerodynamic'}),
+                (named,{**decision,'start_year':2000,'end_year':2009}),
+                (named+' Then actually start with Aerodynamic by Daft Punk.',decision),
+                (named+' Then keep the whole set in the nineties.',decision),
+                (named+' Then play only one more track.',decision),
+                ('Tomorrow, '+named,decision)):
+            with self.subTest(text=text,resolved=resolved):
+                with self.assertRaises(MusicBrainzDeferred):
+                    curated_opening.resolve(text,(),None,interpreter=Mock(return_value=resolved),
+                                            recommender=Mock(side_effect=MusicBrainzDeferred(1,503)))
+                empty = curated_opening.resolve(text,(),None,interpreter=Mock(return_value=resolved),
+                                                 recommender=Mock(return_value=()))
+                self.assertEqual(curated_opening.shortlist(empty,self.session.catalog.keywords,request_text=text),())
+        with self.assertRaises(MusicBrainzDeferred):
+            curated_opening.resolve(named,(),None,interpreter=Mock(return_value=decision),
+                                     recommender=Mock(side_effect=MusicBrainzDeferred(1,404)))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_talk_cannot_recover_a_native_opener_after_the_model_drops_an_instruction(self):
+        from hyphy_curator.musicbrainz import MusicBrainzDeferred
+
+        named = 'Start the set with One More Time by Daft Punk.'
+        decision = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                    'start_year':None,'end_year':None,'continuation_genres':None}
+        guarded_text = named+' Then find related tracks.'
+        verified = curated_opening.resolve(guarded_text,(),None,interpreter=Mock(return_value=decision),
+                                           recommender=Mock(return_value=()))
+        self.assertTrue(curated_opening.shortlist(verified,self.session.catalog.keywords,request_text=guarded_text))
+        for index, continuation in enumerate((
+                ' Then scratch that and start with Aerodynamic by Daft Punk.',
+                ' Then find related songs, and wait for my approval before playing anything.',
+                ' Then keep the entire set in disco.')):
+            text = named + continuation
+            for outage in (False,True):
+                with self.subTest(continuation=continuation,outage=outage):
+                    session = DJSession(Lock(),client_factory=Mock(side_effect=AssertionError('No native host')))
+                    self.addCleanup(session.crate.close)
+                    rank = Mock(side_effect=MusicBrainzDeferred(1,503)) if outage else Mock(return_value=())
+
+                    def resolve(command,*_):
+                        return curated_opening.resolve(command,(),None,interpreter=Mock(return_value=decision),
+                                                       recommender=rank)
+
+                    agent = DJAgent(session,clock=lambda:self.now,opening_resolver=resolve,evaluator=self.planner)
+                    agent.enable(True,seconds=60,requests=5,talk=True)
+                    with (patch('hyphy_engine.curated_opening.Thread',
+                                side_effect=lambda *,target,**_:SimpleNamespace(start=target)),
+                          patch('hyphy_engine.dj_agent.threading.Thread'),
+                          patch.object(session,'discover_more') as discover,
+                          patch.object(session,'start_rolling_opening') as start):
+                        agent.message(text,source='voice',message_id=f'dropped-{index}-{outage}',approved=True)
+                        agent.tick(force=True)
+                    discover.assert_not_called()
+                    start.assert_not_called()
+                    if index == 1:
+                        # An explicit wait now stops before either catalog path.
+                        self.assertTrue(curated_opening.withholds_start(text))
+                        rank.assert_not_called()
+                        self.assertIsNone(agent.playback_request)
+                    else:
+                        rank.assert_called_once()
+                        self.assertEqual(agent.playback_request['status'],'failed')
+                    self.assertEqual(curated_opening.shortlist(verified,session.catalog.keywords,request_text=text),())
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_native_opener_recovery_accepts_neutral_continuation(self):
+        decision = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                    'start_year':None,'end_year':None}
+        for continuation in ('keep going','continue playing','find related tracks',
+                             'find other artists who work in the same pocket','follow it with similar songs'):
+            with self.subTest(continuation=continuation):
+                text = f'Play One More Time by Daft Punk, then {continuation}.'
+                choice = curated_opening.resolve(text,(),None,interpreter=Mock(return_value=decision),
+                                                  recommender=Mock(return_value=()))
+                (term,_), = curated_opening.shortlist(choice,self.session.catalog.keywords,request_text=text)
+                self.assertEqual(term,'One More Time')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_named_native_outage_requires_exact_edition_style_and_readable_recording(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        text = 'Start with “One More Time (Club Mix)” by Daft Punk, then choose related music.'
+        explicit = OpeningBrief('Daft Punk','One More Time (Club Mix)',('disco',))
+        native = curated_opening.named_native_opening(text,explicit)
+        selection = curated_opening.OpeningSelection('open',explicit,native_title=native)
+        (_, accept), = curated_opening.shortlist(selection,self.session.catalog.keywords,request_text=text)
+        track = {**self.native_opening('One More Time'),'artist':'Daft Punk','genre':'Disco'}
+        self.assertTrue(accept(track))
+        self.assertTrue(accept({**track,'title':'One More Time (Club Mix)'}))
+        for update in ({'remix':''}, {'remix':'Different VIP Mix'}, {'remix':'Original Mix','title':'One More Time (Club Mix)'},
+                       {'genre':'Tech House'}, {'genre':None}, {'duration':None}, {'duration':30},
+                       {'catalog':None}, {'catalog':{'provider':'beatport','track_id':'9'}},
+                       {'artist':'Daft Punk & Different Artist'}):
+            with self.subTest(update=update):
+                self.assertFalse(accept({**track,**update}))
+        self.assertEqual(curated_opening.shortlist(selection,self.session.catalog.keywords,
+                         request_text=text.replace('Daft Punk','Different Artist')),())
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_chat_and_talk_keep_the_exact_named_opener_and_publish_only_soft_inferred_style(self):
+        from hyphy_curator.opening import recommend_opening
+        from hyphy_engine.hyphy_curator_refill import requested_opening_genres, unqualified_artist
+
+        base = 'Start the set with “One More Time” by Daft Punk. '
+        same_pocket = 'After that, find other artists who work in the same pocket.'
+        term, root = 'One More Time','beatport:'
+
+        class HousePeer(ExactSearchPeer):
+            def query(self, script, kind=None):
+                if script=='get_browsed_genre' and self.rows:
+                    return opener['genre']
+                return super().query(script,kind)
+
+        cases = (
+            ('typed',base+same_pocket,'House',[],['French House'],(),('french house',)),
+            ('voice',base+same_pocket,'House',['French House'],None,(),('french house',)),
+            ('typed',base+'Then switch to UKG.','House',[],['UK Garage'],('uk garage',),()),
+            ('voice',base+'Then make it exclusively French touch.','House',[],['French House'],('french house',),()),
+            ('typed',base+'Use French House for the opener, Tech House for the rest of the set.',
+             'French House',['French House'],['Tech House'],('tech house',),()),
+            ('voice',base+'French touch on the opening record, UKG after that.',
+             'French House',['French House'],['UK Garage'],('uk garage',),()),
+        )
+        for source,text,tag,genres,follow,required,hints in cases:
+            with self.subTest(source=source,text=text):
+                self.setUp()
+                opener = {**self.native_opening(term),'year':2000,'artist':'Daft Punk','genre':tag,'remix':''}
+                if source=='typed':
+                    self.agent.disable()
+                    self.session.restore_lead_mode('off')
+                model = {'mode':'open','artist':'Daft Punk','title':term,'genres':genres,
+                         'continuation_genres':follow,'start_year':None,'end_year':None}
+                self.resolver.side_effect = lambda command,*_: curated_opening.resolve(command,(opener,),None,
+                    interpreter=Mock(return_value=model),recommender=lambda brief,**options:
+                        recommend_opening(brief,discover=None,**options))
+
+                def capture(*args,**kwargs):
+                    job = CatalogSearch(*args,clock=lambda:self.now,**kwargs)
+                    self.session.catalog_job = job
+                    return job
+
+                with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                      patch('hyphy_engine.vdj_session.CatalogSearch',side_effect=capture),
+                      patch.object(self.session,'_launch'),
+                      patch.object(self.session,'verify_manual_opening'),
+                      patch.object(self.session,'start_rolling_opening') as start):
+                    result = self.agent.message(text,source=source,message_id=f'named-style-{source}',approved=True,
+                                                approve_preparation=source=='typed')
+                    job = self.session.catalog_job
+                    self.assertIsInstance(job,CatalogSearch,result.get('playbackRequest'))
+                    if tag=='French House':
+                        self.assertFalse(job.opening_picks[0]({**opener,'genre':'House'}))
+                    peer = HousePeer(root,{(root,term):(
+                        ('netsearch://bp12',term,300_000,'Different Artist'),
+                        ('netsearch://bp13',term,300_000,'Daft Punk'),
+                        ('netsearch://bp11',term,300_000,'Daft Punk'),
+                    )})
+                    for _ in range(75):
+                        job.step(peer)
+                        if job.done:
+                            break
+                        self.now += .15
+                    self.assertTrue(job.done)
+                    self.assertEqual(self.session.state['catalogSearch'].get('firstPlayableId'),opener['id'])
+                    self.agent.tick(force=True)
+                    start.assert_called_once()
+                    self.assertEqual(start.call_args.args,(opener['id'],))
+                    self.assertEqual(start.call_args.kwargs['curator_artist'],'Daft Punk')
+                    self.assertEqual(start.call_args.kwargs['expected_folder'],identity(root))
+                state = self.session.rolling_queue_snapshot()
+                self.assertTrue(state.get('curatorNamedOpener'))
+                self.assertEqual(requested_opening_genres(state),required)
+                self.assertEqual(tuple(state.get('curatorOpeningStyleHints',())),hints)
+                if not required:
+                    self.assertEqual(unqualified_artist({**state,'curatorOpeningArtist':'Daft Punk'}),'Daft Punk')
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_named_style_requires_an_independent_genre_reference_and_preserves_explicit_scope(self):
+        base = 'Start the set with One More Time by Daft Punk.'
+        model = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                 'continuation_genres':['French House'],'start_year':None,'end_year':None}
+        examples = (
+            (base+' Then stay in French house.',model,(),('french house',),()),
+            (base+' Then switch to DnB.',{**model,'continuation_genres':['Drum and Bass']},
+             (),('drum and bass',),()),
+            ('Play a French house set. '+base,{**model,'genres':['French House'],
+              'continuation_genres':['Tech House']},('french house',),None,()),
+            ('Start the set with French House by Daft Punk and keep going.',{**model,'title':'French House'},
+             (),None,('french house',)),
+            ('Start the set with Tech House Then by Daft Punk. Then find related tracks.',
+             {**model,'title':'Tech House Then','genres':['Tech House'],'continuation_genres':None},
+             (),None,('tech house',)),
+            (base+' Use French House for the opener and Tech House for the rest.',
+             {**model,'genres':['French House','House'],'continuation_genres':['Tech House']},
+             ('french house',),('tech house',),()),
+        )
+        for text, decision, start, follow, hints in examples:
+            with self.subTest(text=text):
+                selection = curated_opening.resolve(text,(),None,interpreter=Mock(return_value=decision),
+                                                     recommender=Mock(return_value=()))
+                self.assertEqual((selection.direction.genres,selection.continuation_genres,selection.style_hints),
+                                 (start,follow,hints))
+        dated = curated_opening.resolve(base+' Play only tracks from 2000 to 2009.',(),None,
+            interpreter=Mock(return_value={**model,'start_year':2000,'end_year':2009}),recommender=Mock(return_value=()))
+        self.assertEqual((dated.direction.start_year,dated.direction.end_year),(2000,2009))
+        self.assertIsNone(dated.native_title)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_named_genre_exclusions_fail_closed_before_catalog_or_playback(self):
+        base = 'Start the set with One More Time by Daft Punk.'
+        model = {'mode':'open','artist':'Daft Punk','title':'One More Time','genres':[],
+                 'continuation_genres':['Tech House'],'start_year':None,'end_year':None}
+        examples = (
+            ('typed',base+' No French House for the opener. Then play Tech House.'),
+            ('voice',base+' Then avoid French house, but only Tech House.'),
+            ('typed',base+' Then avoid French house and play tech house.'),
+            ('voice',base+' Then play anything but French house or tech house.'),
+        )
+        for source,text in examples:
+            with self.subTest(source=source,text=text):
+                self.setUp()
+                if source=='typed':
+                    self.agent.disable()
+                    self.session.restore_lead_mode('off')
+                rank = Mock(side_effect=AssertionError('Unsupported exclusions never reach the catalog'))
+                self.resolver.side_effect = lambda command,*_: curated_opening.resolve(command,(),None,
+                    interpreter=Mock(return_value=model),recommender=rank)
+                with (patch('hyphy_engine.curated_opening.Thread',
+                            side_effect=lambda *,target,**_:SimpleNamespace(start=target)),
+                      patch.object(self.session,'discover_more') as discover,
+                      patch.object(self.session,'start_rolling_opening') as start):
+                    self.agent.message(text,source=source,message_id=f'excluded-{source}',approved=True,
+                                       approve_preparation=source=='typed')
+                    self.agent.tick(force=True)
+                rank.assert_not_called()
+                discover.assert_not_called()
+                start.assert_not_called()
+                request = self.agent.playback_request or {}
+                self.assertEqual(request.get('status'),'failed',self.agent.state)
+                self.assertIn('Genre exclusions for a named opener',request.get('message',''))
+
+    def test_named_genre_exclusion_keeps_separate_transport_conditions(self):
+        named = 'Start the set with One More Time by Daft Punk. '
+        exclusion = "I don't want French house afterward."
+        for text in (named+exclusion,named+exclusion+' Wait until midnight.',
+                     named+"I don't want to start just yet.",
+                     named+"I don't want French house afterward or music now.",
+                     'If you are ready, '+named+exclusion):
+            self.assertFalse(curated_opening.may_start(text),text)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_structured_requested_artist_reaches_the_exact_co_credited_native_start(self):
@@ -593,7 +959,90 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual(start.call_args.args,(catalog['firstPlayableId'],))
         self.assertEqual(start.call_args.kwargs['expected_folder'],identity(root))
         self.assertEqual(self.agent.playback_request['openingRecovery'],'native-genre')
+        diagnostics = self.agent.playback_request['openingDiagnostics']['native']
+        self.assertEqual(diagnostics['outcome'],'verified')
+        recovery = diagnostics['attempts'][-1]
+        self.assertEqual((recovery['path'],recovery['rowsRead'],recovery['eligibleRows']),
+                         ('genre-recovery',8,4))
+        self.assertEqual(recovery['rejections'],{'genreMismatch':1,'providerScope':1,'duration':2})
         self.planner.assert_not_called()
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_failed_genre_opener_retains_scoped_native_attempt_causes(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.playback import PlaybackReadTimeout
+
+        self.resolver.return_value = curated_opening.OpeningSelection(
+            'open', OpeningBrief(genres=('disco',)), opening().leads)
+        jobs = []
+
+        def capture(*args, **kwargs):
+            job = CatalogSearch(*args, clock=lambda: self.now, **kwargs)
+            jobs.append(job)
+            return job
+
+        def resolve(work):
+            self.now += .75
+            return completed(work())
+
+        with (patch('hyphy_engine.vdj_session.CatalogSearch', side_effect=capture),
+              patch.object(self.session, '_launch', side_effect=lambda work, phase: self.session.update(
+                  active=True, phase=phase)),
+              patch('hyphy_engine.curated_opening.begin', side_effect=resolve)):
+            self.agent.message("Put on some disco. I'd like extended grooves.", source='voice',
+                               message_id='failed-native-genre', approved=True)
+
+        root, apple = 'beatport:', 'applemusic:'
+
+        class Peer(ExactSearchPeer):
+            def query(self, script, kind=None):
+                if script == 'get_browsed_genre' and self.rows:
+                    return 'Disco'
+                return super().query(script, kind)
+
+        peer = Peer(root, {
+            (apple, 'Exact opener'): (('netsearch://ap12', 'Private unrelated title', 300_000),),
+            (root, 'disco'): (('netsearch://bp13', 'Private matching genre', 300_000),),
+        })
+        job, = jobs
+        original_read = self.session.catalog.selected
+
+        def read(client, details):
+            if peer.folder == root and job.terms[job.term_index] == 'An alternate':
+                raise PlaybackReadTimeout('Private native failure text')
+            return original_read(client, details)
+
+        with (patch.object(self.session.catalog, 'selected', side_effect=read),
+              patch('hyphy_curator.opening.recommend_opening', return_value=()) as rank):
+            for _ in range(100):
+                job.step(peer)
+                if job.done:
+                    break
+                self.now += .25
+
+        self.assertTrue(job.done)
+        self.assertIsNone(job.first_playable)
+        rank.assert_called_once()
+        self.session.update(active=False, phase='catalog-ready')
+        with patch.object(self.session, 'start_rolling_opening') as start:
+            self.agent.tick(force=True)
+        start.assert_not_called()
+        request = self.agent.playback_request
+        self.assertEqual(request['status'], 'failed')
+        diagnosis = request['openingDiagnostics']
+        self.assertEqual(diagnosis['shortlistSeconds'], .75)
+        self.assertEqual(diagnosis['rankedSearches'], 2)
+        self.assertEqual(diagnosis['native']['outcome'], 'rank-no-match')
+        self.assertEqual([(a['provider'], a['outcome']) for a in diagnosis['native']['attempts']], [
+            ('beatport', 'no-row-observed'), ('apple-music', 'filtered'),
+            ('beatport', 'read-timeout'), ('apple-music', 'no-row-observed'),
+            ('beatport', 'rank-no-match'),
+        ])
+        self.assertEqual(diagnosis['native']['attempts'][-1]['eligibleRows'], 1)
+        self.assertGreater(diagnosis['native']['elapsedSeconds'], 0)
+        self.assertEqual(diagnosis['native']['firstQueryAttemptSeconds'], 0)
+        for private in ('Private', 'netsearch:', 'Exact opener', 'An alternate', request['firstRecordSearch']):
+            self.assertNotIn(private, json.dumps(diagnosis))
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_genre_recovery_does_not_relax_an_artist_track_era_or_multiple_styles(self):
@@ -606,6 +1055,24 @@ class CuratedOpeningTests(unittest.TestCase):
             with self.subTest(brief=brief):
                 selection = curated_opening.OpeningSelection('open',brief,opening().leads)
                 self.assertIsNone(curated_opening.native_genre_recovery(selection,self.session.catalog.keywords))
+                if brief.genres != ('disco','house'):
+                    self.assertEqual(curated_opening.native_genre_shortlist(
+                        selection,self.session.catalog.keywords,request_text='play some disco'),())
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cold_style_lookup_rejects_echoed_prompts_and_dropped_constraints(self):
+        from hyphy_curator.opening import OpeningBrief
+
+        def searches(prompt, genre):
+            selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=(genre,)),())
+            return curated_opening.native_genre_shortlist(selection,self.session.catalog.keywords,request_text=prompt)
+
+        self.assertEqual(searches('play some warm house','play some warm house'),())
+        self.assertEqual(searches('play house but no tech house','tech house'),())
+        self.assertEqual(searches('play house by The Fixture','house'),())
+        self.assertEqual(searches('play 1990s house','house'),())
+        self.assertEqual(searches('play a nineties warm house set','deep house'),())
+        self.assertEqual([term for term,_ in searches('play some laid-back jazz','jazz')],['jazz'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_recent_measured_discovery_is_ranked_only_after_the_current_root_is_verified(self):
@@ -648,6 +1115,7 @@ class CuratedOpeningTests(unittest.TestCase):
                   patch('hyphy_curator.opening.recommend_opening',wraps=recommend_opening) as rank):
                 request = self.agent.message('Play some disco.',source='voice',message_id='cached-style',approved=True)['playbackRequest']
                 job, = jobs
+                self.session.state['telemetry'] = {'decks':[{'deck':deck,'playing':False} for deck in (1,2)]}
                 peer = GenrePeer(child,{(root,'Recent Disco'):(
                     ('netsearch://bp299','Recent Disco',300_000,'Different Edition',None),
                     ('netsearch://bp202','Recent Disco',300_000,'The Fixture',None),
@@ -802,6 +1270,378 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual(peer.commands,[])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cached_apple_opening_retries_only_an_initial_unselected_locator(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.playback import PlaybackReadTimeout
+
+        root = 'applemusic:'
+        locator = 'netsearch://ap202'
+        track = self.native_opening('Recent Disco',locator)
+        track.update(genre='Disco',catalog={'provider':'apple-music','track_id':'202'})
+        track['engine']['folder_id'] = identity(root)
+        self.session.crate.upsert(track,source='analysis',analysis='analyzed')
+        self.session.state['telemetry'] = {'decks':[{'deck':deck,'playing':False} for deck in (1,2)]}
+        opening_selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        recovery = curated_opening.native_genre_recovery(opening_selection,self.session.catalog.keywords)
+
+        unselected = {'unselected','wrong-row','persistent','ranked','expired','late-folder','revoked','folder'}
+        for fault in ('unselected','already-first','wrong-row','persistent','metadata','confirmation',
+                      'ranked','expired','late-folder','revoked','folder'):
+            with self.subTest(fault=fault):
+                test = self
+                self.now = 10
+                authorized = True
+
+                def authorize():
+                    if not authorized:
+                        raise BridgeError('Opening authorization ended.')
+
+                class Peer(ExactSearchPeer):
+                    term = None
+                    locator_reads = 0
+                    fault_observed = False
+
+                    def send(self, script):
+                        super().send(script)
+                        if script.startswith('search '):
+                            self.term = script.split('"')[1]
+                            self.locator_reads = 0
+                        if (script.startswith('browser_window ') and self.rows
+                                and self.term == ('Public rank' if fault == 'ranked' else 'Recent Disco')
+                                and fault in unselected):
+                            self.index = -1
+
+                    def query(self, script, kind=None):
+                        nonlocal authorized
+                        if script == 'get_browsed_folder_path' and self.fault_observed and fault == 'late-folder':
+                            test.now = max(test.now,15)
+                        if script == 'get_browsed_filepath':
+                            self.locator_reads += 1
+                        if ((script == 'get_browsed_filepath' and self.index == -1)
+                                or (self.term == 'Recent Disco' and (
+                                    (script == 'get_browsed_filepath' and (
+                                        fault == 'persistent' or (fault == 'confirmation' and self.locator_reads == 2)))
+                                    or (script == 'get_browsed_bpm' and fault == 'metadata')))):
+                            self.fault_observed = True
+                            if fault == 'expired':
+                                test.now = 15
+                            elif fault == 'revoked':
+                                authorized = False
+                            elif fault == 'folder':
+                                self.folder = 'beatport:'
+                            raise PlaybackReadTimeout('No selection response.')
+                        if script == 'get_browsed_genre' and self.rows:
+                            return 'Disco'
+                        return super().query(script,kind)
+
+                peer = Peer(root,{
+                    (root,'Recent Disco'):(
+                        (('netsearch://ap203' if fault in ('ranked','wrong-row') else locator),
+                         'Recent Disco',300_000,'The Fixture'),),
+                    (root,'Public rank'):(('netsearch://ap12','Public rank',300_000,'The Fixture'),),
+                })
+                job = CatalogSearch(self.session,['Public rank'],'','',40,300,clock=lambda:self.now,
+                    authorize=authorize,search_services=True,opening_nonce='test',
+                    opening_picks=(lambda row:row['title']=='Public rank',),opening_recovery=recovery)
+
+                def search_until(predicate):
+                    for _ in range(60):
+                        job.step(peer)
+                        if predicate():
+                            return
+                        self.now += .25
+                    self.fail('Catalog search did not reach its expected state.')
+
+                if fault in ('revoked','folder'):
+                    with self.assertRaisesRegex(BridgeError,'authorization ended|folder changed'):
+                        search_until(lambda:job.done)
+                    self.assertIsNone(job.first_playable)
+                elif fault == 'ranked':
+                    search_until(lambda:peer.fault_observed)
+                    self.assertIsNone(job.first_playable)
+                else:
+                    search_until(lambda:job.done)
+                    expected = track['id'] if fault in ('unselected','already-first') else 'virtualdj:'+identity('netsearch://ap12')
+                    self.assertEqual(job.first_playable,expected)
+                commands = [script for _,script in peer.commands]
+                if fault in ('unselected','persistent'):
+                    self.assertEqual(commands.count('browser_scroll +1'),1)
+                elif fault == 'wrong-row':
+                    self.assertNotIn('virtualdj:'+identity('netsearch://ap203'),job.seen)
+                    self.assertEqual(commands.count('browser_scroll +1'),3)
+                elif fault != 'ranked':
+                    self.assertNotIn('browser_scroll +1',commands)
+                else:
+                    # Two ordinary scans past the wrong cached row, then one regular ranked advance.
+                    self.assertEqual(commands.count('browser_scroll +1'),3)
+                self.assertTrue(all(script.startswith(('search ','browser_')) for script in commands))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_cached_apple_opening_checks_two_exact_recordings_with_one_deadline(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.catalog import CatalogTemporarilyUnavailable
+        from hyphy_engine.playback import PlaybackReadTimeout
+
+        root = 'applemusic:'
+        cached_titles = ('Recent Disco', 'Another Disco')
+        primary, alternate = [self.native_opening(title, f'netsearch://ap{index}')
+                              for index,title in enumerate(cached_titles,202)]
+        for row in (alternate,primary):
+            row.update(genre='Disco',artist=row['title']+' Artist',
+                       catalog={'provider':'apple-music','track_id':str(202 if row is primary else 203)})
+            row['engine']['folder_id'] = identity(root)
+        same_artist = self.native_opening('Same Artist Disco','netsearch://ap207')
+        same_artist.update(genre='Disco', artist=primary['artist'],
+                           catalog={'provider':'apple-music','track_id':'207'})
+        same_artist['engine']['folder_id'] = identity(root)
+        for row in (alternate,same_artist,primary):
+            self.session.crate.upsert(row,source='analysis',analysis='analyzed')
+        selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        recovery = curated_opening.native_genre_recovery(selection,self.session.catalog.keywords)
+        queries = tuple(self.session.catalog.keywords(row['title'],row['artist']) for row in (primary,alternate))
+        cached_records = recovery.cached_picks(self.session.crate, identity(root), 'apple-music',
+                                               self.session.availability, alternate=True)
+        self.assertEqual([row['id'] for row in cached_records],[primary['id'],alternate['id']])
+
+        primary_hits = ('primary-hit','recorded-primary','late-primary')
+        primary_exact = ('single','hard-cutoff',*primary_hits)
+        proof_times = {'recorded-primary':12.447,'late-primary':12.58,'hard-cutoff':15.0}
+        for fault in ('success','primary-invisible','both-invisible','both-miss','provider-outage',
+                      'stop','root-changed','cutoff',*primary_hits,'hard-cutoff','single'):
+            with self.subTest(fault=fault):
+                session = DJSession(Lock(), client_factory=Mock(side_effect=AssertionError('No native host')))
+                self.addCleanup(session.crate.close)
+                session.state['telemetry'] = {'decks':[{'deck':deck,'playing':False} for deck in (1,2)]}
+                for row in (alternate,same_artist,primary):
+                    session.crate.upsert(row,source='analysis',analysis='analyzed')
+                self.now = 10
+                test = self
+                allowed = True
+                header_scrolls = []
+
+                def authorize():
+                    if not allowed:
+                        raise BridgeError('Opening authorization ended.')
+
+                class Peer(ExactSearchPeer):
+                    term = None
+                    late = False
+                    metadata_read = False
+
+                    def send(self, script):
+                        if script=='browser_scroll +1' and self.index==-1:
+                            header_scrolls.append(self.term)
+                        super().send(script)
+                        if script.startswith('search '):
+                            self.term = script.split('"')[1]
+                            self.metadata_read = False
+                        if script.startswith('browser_window ') and self.term in queries:
+                            self.index = -1
+
+                    def query(self, script, kind=None):
+                        if self.late and script=='get_browsed_folder_path':
+                            self.late = False
+                            test.now = 15
+                        if script=='get_browsed_filepath' and self.term==queries[0] and fault=='provider-outage':
+                            test.now = 12.6
+                            raise CatalogTemporarilyUnavailable('The current provider is unavailable.')
+                        if script=='get_browsed_filepath' and self.index==-1:
+                            test.now += .2
+                            raise PlaybackReadTimeout('The result header has no locator.')
+                        if (script=='get_browsed_filepath' and self.term==queries[0] and self.metadata_read
+                                and fault in proof_times):
+                            test.now = max(test.now,proof_times[fault])
+                        if script=='get_browsed_filepath' and ((self.term == queries[0] and fault=='primary-invisible')
+                                                               or (self.term in queries and fault=='both-invisible')):
+                            raise PlaybackReadTimeout('The cache probe still has no locator after one scroll.')
+                        if script=='get_browsed_genre' and self.rows:
+                            self.metadata_read = True
+                            return 'Dance' if self.term==queries[0] and fault not in primary_exact else 'Disco'
+                        return super().query(script,kind)
+
+                peer = Peer(root,{
+                    (root,queries[0]):tuple((f'netsearch://ap{number}',primary['title'],300_000,primary['artist'])
+                                            for number in ((202,) if fault in primary_exact else range(210,218))),
+                    (root,queries[1]):((f"netsearch://ap{204 if fault=='both-miss' else 203}",
+                                       alternate['title'],300_000,alternate['artist']),),
+                    (root,'Public rank'):(('netsearch://ap12','Public rank',300_000,'The Fixture'),),
+                })
+                job = CatalogSearch(session,['Public rank'],'','',40,300,clock=lambda:self.now,
+                    authorize=authorize,search_services=True,opening_nonce='test',
+                    opening_picks=(lambda row:row['title']=='Public rank',),opening_recovery=recovery)
+
+                def step_until(predicate):
+                    for _ in range(140):
+                        job.step(peer)
+                        if predicate():
+                            return
+                        self.now += .1
+                    self.fail('Catalog search did not settle within the test budget.')
+
+                if fault=='single':
+                    with patch.object(session.crate,'opening_style_evidence',return_value=cached_records[:1]):
+                        step_until(lambda:job.cached_opening_deadline is not None)
+                    self.assertEqual((job.cached_opening_terms,job.cached_opening_deadline,
+                                      job.cached_opening_attempt_deadline),(1,15,15))
+                    step_until(lambda:job.done)
+                    self.assertEqual(job.first_playable,primary['id'])
+                elif fault in primary_hits:
+                    step_until(lambda:job.done)
+                    self.assertEqual(job.first_playable,primary['id'])
+                    self.assertEqual([script for _,script in peer.commands if script.startswith('search ')],
+                                     [f'search "{queries[0]}"'])
+                    if fault=='late-primary':
+                        self.assertGreater(self.now,job.cached_opening_attempt_deadline)
+                    self.assertLess(self.now,job.cached_opening_deadline)
+                elif fault in ('provider-outage','hard-cutoff'):
+                    step_until(lambda:job.done)
+                    self.assertEqual(job.first_playable,'virtualdj:'+identity('netsearch://ap12'))
+                    self.assertEqual([script for _,script in peer.commands if script.startswith('search ')],
+                                     [f'search "{queries[0]}"','search "Public rank"'])
+                    self.assertEqual(job.opening_attempts[0]['outcome'],
+                                     'unavailable' if fault=='provider-outage' else 'deadline')
+                else:
+                    step_until(lambda:job.terms[0]==queries[1])
+                    self.assertEqual((job.cached_opening_terms,job.cached_opening_deadline,
+                                      job.cached_opening_attempt_deadline),(1,15,15))
+                    self.assertFalse(job.cached_opening_selection_advanced)
+                    if fault=='stop':
+                        allowed = False
+                    elif fault=='root-changed':
+                        peer.folder = 'beatport:'
+                    elif fault=='cutoff':
+                        peer.late = True
+                    if fault in ('stop','root-changed'):
+                        with self.assertRaisesRegex(BridgeError,'authorization ended|folder changed'):
+                            step_until(lambda:job.done)
+                        self.assertIsNone(job.first_playable)
+                    else:
+                        step_until(lambda:job.done)
+                        self.assertEqual(job.first_playable,alternate['id'] if fault in ('success','primary-invisible') else
+                                         'virtualdj:'+identity('netsearch://ap12'))
+                    expected = [queries[0]]
+                    if fault in ('success','primary-invisible','both-invisible','both-miss'):
+                        expected.append(queries[1])
+                    if fault in ('both-invisible','both-miss','cutoff'):
+                        expected.append('Public rank')
+                    self.assertEqual([(folder,script) for folder,script in peer.commands if script.startswith('search ')],
+                                     [(root,f'search "{term}"') for term in expected])
+                    if fault=='success':
+                        self.assertEqual(header_scrolls,list(queries))
+                        self.assertLess(self.now,15)
+                        self.assertEqual([attempt['path'] for attempt in job.opening_attempts],['cache-exact','cache-exact'])
+                        self.assertGreater(job.opening_attempts[0]['rejections']['exactLead'],0)
+                    if fault in ('primary-invisible','both-invisible'):
+                        self.assertEqual(header_scrolls,list(queries))
+                        self.assertEqual((job.opening_attempts[0]['rowsRead'],job.opening_attempts[0]['outcome']),
+                                         (0,'read-timeout'))
+                        self.assertLess(job.opening_attempts[0]['elapsedSeconds'],2.35)
+                self.assertTrue(all(script.startswith(('search ','browser_')) for _,script in peer.commands))
+                self.assertFalse(any(session.availability.blocked(row['id']) for row in (primary,alternate)))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_idle_cache_opener_rechecks_deadline_and_authority_at_admission(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.record_crate import RecordCrate
+        from tempfile import TemporaryDirectory
+
+        root = 'beatport:'
+        track = {**self.native_opening('Recent Disco', 'netsearch://bp721'), 'genre':'Disco'}
+        selection = curated_opening.OpeningSelection('open',OpeningBrief(genres=('disco',)),opening().leads)
+        query = self.session.catalog.keywords(track['title'],track['artist'])
+        ranked_id = 'virtualdj:'+identity('netsearch://bp722')
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        for fault in ('deadline','request','root','missing','unknown','playing','ready'):
+            with self.subTest(fault=fault):
+                session = DJSession(Lock(), crate=RecordCrate(Path(directory.name)/f'{fault}.sqlite'),
+                                    client_factory=Mock(side_effect=AssertionError('No native host')))
+                self.addCleanup(session.crate.close)
+                session.crate.upsert(track,source='analysis',analysis='analyzed')
+                session.state.update(active=True,phase='discovering',candidates=[track],
+                                     telemetry={'decks':[{'deck':1,'playing':False},{'deck':2,'playing':False}]})
+                previous_position = {'query':'Previous search','position':3}
+                session.positions[track['id']] = previous_position
+                self.now = 10
+                authority = True
+
+                def authorize():
+                    if not authority:
+                        raise BridgeError('Opening authorization ended.')
+
+                class Peer(ExactSearchPeer):
+                    def query(self, script, kind=None):
+                        if self.rows and script == 'get_browsed_genre':
+                            return 'Disco'
+                        return super().query(script,kind)
+
+                peer = Peer(root,{
+                    (root,query):(('netsearch://bp721',track['title'],300_000,track['artist']),),
+                    (root,'Public rank'):(('netsearch://bp722','Public rank',300_000),),
+                })
+                recovery = curated_opening.native_genre_recovery(selection,session.catalog.keywords)
+                job = CatalogSearch(session,['Public rank'],'','',40,300,clock=lambda:self.now,
+                    authorize=authorize,search_services=True,opening_nonce='test',
+                    opening_picks=(lambda row:row['id']==ranked_id,),opening_recovery=recovery)
+                bounded_candidates = session._bounded_candidates
+                staged = []
+
+                def stage(records, **options):
+                    nonlocal authority
+                    prepared = bounded_candidates(records,**options)
+                    if job.cached_opening_deadline is not None and any(row['id']==track['id'] for row in prepared):
+                        staged.append(self.now)
+                        if fault=='deadline':
+                            self.now = job.cached_opening_deadline
+                        elif fault=='request':
+                            authority = False
+                        elif fault=='root':
+                            session.folder = {'id':identity('applemusic:')}
+                        elif fault=='missing':
+                            session.state['telemetry'] = None
+                        elif fault in ('unknown','playing'):
+                            session.state['telemetry']['decks'][0]['playing'] = None if fault=='unknown' else True
+                    return prepared
+
+                def run():
+                    for _ in range(65):
+                        job.step(peer)
+                        if job.done:
+                            return
+                        self.now += .2
+                    self.fail('Catalog search did not finish.')
+
+                with patch.object(session,'_bounded_candidates',side_effect=stage):
+                    if fault in ('request','root','missing','unknown','playing'):
+                        with self.assertRaisesRegex(BridgeError,'authorization ended|catalog.*changed|paused'):
+                            run()
+                    else:
+                        run()
+                self.assertEqual(len(staged),1)
+                self.assertLess(staged[0],15)
+                self.assertIsNone(session.crate.locator(track['id']))
+                self.assertEqual([script for _,script in peer.commands if script.startswith('search ')],
+                                 [f'search "{query}"', 'search "Public rank"'] if fault=='deadline'
+                                 else [f'search "{query}"'])
+                working = next(row for row in session.state['candidates'] if row['id']==track['id'])
+                if fault=='ready':
+                    self.assertEqual(job.first_playable,track['id'])
+                    self.assertEqual(working['bpm'],122)
+                    self.assertEqual(session.positions[track['id']],{'query':query,'position':0})
+                else:
+                    self.assertEqual(working,track)
+                    self.assertEqual(session.positions[track['id']],previous_position)
+                    self.assertNotIn(track['id'],job.seen)
+                    if fault=='deadline':
+                        self.assertEqual(job.first_playable,ranked_id)
+                        self.assertEqual(job.matched,1)
+                        attempt = job.opening_attempts[0]
+                        self.assertEqual((attempt['outcome'],attempt['rowsRead'],attempt['eligibleRows']),('deadline',1,0))
+                    else:
+                        self.assertIsNone(job.first_playable)
+                        self.assertEqual((job.matched,job.added),(0,0))
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_disco_recovery_accepts_affirmative_native_tags_without_punctuation_expansion(self):
         from hyphy_curator.opening import OpeningBrief
 
@@ -872,7 +1712,7 @@ class CuratedOpeningTests(unittest.TestCase):
         self.resolver.assert_not_called()
         options['authorize']()
         self.now=19
-        with self.assertRaisesRegex(BridgeError,'no longer owns'):
+        with self.assertRaisesRegex(BridgeError,'replacement opening lookup timed out'):
             options['authorize']()
 
     def test_rejected_start_fails_closed_after_play_or_changed_control_and_budget(self):
@@ -895,6 +1735,86 @@ class CuratedOpeningTests(unittest.TestCase):
                     self.agent.tick(force=True)
                 discover.assert_not_called()
                 self.assertEqual(self.agent.playback_request['status'],'failed')
+
+    def test_stalled_curated_replacement_requires_verified_pause_and_same_deck(self):
+        for case in ('voice','typed','unknown pause','foreign paused deck','another deck playing','seek','fader'):
+            with self.subTest(case=case):
+                failed = self.rejected_curated_session(witnessed=False)
+                request = self.agent.playback_request
+                if case=='typed':
+                    request['source'] = 'typed'
+                    self.agent.state['messages'][-1]['source'] = 'typed'
+                receipt = self.session.state['startup']
+                digest=failed['engine']['selection_id']
+                cue={'beat':-.008,'positionMs':-4,'crossfader':0,'deckCount':4,
+                     'target':{'loaded':True,'selectionId':digest,'volume':.7,'pitch':.5,'pfl':False}}
+                receipt['stalledOpening']={'trackId':failed['id'],'selectionId':failed['engine']['selection_id'],
+                    'folderId':self.session.folder['id'],'pauseVerified':case!='unknown pause','pausedCue':cue}
+                deck_id = 'foreign' if case=='foreign paused deck' else failed['id']
+                deck={'deck':1,'id':deck_id,'playing':False,'position':30 if case=='seek' else -.004,'beatPosition':-.008}
+                self.session.update(telemetry={'crossfader':.66 if case=='fader' else 0,'decks':[deck,
+                    {'deck':2,'id':None,'playing':case=='another deck playing'}]})
+                with patch.object(self.session,'discover_more') as discover:
+                    self.agent.tick(force=True)
+                    if case in ('voice','typed'):
+                        discover.assert_called_once()
+                        allowed = discover.call_args.kwargs['opening_shortlist'][0][1]
+                        self.assertFalse(allowed(failed))
+                        self.assertTrue(allowed(self.native_opening(locator='netsearch://bp12')))
+                        self.assertEqual(request['replacesStalled'],cue)
+                        self.assertEqual(request['replacesRejected'],failed['engine']['selection_id'])
+                        self.assertEqual(request['status'],'choosing')
+                    else:
+                        discover.assert_not_called()
+                        self.assertEqual(request['status'],'failed')
+                self.planner.assert_not_called()
+                self.resolver.assert_not_called()
+
+    def test_verified_stall_gets_one_bounded_replacement_window(self):
+        for case in ('recovery window', 'early stall', 'after rejected Load', 'agent expiry', 'request expiry',
+                     'already extended', 'late receipt'):
+            with self.subTest(case=case):
+                self.now = {'late receipt':55, 'early stall':14, 'after rejected Load':30}.get(case,35.1)
+                self.agent.deadline = 43 if case == 'agent expiry' else 100
+                failed = self.rejected_curated_session(
+                    attempts=('prior',) if case in ('after rejected Load','already extended') else (), witnessed=False)
+                request = self.agent.playback_request
+                request.update(firstRecordDeadline=40 if case == 'already extended' else 35,
+                               expiresAt=42 if case == 'request expiry' else 100)
+                if case == 'already extended':
+                    request['stalledRecoveryGranted'] = True
+                digest = failed['engine']['selection_id']
+                cue = {'beat':-.008,'positionMs':-4,'crossfader':0,'deckCount':4,
+                       'target':{'loaded':True,'selectionId':digest,'volume':.7,'pitch':.5,'pfl':False}}
+                startup = self.session.state['startup']
+                startup['stalledOpening'] = {
+                    'trackId':failed['id'],'selectionId':digest,'folderId':self.session.folder['id'],
+                    'pauseVerified':True,'pausedCue':cue,
+                }
+                self.session.update(telemetry={'crossfader':0,'decks':[
+                    {'deck':1,'id':failed['id'],'playing':False,'position':-.004,'beatPosition':-.008},
+                    {'deck':2,'id':None,'playing':False},
+                ]})
+                with patch.object(self.session,'discover_more') as discover:
+                    self.agent.tick(force=True)
+                if case == 'late receipt':
+                    discover.assert_not_called()
+                    self.assertEqual(request['status'],'failed')
+                    continue
+                discover.assert_called_once()
+                cutoff = {'agent expiry':43, 'request expiry':42, 'already extended':40}.get(case,55)
+                self.assertAlmostEqual(request['firstRecordDeadline'],cutoff)
+                self.assertTrue(request['stalledRecoveryGranted'])
+                authorize = discover.call_args.kwargs['authorize']
+                self.now = cutoff - .1
+                authorize()
+                self.now = cutoff
+                with self.assertRaisesRegex(BridgeError,'replacement opening lookup timed out'):
+                    authorize()
+                self.now = cutoff - .1
+                self.agent.playback_request = {**request}
+                with self.assertRaisesRegex(BridgeError,'no longer owns'):
+                    authorize()
 
     def test_single_worker_publishes_rejection_only_for_conclusive_load_errors(self):
         failures = (NativeStreamRejected('Native stream rejected.'),BridgeError('Native readback unconfirmed.'))
@@ -992,6 +1912,7 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual((choice.direction.artist,choice.direction.title),('Forrest Frank','Sunlit Opener'))
         self.assertEqual(choice.continuation_genres,('contemporary christian pop',))
         self.assertEqual(len(choice.leads),1)
+        self.assertIsNone(choice.native_title)
 
         strict = 'Find an opening track by Forrest Frank explicitly tagged contemporary Christian pop.'
         interpret.return_value = {**model,'genres':['contemporary Christian pop'],'continuation_genres':None}
@@ -1032,6 +1953,214 @@ class CuratedOpeningTests(unittest.TestCase):
                        'Build us a mix for a sunset dancefloor.'):
             self.assertTrue(curated_opening.may_start(phrase))
 
+    def test_approved_idle_direction_gets_semantic_opening_without_transport_prefix(self):
+        prompt = 'Give me Afro house and lean into live hand percussion.'
+        self.assertFalse(curated_opening.may_start(prompt))
+        self.agent.disable()
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover):
+            state = self.agent.message(prompt,source='typed',message_id='natural-opening',
+                                       approved=True,approve_preparation=True)
+        self.resolver.assert_called_once()
+        self.assertEqual(state['playbackRequest']['id'],'natural-opening')
+        self.assertTrue(state['playbackRequest']['curatedOpening'])
+        discover.assert_called_once()
+        self.assertEqual(discover.call_args.args,(None,))
+        self.assertEqual([term for term,_ in discover.call_args.kwargs['opening_shortlist']],
+                         ['Exact opener','An alternate'])
+        self.planner.assert_not_called()
+
+    def test_release_range_constraint_uses_curator_through_talk(self):
+        prompt = 'Start mixing house. Stick to tracks first released between 2005 and 2014.'
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover):
+            state = self.agent.message(prompt,source='voice',message_id='era-opening',approved=True)
+        self.resolver.assert_called_once()
+        self.assertEqual(state['playbackRequest']['id'],'era-opening')
+        self.assertTrue(state['playbackRequest']['curatedOpening'])
+        discover.assert_called_once()
+        self.planner.assert_not_called()
+
+    def test_ambiguous_opening_decision_can_decline_without_search_or_transport(self):
+        prompt = 'Maybe a bit of Afro house for this room.'
+        self.resolver.return_value = curated_opening.OpeningSelection('other')
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch('hyphy_engine.dj_agent.threading.Thread'),
+              patch.object(self.session,'discover_more') as discover,
+              patch.object(self.session,'start_rolling_opening') as start):
+            self.agent.message(prompt,source='voice',message_id='ambiguous-opening',approved=True)
+        self.resolver.assert_called_once()
+        discover.assert_not_called()
+        start.assert_not_called()
+        self.assertIsNone(self.agent.playback_request)
+
+    def test_negated_deferred_and_quoted_instructions_cannot_authorize_a_model_start(self):
+        for source, prompt, queue_mode in (
+                ('voice','Do not mix any music.','steer'),
+                ('voice',"I'd rather you didn't play anything.",'steer'),
+                ('voice',"I'd like the music to stay off.",'steer'),
+                ('typed','I want you to not play anything.','steer'),
+                ('typed','Skip playing music and just talk to me.','steer'),
+                ('voice','Hold off on playing music.','steer'),
+                ('typed',"Let's not hear music.",'steer'),
+                ('typed','Keep the music off.','steer'),
+                ('voice','No music for now.','steer'),
+                ('voice','Build me a house set, without playback.','fresh-start'),
+                ('voice','Play disco, but keep the booth silent.','steer'),
+                ('typed','Please keep this quiet, no music.','steer'),
+                ('typed',"I'd prefer silence right now.",'steer'),
+                ('voice','Play house once I get home. Keep the music going afterward.','steer'),
+                ('voice','Play house at midnight.','steer'),
+                ('voice','Play house when the guests arrive.','steer'),
+                ('typed','Start playing house as soon as the doors open.','steer'),
+                ('typed','Play disco after this song.','steer'),
+                ('typed','Start playing house at 8 p.m.','steer'),
+                ('typed','Play house after the current track finishes.','steer'),
+                ('voice','Find a groove for a rooftop. Keep it going once I tell you to start.','steer'),
+                ('typed','Give me a set for a party after midnight.','steer'),
+                ('typed','Give me a set for a summer wedding after dinner.','steer'),
+                ('voice','Build me a set without playback.','fresh-start'),
+                ('voice',"Find a groove for a party. Keep it going once you've started, but start tomorrow.",'steer'),
+                ('typed',"Find a groove for a kitchen party. Keep it going once you've started, but no music now.",'steer'),
+                ('typed','Build a set for the future without beginning playback.','fresh-start'),
+                ('voice','Summarize this instruction: "play deep house".','steer'),
+                ('typed','Summarize the following instruction. Play deep house.','steer'),
+                ('voice','How would you classify the following request? Play deep house.','steer')):
+            with self.subTest(source=source,prompt=prompt):
+                self.setUp()
+                if source=='typed':
+                    self.agent.disable()
+                with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                      patch('hyphy_engine.dj_agent.threading.Thread') as worker,
+                      patch.object(self.session,'discover_more') as discover,
+                      patch.object(self.agent,'request_playback') as start,
+                      patch.object(self.agent,'fresh') as fresh):
+                    result = self.agent.message(prompt,source=source,message_id='held-opening',
+                                                approved=True,approve_preparation=True,queue_mode=queue_mode)
+                self.assertIsNone(result['playbackRequest'])
+                self.resolver.assert_not_called()
+                discover.assert_not_called()
+                start.assert_not_called()
+                fresh.assert_not_called()
+                if result['clarification']:
+                    self.assertEqual(result['clarification']['kind'],'opening-timing')
+                    worker.assert_not_called()
+                    self.assertIsNone(self.agent.start_candidate)
+                    continue
+                packet, session, _, revision, generation, *_ = worker.call_args.kwargs['args']
+                self.assertFalse(packet.get('canRequestStart'))
+                with self.assertRaisesRegex(ValueError,'no longer bound'):
+                    self.agent.accept_playback_action({'playbackAction':{
+                        'requestId':'held-opening','action':'start-now'}},revision,generation,session,packet)
+
+    def test_an_open_model_result_cannot_create_unrequested_transport(self):
+        inputs = ('I was playing disco earlier.', 'The house music was good last night.',
+                  'Please do not turn on any music.', 'Wait five minutes before you play house.',
+                  'Keep the music turned off.', 'Perhaps house would suit a summer crowd.',
+                  'Give me a report on the set.', 'Build a house set and leave it paused.',
+                  'Play house only upon my confirmation.', 'Play house, but let me approve the track list first.',
+                  'Play house, but wait for my approval before playing anything.',
+                  "Play house, but hold off until I've approved the lineup.", 'Play house, pending approval.',
+                  'Play house, but hold off until my approval.',
+                  'Play house. But wait for approval before playing anything.',
+                  'Wait for approval before playing. Start the set with house.',
+                  'Play house only after receiving permission.',
+                  'Play house after I approve the lineup.',
+                  'Build me a house playlist and play it after I approve the list.',
+                  'Put on disco after lunch, and wait for me to confirm first.',
+                  'Build me a downloadable house playlist.',
+                  'Give me a shareable disco track list.', 'Build me a warm house set as a playlist file.',
+                  'Build me a house playlist I can download.', 'Give me a house set list to share.',
+                  'Give me a disco mix I can export.', 'Make me a garage set to download.',
+                  "Build me a warm disco set; I'll start it myself.",
+                  'Put the name of a Daft Punk song in the chat.',
+                  "Play the kind of set you'd want for a rooftop when the sun sets, but start tomorrow.")
+        for source in ('typed','voice'):
+            for text in inputs:
+                with self.subTest(text=text,source=source):
+                    self.setUp()
+                    if source=='typed':
+                        self.agent.disable()
+                    self.assertFalse(curated_opening.authorizes_start(text))
+                    with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                          patch('hyphy_engine.dj_agent.threading.Thread') as worker,
+                          patch.object(self.session,'discover_more') as discover,
+                          patch.object(self.session,'start_rolling_opening') as start):
+                        result=self.agent.message(text,source=source,message_id='unrequested-start',
+                                                  approved=True,approve_preparation=True)
+                    self.assertIsNone(result['playbackRequest'])
+                    discover.assert_not_called()
+                    start.assert_not_called()
+                    packet,session,_,revision,generation,*_=worker.call_args.kwargs['args']
+                    self.assertNotIn('canRequestStart',packet)
+                    with self.assertRaisesRegex(ValueError,'no longer bound'):
+                        self.agent.accept_playback_action({'playbackAction':{
+                            'requestId':'unrequested-start','action':'start-now'}},revision,generation,session,packet)
+
+    def test_opening_scopes_room_time_and_continuation_separately(self):
+        requests = (
+            "Find a groove for a low-ceiling room. Keep it going once you've started.",
+            'Give me a set for a concert bar settling down after the show, with room for it to develop.',
+            'Start now with music for a concrete loading bay after midnight.',
+            "Open with some techno. Once it's playing, branch out to kindred tracks.",
+            'Put on some house. When it settles in, build gently.',
+            'Play warm disco. Then export the track list.',
+            'Build me a downloadable house playlist. Then play it now.',
+        )
+        for source in ('typed','voice'):
+            for request in requests:
+                with self.subTest(source=source, request=request):
+                    self.setUp()
+                    if source=='typed':
+                        self.agent.disable()
+                    with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                          patch.object(self.session,'discover_more') as discover):
+                        state = self.agent.message(request,source=source,message_id='scoped-opening',
+                            approved=True,approve_preparation=True)
+                    self.assertTrue(state['playbackRequest']['curatedOpening'])
+                    self.resolver.assert_called_once()
+                    discover.assert_called_once()
+
+    def test_negative_words_in_the_quoted_recording_get_semantic_resolution(self):
+        prompt = 'Play “Don’t Start Now” by Dua Lipa. Then follow it with other dance pop.'
+        self.assertFalse(curated_opening.withholds_start(prompt))
+        with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+              patch.object(self.session,'discover_more') as discover):
+            state = self.agent.message(prompt,source='voice',message_id='quoted-title',approved=True)
+        self.assertTrue(state['playbackRequest']['curatedOpening'])
+        self.resolver.assert_called_once()
+        discover.assert_called_once()
+
+    def test_unquoted_named_recording_with_negative_words_has_only_exact_curator_authority(self):
+        for source, exact in (('voice', True), ('typed', True), ('voice', False), ('typed', False)):
+            with self.subTest(source=source, exact=exact):
+                self.setUp()
+                if source=='typed':
+                    self.agent.disable()
+                text = "Play Don't Start Now by Dua Lipa"
+                wanted = SimpleNamespace(**{**vars(opening().leads[0]),
+                    'title':"Don't Start Now",'artists':('Dua Lipa',)})
+                ranking = Mock(return_value=(wanted,) if exact else opening().leads)
+                classifier = Mock(side_effect=AssertionError('The exact literal does not need model interpretation.'))
+                self.resolver.side_effect = lambda request, candidates, crate: curated_opening.resolve(
+                    request,candidates,crate,interpreter=classifier,recommender=ranking)
+                with (patch('hyphy_engine.curated_opening.begin',side_effect=lambda work:completed(work())),
+                      patch.object(self.session,'discover_more') as discover):
+                    status = self.agent.message(text,source=source,message_id='named-title',
+                                                approved=True,approve_preparation=True)
+                self.assertIsNone(self.agent.start_candidate)
+                brief = ranking.call_args.args[0]
+                self.assertEqual((brief.title,brief.artist),("don't start now",'dua lipa'))
+                classifier.assert_not_called()
+                if exact:
+                    self.assertTrue(status['playbackRequest']['curatedOpening'])
+                    discover.assert_called_once()
+                    self.assertEqual(len(discover.call_args.kwargs['opening_shortlist']),1)
+                else:
+                    self.assertEqual(status['playbackRequest']['status'],'failed')
+                    discover.assert_not_called()
+                self.assertIsNone(curated_opening.bound_named_opening(text+'. Do not start yet.'))
+
     def test_non_play_requests_never_reach_curator_or_native_search(self):
         texts = ('Could you prepare a set for tomorrow?',
                  "Please don't start a set", 'What would you play at a wedding?',
@@ -1045,6 +2174,9 @@ class CuratedOpeningTests(unittest.TestCase):
         with patch.object(self.session,'discover_more') as discover:
             for text in texts:
                 self.agent.begin_curated_opening(text,'not-now',self.session.snapshot())
+                direction = playback_requests.normalized_intent(text) or ''
+                if not playback_requests.opening_track_phase(direction, ()):
+                    self.assertFalse(curated_opening.may_interpret_opening(text), text)
         self.resolver.assert_not_called()
         discover.assert_not_called()
 
@@ -1095,10 +2227,12 @@ class CuratedOpeningTests(unittest.TestCase):
               patch.object(self.session,'discover_more'), patch.object(self.session,'start_rolling_opening') as start):
             self.agent.message('Play a 90s dance set',source='voice',message_id='fresh-opener',approved=True)
             request = self.agent.playback_request
-            catalog = {'status':'complete','openingNonce':'a'*32,'firstPlayableId':self.native_opening()['id']}
+            catalog = {'status':'complete','openingNonce':'a'*32,'firstPlayableId':self.native_opening()['id'],
+                       'openingDiagnostics':{'outcome':'verified'}}
             self.session.update(active=True,phase='discovering',catalogSearch=catalog)
             self.agent.tick(force=True)
             self.assertEqual(request['status'],'choosing')
+            self.assertNotIn('native',request['openingDiagnostics'])
 
             self.now = request['firstRecordDeadline']
             self.session.update(catalogSearch={**catalog,'openingNonce':request['firstRecordSearch']})

@@ -31,12 +31,72 @@ class APIValidationTests(unittest.TestCase):
                 request(data)
 
     def test_http_operations_have_whole_request_budgets(self):
-        for action, budget in (("status", 2.5), ("catalog-status", 4), ("queue-status", 4), ("takeover", 6)):
+        for action, budget in (("status", 2.5), ("transport-status", 2.5), ("catalog-status", 4),
+                               ("queue-status", 4), ("takeover", 6)):
             with self.subTest(action=action):
                 factory = MagicMock()
                 with patch("hyphy_engine.vdj_api.catalog_status"), patch("hyphy_engine.vdj_api.queue_status"), patch("hyphy_engine.vdj_api.perform"):
                     request({"action":action, "execute":True}, client_factory=factory)
                 factory.assert_called_once_with(7474, timeout=.8, budget_seconds=budget)
+
+    def test_full_transport_rejects_unconfirmed_or_changed_reads(self):
+        stable = [2, 0, 1, 0, 2, 0, 2, 0]
+        cases = (
+            ([3], "two- or four-deck"),
+            ([True], "two- or four-deck"),
+            ([2, 0, True], "physical deck 1"),
+            ([2, 0, 1, 0, 1], "physical deck 2"),
+            ([2, 0, 1, ""], "definite boolean"),
+            ([*stable[:-2], 4], "roster changed"),
+            ([*stable[:-1], 1], "Automix changed"),
+            ([*stable[:-1], None], "definite boolean"),
+        )
+        for replies, message in cases:
+            with self.subTest(replies=replies), self.assertRaisesRegex(BridgeError, message):
+                peer = MagicMock()
+                peer.query.side_effect = replies
+                VirtualDJ.transport_status(peer)
+
+    def test_full_transport_reports_playing_spares_while_legacy_status_keeps_ab(self):
+        handler = object.__new__(server.Handler)
+        handler.server = MagicMock(vdj_port=7474)
+        handler.reply = lambda data, status=200: (status, data)
+        for count in (2, 4):
+            with self.subTest(deck_count=count):
+                factory = MagicMock()
+                peer = factory.return_value.__enter__.return_value
+                flags = {f"deck {deck} play": deck > 2 for deck in range(1, count + 1)}
+                replies = {
+                    **flags, "get_decks": count, "get_bpm": 120, "automix": count == 2,
+                    "deck 1 loaded": False, "deck 2 loaded": False,
+                    **{f"deck {deck} get_deck": deck for deck in range(1, count + 1)},
+                }
+                peer.query.side_effect = lambda script, *_: replies[script]
+                peer.status.side_effect = lambda: VirtualDJ.status(peer)
+                peer.transport_status.side_effect = lambda: VirtualDJ.transport_status(peer)
+                with patch("hyphy_engine.server.vdj_request",
+                           side_effect=lambda data, port: request(data, port, client_factory=factory)):
+                    handler.path = "/api/vdj/transport"
+                    handler.headers = {"Host": "127.0.0.1"}
+                    self.assertEqual(handler.do_GET()[0], 403)
+                    handler.headers["X-DJ-Token"] = server.TOKEN
+                    with server.VDJ_LOCK:
+                        self.assertEqual(handler.do_GET()[0], 409)
+                    self.assertFalse(factory.called)
+                    status, transport = handler.do_GET()
+                    handler.path = "/api/vdj/status"
+                    legacy_status, legacy = handler.do_GET()
+                self.assertEqual(status, 200)
+                self.assertEqual(transport, {
+                    "connected": True, "deckCount": count,
+                    "decks": [{"deck": deck, "playing": flags[f"deck {deck} play"]} for deck in range(1, count + 1)],
+                    "automix": count == 2,
+                })
+                self.assertEqual(legacy_status, 200)
+                self.assertEqual([deck["deck"] for deck in legacy["decks"]], [1, 2])
+                self.assertFalse(any(deck["playing"] for deck in legacy["decks"]))
+                self.assertNotIn("deckCount", legacy)
+                peer.send.assert_not_called()
 
 
 class HTTPTests(unittest.TestCase):
@@ -74,7 +134,7 @@ class HTTPTests(unittest.TestCase):
 
     def test_reads_require_local_session_token(self):
         with patch("hyphy_engine.server.vdj_request") as operation:
-            for path in ("status", "catalog", "queue"):
+            for path in ("status", "transport", "catalog", "queue"):
                 self.assertEqual(self.call("GET", f"/api/vdj/{path}", token=False)[0],403)
             operation.assert_not_called()
 
@@ -200,14 +260,16 @@ class HTTPTests(unittest.TestCase):
 
     def test_connection_failures_are_visible(self):
         with patch("hyphy_engine.server.vdj_request", side_effect=BridgeError("Simulated offline engine")):
-            status, body = self.call("GET", "/api/vdj/status")
-        self.assertEqual(status,503)
-        self.assertFalse(body["connected"])
+            for path in ("status", "transport"):
+                status, body = self.call("GET", f"/api/vdj/{path}")
+                self.assertEqual(status,503)
+                self.assertFalse(body["connected"])
 
     def test_simultaneous_requests_are_rejected_instead_of_queued(self):
         with server.VDJ_LOCK, patch("hyphy_engine.server.vdj_request") as operation:
             status, _ = self.call("POST", "/api/vdj/command", {"action":"play"})
             self.assertEqual(status,409)
+            self.assertEqual(self.call("GET", "/api/vdj/transport")[0],409)
             operation.assert_not_called()
 
     def test_bad_requests_are_errors(self):

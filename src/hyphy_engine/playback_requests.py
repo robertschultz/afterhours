@@ -39,7 +39,9 @@ TRACK_COUNT = (
     rf"{TRACK_KIND}(?![\w -]*\bevery\b)"
 )
 SPOKEN_BOUND = re.compile(
-    r"\b(?:and then stop|then stop|keep it to|stick to|only play|play only|only$|exclusively$|"
+    r"\b(?:and then stop|then stop|"
+    r"(?:keep it to|stick to|only play|play only)(?! (?:songs?|tracks?|recordings?) (?:first )?released\b)|"
+    r"only$|exclusively$|"
     r"(?:play|start) (?:the |this |whole |full )?album|the (?:whole|entire) album|album$|"
     r"from start to finish|front to back|until (?:noon|midnight|\d)|"
     rf"{TRACK_COUNT}|"
@@ -96,6 +98,12 @@ OPENING_STYLES = frozenset((
     'no wave', 'ambient', 'downtempo',
 ))
 SIMPLE_STYLES = OPENING_STYLES | {'dance', 'electronic', 'electronica'}
+SPOKEN_GENRE_NAMES = (
+    ('drum and bass','drum n bass','d and b','dnb'),
+    ('r and b','rhythm and blues','rnb'),
+    ('uk garage','u k garage','ukg','u k g'),
+    ('french house','french touch'),
+)
 DECADE_WORDS = {
     'thirties': 1930, 'forties': 1940, 'fifties': 1950, 'sixties': 1960,
     'seventies': 1970, 'eighties': 1980, 'nineties': 1990, 'noughties': 2000,
@@ -110,6 +118,11 @@ def supported_count(number):
         return len(number) <= len(str(MAX_ENTRIES)) and 1 <= int(number) <= MAX_ENTRIES
     tens, _, units = number.replace('-', ' ').partition(' ')
     return 1 <= NUMBER_VALUES.get(tens, 0) + NUMBER_VALUES.get(units, 0) <= MAX_ENTRIES
+
+
+def spoken_genre_names(genre):
+    """Equivalent spoken labels for the same catalog genre."""
+    return next((names for names in SPOKEN_GENRE_NAMES if genre in names),(genre,))
 
 
 def genre_group(words):

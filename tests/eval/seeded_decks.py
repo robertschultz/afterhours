@@ -40,6 +40,13 @@ class Deck:
     })
 
 
+@dataclass(frozen=True)
+class SpareClaim:
+    previous: Deck
+    loaded: Deck
+    selection_id: str
+
+
 class FixtureTransport:
     supports_scoped_load = True
     namespace = 'virtualdj'
@@ -137,6 +144,31 @@ class FixtureTransport:
 
     def status(self):
         return {'automix': False, 'decks': [{'playing': self.decks[n].playing} for n in (1, 2)]}
+
+    def claim_preparation(self, number, track):
+        """Stage an exact fixture recording on an unoccupied, muted spare."""
+        with self.lock:
+            previous = self.decks[number]
+            if previous.playing or previous.track is not None:
+                return None
+            engine = track['engine']
+            selection_id = engine['selection_id']
+            exact = self.by_digest.get(selection_id)
+            if exact is None or exact['id'] != track['id'] or engine['folder_id'] != self.scope:
+                raise PlaybackError('Fixture preparation lost its recording or catalog scope.')
+            loaded = Deck(track=exact, controls={**previous.controls, 'level': 0.})
+            self.decks[number] = loaded
+            return SpareClaim(previous, loaded, selection_id)
+
+    def release_preparation(self, number, claim):
+        """Restore only the paused deck still owned by this preparation."""
+        with self.lock:
+            current = self.decks[number]
+            engine = (current.track or {}).get('engine') or {}
+            if (current is not claim.loaded or current.playing or current.controls['level'] != 0
+                    or engine.get('selection_id') != claim.selection_id):
+                raise PlaybackError('Fixture preparation no longer owns the paused spare.')
+            self.decks[number] = claim.previous
 
     def read(self, reading):
         with self.lock:

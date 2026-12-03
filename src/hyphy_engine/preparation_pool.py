@@ -13,13 +13,13 @@ from hyphy_engine import cue_planner
 def fresh_queue_recording_ids(draft):
     reserve = draft.get('timedReserveScope') or {}
     ids = list(reserve.get('trackIds', ())) if reserve.get('source') == 'curator-reference' else []
-    if draft.get('ordinaryTailScope') and (recheck := draft.get('metadataRecheckId')):
+    if (draft.get('ordinaryTailScope') or draft.get('pausedCueRecheck')) and (recheck := draft.get('metadataRecheckId')):
         ids.append(recheck)
     return frozenset(ids)
 
 
 class PreparationPool:
-    def __init__(self,session,revision,tracks,cache=None):
+    def __init__(self,session,revision,tracks,cache=None,*,solo_opening_cadence=None):
         self.session=session;self.revision=revision;self.tracks=copy.deepcopy(tracks)
         self.cache=copy.deepcopy(cache or {});self.result=[];self.jobs=[];self.pending=[]
         self.done=False;self.error=None;self.analysis_timed_out=False;self.suspended=True;self.slice=0;self.closed=False
@@ -34,6 +34,7 @@ class PreparationPool:
         self.opening_spare_fallback = None
         self.only_deck = None
         self.first_successor_cadence = None
+        self.solo_opening_cadence = solo_opening_cadence
         state = session.snapshot()
         self.timed = bool(state.get('entryCadence'))
         draft = state.get('queuedUpdate') or {}
@@ -58,13 +59,22 @@ class PreparationPool:
                     # on air. Skip the XML/browser lookup for its muted copy.
                     if handle := loader.automatic_preparation_handle(opener):
                         self.exact_handles = {opener['id']:handle}
+        allow_midtrack = (self.timed and state.get('active') is True and state.get('index', -1) >= 1
+                          and getattr(session,'native_analysis',False) is True
+                          and draft.get('id') == revision and draft.get('timedScope')
+                          and not (draft.get('mixTransitions') or draft.get('cueChoices')))
+        self.midtrack_outro_ids = self.automatic_ids if allow_midtrack else frozenset()
         for track in self.tracks:
             try:session.availability.require_track(track)
             except BridgeError as exc:
                 self.error=str(exc);self.done=True;self.result=[];self.pending=[];return
             cached=self.cache.get(track['id'])
-            if cue_planner.cached_cue_preparation(cached,state['secondsPerTrack'],self.timed):
-                try:cue_planner.measured_rows(cached);self.result.append(cached);continue
+            if (cue_planner.cached_cue_preparation(cached,state['secondsPerTrack'],self.timed)
+                    and (solo_opening_cadence is None or cue_planner.cached_solo_opening_exit(cached,solo_opening_cadence))):
+                try:
+                    rows = cue_planner.measured_rows(cached)
+                    self.result.append(cue_planner.with_band_evidence(cached,rows))
+                    continue
                 except (ValueError,OSError):pass
             self.pending.append(track)
 
@@ -202,6 +212,8 @@ class PreparationPool:
                 job.exact_preparation=self.exact_handles.get(track['id'])
                 job.require_fresh_decode=track['id'] in self.fresh_decode_ids
                 job.first_successor_cadence=self.first_successor_cadence
+                job.solo_opening_cadence=self.solo_opening_cadence
+                job.reserve_midtrack_outros=track['id'] in self.midtrack_outro_ids
                 self.jobs.append(job);active.append(job);loading=job;break
             if not active:
                 self.error='Both preparation decks are in use. Current playback keeps priority.';self.done=True;return

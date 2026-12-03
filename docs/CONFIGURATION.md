@@ -11,8 +11,8 @@ See the [project README](../README.md) for setup. The music service owns the cat
 | `HYPHY_ENGINE_ANALYSIS_REPORTS_DIR` | Optional directory for native feature reports. Defaults to `.runtime/audio-analysis` under the data root. |
 | `HYPHY_ENGINE_HYPHY_CURATOR` | Set to `1` to use Hyphy Curator for background catalog discovery. Run setup with the same flag to install the pinned revision. If unset, setup and the worker read `AFTERHOURS_HYPHY_CURATOR`, then `AFTERHOURS_ALGORHYTHM`. |
 | `HYPHY_ENGINE_MEASURED_TRANSITIONS` | Set to `1` for controlled VirtualDJ rehearsals of measured bass and incoming loops. Verify the source meter with the incoming side closed before using this mode in a live set. |
-| `HYPHY_ENGINE_TRACK_SECONDS` | Default seconds between track entries for new queues. Accepts 15–300 and defaults to 30. |
-| `HYPHY_ENGINE_ROLLING_ENTRY_CADENCE` | Optional timing for new Curator-led sets started from Chat or Talk. Supply one to eight comma-separated intervals from 30 to 180 seconds. `30,60` repeats the two intervals. Afterhours starts the opening track and fits each handoff to a verified beat grid while playback continues. |
+| `HYPHY_ENGINE_TRACK_SECONDS` | Default track span for queues that do not use the Booth cadence. Accepts 15–300 seconds and defaults to 30. |
+| `HYPHY_ENGINE_ROLLING_ENTRY_CADENCE` | Optional entry timing for new Curator-led sets from Chat or Talk. Applies until you save a Mix cadence choice in DAWT Booth controls. Supply one to eight comma-separated intervals from 30 to 180 seconds. `30,60` repeats the two intervals. The engine fits each handoff to measured cues and a verified beat grid. |
 | `HYPHY_ENGINE_CURATION_MINUTES` | Default ongoing curation allowance. Accepts 1–360 and defaults to 30. The decision and cost ceilings still apply. |
 | `HYPHY_ENGINE_PLANNER_MODEL` | Optional OpenAI text planner model override. The model must support the existing structured output and tool contracts. |
 | `HYPHY_ENGINE_PLANNER_INPUT_USD_PER_MILLION` | Required with a model override. Set the highest applicable input rate, including cache writes. |

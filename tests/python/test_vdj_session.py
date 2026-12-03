@@ -153,6 +153,26 @@ class SessionTests(unittest.TestCase):
         peer.query,peer.send = query,send
         return peer
 
+    def test_all_mix_cadences_use_bounded_native_cues_and_measured_keeps_a_longer_phrase(self):
+        from hyphy_engine.dj_settings import MIX_CADENCE_SECONDS
+
+        session,track,evidence,locator=self.padded_cue_fixture()
+        spans={}
+        for mode,seconds in MIX_CADENCE_SECONDS.items():
+            with self.subTest(mode=mode):
+                peer=self.fraction_peer(track,locator)
+                cues=session.measure_cues(peer,track,evidence,track['bpm'],seconds,timed=mode!='measured')
+                self.assertTrue(cues)
+                for cue in cues:
+                    self.assertTrue(cue['replayVerified'])
+                    self.assertLess(cue['entrySeconds'],cue['exitSeconds'])
+                    self.assertLess(cue['exitSeconds'],cue['endSeconds'])
+                    self.assertLessEqual(cue['endSeconds'],evidence['points'][0]['seconds'])
+                spans[mode]=max(cue['exitSeconds']-cue['entrySeconds'] for cue in cues)
+        self.assertAlmostEqual(spans['test-30'],30,delta=4)
+        self.assertAlmostEqual(spans['test-60'],60,delta=4)
+        self.assertGreater(spans['measured'],spans['test-60']+20)
+
     def test_quiet_padding_replays_later_cues_with_native_fraction_duration(self):
         from hyphy_engine import copilot_commands
 
@@ -974,6 +994,36 @@ class SessionTests(unittest.TestCase):
     def test_timed_grid_remeasurement_discards_reads_from_an_old_cadence(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='cue-cadence')
 
+    def test_independently_ready_timed_successor_remeasures_a_non_bar_cue_move(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='moved-cue')
+
+    def test_repeated_non_bar_cue_move_uses_another_recording(self):
+        self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='moved-cue-repeat')
+
+    def test_moved_cue_recovery_requires_unchanged_paused_recording_and_a_numeric_clock(self):
+        for reason in ('missing','wrong-deck','cadence','foreign-during-scan','missing-during-scan','seek-during-scan'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='moved-cue-'+reason)
+
+    def test_moved_cue_recovery_keeps_same_recording_seeks_before_stamping(self):
+        for reason in ('before-stamp','beat-before-stamp','before-restamp'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='moved-cue-'+reason)
+
+    def test_moved_cue_recovery_rechecks_physical_spares_before_mutation_and_adoption(self):
+        for reason in ('spare-during-scan','spare-after-preparation','spare-before-adoption','automix-during-scan'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='moved-cue-'+reason)
+
+    def test_recovered_timed_cue_keeps_same_recording_seeks_before_arm_or_adoption(self):
+        for reason in ('seek-after-preparation','seek-before-adoption','seek-during-adoption-read'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,background=True,late_background=True,
+                                  rolling_rescue='moved-cue-'+reason)
+
     def test_rolling_set_never_commits_or_dispatches_when_preload_exhausts_the_verified_outro(self):
         self.simulate_run(30,8,128,background=True,late_background=True,rolling_rescue='exhausted')
 
@@ -1170,6 +1220,12 @@ class SessionTests(unittest.TestCase):
     def test_short_eq_fade_waits_for_confirmed_frequency_controls(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq')
 
+    def test_measured_band_fade_can_release_and_pause_both_ways(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade')
+
+    def test_measured_band_fade_holds_on_a_silent_route_before_any_outgoing_cut_or_pause(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade-silent')
+
     def test_short_eq_confirms_treble_with_native_ramp_lag(self):
         self.simulate_run(30,8,128,bpms=[125]*4,control='short-eq-treble-lag')
 
@@ -1201,12 +1257,24 @@ class SessionTests(unittest.TestCase):
         for control in ('short-eq-controls','short-eq-side','short-eq-stop','short-eq-silent','short-eq-dependency-gap',
                         'short-eq-early-end','short-eq-seek','short-eq-tempo','short-eq-phase','short-eq-signal-loss',
                         'short-eq-source-loss','short-eq-endpoint-seek','short-eq-endpoint-silent',
-                        'short-eq-endpoint-delayed'):
+                        'short-eq-endpoint-quiet','short-eq-endpoint-phase','short-eq-endpoint-tempo',
+                        'short-eq-endpoint-pair-tempo','short-eq-endpoint-late-quiet','short-eq-endpoint-delayed'):
             with self.subTest(control=control):
                 self.simulate_run(30,8,128,bpms=[120]*4,control=control)
 
     def test_short_eq_endpoint_restarts_the_entire_proof_after_one_native_timeout(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-endpoint-timeout-once')
+
+    def test_short_eq_endpoint_rechecks_a_briefly_quiet_routed_meter_once(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-endpoint-recheck-transient')
+
+    def test_short_eq_endpoint_quiet_recheck_never_releases_on_uncertain_proof(self):
+        for condition in ('persistent','late','missing','stop','fader','master','spare','shared-budget',
+                          'incoming-eq','control','final-read-expired','foreign-after-roles',
+                          'final-identity-expired','final-identity-control'):
+            with self.subTest(condition=condition):
+                self.simulate_run(30,8,128,bpms=[120]*4,control=f'short-eq-endpoint-recheck-{condition}',
+                                  four=condition=='spare')
 
     def test_short_eq_endpoint_rejects_persistent_timeout_and_never_repeats_pause(self):
         for control in ('short-eq-endpoint-timeout-persistent','short-eq-endpoint-changed-after-retry',
@@ -1226,6 +1294,25 @@ class SessionTests(unittest.TestCase):
 
     def test_short_eq_rechecks_one_quiet_incoming_bass_sample_inside_its_window(self):
         self.simulate_run(30,8,128,bpms=[124]*4,control='short-eq-bass-retry-transient')
+
+    def test_short_eq_rechecks_nonzero_routed_signal_before_the_outgoing_treble_cut(self):
+        self.simulate_run(30,8,128,bpms=[124]*4,control='short-eq-routed-treble-transient')
+
+    def test_short_eq_routed_recheck_waits_for_the_owned_midrange_schedule(self):
+        self.simulate_run(30,8,128,bpms=[124]*4,control='short-eq-routed-treble-mid-delayed')
+
+    def test_short_eq_routed_recheck_holds_for_edited_or_unsettled_midrange(self):
+        for condition in ('mid-edited','mid-too-late'):
+            with self.subTest(condition=condition):
+                self.simulate_run(30,8,128,bpms=[124]*4,control=f'short-eq-routed-treble-{condition}')
+
+    def test_short_eq_routed_treble_recheck_never_cuts_on_quiet_or_changed_controls(self):
+        for case in ('persistent','cue','fader','owner','late','incoming-eq','other-playing',
+                     'outgoing-quiet','late-owner','late-identity','late-pause','stream-error','stop',
+                     'late-other-playing','late-master'):
+            with self.subTest(case=case):
+                self.simulate_run(30,8,128,bpms=[124]*4,control=f'short-eq-routed-treble-{case}',
+                                  four=case in ('other-playing','late-other-playing'))
 
     def test_short_eq_early_bass_recheck_preserves_hold_and_operator_authority(self):
         for case in ('persistent','insufficient','late','phase','silent','owner','cue','low-guard','stream-error'):
@@ -1248,6 +1335,33 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session.state['phase'],'takeover')
         self.assertIn('signal was below the verification floor',session.state['message'])
         self.assertIn('Automatic mixing is paused',session.state['message'])
+
+    def test_short_eq_takeover_reports_endpoint_evidence_without_claiming_on_air_audio(self):
+        from hyphy_engine.vdj_mixing import ShortEQEndpointUnverified
+
+        session = DJSession(threading.Lock())
+        session.update(active=True,phase='mixing')
+        session.control_lock.acquire()
+        failure = ShortEQEndpointUnverified({'status':'signal-quiet','level':.008})
+        with patch.object(session,'connect',return_value=nullcontext(Mock())):
+            session._work(Mock(side_effect=failure))
+        self.assertEqual(session.state['phase'],'takeover')
+        self.assertEqual(session.state['message'],
+                         'The incoming deck signal was below the verification floor at the short crossfade endpoint. '
+                         'Automatic mixing is paused.')
+        self.assertEqual(session.state['events'][-1]['text'],session.state['message'])
+
+    def test_short_eq_takeover_reports_unconfirmed_controls_without_attributing_an_operator_edit(self):
+        from hyphy_engine.vdj_mixing import ShortEQControlUnverified
+
+        session = DJSession(threading.Lock())
+        session.update(active=True,phase='mixing')
+        session.control_lock.acquire()
+        reason = 'The planned EQ or channel level was not confirmed before the short EQ recheck.'
+        with patch.object(session,'connect',return_value=nullcontext(Mock())):
+            session._work(Mock(side_effect=ShortEQControlUnverified(reason)))
+        self.assertEqual(session.state['phase'],'takeover')
+        self.assertEqual(session.state['message'],reason+' Automatic mixing is paused.')
 
     def test_bounded_flat_tempo_recovery_needs_a_fresh_exact_matched_pair_and_exit(self):
         for evidence in ('matched','matched-background','unmatched','changed-deck','changed-fader',
@@ -1287,6 +1401,7 @@ class SessionTests(unittest.TestCase):
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
+        band_fade = control in ('band-fade','band-fade-silent')
         overlap_failure = control in ('short-eq-stream-rejected','short-eq-stream-rejected-foreign')
         overlap_foreign = control=='short-eq-stream-rejected-foreign'
         overlap_failed = []
@@ -1295,10 +1410,20 @@ class SessionTests(unittest.TestCase):
                       if short_eq and control.startswith('short-eq-bass-retry-') else None)
         bass_retry_reads = []
         bass_retry_waits = []
+        treble_retry = (control.removeprefix('short-eq-routed-treble-')
+                        if short_eq and control.startswith('short-eq-routed-treble-') else None)
+        treble_initial = []
+        treble_probes = []
+        treble_retry_waits = []
+        mid_dispatches = []
+        endpoint_retry = (control.removeprefix('short-eq-endpoint-recheck-')
+                          if short_eq and control.startswith('short-eq-endpoint-recheck-') else None)
+        endpoint_meter_reads = []
+        deferred_worker = []
         bass_read_cutoffs = []
         first_bass_cutoffs = []
         native_deadlines = []
-        pre_fader = short_eq and (control.startswith('short-eq-prefader-') or bass_retry is not None)
+        pre_fader = band_fade or short_eq and (control.startswith('short-eq-prefader-') or bass_retry is not None)
         final_runway = short_eq and control.startswith('short-eq-final-runway-')
         late_index = 1 if control=='short-eq-final-runway-b' else 0
         final_runway_delay = []
@@ -1309,14 +1434,32 @@ class SessionTests(unittest.TestCase):
         shorter_exit = bool(rolling_rescue and rolling_rescue.startswith('shorter-exit'))
         short_exit_settle = rolling_rescue in ('shorter-exit-replaced-after-load','shorter-exit-pin-after-load')
         short_exit_adoption = rolling_rescue in ('shorter-exit-replaced-before-adoption','shorter-exit-pin-before-adoption')
-        changed_during_rescan = rolling_rescue == 'metadata-replacement-during-scan'
-        missing_during_rescan = rolling_rescue == 'metadata-missing-read'
+        seek_during_rescan = rolling_rescue == 'moved-cue-seek-during-scan'
+        changed_during_rescan = (seek_during_rescan or rolling_rescue in
+                                 ('metadata-replacement-during-scan','moved-cue-foreign-during-scan'))
+        missing_during_rescan = rolling_rescue in ('metadata-missing-read','moved-cue-missing-during-scan')
         rescan_interruptions = []
         cue_recheck = bool(rolling_rescue and rolling_rescue.startswith('cue-'))
-        metadata_recheck = cue_recheck or bool(rolling_rescue and rolling_rescue.startswith('metadata-'))
-        metadata_fallback = rolling_rescue in ('metadata-halftime','metadata-repeat','cue-repeat')
-        metadata_revoked = rolling_rescue in ('metadata-stop','metadata-finite','metadata-wrong-deck','cue-wrong-deck')
-        recovery_basis = 'native-cue-grid-changed' if cue_recheck else 'native-metadata-changed'
+        moved_cue = bool(rolling_rescue and rolling_rescue.startswith('moved-cue'))
+        cue_cadence_changed = rolling_rescue in ('cue-cadence','moved-cue-cadence')
+        measured_cue = moved_cue or cue_recheck
+        metadata_recheck = measured_cue or bool(rolling_rescue and rolling_rescue.startswith('metadata-'))
+        seek_before_stamp = rolling_rescue in ('moved-cue-before-stamp','moved-cue-beat-before-stamp','moved-cue-before-restamp')
+        seek_before_restamp = rolling_rescue == 'moved-cue-before-restamp'
+        unstamped_seek = []
+        takeover_during_scan = rolling_rescue in ('moved-cue-spare-during-scan','moved-cue-automix-during-scan')
+        prepared_seek = rolling_rescue in ('moved-cue-seek-after-preparation','moved-cue-seek-before-adoption',
+                                           'moved-cue-seek-during-adoption-read')
+        physical_takeover = takeover_during_scan or prepared_seek or rolling_rescue in (
+            'moved-cue-spare-after-preparation','moved-cue-spare-before-adoption')
+        physical_claims = []
+        final_cue_frames = []
+        metadata_fallback = seek_before_restamp or rolling_rescue in (
+            'metadata-halftime','metadata-repeat','cue-repeat','moved-cue-repeat')
+        metadata_revoked = rolling_rescue in ('metadata-stop','metadata-finite','metadata-wrong-deck','cue-wrong-deck',
+                                              'moved-cue-missing','moved-cue-wrong-deck')
+        recovery_basis = ('native-paused-cue-moved' if moved_cue else
+                          'native-cue-grid-changed' if cue_recheck else 'native-metadata-changed')
         metadata_updates = []
         metadata_declines = []
         stale_cue_read = []
@@ -1403,6 +1546,13 @@ class SessionTests(unittest.TestCase):
             if blend==8:row['technique']='short-handoff'
         review=ai_mix.validate_plan(response,report,seconds)
         plan=cue_planner.compile_plan(review,report,pool,seconds);plan['applied']=True
+        if band_fade:
+            from test_vdj_mixing import measured_recipe
+            for recipe,outgoing,incoming in zip(plan['transitions'],plan['selections'],plan['selections'][1:]):
+                profile = measured_recipe()['bandProfile']
+                profile['binding'] = {'outCueId':outgoing['id'],'inCueId':incoming['id'],
+                                      'outBeat':outgoing['exitBeat'],'inBeat':incoming['entryBeat']}
+                recipe['bandProfile'] = profile
         s.update(analysis=report,aiReview=review,executionPlan=plan)
         if overlap_failure:
             s.update(order=pool,candidates=pool)
@@ -1509,6 +1659,26 @@ class SessionTests(unittest.TestCase):
                     controls[1]['eq_low_freq']=.5
                 elif bass_retry=='stream-error':
                     decks[1]['error']=True
+            if treble_initial and not treble_retry_waits and seconds>=.12:
+                treble_retry_waits.append(now[0])
+                if treble_retry=='cue':
+                    decks[1]['beatPosition']+=1
+                elif treble_retry=='fader':
+                    cross[0]=.2
+                elif treble_retry=='owner':
+                    s.state['copilot']['command']={'id':'operator-control','action':'hold','status':'pending'}
+                elif treble_retry=='incoming-eq':
+                    controls[2]['eq_mid_freq']=.26
+                    ramps.pop('hyphy_engine_in_mid',None)
+                elif treble_retry=='other-playing':
+                    decks[2]['playing']=True
+                elif treble_retry=='outgoing-quiet':
+                    decks[0]['level']=.007
+                elif treble_retry=='stream-error':
+                    decks[1]['error']=True
+                elif treble_retry=='mid-edited':
+                    controls[2]['eq_mid_freq']=.33333334
+                    ramps.pop('hyphy_engine_in_mid',None)
         def telemetry(c,**kwargs):
             if overlap_failure and s.state['index'] >= 2:
                 s.update(rollingQueue=None)
@@ -1538,6 +1708,12 @@ class SessionTests(unittest.TestCase):
             if short_eq:
                 for deck in decks:
                     deck['phaseClock']=now[0]
+                if (treble_retry and not treble_initial and s.state['phase']=='mixing' and s.state['index']==0
+                        and kwargs.get('clock_only') and s.mixer
+                        and {'out_low','out_lead','in_low','in_lead'}<=s.mixer.done
+                        and decks[1]['beatPosition']-s.state['executionPlan']['selections'][1]['entryBeat']>=5):
+                    decks[1]['level']=.009385183453559875 if treble_retry.startswith('mid-') else .0082276
+                    treble_initial.append(now[0])
                 if control=='short-eq-gap' and s.state['phase']=='mixing' and s.state['index']==0:
                     previous = s.state['transitionControl']
                     if previous is None:
@@ -1560,12 +1736,21 @@ class SessionTests(unittest.TestCase):
                     # preserves the audio timestamp at the same verified cue.
                     beat = deck['beatPosition'] - deck.get('gridFixtureOffset',0)
                     deck.update(position=beat*60/155,controls={})
-            if rolling_rescue=='cue-cadence' and len(stale_cue_read)==1 and kwargs.get('clock_only'):
+            if cue_cadence_changed and len(stale_cue_read)==1 and kwargs.get('clock_only'):
                 s.update(entryCadenceRevision='new-cadence')
                 native = copy.deepcopy(decks)
                 native[0]['id'] = '3'
                 stale_cue_read.append('returned')
                 return {'decks':native,'crossfader':cross[0],'sampledAt':now[0]}
+            if (rolling_rescue in ('moved-cue-spare-before-adoption','moved-cue-seek-before-adoption',
+                                  'moved-cue-seek-during-adoption-read') and not final_cue_frames
+                    and len(loads)==4 and s.mixer and (s.mixer.outgoing,s.mixer.incoming)==(2,1)
+                    and (s.state.get('queuedUpdate') or {}).get('status')=='ready'):
+                final_cue_frames.append(True)
+                if rolling_rescue=='moved-cue-seek-before-adoption':
+                    seek_prepared_cue(1)
+                elif rolling_rescue=='moved-cue-spare-before-adoption':
+                    physical_claims.append(len(sent))
             if (ready_priority and s.state['index']==1 and ('2',1) not in loads
                     and (s.state.get('queuedUpdate') or {}).get('status') == 'ready'):
                 clock_only = kwargs.get('clock_only', False)
@@ -1580,6 +1765,13 @@ class SessionTests(unittest.TestCase):
                 elif rolling_rescue=='shorter-exit-pinned':
                     s.update(setPins=['2'])
             t={'decks':copy.deepcopy(decks[:4 if four else 2]),'crossfader':cross[0],'sampledAt':now[0]}
+            if band_fade:
+                for deck in t['decks']:
+                    beat = deck['beatPosition']
+                    deck.update(phaseClock=now[0],phase=beat%1,barPhase=(beat%4)/4)
+                    if (control=='band-fade-silent' and s.state['phase']=='mixing'
+                            and deck['deck']==s.mixer.incoming):
+                        deck['level'] = 0
             s.update(telemetry=t);reads.append(now[0])
             if tail and s.state['index']==1 and s.state['phase']=='playing' and s.state['fadeBeats']==0:
                 current = decks[1]
@@ -1700,11 +1892,11 @@ class SessionTests(unittest.TestCase):
                 raise TrackMetadataChanged({**track,'camelot':'1A'})
             rescue_load = rolling_rescue and not changed_preload and track['id']=='2' and s.state['index']==1
             if rescue_load:
-                if ordinary_metadata:
-                    self.assertEqual(keep_loaded, bool(metadata_updates))
+                if ordinary_metadata or moved_cue:
+                    self.assertEqual(keep_loaded, bool(metadata_updates) and not cue_cadence_changed)
                 self.assertEqual([row['id'] for row in s.state['order']], ['0','1'])
                 self.assertEqual(s.state['queuedUpdate']['status'], 'ready')
-                if rolling_rescue=='cue-cadence' and len(stale_cue_read)==2:
+                if cue_cadence_changed and len(stale_cue_read)==2:
                     self.assertEqual(s.state['queuedUpdate']['id'], stale_cue_read[0])
                     self.assertNotIn('metadataRecheckId', s.state['queuedUpdate'])
                     stale_cue_read.append('kept')
@@ -1729,8 +1921,42 @@ class SessionTests(unittest.TestCase):
                 decks[deck-1]['error'] = False
             if metadata_recheck and rescue_load and len(metadata_updates)<(2 if metadata_fallback and rolling_rescue!='metadata-halftime' else 1):
                 from hyphy_engine.vdj_session import CueGridOriginChanged, TrackMetadataChanged
-                checked_bpm = 155 if cue_recheck else 77.1 if rolling_rescue=='metadata-halftime' else 146 if metadata_updates else 150
+                checked_bpm = 155 if measured_cue else 77.1 if rolling_rescue=='metadata-halftime' else 146 if metadata_updates else 150
                 metadata_updates.append({**track,'bpm':checked_bpm,'engineChecked':True})
+                if moved_cue:
+                    from hyphy_engine.vdj_session import PausedCueMoved
+                    read = s.read
+                    paused = decks[deck-1]
+                    paused['beatPosition'] = cue['entryBeat'] + .8
+                    paused['position'] = cue['entrySeconds'] + .29
+                    paused['gridFixtureOffset'] = paused['beatPosition'] - paused['position']*155/60
+
+                    def misaligned(peer, field, native_deck=None, argument=None):
+                        if field == 'beat_position':
+                            return paused['beatPosition']
+                        if field == 'position_ms':
+                            if rolling_rescue == 'moved-cue-missing':
+                                return None
+                            if rolling_rescue == 'moved-cue-wrong-deck':
+                                decks[deck-1]['id']='3'
+                            return paused['position'] * 1000
+                        return read(peer,field,native_deck,argument)
+
+                    with (patch.object(s,'analyze_deck',return_value=metadata_updates[-1]),
+                          patch.object(s,'execute'),patch.object(s,'read',side_effect=misaligned)):
+                        if cue_cadence_changed:
+                            stale_cue_read.append(s.state['queuedUpdate']['id'])
+                        try:
+                            return DJSession.prepare_deck(s,c,track,deck,target,cue={**cue,'seekCalibration':None})
+                        except PausedCueMoved:
+                            if seek_before_stamp and (len(metadata_updates)==2 if seek_before_restamp else True):
+                                paused['beatPosition'] += 24
+                                if rolling_rescue == 'moved-cue-beat-before-stamp':
+                                    paused['gridFixtureOffset'] += 24
+                                else:
+                                    paused['position'] += 24*60/155
+                                unstamped_seek.append((len(sent),paused['beatPosition'],paused['position']))
+                            raise
                 if rolling_rescue=='metadata-stop':
                     s.stop(expected={'sessionId':s.state['id'],'startedAt':s.state['startedAt']})
                 elif rolling_rescue=='metadata-finite':
@@ -1756,6 +1982,17 @@ class SessionTests(unittest.TestCase):
             if rolling_rescue=='grid' and rescue_load:
                 from hyphy_engine.vdj_session import CueGridOriginChanged
                 raise CueGridOriginChanged(track, 8)
+            if rolling_rescue=='moved-cue-spare-after-preparation' and rescue_load and keep_loaded:
+                physical_claims.append(len(sent))
+            if rolling_rescue=='moved-cue-seek-after-preparation' and rescue_load and keep_loaded:
+                seek_prepared_cue(deck)
+
+        def seek_prepared_cue(deck):
+            paused = decks[deck-1]
+            paused['beatPosition'] += 24
+            paused['position'] = (paused['beatPosition']-paused.get('gridFixtureOffset',0))*60/155
+            physical_claims.append(len(sent))
+
         def send(c,script):
             sent.append((script,now[0],copy.deepcopy(decks)))
             if script=='crossfader 0%':cross[0]=0
@@ -1780,10 +2017,16 @@ class SessionTests(unittest.TestCase):
             elif script.endswith(' play_sync'):
                 incoming=int(script.split()[1]);sync_sources.append((incoming,master[0]))
                 decks[incoming-1].update(playing=True,bpm=decks[master[0]-1]['bpm'])
+                if band_fade:
+                    target, reference = decks[incoming-1], decks[master[0]-1]
+                    delta = (reference['beatPosition']-target['beatPosition']+.5)%1-.5
+                    target['beatPosition'] += delta
                 if uncertain_play:
                     from hyphy_engine.dj_bridge import BridgeDeadlineReached
                     raise BridgeDeadlineReached('Response lost after Play.')
             elif script.endswith(' pause'):
+                if endpoint_retry=='foreign-after-roles' and script=='deck 1 pause' and decks[0]['id']=='3':
+                    self.fail('Outgoing Pause targeted the replacement recording.')
                 if control=='short-eq-endpoint-pause-ignored' and s.state['phase']=='mixing':
                     return
                 for command in script.split(' & '):
@@ -1804,6 +2047,10 @@ class SessionTests(unittest.TestCase):
                 lag = 0
                 if name=='hyphy_engine_out_high':
                     lag = {'short-eq-treble-lag':.18,'short-eq-treble-unsettled':2}.get(control,0)
+                if name=='hyphy_engine_in_mid' and treble_retry and treble_retry.startswith('mid-') and s.state['index']==0:
+                    self.assertEqual(beats,'1')
+                    sleep(.425 if treble_retry=='mid-too-late' else .18)
+                    mid_dispatches.append(now[0])
                 ramps[name]=(now[0]+lag,int(deck),key,float(a),float(b),int(beats)*60/decks[int(deck)-1]['bpm'])
             elif 'repeat_stop ' in script:
                 for command in script.split(' & '):
@@ -1815,7 +2062,14 @@ class SessionTests(unittest.TestCase):
                     head,amount=command.rsplit(' ',1);_,deck,key=head.split(maxsplit=2)
                     controls[int(deck)][key]=float(amount.rstrip('%'))/100
         def query(c,script,kind=None):
-            if script=='get_decks':return len(decks)
+            if script=='get_decks':
+                if rolling_rescue=='moved-cue-seek-during-adoption-read' and final_cue_frames and not physical_claims:
+                    seek_prepared_cue(1)
+                return 4 if physical_takeover else len(decks)
+            if script=='automix' and moved_cue:
+                return bool(physical_claims) and rolling_rescue=='moved-cue-automix-during-scan'
+            if script in ('deck 3 play','deck 4 play') and physical_takeover:
+                return script=='deck 3 play' and bool(physical_claims) and 'spare' in rolling_rescue
             if script=='crossfader':
                 if (control=='short-eq-early-end' and s.handoff and s.handoff.short_fade
                         and s.handoff.short_fade['phase']=='finishing'):
@@ -1825,7 +2079,10 @@ class SessionTests(unittest.TestCase):
             if script=='pitch_lock':return flat_drift=='linked' and len(flat_observations)>1
             if script in ('fake_eq','fake_mixer'):return False
             _,deck,key=script.split(maxsplit=2);deck=int(deck)
-            if key=='masterdeck':return master[0]==deck
+            if key=='masterdeck':
+                if endpoint_retry=='foreign-after-roles' and deck==2 and len(endpoint_meter_reads)==2:
+                    decks[0]['id']='3'
+                return master[0]==deck
             if key.startswith('cross_assign'):
                 return deck not in changed_assignments and key==("cross_assign 'left'" if deck%2 else "cross_assign 'right'")
             if key.startswith('has_stems'):
@@ -1833,13 +2090,66 @@ class SessionTests(unittest.TestCase):
                             (control=='stems-drop' and s.state['index']==0 and deck==2
                              and decks[0]['beatPosition']>=mix_at-9))
             if key=='get_beatpos':return decks[deck-1]['beatPosition']
+            if key=='get_time elapsed absolute' and moved_cue:return decks[deck-1]['position']*1000
             if key=='get_beat_bar':
                 if control=='short-eq-prefader-intro' and s.state['phase']=='mixing':
                     position = now[0]*2+.01  # This peer's synced deck phase advances with its shared clock.
                     sleep(.01)
                     return (position%1)/4
                 return decks[deck-1]['phase']/4
-            if key=='get_vu_meter':return decks[deck-1]['level']
+            if key=='get_vu_meter':
+                if endpoint_retry and deck==2 and endpoint_attempts and s.state['index']==0:
+                    endpoint_meter_reads.append(now[0])
+                    if len(endpoint_meter_reads)==1 or endpoint_retry=='persistent':
+                        return .003955803345888853
+                    if endpoint_retry=='late':
+                        sleep(.8)
+                    elif endpoint_retry=='missing':
+                        from hyphy_engine.playback import PlaybackReadTimeout
+                        raise PlaybackReadTimeout('The recheck returned no meter response.')
+                    elif endpoint_retry=='fader':
+                        cross[0]=.6
+                    elif endpoint_retry=='master':
+                        master[0]=2
+                    elif endpoint_retry=='spare':
+                        decks[2]['playing']=True
+                    elif endpoint_retry=='incoming-eq':
+                        controls[2]['eq_mid_freq']=.2
+                    elif endpoint_retry=='control':
+                        s.state['copilot']['command']={'id':'operator','action':'hold','status':'pending'}
+                    elif endpoint_retry=='stop':
+                        stopper = threading.Thread(target=s.stop,daemon=True)
+                        stopper.start()
+                        stopper.join(.5)
+                        self.assertFalse(stopper.is_alive(),'Read-only endpoint proof blocked Stop.')
+                    return .043
+                if control=='short-eq-endpoint-late-quiet' and deck==2 and endpoint_attempts:
+                    sleep(.3)
+                    return .008
+                if (deck==2 and treble_retry_waits and not treble_probes and 'out_high' not in s.mixer.done):
+                    treble_probes.append(now[0])
+                    if treble_retry=='late':
+                        sleep(.65)
+                    elif treble_retry=='late-owner':
+                        s.state['copilot']['command']={'id':'operator-control','action':'hold','status':'pending'}
+                    elif treble_retry=='late-identity':
+                        decks[1]['id']='3'
+                    elif treble_retry=='late-pause':
+                        decks[1]['playing']=False
+                    elif treble_retry=='late-other-playing':
+                        decks[1]['level']=.04
+                        decks[2]['playing']=True
+                    elif treble_retry=='late-master':
+                        decks[1]['level']=.04
+                        master[0]=2
+                    elif treble_retry=='stop':
+                        stopper = threading.Thread(target=s.stop,daemon=True)
+                        stopper.start()
+                        stopper.join(.5)
+                        self.assertFalse(stopper.is_alive(),'Read-only proof blocked the user Stop.')
+                    elif treble_retry in ('transient','mid-delayed','mid-edited','mid-too-late'):
+                        decks[1]['level']=.04
+                return decks[deck-1]['level']
             if key=='get_level_peak':return source_levels.get(deck,decks[deck-1]['level'])
             if key=='get_level':
                 pre_fader_reads.append((deck,decks[deck-1]['level']))
@@ -1873,7 +2183,8 @@ class SessionTests(unittest.TestCase):
                 from hyphy_engine.playback import PlaybackReadTimeout
                 endpoint_attempts.append(now[0])
                 if (control=='short-eq-endpoint-timeout-persistent' or
-                        control in ('short-eq-endpoint-timeout-once','short-eq-endpoint-changed-after-retry')
+                        control in ('short-eq-endpoint-timeout-once','short-eq-endpoint-changed-after-retry',
+                                    'short-eq-endpoint-recheck-shared-budget')
                         and len(endpoint_attempts)==1):
                     sleep(.14)
                     raise PlaybackReadTimeout('Fixture lost a native endpoint identity response.')
@@ -1881,14 +2192,27 @@ class SessionTests(unittest.TestCase):
                     sleep(.3)
                 elif control in ('short-eq-endpoint-seek','short-eq-endpoint-changed-after-retry'):
                     decks[1]['beatPosition']+=1
-                elif control=='short-eq-endpoint-silent':
-                    decks[1]['level']=0
+                elif control in ('short-eq-endpoint-silent','short-eq-endpoint-quiet'):
+                    decks[1]['level']=0 if control.endswith('silent') else .008
+                elif control=='short-eq-endpoint-phase':
+                    decks[1]['phase']=.4
+                elif control=='short-eq-endpoint-tempo':
+                    decks[1]['bpm']=120.5
+                elif control=='short-eq-endpoint-pair-tempo':
+                    decks[0]['bpm'],decks[1]['bpm']=119.9,120.1
                 elif control=='short-eq-endpoint-outgoing-changed' and len(endpoint_attempts)==2:
                     decks[0]['id']='3'
                 elif control=='short-eq-endpoint-identity-expired' and len(endpoint_attempts)==2:
                     sleep(.75)
                 elif control=='short-eq-endpoint-pause-receipt-expired' and len(endpoint_attempts)==3:
                     sleep(.35)
+                elif endpoint_retry=='final-read-expired' and len(endpoint_meter_reads)==2 and len(endpoint_attempts)==4:
+                    sleep(.3)
+                    raise PlaybackReadTimeout('The final read-only endpoint guard did not respond.')
+                elif len(endpoint_attempts)==5 and endpoint_retry=='final-identity-expired':
+                    sleep(.3)
+                elif len(endpoint_attempts)==5 and endpoint_retry=='final-identity-control':
+                    s.state['copilot']['command']={'id':'operator','action':'hold','status':'pending'}
             if key=='get_bpm':return decks[deck-1]['bpm']
             if key=='loaded':return decks[deck-1]['loaded']
             if key=='deck_has_error':return decks[deck-1].get('error',False)
@@ -1918,8 +2242,11 @@ class SessionTests(unittest.TestCase):
                 if metadata_recheck or shorter_exit:
                     wanted = {track['id'] for track in tracks}
                     self.result = [row for row in self.result if row['id'] in wanted]
-                    if metadata_updates and not cue_recheck and '2' in wanted:
+                    if metadata_updates and not measured_cue and '2' in wanted:
                         self.result[0].update(bpm=150)
+                    if moved_cue and (session.state['queuedUpdate'] or {}).get('metadataRecheckId')=='2':
+                        from hyphy_engine.preparation_pool import fresh_queue_recording_ids
+                        self.assert_fresh = fresh_queue_recording_ids(session.state['queuedUpdate']) == {'2'}
                 if rolling_rescue == 'missing-end':
                     self.track_id = tracks[0]['id']
                     self.result = [row for row in self.result if row['id'] == self.track_id]
@@ -1927,13 +2254,18 @@ class SessionTests(unittest.TestCase):
                 self.cache.pop(track_id,None)
             def step(self,c,slack):
                 current = s.state.get('queuedUpdate') or {}
+                if takeover_during_scan and current.get('metadataRecheckId')=='2' and not physical_claims:
+                    physical_claims.append(len(sent))
                 if ((changed_during_rescan or missing_during_rescan) and not rescan_interruptions
                         and current.get('metadataRecheckId')=='2' and self.revision==current['id']):
                     self.assert_was_remeasuring = current['status']=='analyzing'
                     self.commands_at_interruption = len(sent)
                     rescan_interruptions.append(self.revision)
                     if changed_during_rescan:
-                        decks[0].update(id='operator-cue',title='Operator cue')
+                        if seek_during_rescan:
+                            decks[0]['beatPosition'] += 12
+                        else:
+                            decks[0].update(id='operator-cue',title='Operator cue')
                         telemetry(c, clock_only=True)
                         return
                     saved = s.state['telemetry']
@@ -1956,6 +2288,11 @@ class SessionTests(unittest.TestCase):
         from hyphy_engine.background_analysis import BackgroundAnalysis
         def launch(fn,phase):
             s.update(active=True)
+            if treble_retry=='stop' or endpoint_retry=='stop':
+                # Real Start returns before the worker enters the probe, which
+                # leaves the state lock available to concurrent Stop.
+                deferred_worker.append(fn)
+                return
             if second_arm_change or arm_expiry or uncertain_play or tail or rolling_rescue not in (None,'exhausted','revoked-scope'):
                 s.control_lock.acquire()
                 with patch.object(s,'connect',return_value=nullcontext(Peer())):
@@ -2289,6 +2626,12 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual([row['id'] for row in result['order']], ['0','1'])
                 self.assertIsNone(result['lastQueueApplication'])
                 self.assertEqual(result['queuedUpdate']['status'], 'blocked')
+                diagnostic, = [event['foregroundPreparation'] for event in result['events']
+                               if event.get('stage')=='rolling-foreground-not-adopted']
+                self.assertEqual(diagnostic['queueRevision'],result['queuedUpdate']['id'])
+                self.assertEqual(diagnostic['stagesMs']['incomingSetup'],10_000)
+                self.assertNotIn('queueAdoption',diagnostic['stagesMs'])
+                self.assertGreaterEqual(diagnostic['totalMs'],10_000)
                 self.assertEqual(sync_sources, [(2,1)])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')], ['deck 1 pause'])
                 self.assertTrue(decks[1]['playing'])
@@ -2504,7 +2847,7 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual([decks[int(command.split()[1])-1]['id'] for command,_,decks in sent
                                   if command.endswith(' play_sync')],['1','2','3'])
                 return
-            elif short_eq and bass_retry!='transient' and control not in ('short-eq','short-eq-treble-lag','short-eq-treble-unsettled',
+            elif short_eq and bass_retry!='transient' and treble_retry not in ('transient','mid-delayed') and endpoint_retry!='transient' and control not in ('short-eq','short-eq-treble-lag','short-eq-treble-unsettled',
                                                'short-eq-treble-expired','short-eq-endpoint-timeout-once','short-eq-prefader-intro',
                                                'short-eq-final-runway-a','short-eq-final-runway-b'):
                 from hyphy_engine.playback import PlaybackError
@@ -2516,11 +2859,29 @@ class SessionTests(unittest.TestCase):
                           'short-eq-seek':'playhead or tempo moved','short-eq-tempo':'playhead or tempo moved',
                           'short-eq-phase':'Incoming signal or phase changed','short-eq-signal-loss':'Incoming signal or phase changed',
                           'short-eq-source-loss':'Incoming signal or phase changed',
-                          'short-eq-endpoint-seek':'playhead or tempo moved at the short crossfade endpoint',
-                          'short-eq-endpoint-silent':'Incoming signal or phase changed at the short crossfade endpoint',
+                          'short-eq-endpoint-seek':'playhead moved outside the verified range at the short crossfade endpoint',
+                          'short-eq-endpoint-silent':'signal was below the verification floor at the short crossfade endpoint',
+                          'short-eq-endpoint-quiet':'signal was below the verification floor at the short crossfade endpoint',
+                          'short-eq-endpoint-phase':'synchronized phase could not be confirmed at the short crossfade endpoint',
+                          'short-eq-endpoint-tempo':'tempo did not match the verified blend at the short crossfade endpoint',
+                          'short-eq-endpoint-pair-tempo':'tempo did not match the verified blend at the short crossfade endpoint',
+                          'short-eq-endpoint-late-quiet':'Verification did not finish in time at the short crossfade endpoint',
+                          'short-eq-endpoint-recheck-persistent':'signal was below the verification floor at the short crossfade endpoint',
+                          'short-eq-endpoint-recheck-late':'endpoint readback timed out during playback',
+                          'short-eq-endpoint-recheck-missing':'endpoint readback timed out during playback',
+                          'short-eq-endpoint-recheck-fader':'crossfader moved at the short crossfade endpoint',
+                          'short-eq-endpoint-recheck-master':'master deck changed',
+                          'short-eq-endpoint-recheck-spare':'playing pair or crossfader changed',
+                          'short-eq-endpoint-recheck-shared-budget':'signal was below the verification floor at the short crossfade endpoint',
+                          'short-eq-endpoint-recheck-incoming-eq':'Incoming EQ/level endpoint was not confirmed',
+                          'short-eq-endpoint-recheck-control':'endpoint recheck lost its playback authority',
+                          'short-eq-endpoint-recheck-final-read-expired':'endpoint recheck expired. No outgoing Pause was sent.',
+                          'short-eq-endpoint-recheck-foreign-after-roles':'The outgoing recording changed. No Pause was sent.',
+                          'short-eq-endpoint-recheck-final-identity-expired':'The short crossfade endpoint proof expired. No outgoing Pause was sent.',
+                          'short-eq-endpoint-recheck-final-identity-control':'endpoint recheck lost its playback authority',
                           'short-eq-endpoint-delayed':'endpoint readback timed out during playback',
                           'short-eq-endpoint-timeout-persistent':'endpoint readback timed out during playback',
-                          'short-eq-endpoint-changed-after-retry':'playhead or tempo moved at the short crossfade endpoint',
+                          'short-eq-endpoint-changed-after-retry':'playhead moved outside the verified range at the short crossfade endpoint',
                           'short-eq-endpoint-pause-unconfirmed':'No repeat Pause was sent',
                           'short-eq-endpoint-pause-ignored':'Outgoing deck did not pause',
                           'short-eq-endpoint-outgoing-changed':'The outgoing recording changed',
@@ -2543,9 +2904,28 @@ class SessionTests(unittest.TestCase):
                           'short-eq-bass-retry-low-guard':'Outgoing bass was not confirmed down',
                           'short-eq-bass-retry-low-timeout':'Outgoing bass read reached its native deadline',
                           'short-eq-bass-retry-low-late':'in_low missed its timing window',
-                          'short-eq-bass-retry-stream-error':'A playing deck reported an error'}
-                with self.assertRaisesRegex(Cancelled if control=='short-eq-stop' else PlaybackError,errors.get(control,'')):
+                          'short-eq-bass-retry-stream-error':'A playing deck reported an error',
+                          'short-eq-routed-treble-persistent':'signal was below',
+                          'short-eq-routed-treble-cue':'playhead or tempo moved',
+                          'short-eq-routed-treble-fader':'playing pair or crossfader changed',
+                          'short-eq-routed-treble-owner':'lost its playback authority',
+                          'short-eq-routed-treble-late':'missed its timing window',
+                          'short-eq-routed-treble-incoming-eq':'planned EQ or channel level was not confirmed',
+                          'short-eq-routed-treble-other-playing':'playing pair or crossfader changed',
+                          'short-eq-routed-treble-outgoing-quiet':'Outgoing signal could not be confirmed',
+                          'short-eq-routed-treble-late-owner':'lost its playback authority',
+                          'short-eq-routed-treble-late-identity':'playing pair or crossfader changed',
+                          'short-eq-routed-treble-late-pause':'playing pair or crossfader changed|playhead or tempo moved',
+                          'short-eq-routed-treble-stream-error':'A playing deck reported an error',
+                          'short-eq-routed-treble-late-other-playing':'playing pair or crossfader changed',
+                          'short-eq-routed-treble-late-master':'playing pair or crossfader changed',
+                          'short-eq-routed-treble-mid-edited':'planned EQ or channel level was not confirmed before the short EQ recheck',
+                          'short-eq-routed-treble-mid-too-late':'signal was below the verification floor'}
+                with self.assertRaisesRegex(Cancelled if control=='short-eq-stop' or treble_retry=='stop' or endpoint_retry=='stop'
+                                            else PlaybackError,errors.get(control,'')):
                     s.start(entry_cadence=[30,60])
+                    if deferred_worker:
+                        deferred_worker[0](Peer())
                 self.assertEqual(sync_sources,[(2,1)])
                 final_sent = control=='short-eq-early-end' or control.startswith('short-eq-endpoint-')
                 if not final_sent:
@@ -2554,7 +2934,7 @@ class SessionTests(unittest.TestCase):
                 paused = pause_ambiguous or control in ('short-eq-endpoint-loaded-after-pause',
                                                         'short-eq-endpoint-pause-receipt-expired')
                 self.assertEqual(decks[0]['playing'],not paused)
-                self.assertTrue(decks[1]['playing'])
+                self.assertEqual(decks[1]['playing'],treble_retry!='late-pause')
                 if control=='short-eq-gap':
                     self.assertAlmostEqual(cross[0],.4)
                     self.assertEqual(controls[1]['eq_low_freq'],.5)
@@ -2581,6 +2961,27 @@ class SessionTests(unittest.TestCase):
                         self.assertEqual([proof[turn]['level'] for turn in ('first','retry')],[.007,.007])
                     elif no_wait:
                         self.assertNotIn('incomingBassRetry',receipt['shortFade'])
+                elif treble_retry:
+                    self.assertEqual(len(treble_initial),1)
+                    self.assertEqual(len(treble_retry_waits),0 if treble_retry=='mid-too-late' else 1)
+                    self.assertEqual(len(treble_probes),int(treble_retry in ('persistent','late','cue','incoming-eq',
+                                                                         'late-owner','late-identity','late-pause','stop',
+                                                                         'late-other-playing','late-master','mid-edited')))
+                    self.assertFalse(any("'hyphy_engine_out_high'" in cmd for cmd,_,_ in sent))
+                    if treble_retry=='mid-too-late':
+                        stage = s.state['activeHandoff']['shortFade']
+                        self.assertNotIn('outgoingTrebleSignalRetry',stage)
+                        self.assertEqual(stage['inputProof']['status'],'signal-quiet')
+                    elif treble_retry!='stop':
+                        proof = s.state['activeHandoff']['shortFade']['outgoingTrebleSignalRetry']
+                        self.assertEqual(proof['first']['level'],
+                                         .009385183453559875 if treble_retry=='mid-edited' else .0082276)
+                        if treble_retry=='persistent':
+                            self.assertEqual(proof['retry']['status'],'signal-quiet')
+                        elif treble_retry=='mid-edited':
+                            self.assertEqual(proof['controlReadback']['incoming']['eq_mid_freq'],.33333334)
+                            self.assertTrue(proof['controlReadbackWithinWindow'])
+                            self.assertNotIn('retry',proof)
                 elif pre_fader or control=='short-eq-silent':
                     self.assertEqual(s.state['activeHandoff']['steps'],[])
                     proof = s.state['activeHandoff']['shortFade']['inputProof']
@@ -2607,9 +3008,53 @@ class SessionTests(unittest.TestCase):
                                'short-eq-endpoint-changed-after-retry'):
                     self.assertEqual(len(endpoint_attempts),2)
                     self.assertEqual(s.state['activeHandoff']['shortFade']['endpointReadRetries'],1)
-                elif control in ('short-eq-endpoint-seek','short-eq-endpoint-silent'):
-                    self.assertEqual(len(endpoint_attempts),1)
-                    self.assertEqual(s.state['activeHandoff']['shortFade']['endpointReadRetries'],0)
+                elif endpoint_retry:
+                    self.assertEqual(len(endpoint_meter_reads),1 if endpoint_retry=='shared-budget' else 2)
+                    if endpoint_retry=='foreign-after-roles':
+                        self.assertEqual(decks[0]['id'],'3')
+                        self.assertFalse(any('deck 1 pause' in cmd for cmd,_,_ in sent))
+                    if endpoint_retry!='stop':
+                        stage = s.state['activeHandoff']['shortFade']
+                        self.assertEqual(stage['endpointReadRetries'],1)
+                        self.assertNotIn('endpointSignalProof',stage)
+                        if endpoint_retry=='shared-budget':
+                            self.assertNotIn('endpointSignalRetry',stage)
+                        else:
+                            self.assertEqual(stage['endpointSignalRetry']['first']['level'],.003955803345888853)
+                        if endpoint_retry=='persistent':
+                            self.assertEqual(stage['endpointFailureProof']['level'],.003955803345888853)
+                elif control in ('short-eq-endpoint-seek','short-eq-endpoint-silent','short-eq-endpoint-quiet',
+                                 'short-eq-endpoint-phase','short-eq-endpoint-tempo','short-eq-endpoint-pair-tempo',
+                                 'short-eq-endpoint-late-quiet'):
+                    rechecked = control=='short-eq-endpoint-quiet'
+                    self.assertEqual(len(endpoint_attempts),3 if rechecked else 1)
+                    stage = s.state['activeHandoff']['shortFade']
+                    self.assertEqual(stage['endpointReadRetries'],int(rechecked))
+                    self.assertNotIn('endpointSignalProof',stage)
+                    self.assertGreaterEqual(stage['incomingSignalProof']['level'],.01)
+                    proof = stage['endpointFailureProof']
+                    if control.endswith('late-quiet'):
+                        self.assertEqual(proof['status'],'timing-unverified')
+                        self.assertEqual(proof['lateObservation']['meter'],'signal_level')
+                        self.assertEqual(proof['lateObservation']['level'],.008)
+                    elif control.endswith(('silent','quiet','phase','pair-tempo')):
+                        self.assertEqual(proof['meter'],'signal_level')
+                        self.assertEqual(proof['level'],
+                                         0 if control.endswith('silent') else .008 if control.endswith('quiet') else .2)
+                        self.assertTrue(proof['playingPair'])
+                        self.assertEqual(proof['status'],
+                                         'phase-unverified' if control.endswith('phase') else
+                                         'tempo-unverified' if control.endswith('pair-tempo') else 'signal-quiet')
+                    else:
+                        self.assertEqual(proof['status'],
+                                         'tempo-unverified' if control.endswith('tempo') else 'playhead-unverified')
+                        self.assertNotIn('level',proof)
+                        self.assertEqual(proof['clock']['deck'],2)
+                        self.assertEqual(proof['clock']['previousBpm'],120)
+                        self.assertGreater(abs(proof['clock']['observedBpm']-120)
+                                           if control.endswith('tempo') else
+                                           abs(proof['clock']['observedAdvanceBeats']-proof['clock']['expectedAdvanceBeats']),
+                                           .15 if control.endswith('tempo') else .30)
                 elif control in ('short-eq-endpoint-pause-unconfirmed','short-eq-endpoint-outgoing-changed',
                                  'short-eq-endpoint-identity-expired'):
                     self.assertEqual(len(endpoint_attempts),2)  # Endpoint proof plus pre-Pause identity.
@@ -2661,6 +3106,8 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(mix['timing']['mixAtBeat'],384)
                     self.assertEqual(mix['timing']['fadeBeats'],8)
                     self.assertEqual(mix['timing']['requestedEntryInterval'],60)
+                    self.assertEqual(restores[0]['requestedEntryInterval'],60)
+                    self.assertGreaterEqual(restores[0]['mixAtBeat']-restores[0]['observedBeat'],8)
                 else:
                     self.assertEqual(restores,[])
                     self.assertEqual(loads,[('0',1),('1',2)]+([('2',1)] if short_exit_settle or short_exit_adoption else []))
@@ -2682,6 +3129,32 @@ class SessionTests(unittest.TestCase):
             elif metadata_recheck:
                 s.start(rolling_queue=True,entry_cadence=None if ordinary_metadata else [30,60])
                 state=s.snapshot()
+                if seek_before_stamp:
+                    (cut,beat,position), = unstamped_seek
+                    self.assertEqual(len(scan_jobs),1+seek_before_restamp,state['message'])
+                    self.assertEqual(state['phase'],'takeover')
+                    self.assertEqual([row['id'] for row in state['order']],['0','1'])
+                    self.assertEqual((decks[0]['id'],decks[0]['beatPosition'],decks[0]['position']),('2',beat,position))
+                    self.assertTrue(decks[1]['playing'])
+                    self.assertEqual(sync_sources,[(2,1)])
+                    self.assertTrue(all('repeat_stop' in command for command,_,_ in sent[cut:]), sent[cut:])
+                    self.assertEqual(sum(event.get('basis')==recovery_basis for event in state['events']),int(seek_before_restamp))
+                    self.assertFalse(metadata_declines)
+                    return
+                if physical_takeover:
+                    cut, = physical_claims
+                    self.assertEqual(len(scan_jobs),2,state['message'])
+                    self.assertEqual(state['phase'],'takeover')
+                    self.assertEqual([row['id'] for row in state['order']],['0','1'])
+                    self.assertEqual(sync_sources,[(2,1)])
+                    self.assertTrue(decks[1]['playing'])
+                    self.assertEqual(len(loads),3 if takeover_during_scan else 4)
+                    self.assertTrue(all('repeat_stop' in command for command,_,_ in sent[cut:]), sent[cut:])
+                    if prepared_seek:
+                        self.assertIn('cue',state['message'].lower())
+                        self.assertEqual(decks[0]['id'],'2')
+                        self.assertGreater(decks[0]['beatPosition'],80)
+                    return
                 if changed_during_rescan:
                     self.assertEqual(len(scan_jobs),2,state['message'])
                     self.assertEqual(rescan_interruptions,[scan_jobs[1].revision])
@@ -2691,7 +3164,7 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual([row['id'] for row in state['order']],['0','1'])
                     after = sent[scan_jobs[1].commands_at_interruption:]
                     self.assertTrue(all('repeat_stop' in cmd for cmd,_,_ in after), after)
-                    self.assertEqual(decks[0]['id'],'operator-cue')
+                    self.assertEqual(decks[0]['id'],'2' if seek_during_rescan else 'operator-cue')
                     self.assertTrue(decks[1]['playing'])
                     self.assertEqual(loads,[('0',1),('1',2),('2',1)])
                     self.assertTrue(any('Your recording was kept' in event.get('reason','')
@@ -2707,9 +3180,10 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(loads,[('0',1),('1',2),('2',1)])
                     self.assertFalse(any(event.get('basis')==recovery_basis for event in terminal['events']))
                     expected_phase = {'metadata-stop':'stopped','metadata-finite':'completed',
-                                      'metadata-wrong-deck':'error','cue-wrong-deck':'takeover'}
+                                      'metadata-wrong-deck':'error','cue-wrong-deck':'takeover',
+                                      'moved-cue-missing':'error','moved-cue-wrong-deck':'error'}
                     self.assertEqual(terminal['phase'], expected_phase[rolling_rescue])
-                    self.assertEqual(decks[1]['playing'],rolling_rescue.endswith('wrong-deck'))
+                    self.assertEqual(decks[1]['playing'],rolling_rescue.endswith('wrong-deck') or moved_cue)
                     if rolling_rescue=='metadata-stop':
                         self.assertEqual(terminal['scopedStop']['status'],'paused')
                     elif rolling_rescue=='metadata-wrong-deck':
@@ -2722,10 +3196,10 @@ class SessionTests(unittest.TestCase):
                     return
                 next_id = '3' if metadata_fallback else '2'
                 retried = rolling_rescue!='metadata-halftime'
-                rescanned = retried and rolling_rescue!='cue-cadence'
+                rescanned = retried and not cue_cadence_changed
                 self.assertEqual(len(scan_jobs),1+int(rescanned)+int(metadata_fallback),state['message'])
                 self.assertEqual([row['id'] for row in state['order']],['0','1',next_id],state['message'])
-                self.assertEqual(state['order'][-1]['bpm'],155 if metadata_fallback or cue_recheck else 150)
+                self.assertEqual(state['order'][-1]['bpm'],155 if metadata_fallback or measured_cue else 150)
                 self.assertEqual([(row['from'],row['to']) for row in state['transitions']],[('0','1'),('1',next_id)])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd=='deck 1 play'],['deck 1 play'])
                 self.assertEqual(loads,[('0',1),('1',2),('2',1)]+[('2',1)]*retried+[('3',1)]*metadata_fallback)
@@ -2735,15 +3209,44 @@ class SessionTests(unittest.TestCase):
                 if cue_recheck:
                     changes = [event for event in state['events'] if event.get('basis')==recovery_basis]
                     self.assertEqual([event['gridOffsetBeats'] for event in changes], [8] * (rescanned+metadata_fallback))
-                if rolling_rescue=='cue-cadence':
+                if moved_cue:
+                    if rescanned:
+                        self.assertTrue(scan_jobs[1].assert_fresh)
+                    changes = [event for event in state['events'] if event.get('basis')==recovery_basis]
+                    self.assertEqual([(row['beatDelta'],row['secondsDelta']) for row in changes],[(.8,.29)]*(rescanned+metadata_fallback))
+                if cue_cadence_changed:
                     self.assertEqual(stale_cue_read[1:], ['returned','kept'])
                 return
+            elif band_fade:
+                if control=='band-fade-silent':
+                    from hyphy_engine.vdj_mixing import MixerControlChanged
+                    with self.assertRaisesRegex(MixerControlChanged,'Routed incoming playback was not confirmed'):
+                        s.start()
+                    fades = [cmd for cmd,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in cmd]
+                    self.assertEqual(len(fades),1)
+                    self.assertIn(' 0.350000 2bt & crossfader',fades[0])
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertFalse(any(cmd.endswith(' pause') or 'hyphy_engine_out_' in cmd for cmd,_,_ in sent))
+                    self.assertEqual(s.state['activeHandoff']['bandFade']['status'],'held')
+                    return
+                s.start()
             elif changed_preload:
                 s.start(rolling_queue=True, entry_cadence=[30,60])
             elif ramp_reserved:
                 s.start(entry_cadence=[30])
             else:s.start(resume=control=='resume', rolling_queue=bool(rolling_rescue))
         result=s.snapshot();self.assertEqual(result['phase'],'takeover' if rolling_rescue else 'completed')
+        if band_fade:
+            transitions = result['transitions']
+            self.assertEqual(len(transitions),3)
+            for row in transitions:
+                self.assertTrue(row['verified'])
+                stage = row['bandFade']
+                self.assertEqual(stage['routedReleaseProof']['meter'],'signal_level')
+                self.assertEqual(stage['endpointSignalProof']['meter'],'signal_level')
+                self.assertLess(stage['routedReleaseProof']['barErrorBeats'],.2)
+            self.assertEqual([row['bandFade']['hold'] for row in transitions],[.35,.65,.35])
+            return
         if short_eq:
             transitions=result['transitions']
             fades=[cmd.rsplit(' & ',1)[0] for cmd,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in cmd]
@@ -2780,6 +3283,15 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual([row['shortFade']['endpointReadRetries'] for row in transitions],[1,0,0])
                 self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],
                                  ['deck 1 pause','deck 2 pause','deck 1 pause','deck 2 pause'])
+            if endpoint_retry=='transient':
+                stage = transitions[0]['shortFade']
+                self.assertEqual(stage['endpointReadRetries'],1)
+                self.assertEqual(stage['endpointSignalRetry']['first']['level'],.003955803345888853)
+                self.assertEqual(stage['endpointSignalProof']['level'],.043)
+                self.assertEqual(len(endpoint_meter_reads),2)
+                self.assertLess(endpoint_meter_reads[1],stage['finalDispatchedAt']+1.7)
+                initial_pause = next(at for cmd,at,_ in sent if cmd=='deck 1 pause')
+                self.assertGreaterEqual(initial_pause,endpoint_meter_reads[1])
             if bass_retry:
                 self.assertEqual(len(bass_retry_reads),2)
                 self.assertAlmostEqual(bass_retry_reads[1]-bass_retry_reads[0],.08)
@@ -2790,6 +3302,22 @@ class SessionTests(unittest.TestCase):
                 ramps = [at for cmd,at,_ in sent if "repeat_start_fade 'hyphy_engine_in_low'" in cmd]
                 self.assertEqual(len(ramps),3)
                 self.assertGreaterEqual(ramps[0],bass_retry_reads[1])
+            elif treble_retry:
+                proof = transitions[0]['shortFade']['outgoingTrebleSignalRetry']
+                self.assertEqual([proof[turn]['status'] for turn in ('first','retry')],['signal-quiet','verified'])
+                self.assertEqual([proof[turn]['meter'] for turn in ('first','retry')],['signal_level']*2)
+                self.assertEqual(proof['retry']['level'],.04)
+                self.assertLess(proof['retry']['beat'],6)
+                self.assertEqual(len(treble_probes),1)
+                ramps = [at for cmd,at,_ in sent if "repeat_start_fade 'hyphy_engine_out_high'" in cmd]
+                self.assertEqual(len(ramps),3)
+                self.assertGreaterEqual(ramps[0],treble_probes[0])
+                if treble_retry=='mid-delayed':
+                    dispatched, = mid_dispatches
+                    self.assertGreater(treble_probes[0]-treble_initial[0],.12)
+                    self.assertGreaterEqual(treble_probes[0]+1e-9,dispatched+60/124)
+                    self.assertEqual(proof['controlReadback']['incoming']['eq_mid_freq'],.5)
+                    self.assertTrue(proof['controlReadbackWithinWindow'])
             elif pre_fader:
                 self.assertIn((2,.004),pre_fader_reads)
                 early = transitions[0]['shortFade']['earlyInputProof']
@@ -2871,6 +3399,11 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(continuation['verified'])
             self.assertEqual(continuation['timing']['requestedEntryInterval'],30)
             self.assertEqual(continuation['timing']['mixAtBeat'],144)
+            selected = next(e for e in result['events'] if e.get('stage')=='rolling-exit-selected')
+            self.assertEqual(selected['text'],'Upcoming tracks are ready. Using the verified exit on the playing recording.')
+            self.assertEqual(selected['requestedEntryInterval'],30)
+            self.assertEqual(selected['mixAtBeat'],144)
+            self.assertGreaterEqual(selected['mixAtBeat']-selected['observedBeat'],8)
             self.assertAlmostEqual(continuation['at']-result['transitions'][0]['at'],80*60/155,delta=.3)
             self.assertEqual(before_preload,[('deck-clock',True)])
             self.assertTrue(any(seconds>24 for _,seconds in tail_lookup_budgets))
@@ -2936,6 +3469,13 @@ class SessionTests(unittest.TestCase):
         self.assertEqual([t['timing']['mixAtBeat'] for t in result['transitions']],windows)
         if late_background:
             self.assertEqual(result['transitions'][1]['timing']['basis'],'measured-continuation-exit')
+        if rolling_rescue=='shifted':
+            diagnostic, = [event['foregroundPreparation'] for event in result['events']
+                           if event.get('stage')=='rolling-exit-selected']
+            self.assertEqual(diagnostic['queueRevision'],result['lastQueueApplication']['queueRevision'])
+            self.assertEqual(diagnostic['stagesMs']['incomingSetup'],5000)
+            self.assertTrue({'retime','deckClockReadback','queueAdoption'}<=diagnostic['stagesMs'].keys())
+            self.assertGreaterEqual(diagnostic['totalMs'],5000)
         self.assertTrue(all(t['completedAt']-t['at']>=t['timing']['fadeBeats']*60/(t.get('tempoPlan',{}).get('toBpm',155))-.1 for t in result['transitions']))
         if control=='skip':
             self.assertEqual([t['id'] for t in result['order']],['0','2','1','3'])
@@ -3005,6 +3545,40 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(sent[-2:],["deck 1 goto +64",'MATCH'])
         self.assertEqual(s.snapshot()['order'][0]['bpm'],163)
         self.assertFalse(any(' play' in c for c in sent))
+
+    def test_foreground_setup_diagnostics_separate_nested_load_from_cue_and_pitch(self):
+        from hyphy_engine.vdj_session import _ForegroundPreparationTiming
+
+        session = DJSession(threading.Lock())
+        source = {'id':'a','title':'Fixture','bpm':120,'camelot':'2A'}
+        clock = [10.]
+
+        def wait(seconds):
+            clock[0] += seconds
+
+        def analyze(*args):
+            with session.first_successor_load_span('exact-load-readback',1):
+                wait(2)
+            with session.first_successor_load_span('extended-load-readback',1):
+                wait(3)
+            wait(.5)  # Native metadata settling outside loader readbacks.
+            return source
+
+        with (patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:clock[0]),
+              patch.object(session,'analyze_deck',side_effect=analyze),
+              patch.object(session,'send') as sent, patch.object(session,'sleep',side_effect=wait),
+              patch.object(session,'match_tempo',side_effect=lambda *args:wait(.85)) as match):
+            timing = _ForegroundPreparationTiming()
+            timing.revision = 'fixture-revision'
+            session._preparation_authority.foreground_timing = timing
+            with timing.span('incomingSetup'):
+                session.prepare_deck(None,source,1,120)
+            match.assert_called_once_with(None,source,1,120)
+            receipt = timing.receipt()
+        self.assertEqual(receipt,{'queueRevision':'fixture-revision','totalMs':6500,
+            'stagesMs':{'incomingAnalysis':5500,'cuePitch':1000,'incomingSetup':6500},
+            'loadSubstagesMs':{'exact-load-readback':2000,'extended-load-readback':3000}})
+        self.assertFalse(any('play' in call.args[1] for call in sent.call_args_list))
 
     def test_large_tempo_or_key_change_still_requires_replanning(self):
         s=DJSession(threading.Lock());source={'id':'a','title':'Fixture','bpm':162.5,'camelot':'2A'}

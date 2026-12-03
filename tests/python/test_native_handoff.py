@@ -1,5 +1,6 @@
 """Four-deck dispatch regressions; simulated VDJ peer, never real transport."""
 import unittest
+from contextlib import contextmanager
 
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.vdj_mixing import NativeHandoff
@@ -57,6 +58,37 @@ class Peer:
 
 
 class NativeHandoffTests(unittest.TestCase):
+    def test_measured_fader_holds_both_directions_until_routed_proof_authorizes_release(self):
+        for outgoing in (1,2):
+            with self.subTest(outgoing=outgoing):
+                peer = Peer(outgoing)
+                handoff = peer.handoff()
+                proven = False
+
+                @contextmanager
+                def guard(fader, duration, leg):
+                    self.assertEqual(duration,2)
+                    if leg == 'final' and not proven:
+                        raise BridgeError('No routed signal')
+                    self.assertAlmostEqual(fader, peer.cross)
+                    yield 40 if leg == 'first' else 53
+
+                handoff.dispatch(peer,outgoing,3-outgoing,16,before_crossfade=lambda:None,band_fade_guard=guard)
+                start, hold, end = (0,.35,1) if outgoing==1 else (1,.65,0)
+                self.assertIn(f'{start:.6f} {hold:.6f} 2bt & crossfader',peer.sent[-1])
+                peer.cross = hold
+                before = list(peer.sent)
+                with self.assertRaisesRegex(BridgeError,'No routed signal'):
+                    handoff.finish_band_fade(peer,guard)
+                self.assertEqual(before,peer.sent)
+                self.assertEqual(handoff.band_fade['phase'],'overlap')
+                proven = True
+                handoff.finish_band_fade(peer,guard)
+                self.assertIn(f'{hold:.6f} {end:.6f} 2bt & crossfader',peer.sent[-1])
+                self.assertTrue(peer.playing[outgoing])
+                with self.assertRaisesRegex(BridgeError,'no pending final leg'):
+                    handoff.finish_band_fade(peer,guard)
+
     def test_owned_loop_precedes_incoming_play_and_fade_uses_incoming_clock(self):
         peer = Peer()
         locator = '/fixture/record.wav'

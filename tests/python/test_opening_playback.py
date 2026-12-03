@@ -826,7 +826,7 @@ class OpeningTests(unittest.TestCase):
             s.stop();s.worker.join(2)
 
     def test_one_record_starts_before_analysis_then_reuses_the_rolling_worker(self):
-        for outcome in ('refill','unmeasurable opener','physical spare busy','late physical spare',
+        for outcome in ('refill','unmeasurable opener','physical spare busy','late physical spare','automix active',
                         'changed native folder','foreign before cue','foreign before Play','folder before Play'):
             with self.subTest(outcome=outcome):
                 session,report,trace,_,_,_,_=self.forrest_opening()
@@ -844,10 +844,18 @@ class OpeningTests(unittest.TestCase):
                 telemetry=session.telemetry
                 native_read=session.read
                 runtime_connect=session.connect
+                clock = 0
+
+                def sleep(seconds):
+                    nonlocal clock
+                    clock += seconds
+
+                session.sleep = sleep
 
                 class Peer:
                     marker=None
                     scratch=None
+                    played_at=None
                     locator=expected_locator
                     folder='applemusic:' if outcome=='changed native folder' else source
 
@@ -891,6 +899,7 @@ class OpeningTests(unittest.TestCase):
                                 raw.send('deck 1 goto_first_beat')
                                 raw.send('crossfader 0%')
                             else:
+                                self.played_at = clock
                                 raw.send('deck 1 play')
 
                 peer=Peer()
@@ -909,8 +918,10 @@ class OpeningTests(unittest.TestCase):
                     if field=='deck_count':return 4
                     if field=='deck_number':return deck
                     if field=='crossfader':return 0
-                    if field=='automix':return False
+                    if field=='crossfader_side' and deck==1:return argument=='left'
+                    if field=='automix':return outcome=='automix active'
                     if field=='selection_id' and deck==1:return identity(peer.locator)
+                    if field=='recording_id' and deck==1:return 'virtualdj:'+identity(peer.locator)
                     if field=='playing' and deck==4:
                         return (outcome=='physical spare busy'
                                 or outcome=='late physical spare' and 'crossfader 0%' in trace)
@@ -922,6 +933,10 @@ class OpeningTests(unittest.TestCase):
                     value=telemetry(client)
                     value['sampledAt']=time.time()
                     value['decks'][0].update(id='virtualdj:'+identity(peer.locator),loaded=True)
+                    if peer.played_at is not None:
+                        deck = value['decks'][0]
+                        position = clock-peer.played_at
+                        deck.update(position=position,beatPosition=position*deck['bpm']/60)
                     value['decks'][1]['loaded']=bool(value['decks'][1]['id'])
                     session.update(telemetry=value)
                     return value
@@ -969,6 +984,7 @@ class OpeningTests(unittest.TestCase):
 
                 with (patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=analyze),
                       patch('hyphy_engine.opening_playback.TransitionMixer',return_value=Mock(baselines={1:{'level':.7}})),
+                      patch('hyphy_engine.opening_playback.time',Mock(wraps=time,monotonic=lambda:clock)),
                       patch('hyphy_engine.cue_planner.verify_receipts'),patch.object(RollingQueue,'tick',tick),
                       patch.object(RollingQueue,'prefetch_opening_hints',prefetch)):
                     session.start_rolling_opening(first['id'],startup_id='a'*32,
@@ -993,12 +1009,16 @@ class OpeningTests(unittest.TestCase):
                     self.assertNotIn('prefetch-successor',trace)
                     if outcome=='foreign before cue':self.assertEqual(trace,[])
                     continue
-                if outcome.endswith('spare') or outcome=='physical spare busy':
+                if outcome in ('physical spare busy','late physical spare','automix active'):
                     self.assertFalse(active_receipts)
                     self.assertNotIn('deck 1 play',trace)
                     self.assertNotIn('prefetch-successor',trace)
                     self.assertIn('opening start was cancelled',state['message'])
-                    if outcome=='physical spare busy':self.assertFalse(trace)
+                    if outcome=='automix active':
+                        self.assertIn('VirtualDJ Automix is active',state['message'])
+                    else:
+                        self.assertIn('VirtualDJ deck 4 is playing',state['message'])
+                    if outcome!='late physical spare':self.assertFalse(trace)
                     continue
                 self.assertEqual(len(active_receipts),1, (state['message'],trace))
                 self.assertEqual(trace.count('deck 1 play'),1)
@@ -1146,6 +1166,28 @@ class OpeningTests(unittest.TestCase):
                             startup_id='a'*32, _single_rolling_opener=True,
                             **({'entry_cadence':expected} if expected else {}))
                     self.assertFalse(trace)
+
+    def test_restored_booth_preference_overrides_curator_environment_after_an_explicit_save(self):
+        for mode,intervals,seconds in ((None,[30,60],75),('measured',None,120),('test-60',None,60)):
+            with self.subTest(mode=mode):
+                session,report,trace,*_=self.forrest_opening()
+                selection_id=identity('netsearch://bp101')
+                first={**report['tracks'][0],'id':'virtualdj:'+selection_id,
+                       'catalog':{'provider':'beatport','track_id':'101'},
+                       'engine':{'selection_id':selection_id,'folder_id':session.folder['id']}}
+                session.update(order=[],candidates=[first],phase='catalog-ready',secondsPerTrack=75)
+                agent=dj_agent.DJAgent(session,evaluator=Mock())
+                agent.restore_settings()
+                if mode is not None:
+                    expected=agent.snapshot()['settings']['expected']
+                    agent.settings_action('pacing',{'kind':'mixCadence','value':mode},expected)
+                with (patch.dict(os.environ,HYPHY_ENGINE_ROLLING_ENTRY_CADENCE='30,60'),
+                      patch.object(session,'start') as start):
+                    session.start_rolling_opening(first['id'],startup_id='a'*32,
+                        expected_session_id=session.state['id'],expected_folder=session.folder['id'])
+                    self.assertEqual(start.call_args.kwargs.get('entry_cadence'),intervals)
+                self.assertEqual(session.snapshot()['secondsPerTrack'],seconds)
+                self.assertFalse(trace)
 
     def test_a_new_unscoped_set_drops_the_previous_curated_artist(self):
         session, _, _, _, _ = self.setup_session()

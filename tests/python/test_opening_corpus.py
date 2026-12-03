@@ -335,8 +335,11 @@ class CuratorOpeningCorpusTests(unittest.TestCase):
                 return physical
             if field=='playing':
                 return deck.playing and physical==1
+            if field=='crossfader_side':
+                return physical==1 and argument=='left'
             return {'deck_count':2,'automix':False,'crossfader':0,'loaded':True,
-                    'selection_id':identity(locator),'load_error':False,'duration_ms':300_000}[field]
+                    'selection_id':identity(locator),'recording_id':opener_id,
+                    'load_error':False,'duration_ms':300_000}[field]
 
         def telemetry(_, **options):
             if deck.playing:

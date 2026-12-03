@@ -39,6 +39,59 @@ class VoiceTests(unittest.TestCase):
         self.assertEqual(result['musicStyles'],sorted(SIMPLE_STYLES))
         self.assertNotIn('musicStyles',body['session'])
         self.assertEqual(self.agent.snapshot()['allowance']['remaining'],6);self.assertEqual(self.voice.timer.interval,120)
+
+    def test_failed_typed_opener_releases_live_talk_without_waiting_for_expiry(self):
+        self.agent.enable(True,seconds=180,requests=2)
+        self.agent.text_turn = True
+        self.agent.remaining -= 1
+        revision = self.agent.state['revision']
+        self.agent.playback_request = {'id':'warm-house','revision':revision,'source':'typed','status':'choosing'}
+        self.agent.preparation_grant = {'revision':revision}
+        with self.assertRaisesRegex(ValueError,'Finish the active text evaluation'):
+            self.start()
+        self.assertEqual(self.requests,[])
+
+        self.agent.fail_curated_opening('warm-house','No playable opening was found.')
+        self.assertFalse(self.agent.operator_allowance_active())
+        self.assertIsNone(self.agent.preparation_grant)
+        self.assertEqual(self.agent.snapshot()['playbackRequest']['status'],'failed')
+        self.start()
+        self.assertEqual(len(self.requests),1)
+
+    def test_failed_voice_opener_preserves_the_talk_allowance(self):
+        self.start()
+        self.agent.playback_request = {'id':'spoken','revision':self.agent.state['revision'],
+                                       'source':'voice','status':'choosing'}
+        self.agent.fail_curated_opening('spoken','No playable opening was found.')
+        self.assertEqual(self.agent.snapshot()['allowance']['remaining'],6)
+
+    def test_rejected_native_start_also_releases_the_typed_turn(self):
+        self.agent.enable(True,seconds=180,requests=2)
+        self.agent.text_turn = True
+        session = self.agent.session.snapshot()
+        self.agent.playback_request = {'id':'typed-start','sessionId':session['id'],
+            'revision':self.agent.state['revision'],'curatedOpening':True,'source':'typed',
+            'status':'starting','orderIds':[]}
+        self.assertTrue(self.agent.advance_playback())
+        self.assertEqual(self.agent.playback_request['status'],'failed')
+        self.start()
+        self.assertEqual(len(self.requests),1)
+
+    def test_confirmed_curated_genre_start_leaves_talk_available_while_music_plays(self):
+        self.agent.enable(True,seconds=180,requests=2)
+        self.agent.text_turn = True
+        self.agent.session.plan(['a'])
+        self.agent.session.update(active=True,phase='playing',curatorOpeningGenres=['deep house'],
+            telemetry={'decks':[{'id':'a','playing':True}]})
+        session = self.agent.session.snapshot()
+        self.agent.playback_request = {'id':'typed-start','sessionId':session['id'],
+            'revision':self.agent.state['revision'],'curatedOpening':True,'source':'typed',
+            'status':'starting','orderIds':['a']}
+        self.assertTrue(self.agent.advance_playback())
+        self.assertEqual(self.agent.playback_request['status'],'playing')
+        self.start()
+        self.assertEqual(len(self.requests),1)
+        self.assertTrue(self.agent.session.snapshot()['active'])
     def test_explicit_gleam_voice_reaches_the_provider(self):
         self.voice.create('v=0','gleam-request','nova',True,voice='gleam')
         body=json.loads(self.requests[0].data)

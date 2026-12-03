@@ -3,7 +3,7 @@ from hyphy_engine.dj_bridge import VirtualDJ, perform
 from hyphy_engine.vdj_catalog import catalog_status, catalog_search, load_selected, queue_selected
 from hyphy_engine.vdj_queue import queue_status
 
-READ_ACTIONS = {"status", "catalog-status", "queue-status"}
+READ_ACTIONS = {"status", "transport-status", "catalog-status", "queue-status"}
 PLAY_ACTIONS = {"play", "pause", "automix-start", "automix-stop", "takeover", "next"}
 CATALOG_ACTIONS = {"catalog-search", "load-selected", "queue-selected"}
 
@@ -31,6 +31,8 @@ def request(data, port=7474, client_factory=VirtualDJ):
     def invoke(client):
         if action == "status":
             return client.status()
+        if action == "transport-status":
+            return client.transport_status()
         if action == "catalog-status":
             return catalog_status(client)
         if action == "queue-status":
@@ -48,6 +50,6 @@ def request(data, port=7474, client_factory=VirtualDJ):
     # Bound the entire serial operation, not just each individual OSC query.
     # Status returns before the browser's 3 s deadline; catalog/load checks
     # cannot retain the server's control lock for dozens of per-query timeouts.
-    budget = 2.5 if action == "status" else 4 if action in READ_ACTIONS else 6
+    budget = 2.5 if action in {"status", "transport-status"} else 4 if action in READ_ACTIONS else 6
     with client_factory(port, timeout=.8, budget_seconds=budget) as client:
         return invoke(client)

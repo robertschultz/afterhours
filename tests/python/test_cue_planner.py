@@ -239,8 +239,10 @@ class CueTests(unittest.TestCase):
                 self.assertEqual(revised,cp.compile_plan(review,report,order,30))
                 self.assertGreater(baseline['tempoSchedule'][2]['durationBeats'],0)
                 if policy=='automatic':
-                    self.assertEqual(route[2]['toBpm'],94)
-                    self.assertEqual(route[2]['durationBeats'],0)
+                    self.assertEqual(route[2]['toBpm'],94.5)
+                    self.assertEqual(route[2]['durationBeats'],16)
+                    self.assertLessEqual(cp._verified_cadence_error(revised,2,track['cueCandidates'],30,
+                                                                  ramp_margin=2,wall_clock=True),2)
                     self.assertEqual(route[3]['fromBpm'],route[2]['toBpm'])
                     snapshot = {'analysis':report,'aiReview':review,'executionPlan':{**revised,'applied':True},
                                 'entryCadence':[30,60],'secondsPerTrack':30,'mixStyle':'phrase',
@@ -277,6 +279,37 @@ class CueTests(unittest.TestCase):
         self.assertEqual(prefix[:3],original['tempoSchedule'][:3])
         self.assertEqual(prefix[3]['durationBeats'],92)
         self.assertEqual(prefix[3]['toBpm'],123.875)
+        report['frozenTempo'] = prefix
+        changed = cp.compile_plan(review,report,order,60)
+        self.assertEqual(changed['selections'],original['selections'])
+        self.assertEqual(changed['transitions'],original['transitions'])
+        self.assertLess(cp._verified_cadence_error(changed,3,source['cueCandidates'],60,ramp_margin=2,wall_clock=True),2)
+
+    def test_shorter_ramp_recovers_the_nearest_exit_lost_to_settlement(self):
+        _, report, review = fixture(5, seconds=60)
+        order = report['tracks']
+        for track, rate in zip(order,(90,90,90,90,92)):
+            track['bpm'] = rate
+        for transition in review['transitions']:
+            transition['blendBeats'] = 16
+        source = order[3]
+        entrance = source['cueCandidates'][0]
+        for length in (88, 92, 96):
+            exit_beat = entrance['entryBeat'] + length
+            source['cueCandidates'].append({
+                **entrance,'id':f'closer-exit-{length}','exitBeat':exit_beat,'endBeat':exit_beat+16,
+                'exitSeconds':exit_beat*60/90,'endSeconds':(exit_beat+16)*60/90,'maxBlendBeats':16,
+            })
+        report.update(targetBpm=90,entryCadence=[30,60],fingerprint=cp.fingerprint(order))
+        review = ai_mix.validate_plan(review,report,60)
+        original = cp.compile_plan(review,report,order,60)
+        report['frozenTempo'] = original['tempoSchedule'][:3]
+        self.assertEqual(original['tempoSchedule'][3]['durationBeats'],64)
+        self.assertGreater(cp._verified_cadence_error(original,3,source['cueCandidates'],60,ramp_margin=2),2)
+        prefix = cp._cadence_tempo_prefix(original,report,order,eligible={source['id']},retained=set(),anchor=0)
+        self.assertEqual(prefix[:3],original['tempoSchedule'][:3])
+        self.assertEqual(prefix[3]['durationBeats'],60)
+        self.assertEqual(prefix[3]['toBpm'],91.875)
         report['frozenTempo'] = prefix
         changed = cp.compile_plan(review,report,order,60)
         self.assertEqual(changed['selections'],original['selections'])
@@ -325,6 +358,97 @@ class CueTests(unittest.TestCase):
                 self.assertTrue(prepared['aiReview']['selections'][2]['provisionalCadence'])
                 self.assertLess(max(cp._verified_cadence_error(plan,2,tail['cueCandidates'],cadence[0],fade_beats=fade)
                                     for fade in (8,16)),.5)
+
+    def test_short_entry_prefers_both_measured_bars_without_losing_rolling_cadence(self):
+        # Saved fixed-grid Last Dance -> No Dither profile. Each pair is
+        # [decoded RMS, bass, silent fraction] for one replayed four-beat bar.
+        entry_profile = {
+            0: (-20.57, -22.73, 1.46, [[-21.72,-24.18,0],[-19.94,-21.9,0]]),
+            16: (-16.83, -18.37, 3.11, [[-20.63,-23.12,0],[-20.63,-22.61,0]]),
+            32: (-14.79, -16.19, 1.47, [[-15.56,-17.03,0],[-14.19,-15.5,0]]),
+        }
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        for condition in ('automatic','no following exit','unverified','variable grid','unmeasured bars','sparse bar','operator'):
+            with self.subTest(condition=condition):
+                exits = (64,80,96,128,160,336) if condition!='no following exit' else (64,80,96,128,336)
+                state, records, queued = self.rolling_tail_fixture(exits,0,bpm=128.721542,cadence=(60,30))
+                outgoing, incoming = records[1:3]
+                outgoing.update(title='Last Dance',genre='Disco',camelot='11A',variableTempo=False)
+                incoming.update(title='No Dither',genre='Disco',camelot='4A',bpm=131.99969482421875,
+                                variableTempo=condition=='variable grid')
+                outgoing['cueCandidates'][0]['exit'].update(rmsDb=-18.7,bassDb=-23.42)
+                outgoing['cueCandidates'][0]['bassBars'] = {'exit':[[-18.98,-22.77,0],[-18.95,-23.3,0]]}
+                for cue in incoming['cueCandidates']:
+                    rms,bass,variation,bars = entry_profile.get(cue['entryBeat'],entry_profile[0])
+                    cue['entry'].update(rmsDb=rms,bassDb=bass,levelVariationDb=variation)
+                    cue['bassBars'] = {'entry':bars}
+                    if cue['entryBeat']==32 and condition=='unverified':
+                        cue['replayVerified'] = False
+                    elif cue['entryBeat']==32 and condition=='unmeasured bars':
+                        cue.pop('bassBars')
+                    elif cue['entryBeat']==32 and condition=='sparse bar':
+                        cue['bassBars']['entry'] = [bars[0],[*bars[1][:2],.02]]
+                if condition=='operator':
+                    queued['cueChoices'] = [{'trackId':incoming['id'],'windowId':'tail-0','reason':'Operator cue'}]
+                _,prepared = session.fit_background_tracks(state,queued,records[:3],[],2)
+                plan = prepared['executionPlan']
+                self.assertEqual(plan['transitions'][1]['fadeBeats'],8)
+                self.assertEqual(plan['selections'][2]['entryBeat'],32 if condition=='automatic' else 0)
+                self.assertTrue(all(plan['selections'][i]['replayVerified'] for i in range(3)))
+                self.assertLess(max(cp._verified_cadence_error(plan,2,incoming['cueCandidates'],60,fade_beats=fade)
+                                    for fade in (8,16)),2)
+
+    def test_first_uncommitted_successor_fits_the_following_cadence(self):
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        for ownership in ('automatic','applied','operator','pinned','explicit cue'):
+            with self.subTest(ownership=ownership):
+                state, tracks, queued = self.rolling_tail_fixture((80,96,112,128,160,224,320),96)
+                opener, successor, next_track = tracks[0], tracks[2], tracks[3]
+                order = [opener,successor,next_track]
+                incumbent = next(cue for cue in successor['cueCandidates'] if cue['entryBeat']==96)
+                preferred = next(cue for cue in successor['cueCandidates'] if cue['entryBeat']==48)
+                preferred['entry']['levelVariationDb'] = .25
+                state['executionPlan']['orderIds'] = [opener['id']]
+                state['executionPlan']['applied'] = True
+                state['aiReview']['selections'] = state['aiReview']['selections'][:1]
+                state['aiReview']['transitions'] = []
+                state['order'] = order[:1]
+                queued['tracks'] = order[:2]
+                if ownership=='operator':
+                    queued['sourceById'][successor['id']] = 'operator'
+                elif ownership=='pinned':
+                    state['setPins'] = [successor['id']]
+                elif ownership=='explicit cue':
+                    queued['cueChoices'] = [{'trackId':successor['id'],'windowId':incumbent['id'],'reason':'Approved cue'}]
+                elif ownership=='applied':
+                    previously_applied = cp.complete_background_queue(state,order[:2],[],queued['reason'],1)
+                    previously_applied['executionPlan']['applied'] = True
+                    previously_applied['aiReview']['selections'][1]['provisionalCadence'] = True
+                    state.update(**previously_applied,order=order[:2],setlist={'sourceById':{successor['id']:'planner'}})
+                    queued.update(tracks=order,rollingTrackId=next_track['id'],sourceById={next_track['id']:'planner'})
+
+                measured = [next_track] if ownership=='applied' else []
+                _, prepared = session.fit_background_tracks(state,queued,queued['tracks'],measured,1)
+                plan = prepared['executionPlan']
+                self.assertEqual(plan['selections'][0]['id'],state['aiReview']['selections'][0]['candidateId'])
+                choice = plan['selections'][1]
+                self.assertEqual(choice['id'],preferred['id'] if ownership=='automatic' else incumbent['id'])
+                if ownership!='automatic':
+                    continue
+                self.assertTrue(prepared['aiReview']['selections'][1]['provisionalCadence'])
+                queued.update(tracks=order,rollingTrackId=next_track['id'],sourceById={next_track['id']:'planner'})
+                state.update(**prepared,order=order[:2],index=1,setlist={'sourceById':{successor['id']:'planner'}})
+                _, extended = session.fit_background_tracks(state,queued,order,[next_track],2)
+                plan = extended['executionPlan']
+                self.assertEqual(plan['selections'][1],choice)
+                self.assertEqual(plan['tempoSchedule'][1]['durationBeats'],0)
+                current = {'id':successor['id'],'bpm':120,'beatPosition':choice['entryBeat']+75}
+                applied = {**extended,'index':1,'executionPlan':{**plan,'applied':True}}
+                for fade in (8,16):
+                    timing = copilot_commands.retime(applied,current,fade,entry_interval=60,actual_entry=choice)
+                    self.assertAlmostEqual(timing['plannedEntryInterval'],60)
 
     def test_rolling_tail_scores_only_fades_the_replayed_outros_can_support(self):
         session = DJSession(threading.Lock())

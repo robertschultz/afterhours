@@ -21,6 +21,10 @@ from hyphy_engine.playback import (
 CONTROLS = ('eq_low_freq', 'eq_mid_freq', 'eq_high_freq', 'level')
 LEAD_CONTROLS = ('stem Vocal', 'stem Instru')
 LEAD_POLICY = 'single-lead-v1'
+BAND_PROFILE_BASIS = 'measured-band-windows'
+BAND_FADE_FINAL_BEATS = 2
+BAND_FADE_HOLD = .35
+BAND_OUTGOING_HIGH = .30
 CONTROL_LABELS = dict(zip(CONTROLS + LEAD_CONTROLS,
                           ('bass', 'midrange', 'treble', 'channel fader', 'vocal stem', 'instrumental stem')))
 LOOP_LAUNCH_EARLY_BEATS = .2
@@ -28,10 +32,15 @@ SHORT_EQ_FADE_BEATS = 8
 SHORT_EQ_FIRST_BEATS = 3
 SHORT_EQ_FINAL_BEATS = 2
 SHORT_EQ_TREBLE_MAX = .30
+SHORT_EQ_TEMPO_TOLERANCE_BPM = .15
 
 
 class MixerControlChanged(BridgeError):
     """An operator changed the owned mixer before a blend was dispatched."""
+
+
+class ShortEQControlUnverified(MixerControlChanged):
+    """The observed EQ or level did not confirm a planned short overlap."""
 
 
 class ShortEQInputUnverified(MixerControlChanged):
@@ -42,6 +51,21 @@ class ShortEQInputUnverified(MixerControlChanged):
                   'signal-quiet':'The incoming deck signal was below the verification floor',
                   'phase-unverified':'The decks’ synchronized phase could not be confirmed'}[proof['status']]
         super().__init__(reason+' during the short EQ handoff.')
+
+
+class ShortEQEndpointUnverified(MixerControlChanged):
+    """Existing endpoint gates refused release of the outgoing deck."""
+    def __init__(self, proof):
+        self.proof = proof
+        reason = {
+            'meter-unavailable': 'The incoming deck signal reading was unavailable',
+            'signal-quiet': 'The incoming deck signal was below the verification floor',
+            'phase-unverified': 'The decks’ synchronized phase could not be confirmed',
+            'tempo-unverified': 'The deck tempo did not match the verified blend',
+            'playhead-unverified': 'A playhead moved outside the verified range',
+            'timing-unverified': 'Verification did not finish in time',
+        }[proof['status']]
+        super().__init__(reason+' at the short crossfade endpoint.')
 
 
 def camelot_compatible(outgoing_key, incoming_key):
@@ -95,6 +119,43 @@ def transition_recipe(outgoing, incoming, style='phrase', seconds=None, bpm=None
         result.update(fadeBeats=min(fade, cap), phraseBeats=4, trial=True)
         result['reason'] += ' Short trial: overlap is capped to leave preload time.'
     return result
+
+
+def band_profile_for_recipe(recipe):
+    """Accept bounded per-band moves over a measured overlap, never a short blend."""
+    length = recipe.get('fadeBeats')
+    profile = recipe.get('bandProfile')
+    if length not in (16, 32, 64, 128) or not isinstance(profile, dict) or profile.get('basis') != BAND_PROFILE_BASIS:
+        return None
+    binding, channel, mid, high = (profile.get(part) for part in ('binding', 'channel', 'mid', 'high'))
+    if not all(isinstance(part, dict) for part in (binding, channel, mid, high)):
+        return None
+    if (not all(isinstance(binding.get(key), str) and binding[key] for key in ('outCueId', 'inCueId'))
+            or not all(type(binding.get(key)) in (int, float) and math.isfinite(binding[key])
+                       for key in ('outBeat', 'inBeat'))):
+        return None
+
+    def bounded_step(part, start, ramp, minimum):
+        beat, span = part.get(start), part.get(ramp)
+        return (type(beat) is int and type(span) is int and beat >= minimum and span >= 1
+                and beat + span <= length - BAND_FADE_FINAL_BEATS - 1)
+
+    def bounded_level(part, low, high):
+        level = part.get('entryLevel')
+        return type(level) in (int, float) and low <= level <= high
+
+    if not (bounded_level(channel, .55, .85) and bounded_level(high, .20, .42)
+            and bounded_step(channel, 'openBeat', 'rampBeats', 2)
+            and bounded_step(mid, 'outBeat', 'outRampBeats', 2)
+            and bounded_step(mid, 'inBeat', 'inRampBeats', 3)
+            and bounded_step(high, 'inBeat', 'inRampBeats', 0)
+            and bounded_step(high, 'outBeat', 'outRampBeats', 2)
+            and mid['outBeat'] + mid['outRampBeats'] <= mid['inBeat']
+            and high['inBeat'] + high['inRampBeats'] <= high['outBeat']
+            and high['inBeat'] < mid['outBeat']
+            and high['outBeat'] > max(mid['outBeat'], length*5//8)):
+        return None
+    return profile
 
 
 def value(raw):
@@ -176,6 +237,7 @@ class NativeHandoff(PlaybackAutomation):
         self.play_confirmed_at = None
         self.short_fade = None
         self.short_fade_final_attempted = False
+        self.band_fade = None
 
     def prepare_transport(self, client, outgoing, incoming, beats, decks=deck_rotation.TWO, *, keep_master=False):
         """Prepare the sync reference, or only verify it after a missed Play window."""
@@ -207,7 +269,7 @@ class NativeHandoff(PlaybackAutomation):
 
     def dispatch(self, client, outgoing, incoming, beats, decks=deck_rotation.TWO, *, loop_recording=None,
                  incoming_loop=None, incoming_recording=None, incoming_track_id=None, before_crossfade=None,
-                 play_guard=None, short_fade_guard=None):
+                 play_guard=None, short_fade_guard=None, band_fade_guard=None):
         if self.dispatched:
             raise BridgeError('This transition was already dispatched. No repeat was sent.')
         if play_guard is None:
@@ -219,6 +281,9 @@ class NativeHandoff(PlaybackAutomation):
             start = self.prepared_transport[1]
         if short_fade_guard is not None and (play_guard is None or beats != SHORT_EQ_FADE_BEATS):
             raise BridgeError('A short EQ handoff needs guarded eight-beat transport.')
+        if band_fade_guard is not None and (beats not in (16, 32, 64, 128) or short_fade_guard is not None
+                or incoming_loop is not None or loop_recording is not None or before_crossfade is None):
+            raise BridgeError('A measured band fade needs an exact non-looped overlap and source proof.')
         end=deck_rotation.crossfader_end(incoming)
         if loop_recording is not None and incoming_loop is not None:
             raise ValueError('Only one deck can be looped per handoff.')
@@ -284,6 +349,14 @@ class NativeHandoff(PlaybackAutomation):
                 self.execute(client, Action('ramp', clock, ('hyphy_engine_crossfade', 'crossfader', None,
                                                            start, hold, SHORT_EQ_FIRST_BEATS)))
                 self.short_fade.update(phase='overlap', firstDispatchedAt=time.time(), firstStartBeat=beat)
+        elif band_fade_guard is not None:
+            hold = start + BAND_FADE_HOLD * (end - start)
+            self.band_fade = {'hold':hold, 'start':start, 'end':end, 'phase':'starting'}
+            first_beats = min(4, beats // 8)
+            with band_fade_guard(start, first_beats, 'first') as beat:
+                self.execute(client, Action('ramp', clock, ('hyphy_engine_crossfade', 'crossfader', None,
+                                                           start, hold, first_beats)))
+                self.band_fade.update(phase='overlap', firstDispatchedAt=time.time(), firstStartBeat=beat)
         else:
             self.execute(client, Action('ramp', clock, ('hyphy_engine_crossfade', 'crossfader', None, start, end, beats)))
         return self.incoming_progress
@@ -351,6 +424,16 @@ class NativeHandoff(PlaybackAutomation):
             self.short_fade_final_attempted = True
             self.execute(client, Action('ramp', self.ramps['crossfade'], ('hyphy_engine_crossfade', 'crossfader',
                          None, stage['hold'], stage['end'], SHORT_EQ_FINAL_BEATS)))
+            stage.update(phase='finishing', finalDispatchedAt=time.time(), finalStartBeat=beat)
+
+    def finish_band_fade(self, client, guard):
+        stage = self.band_fade
+        if not stage or stage['phase'] != 'overlap' or stage.get('finalAttempted'):
+            raise BridgeError('This measured crossfade has no pending final leg.')
+        with guard(stage['hold'], BAND_FADE_FINAL_BEATS, 'final') as beat:
+            stage['finalAttempted'] = True
+            self.execute(client, Action('ramp', self.ramps['crossfade'], ('hyphy_engine_crossfade', 'crossfader',
+                         None, stage['hold'], stage['end'], BAND_FADE_FINAL_BEATS)))
             stage.update(phase='finishing', finalDispatchedAt=time.time(), finalStartBeat=beat)
 
     def prepare_incoming_loop(self, client, outgoing, incoming, fade_beats, plan, recording, track_id,
@@ -596,8 +679,18 @@ class TransitionMixer(PlaybackAutomation):
         self.lead_mode = None
         self.armed = None
         self.arm_readback = None
+        self.short_midrange_dispatch = None
         self.resume_controls = {}
         self.signal_pair = None
+        self.band_profile = None
+
+    @staticmethod
+    def band_meter(client):
+        if getattr(client, 'supports_source_signal', False) is True:
+            return 'source_signal_level'
+        if getattr(client, 'supports_pre_fader_signal', False) is True:
+            return 'pre_fader_signal_level'
+        return None
 
     @staticmethod
     def lead_controls(client):
@@ -719,6 +812,7 @@ class TransitionMixer(PlaybackAutomation):
 
     def arm(self, client, outgoing, incoming, recipe):
         self.arm_readback = None
+        self.short_midrange_dispatch = None
         if as_bool(self.read_field(client, 'playing', incoming)):
             raise BridgeError('Incoming deck started manually; EQ was not changed.')
         self.outgoing,self.incoming,self.recipe = outgoing,incoming,recipe
@@ -741,14 +835,47 @@ class TransitionMixer(PlaybackAutomation):
                       leadControlNote=('Native vocal and instrument handoff; phrase boundaries remain unverified.'
                                        if self.lead_mode=='stems' else
                                        'High-quality stems not ready; midrange EQ reduces overlap but cannot isolate vocals.'))
+        self.band_profile = band_profile_for_recipe(recipe) if self.band_meter(client) else None
+        if 'bandProfile' in recipe:
+            recipe['bandProfileStatus'] = 'armed' if self.band_profile else 'fixed-fallback'
+        entry_level = recipe['entryLevel']
+        entry_high = .5
+        if self.band_profile:
+            entry_level = self.band_profile['channel']['entryLevel']
+            entry_high = self.band_profile['high']['entryLevel']
         settings={'eq_low_freq':0, 'eq_mid_freq':.5 if self.lead_mode=='stems' else 0,
-                  'eq_high_freq':.5, 'level':self.baselines[incoming]['level']*recipe['entryLevel']}
+                  'eq_high_freq':entry_high, 'level':self.baselines[incoming]['level']*entry_level}
         if self.lead_mode=='stems':settings.update(dict.fromkeys(LEAD_CONTROLS,0))
         actual=self.set_controls(client,incoming,settings)
         self.armed={outgoing:controls,incoming:actual}
         self.arm_readback=(incoming_controls,settings)
         self.resume_controls.pop(outgoing,None)
         return actual
+
+    def restrict_band_profile(self, client, *, window, incoming_cue, incoming_beat, looping=False):
+        """Fall back while the incoming channel is still silent if the cued window moved."""
+        profile = self.band_profile
+        if profile is None:
+            return None
+        binding = profile['binding']
+        if (not looping and self.band_meter(client) and window['fadeBeats'] == self.recipe['fadeBeats']
+                and (window.get('candidateId'), (incoming_cue or {}).get('id'))
+                == (binding['outCueId'], binding['inCueId'])
+                and abs(window['mixAtBeat'] - binding['outBeat']) <= .15
+                and abs(incoming_beat - binding['inBeat']) <= .15):
+            return self.band_meter(client)
+        self.validate_armed(client)
+        if (as_bool(self.read_field(client, 'playing', self.incoming))
+                or abs(value(self.read_field(client, 'crossfader')) - deck_rotation.crossfader_end(self.outgoing)) > .02):
+            raise MixerControlChanged('The measured overlap moved after the incoming channel left its silent preparation state.')
+        settings = {'eq_high_freq': .5, 'level': self.baselines[self.incoming]['level'] * self.recipe['entryLevel']}
+        self.armed[self.incoming] = self.set_controls(client, self.incoming, settings)
+        if self.arm_readback is not None:
+            before, written = self.arm_readback
+            self.arm_readback = before, {**written, **settings}
+        self.band_profile = None
+        self.recipe['bandProfileStatus'] = 'fixed-fallback'
+        return None
 
     def fallback_from_unready_stems(self, client):
         if self.lead_mode!='stems' or all(self.stems_ready(client,d) for d in (self.outgoing,self.incoming)):
@@ -790,9 +917,14 @@ class TransitionMixer(PlaybackAutomation):
         clock = self.outgoing if looping and deck == self.incoming else deck
         self.ramps[name]=clock
         self.execute(client, Action('ramp', clock, (f'hyphy_engine_{name}', control, deck, start, end, beats)))
+        if (name=='in_mid' and control=='eq_mid_freq' and deck==clock==self.incoming
+                and self.recipe.get('fadeBeats')==SHORT_EQ_FADE_BEATS):
+            self.short_midrange_dispatch = time.monotonic(),beats
 
     def begin(self, client):
         self.arm_readback = None
+        if self.band_profile:
+            return
         level=self.baselines[self.incoming]['level']
         beats=self.recipe['fadeBeats']
         self.ramp(client,'in_level',self.incoming,'level',level*self.recipe['entryLevel'],level,beats//2)
@@ -829,7 +961,7 @@ class TransitionMixer(PlaybackAutomation):
             delta = ((ophase + offset * obpm / 60) - iphase) % 1
             error = min(delta,1-delta)
         paired = (incoming or {}).get('playing') is True and (outgoing or {}).get('playing') is True
-        phase_ok = paired and error is not None and error<=.15 and abs(ibpm-obpm)<=.15
+        phase_ok = paired and error is not None and error<=.15 and abs(ibpm-obpm)<=SHORT_EQ_TEMPO_TOLERANCE_BPM
         status = ('meter-unavailable' if level is None else 'phase-unverified' if not phase_ok
                   else 'signal-quiet' if level<.01 else 'verified')
         return {'level':level,'incomingBpm':ibpm,'outgoingBpm':obpm,'playingPair':paired,
@@ -843,6 +975,24 @@ class TransitionMixer(PlaybackAutomation):
             return {name:observed[name] for name in ('level','phaseErrorBeats')}
         return None
 
+    @classmethod
+    def band_signal_proof(cls, incoming, outgoing):
+        """Verify the four-beat bar, including the offset between deck reads."""
+        signal = cls.signal_proof(incoming, outgoing)
+        if signal is None:
+            return None
+        offset = (incoming['phaseClock'] - outgoing['phaseClock']) * outgoing['bpm'] / 60
+        phases = (outgoing.get('barPhase'), incoming.get('barPhase'))
+        if all(type(phase) in (int, float) and math.isfinite(phase) for phase in phases):
+            delta = (4 * (phases[0] - phases[1]) + offset) % 4
+        else:
+            beats = (outgoing.get('beatPosition'), incoming.get('beatPosition'))
+            if not all(type(beat) in (int, float) and math.isfinite(beat) for beat in beats):
+                return None
+            delta = (beats[0] - beats[1] + offset) % 4
+        error = min(delta, 4-delta)
+        return {**signal, 'barErrorBeats':error} if error <= .20 else None
+
     def confirm_incoming(self, incoming, outgoing, *, expected_ids=None):
         """Keep the crossfader closed until the synchronized incoming source is proven."""
         pair = (outgoing.get('id'), incoming.get('id')) if incoming and outgoing else ()
@@ -853,7 +1003,7 @@ class TransitionMixer(PlaybackAutomation):
         self.signal_pair = pair
         return proof
 
-    def tick(self, client, beats, *, incoming_state=None, outgoing_state=None, step_guard=None):
+    def tick(self, client, beats, *, incoming_state=None, outgoing_state=None, step_guard=None, routed_input=False):
         # Never compress missed steps into an uncontrolled burst.
         length=self.recipe['fadeBeats']
         # Leave the early overlap available for stream recovery. The short
@@ -864,28 +1014,50 @@ class TransitionMixer(PlaybackAutomation):
         measured = valid_swap(swap, length)
         out_at, in_at, ramp_beats = ((swap['outBeat'], swap['inBeat'], swap['rampBeats'])
                                      if measured else (length/4, length*3/8, length//8))
-        steps=[(out_at,'out_low'),(length/4,'out_lead'),(in_at,'in_low'),
-               (length/2,'in_lead'),(high_at,'out_high')]
+        profile = self.band_profile
+        out_lead, in_lead = length/4, length/2
+        out_lead_beats, in_lead_beats = length//4, length//8
+        if profile:
+            mid, high, channel = (profile[part] for part in ('mid', 'high', 'channel'))
+            out_lead, in_lead = mid['outBeat'], mid['inBeat']
+            out_lead_beats, in_lead_beats = mid['outRampBeats'], mid['inRampBeats']
+            high_at, high_beats = high['outBeat'], high['outRampBeats']
+        steps=[(out_at,'out_low'),(out_lead,'out_lead'),(in_at,'in_low'),
+               (in_lead,'in_lead'),(high_at,'out_high')]
+        if profile:
+            steps.extend(((high['inBeat'], 'in_high'), (channel['openBeat'], 'in_level')))
+            steps.sort()
+            ramp_spans = {'in_high': high['inRampBeats'], 'out_high': high_beats,
+                          'out_lead': out_lead_beats, 'in_lead': in_lead_beats,
+                          'in_level': channel['rampBeats'], 'out_low': ramp_beats, 'in_low': ramp_beats}
         proof = None
-        if (measured and self.signal_pair and incoming_state and outgoing_state
+        source_guarded = measured or profile is not None
+        if (source_guarded and self.signal_pair and incoming_state and outgoing_state
                 and (outgoing_state.get('id'), incoming_state.get('id')) == self.signal_pair):
-            proof = self.signal_proof(incoming_state, outgoing_state)
+            proof = (self.band_signal_proof if profile else self.signal_proof)(incoming_state, outgoing_state)
         # Incoming bass depends on the *observed completion* of outgoing bass.
         # Native short ramps can settle after their nominal one-beat duration.
         # Allow a bounded extra window for that dependency, still leaving time
         # to finish the incoming ramp before the crossfade endpoint. Check all
         # missed deadlines before dispatching any new control in this tick.
         def step_end(at, name):
-            return at + (min(4,length/4) if name in ('in_low','in_lead') else min(4,length/8))
+            end = at + (min(4,length/4) if name in ('in_low','in_lead') else min(4,length/8))
+            if profile:
+                end = min(end, length - ramp_spans[name] - .5)
+            return end
 
         for at,name in steps:
             slack=step_end(at,name)-at
             if beats>=at and name not in self.done and beats-at>slack:
-                if measured and proof is None:
+                if profile and name.startswith('out_') and not routed_input:
+                    raise MixerControlChanged('Routed incoming playback was not confirmed before the measured EQ window closed.')
+                if source_guarded and proof is None:
                     raise MixerControlChanged('Incoming signal or phase could not be reconfirmed in the EQ window.')
                 raise BridgeError('EQ timing window was missed. Future automation stopped; take over the mix.')
         for at,name in steps:
-            if beats < at or name in self.done or (measured and proof is None):
+            if beats < at or name in self.done or (source_guarded and proof is None):
+                continue
+            if profile and name.startswith('out_') and not routed_input:
                 continue
 
             def ramp(ramp_name, deck, control, start, end, duration):
@@ -897,22 +1069,25 @@ class TransitionMixer(PlaybackAutomation):
 
             if name=='out_low':
                 before_low = self.armed[self.outgoing]['eq_low_freq']
-                if measured and abs(value(self.read_field(client, 'control', self.outgoing, 'eq_low_freq')) - before_low) > .03:
+                if source_guarded and abs(value(self.read_field(client, 'control', self.outgoing, 'eq_low_freq')) - before_low) > .03:
                     raise MixerControlChanged('Outgoing bass control changed before the measured transfer.')
                 ramp(name,self.outgoing,'eq_low_freq',before_low,0,ramp_beats)
             elif name=='out_lead':
-                if self.lead_mode=='stems':
-                    for stem in ('Vocal','Instru'):
-                        ramp('out_'+stem.lower(),self.outgoing,'stem '+stem,self.armed[self.outgoing]['stem '+stem],0,length//4)
-                else:
-                    ramp('out_mid',self.outgoing,'eq_mid_freq',self.armed[self.outgoing]['eq_mid_freq'],0,length//4)
+                leads = LEAD_CONTROLS if self.lead_mode == 'stems' else ('eq_mid_freq',)
+                labels = ('out_vocal', 'out_instru') if self.lead_mode == 'stems' else ('out_mid',)
+                if profile:
+                    if self.lead_mode == 'stems' and not all(self.stems_ready(client,d) for d in (self.outgoing,self.incoming)):
+                        raise BridgeError('High-quality stems lost readiness before the measured lead handoff.')
+                    self.require_profile_controls(client, self.outgoing, leads)
+                for control, label in zip(leads, labels):
+                    ramp(label, self.outgoing, control, self.armed[self.outgoing][control], 0, out_lead_beats)
             elif name=='in_low':
                 if measured and swap['basis'] == LOOP_BASS_SWAP and not incoming_state.get('loopLanded'):
                     continue
                 # Do not bring a second bassline in until the first is down.
                 if value(self.read_field(client, 'control', self.outgoing, 'eq_low_freq'))>.03:
                     continue
-                if measured and value(self.read_field(client, 'control', self.incoming, 'eq_low_freq')) > .03:
+                if source_guarded and value(self.read_field(client, 'control', self.incoming, 'eq_low_freq')) > .03:
                     raise MixerControlChanged('Incoming bass control changed before the measured transfer.')
                 ramp(name,self.incoming,'eq_low_freq',0,.5,ramp_beats)
             elif name=='in_lead':
@@ -926,14 +1101,28 @@ class TransitionMixer(PlaybackAutomation):
                     if not all(self.stems_ready(client,d) for d in (self.outgoing,self.incoming)):
                         raise BridgeError('High-quality stems lost readiness during the handoff. Take over the mix.')
                     for stem in ('Vocal','Instru'):
-                        ramp('in_'+stem.lower(),self.incoming,'stem '+stem,0,.5,length//8)
+                        ramp('in_'+stem.lower(),self.incoming,'stem '+stem,0,.5,in_lead_beats)
                 else:
-                    ramp('in_mid',self.incoming,'eq_mid_freq',0,.5,length//8)
+                    ramp('in_mid',self.incoming,'eq_mid_freq',0,.5,in_lead_beats)
+            elif name=='in_high':
+                self.require_profile_controls(client, self.incoming, ('eq_high_freq',))
+                ramp(name, self.incoming, 'eq_high_freq', self.armed[self.incoming]['eq_high_freq'], .5,
+                     high['inRampBeats'])
+            elif name=='in_level':
+                self.require_profile_controls(client, self.incoming, ('level',))
+                ramp(name, self.incoming, 'level', self.armed[self.incoming]['level'],
+                     self.baselines[self.incoming]['level'], channel['rampBeats'])
             elif name=='out_high':
-                ramp(name,self.outgoing,'eq_high_freq',self.armed[self.outgoing]['eq_high_freq'],.2,high_beats)
+                before = self.armed[self.outgoing]['eq_high_freq']
+                if profile:
+                    self.require_profile_controls(client, self.outgoing, ('eq_high_freq',))
+                    if abs(value(self.read_field(client, 'control', self.incoming, 'eq_high_freq')) - .5) > .03:
+                        continue
+                ramp(name,self.outgoing,'eq_high_freq',before,min(BAND_OUTGOING_HIGH, before) if profile else .2,high_beats)
             self.done.add(name)
+        high_phase = high_at if profile else length*3/4
         phase = ('Introducing rhythm' if beats<out_at else 'Clearing outgoing bass and lead' if beats<in_at else
-                 'Bringing in incoming bass' if beats<length/2 else 'Handing over the lead' if beats<length*3/4 else 'Clearing the outgoing track')
+                 'Bringing in incoming bass' if beats<in_lead else 'Handing over the lead' if beats<high_phase else 'Clearing the outgoing track')
         sampled_at = time.time()
         controls = {'outgoing':self.read(client,self.outgoing), 'incoming':self.read(client,self.incoming)}
         return {'technique':self.recipe['label'], 'phase':phase, 'beat':beats,
@@ -942,10 +1131,19 @@ class TransitionMixer(PlaybackAutomation):
                 'leadControl':self.lead_mode,'leadControlNote':self.recipe['leadControlNote'],
                 'outgoingDeck':self.outgoing, 'incomingDeck':self.incoming,
                 **({'bassSwap':swap, 'incomingSignalProof':proof} if measured else {}),
+                **({'bandProfile': profile, 'incomingSignalProof': proof} if profile else {}),
                 **controls}
 
-    def short_fade_ready(self, controls):
-        if not {'out_low','out_lead','in_low','in_lead','out_high'}.issubset(self.done):
+    def require_profile_controls(self, client, deck, names):
+        expected = self.armed[deck]
+        if any(abs(value(self.read_field(client, 'control', deck, name)) - expected[name]) > .03 for name in names):
+            raise MixerControlChanged('A measured response control changed during the handoff. No ramp was sent.')
+
+    def short_fade_ready(self, controls, *, before_treble=False):
+        steps = {'out_low','out_lead','in_low','in_lead'}
+        if not before_treble:
+            steps.add('out_high')
+        if not steps.issubset(self.done):
             return False
         outgoing,incoming = controls['outgoing'],controls['incoming']
         return (outgoing['eq_low_freq'] <= .03 and outgoing['eq_mid_freq'] <= .03
@@ -953,20 +1151,45 @@ class TransitionMixer(PlaybackAutomation):
                 and abs(incoming['eq_high_freq']-.5) <= .03
                 and abs(incoming['level']-self.baselines[self.incoming]['level']) <= .03)
 
-    def verify_short_fade_controls(self, client):
+    def verify_short_fade_controls(self, client, *, before_treble=False, readback=None):
         outgoing = {control:value(self.read_field(client,'control',self.outgoing,control))
                     for control in ('eq_low_freq','eq_mid_freq')}
         incoming = {control:value(self.read_field(client,'control',self.incoming,control)) for control in CONTROLS}
-        if not self.short_fade_ready({'incoming':incoming,'outgoing':outgoing}):
+        if before_treble:
+            outgoing['eq_high_freq'] = value(self.read_field(client,'control',self.outgoing,'eq_high_freq'))
+        if readback is not None:
+            readback.update(outgoing=outgoing,incoming=incoming)
+        if before_treble and abs(outgoing['eq_high_freq']-self.armed[self.outgoing]['eq_high_freq'])>.025:
+            raise ShortEQControlUnverified('The outgoing treble was not confirmed before the short EQ recheck.')
+        if not self.short_fade_ready({'incoming':incoming,'outgoing':outgoing},before_treble=before_treble):
+            if before_treble:
+                raise ShortEQControlUnverified('The planned EQ or channel level was not confirmed before the short EQ recheck.')
             raise MixerControlChanged('EQ or level changed before the final short crossfade.')
 
     def verify_handoff(self, client):
-        if not {'out_lead','in_lead','in_low'}.issubset(self.done):
+        required = {'out_lead','in_lead','in_low'}
+        if self.band_profile:
+            required.update(('in_high', 'out_high', 'in_level'))
+        if not required.issubset(self.done):
             raise BridgeError('Bass/lead handoff was not confirmed. Inspect the mixer before continuing.')
         actual=self.read(client,self.incoming)
         target={**self.baselines[self.incoming], 'eq_low_freq':.5,'eq_mid_freq':.5,'eq_high_freq':.5}
         if any(abs(actual[k]-v)>.03 for k,v in target.items()):
             raise BridgeError('Incoming EQ/level endpoint was not confirmed. Inspect the mixer before continuing.')
+        if self.band_profile:
+            if not self.band_outgoing_settled(self.read(client,self.outgoing)):
+                raise BridgeError('The outgoing EQ changed before release. Inspect the mixer before continuing.')
+
+    def band_outgoing_settled(self, outgoing):
+        mids = LEAD_CONTROLS if self.lead_mode == 'stems' else ('eq_mid_freq',)
+        return (all(outgoing.get(name,1) <= .03 for name in ('eq_low_freq',*mids))
+                and abs(outgoing['eq_high_freq']-min(BAND_OUTGOING_HIGH,self.armed[self.outgoing]['eq_high_freq']))<=.03)
+
+    def band_fade_ready(self, controls):
+        """Check held-overlap readback before dispatching the two-beat release."""
+        return ({'in_high','out_high','out_lead','in_lead','in_low','in_level'}.issubset(self.done)
+                and all(abs(controls['incoming'][name]-target)<=.03 for name,target in self.baselines[self.incoming].items())
+                and self.band_outgoing_settled(controls['outgoing']))
 
     def reset_paused(self, client, deck):
         if as_bool(self.read_field(client, 'playing', deck)):

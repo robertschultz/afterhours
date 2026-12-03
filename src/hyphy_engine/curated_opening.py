@@ -13,6 +13,7 @@ from hyphy_engine.audio_analysis import exceeds_scan_duration
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.dj_discovery import credit, credited_names, normalized
 from hyphy_engine.native_sources import exact_native_catalog_reference
+from hyphy_engine.track_metadata import portable_recording_edition
 
 
 INTENT_TIMEOUT = 8
@@ -24,20 +25,36 @@ MIN_DURATION_SECONDS = 45
 REISSUE_DURATION_TOLERANCE_SECONDS = 4
 REMASTER_SUFFIX = re.compile(r' (?:[0-9]{4} )?remaster(?:ed)?(?: [0-9]{4})?$')
 GENRE_COMPONENT = re.compile(r"[A-Za-z0-9]+(?:[ &'\-]+[A-Za-z0-9]+)*")
+UNSUPPORTED_GENRE_EXCLUSION = re.compile(
+    r'\b(?:no|not(?! only\b)|don t|dont|never|avoid|skip|without|except|excluding|'
+    r'anything but|everything but|other than|instead of|rather than|stay away from) (?:[^\W_]+ ){0,4}$')
 NATIVE_DISCO_COMPOSITE = 'nu disco disco'
 OPEN_WITH_RECORDING = re.compile(
     r'^(?:open|start|begin|kick off)(?: us (?:out|off)| (?:the )?(?:set|mix))? with (.+)$')
+FOLLOW_OPENING = re.compile(r'(?:[.!?;]\s+|[, ]+)(?:after that|afterwards|(?:and )?then)(?:[, ]+|$)')
+SAME_STYLE = r'in the same (?:style|genre|vein|pocket)'
+NATIVE_OPENING_CONTINUATION = re.compile(
+    r'(?:keep (?:going|playing|the music going|it rolling)|continue(?: playing)?|'
+    r'(?:find|choose|pick|play|queue|mix in|follow (?:it|that) with|continue with) '
+    rf'(?:(?:some |more )?(?:related|similar) (?:artists|music|tracks|songs)(?: {SAME_STYLE})?|'
+    rf'(?:other|related|similar) artists (?:who|that) (?:work|play) {SAME_STYLE}|'
+    rf'(?:music|tracks|songs) {SAME_STYLE}))')
 # A transport gate only. These verbs cannot select an artist, genre or query.
 PLAY_DIRECTION = re.compile(
-    r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open|put)\b|"
-    r"kick (?:it|us|the set) off\b|get (?:the music|(?:me |us )?(?:some music|a .+ set))\b|"
+    r"^(?:(?:i (?:want|would like) to |i'd like to )?(?:play|hear|start|begin|open)\b|"
+    r"put (?:on\b|together (?=something\b|[^,;]{1,100}\b(?:set|mix|playlist)\b)|"
+    r".{1,160} on(?: first| now| right now)?(?:$|[,;]))|"
+    r"kick (?:(?:it|us|the set) )?off\b|get (?:the music|(?:me |us )?(?:some music|a .+ set))\b|"
     r"give (?:me|us) (?:some|something|a (?:set|mix))\b|"
     r"build (?:(?:me|us) a (?:set|mix)|a (?:set|mix) of)\b|take (?:me|us) back\b)"
 )
 DEFERRED = re.compile(
     r"\b(?:not (?:yet|now)|never (?:play|start)|tomorrow|tonight|later|wait until|"
     r"next (?:week|month|year|(?:mon|tues|wednes|thurs|fri|satur|sun)day)|"
-    r"(?:when|once|if) (?:i|we|you|they)\b|unless\b|"
+    r"(?:when|once|if|as soon as|provided that|unless)\b|"
+    r"at (?:midnight|noon|[0-9]{1,2}(?::[0-9]{2})(?:\s*[ap]\.?m\.?)?|[0-9]{1,2}\s*[ap]\.?m\.?)\b|"
+    r"after (?:(?:the )?(?:current|playing|next)|this) (?:track|song|record|set)\b|"
+    r"(?:after|when|once) (?:the )?(?:track|song|record|set) (?:ends?|finishes?|is (?:done|over))\b|"
     r"in (?:[0-9]+|a|an|one|two|three|four|five|ten|fifteen|twenty|thirty|sixty) (?:seconds?|minutes?|hours?|days?)\b|"
     r"(?:after|before|until) (?:(?:the|my|our|your) (?:show|event|party|set|meeting)|"
     r"dinner|lunch|breakfast|midnight|noon|[0-9])|"
@@ -45,6 +62,78 @@ DEFERRED = re.compile(
     r"(?:don't|do not|don't you) (?:want|play|start|put|begin)|"
     r"(?:prepare|plan) (?:only|a set)|without (?:playing|starting)|"
     r"what (?:would|should|could) you play|recommend (?:me )?a set)\b"
+)
+QUOTED_RECORDING = re.compile(r'“[^”]+”|"[^"]+"')
+HYPOTHETICAL_OPENER = re.compile(r"^what (?:would|should|could) you play\b")
+READ_ONLY = re.compile(
+    r"^(?:who|what|when|where|why|how|which|is|are)\b|"
+    r"^(?:do|does|did) (?:i|you|we|they|it|this|that|the)\b|"
+    r"^(?:(?:give|show|tell) (?:me|us) |put together )(?:some |a |an )?(?:information|details|options|examples|ideas|"
+    r"report|summary|overview|history|background|recommendations?)\b"
+)
+NEGATED_TRANSPORT = re.compile(
+    r"\b(?:do not|don'?t|did not|didn'?t|not(?: to)?|never|avoid|skip|hold off(?: on)?) "
+    r"(?:(?:ever|actually|automatically) )*"
+    r"(?:play(?:ing)?|start(?:ing)?|begin(?:ning)?|mix(?:ing)?|hear(?:ing)?|put(?:ting)? (?:the )?(?:music )?on|turn(?:ing)? on (?:the |any )?(?:music|audio))\b"
+)
+MUSIC_OFF = re.compile(
+    r"^(?:no|without) (?:music|audio|playback|mixing)\b|"
+    r"^(?:i (?:want|would prefer|prefer)|i'd (?:like|prefer)) silence\b|"
+    r"\b(?:keep|leave) (?:it|everything) (?:off|silent|paused|stopped)\b|"
+    r"\b(?:music|audio|playback|decks?|booth) (?:to )?(?:(?:stay|remain|be|turned|switched) )?"
+    r"(?:off|silent|paused|stopped|muted)\b"
+)
+SENTENCE_BOUNDARY = re.compile(r"[.!?;]\s+")
+INDEPENDENT_CONSTRAINT = re.compile(r"[.!?;,]\s*|\b(?:but|however)\s+")
+STARTED_PLAYBACK = (r"(?:when|once|after) (?:you(?:'ve| have) (?:already )?started|"
+                    r"(?:the music|the set|it) (?:starts|has started|is playing|settles in)|it's playing)")
+CONTINUATION_DIRECTIVE = re.compile(
+    rf"(?:then |from there )?(?:keep (?:it|the (?:music|set|mix)) going|keep playing|continue (?:playing|mixing)) "
+    rf"{STARTED_PLAYBACK}")
+CONTINUATION_PREFIX = re.compile(STARTED_PLAYBACK)
+SCENE_CLOCK = re.compile(
+    r"(?P<subject>\bfor (?:a|an|the) [^,;]+?)(?P<clock> (?:after|before) "
+    r"(?:(?:the|my|our|your) (?:show|event|party|set|meeting)|dinner|lunch|breakfast|midnight|noon))\b")
+SCENE_ACTION = re.compile(r"\s[a-z]+ing (?:down|up|in|out|off|the|their|its|into|through)\b")
+IMMEDIATE_START = re.compile(r"^(?:play|start|begin|put (?:it )?on) (?:right )?now\b")
+MUSIC_BRIEF = re.compile(
+    r"^(?:(?:give (?:me|us)|build(?: me| us)?|do(?! not\b)) "
+    r"(?:(?!(?:about|of|on|for|with|by|from|and|or)\b)\S+ ){0,8}(?:music|groove|opener|mix|set|playlist|"
+    r"house|techno|garage|trance|disco|boogie|soul|funk|pop|jazz|hip[ -]hop|ambient|rock|reggae|"
+    r"drum and bass|jungle|breakbeat|afrobeats|christian|dance|electro)\b|"
+    r"(?:pick|choose|find|select) (?:the|a|some|our) (?:(?:good|right|next|first|opening) )*"
+    r"(?:music|groove|opener|mix|record|track)\b)"
+)
+COMMITTED_OPENER = re.compile(
+    r"^(?:first track is |(?:i (?:want|would like)|i'd like) .{1,180} to open\b|"
+    r".{1,100} should open (?:the|this|our) (?:set|mix)\b)"
+)
+PREPARE_LATER = re.compile(r"\b(?:for (?:the )?future|without (?:(?:starting|beginning|playing) (?:the )?)?playback)\b")
+APPROVAL_NOUN = r"(?:(?:my|our|the (?:operator's|user's)|final|explicit) )?(?:approval|confirmation|permission|go-ahead)\b"
+APPROVAL_EVENT = (r"(?:(?:i|we) (?:approve|confirm|give the go-ahead)|"
+                  r"(?:i've|we've|i have|we have) (?:approved|confirmed|given the go-ahead))\b")
+START_PREREQUISITE = re.compile(
+    rf"\b(?:upon|after|pending|subject to) (?:(?:getting|receiving|obtaining) )?{APPROVAL_NOUN}|"
+    rf"\b(?:after|until|once) {APPROVAL_EVENT}|"
+    rf"\b(?:wait|hold off) (?:for|until) (?:{APPROVAL_NOUN}|(?:me|us) to (?:approve|confirm|give the go-ahead)\b)|"
+    r"\b(?:let me|i (?:need|want) to) (?:approve|confirm|review) [^.!?;]{0,150}\bfirst\b|"
+    r"\b(?:i'll|i will) (?:start|play)(?: [^.!?;]{0,70})? myself\b"
+)
+OFFLINE_ARTIFACT = re.compile(
+    r"^(?:give (?:me|us)|(?:build|make|create)(?: me| us)?|put together) (?:a |an |the |some )?"
+    r"(?:[^.!?;]{0,100}\b(?:playlist|set\s*list|track\s*list)\b|"
+    r"[^.!?;]{0,100}\b(?:downloadable|exportable|printable|shareable) [^.!?;]{0,80}\b(?:mix|set)\b|"
+    r"[^.!?;]{0,100}\b(?:mix|set)\s+(?:(?:that )?(?:i|we) (?:can|could)|to) (?:download|export|print|share)\b|"
+    r"[^.!?;]{0,100}\b(?:as|into|in|to) (?:a |an |the )?"
+    r"(?:playlist file|text file|document|spreadsheet|(?:m3u8?|csv|pdf)(?: file)?)\b)"
+)
+ARTIFACT_PLAYBACK = re.compile(r"\b(?:and|then) (?:then )?(?:play|start playing) (?:it|the playlist|the music)\b")
+DISCUSS_WORDS = re.compile(
+    r"^(?:summarize|explain|repeat|translate|define|quote|read|parse|classify)\b|"
+    r"\b(?:the )?following (?:operator )?(?:command|instruction|phrase|prompt|request|sentence)\b"
+)
+NAMED_PLAY_CLAUSE = re.compile(
+    r"(?:play(?: me)?|start playing|put on) (?P<title>\w[^,.!?;]{0,179}) by (?P<artist>\w[^,.!?;]{0,119})"
 )
 INSTRUCTIONS = """Classify the operator's latest words for a DJ booth. Use open only for a
 clear request to start music now without an explicit limit. In a live booth, a direct
@@ -64,6 +153,9 @@ in genres. Put a genre specifically requested after the opener only in continuat
 null for continuation_genres when there is no separate follow-up style so the
 opening genre can carry through. Use an empty continuation_genres list when the
 speaker limits the genre to the opener or explicitly leaves the later style open.
+For a named recording separate genre requirements the speaker actually states
+from the genre the recording might belong to. A request for related artists or
+similar music does not itself require any specific genre tag.
 Read the 60s through the 90s as twentieth-century decades and the 00s
 through the 20s as twenty-first-century decades unless the speaker states a different
 century. Leave unused fields null or empty. Never turn the request sentence into an artist, title, or genre and never invent a specific track.
@@ -82,13 +174,138 @@ SCHEMA = ai_mix.obj({
 })
 
 
+def opening_clauses(text):
+    return tuple(playback_requests.normalized_intent(clause) or ''
+                 for clause in SENTENCE_BOUNDARY.split(text))
+
+
+def start_is_deferred(clauses):
+    first, *following = clauses
+    for index, clause in enumerate(clauses):
+        if not index and first.startswith('picture ') and any(MUSIC_BRIEF.match(item) for item in following):
+            continue  # An imagined room is context for a separate music decision.
+        if index:
+            head, *rest = INDEPENDENT_CONSTRAINT.split(clause, maxsplit=1)
+            if (CONTINUATION_DIRECTIVE.fullmatch(head) or rest and CONTINUATION_PREFIX.fullmatch(head)):
+                # Refers to playback that has already started. An independent
+                # condition after it can still explicitly defer the opening.
+                clause = rest[0] if rest else ''
+        if not index and following and HYPOTHETICAL_OPENER.match(first):
+            continue
+        if PLAY_DIRECTION.match(clause):
+            now = bool(IMMEDIATE_START.match(clause))
+            # A clock can describe the event in a music brief. Require either
+            # explicit immediate transport or a modifying action on the scene.
+            clause = SCENE_CLOCK.sub(
+                lambda match: match['subject'] if now or SCENE_ACTION.search(match['subject']) else match[0],
+                clause)
+            scene_brief = re.match(r"^(?:play|put on) the kind of (?:music|set|mix) (?:you'd|you would) "
+                                   r"(?:want|play) for (?:a|an|the) ",clause)
+            if scene_brief:
+                # A relative clause can describe the depicted event. Other
+                # clocks or instructions still retain their normal meaning.
+                context = clause[scene_brief.end():]
+                clause = clause[:scene_brief.end()] + re.sub(r'\bwhen (?=(?:a|an|the) )','as ',context,count=1)
+        if DEFERRED.search(clause):
+            return True
+    return False
+
+
 def may_start(text):
     direction = playback_requests.normalized_intent(text) or ''
-    if DEFERRED.search(direction) or direction.startswith(('if ', 'when ', 'after ', 'before ')):
+    if withholds_start(direction):
         return False
-    clauses = (playback_requests.normalized_intent(clause) or ''
-               for clause in re.split(r'[.!?;]\s+', direction))
-    return any(playback_requests.open_choice(clause) or PLAY_DIRECTION.match(clause) for clause in clauses)
+    return any(playback_requests.open_choice(clause) or PLAY_DIRECTION.match(clause)
+               for clause in opening_clauses(direction))
+
+
+def withholds_start(text):
+    """Keep read-only, deferred and negated directions from granting a start."""
+    direction = playback_requests.normalized_intent(text) or ''
+    if not direction or direction.startswith(('if ', 'when ', 'after ', 'before ')):
+        return True
+    # The classifier receives the exact input; a quoted track title cannot
+    # turn a playback request into a deterministic refusal.
+    unquoted = QUOTED_RECORDING.sub('the named recording', direction)
+    clauses = opening_clauses(unquoted)
+    first, *following = clauses
+    constraints = (playback_requests.normalized_intent(part) or ''
+                   for part in INDEPENDENT_CONSTRAINT.split(unquoted))
+    if (DISCUSS_WORDS.search(first) or PREPARE_LATER.search(unquoted) or START_PREREQUISITE.search(unquoted)
+            or NEGATED_TRANSPORT.search(unquoted) or any(MUSIC_OFF.search(part) for part in constraints)):
+        return True
+    continued = any(PLAY_DIRECTION.match(clause.removeprefix('then ')) for clause in following)
+    artifact_only = OFFLINE_ARTIFACT.match(first) and not ARTIFACT_PLAYBACK.search(first)
+    return bool((not continued and (READ_ONLY.match(first) or artifact_only)) or start_is_deferred(clauses))
+
+
+def ambiguous_scene_opening(text):
+    """Return a live brief whose clock could describe either the scene or the start."""
+    direction = playback_requests.normalized_intent(text) or ''
+    if (len(opening_clauses(direction)) != 1 or not withholds_start(direction)
+            or not (PLAY_DIRECTION.match(direction) or MUSIC_BRIEF.match(direction))):
+        return None
+    unquoted = QUOTED_RECORDING.sub('the named recording',direction)
+    clock = SCENE_CLOCK.search(unquoted)
+    if not clock:
+        return None
+    without_clock = unquoted[:clock.start('clock')]+unquoted[clock.end('clock'):]
+    if not authorizes_start(without_clock):
+        return None
+    # Retain the actual scene and music brief for a subsequent explicit
+    # immediate confirmation. The prefixed request itself must also pass.
+    confirmed = 'Start now with this set: '+direction
+    return confirmed if authorizes_start(confirmed) else None
+
+
+def read_only_interlude(text):
+    """An unrelated question can leave an earlier start clarification pending."""
+    direction = playback_requests.normalized_intent(text) or ''
+    clauses = opening_clauses(QUOTED_RECORDING.sub('the named recording', direction))
+    return len(clauses)==1 and bool(READ_ONLY.match(clauses[0])) and not (
+        NEGATED_TRANSPORT.search(direction) or MUSIC_OFF.search(direction) or PREPARE_LATER.search(direction))
+
+
+def authorizes_start(text):
+    """Keep a model interpretation from creating transport authority on its own."""
+    if withholds_start(text):
+        return False
+    direction = playback_requests.normalized_intent(text) or ''
+    if playback_requests.intent(direction) in ('select-and-start','fresh-start'):
+        return True
+    clauses = opening_clauses(QUOTED_RECORDING.sub('the named recording', direction))
+    return any(playback_requests.open_choice(clause) or PLAY_DIRECTION.match(clause.removeprefix('then '))
+               or MUSIC_BRIEF.match(clause) or COMMITTED_OPENER.match(clause)
+               or (OFFLINE_ARTIFACT.match(clause) and ARTIFACT_PLAYBACK.search(clause)) for clause in clauses)
+
+
+def may_interpret_opening(text):
+    """Admit ambiguous directions to the model without granting transport."""
+    return not withholds_start(text)
+
+
+def bound_named_opening(text):
+    """An affirmative standalone Play can bind a title that sounds negative."""
+    direction = playback_requests.normalized_intent(text) or ''
+    match = NAMED_PLAY_CLAUSE.fullmatch(direction)
+    if not match or not withholds_start(direction):
+        return None
+    outside_title = direction[:match.start('title')]+'the named recording'+direction[match.end('title'):]
+    if withholds_start(outside_title) or playback_requests.explicit_talk_limit(outside_title):
+        return None
+    return match['title'], match['artist']
+
+
+def restrict_literal_opening(selection, binding):
+    """Only the bound title and credit can reach native discovery."""
+    from hyphy_curator.opening import OpeningBrief
+
+    title, artist = binding
+    expected_title, expected_artist = normalized(title), normalized(artist)
+    leads = tuple(lead for lead in selection.leads
+                  if normalized(lead.title)==expected_title and expected_artist in
+                  {normalized(', '.join(lead.artists)), *(normalized(credit) for credit in lead.artists)})
+    return OpeningSelection('open', OpeningBrief(artist=artist,title=title), leads)
 
 
 def local_direction(text, candidates):
@@ -233,17 +450,111 @@ def catalog_evidence(crate, direction, candidates, *, excluded_ids=(), style_ali
 
 
 @dataclass(frozen=True)
+class NativeTitleOpening:
+    edition: tuple[str, str]
+    credits: frozenset[str]
+    genres: tuple[str, ...]
+
+    def accepts(self, track):
+        duration = track.get('duration')
+        if (not exact_native_catalog_reference(track.get('id'),track.get('catalog'))
+                or type(duration) not in (int,float) or not isfinite(duration) or duration < MIN_DURATION_SECONDS
+                or short_or_overlong(track) or credit(track.get('artist')) != self.credits
+                or portable_recording_edition(track.get('title'),track.get('remix')) != self.edition):
+            return False
+        if self.genres:
+            from hyphy_curator.opening import opening_genre_matches
+            return opening_genre_matches(self.genres,(track.get('genre') or '',))
+        return True
+
+
+def named_native_opening(text, direction):
+    """Let a verbatim title and credit support a native search without public leads."""
+    if (not getattr(direction,'artist',None) or not getattr(direction,'title',None)
+            or direction.start_year is not None or direction.end_year is not None or not may_start(text)
+            or playback_requests.explicit_talk_limit(text)):
+        return None
+    command = playback_requests.normalized_intent(text)
+    first, *continuation = FOLLOW_OPENING.split(command,maxsplit=1)
+    # During a public outage, only a complete instruction to keep the same
+    # direction can extend the verified title. The model may have missed a condition.
+    if continuation and not NATIVE_OPENING_CONTINUATION.fullmatch(continuation[0]):
+        return None
+    intro = OPEN_WITH_RECORDING.fullmatch(first)
+    # A bare request for a single recording cannot authorize a rolling set.
+    lead = intro[1] if intro else playback_requests.talk_music_query(first) if continuation else ''
+    title, artist = playback_requests.named_recording(lead)
+    edition = portable_recording_edition(direction.title,None)
+    names = credit(direction.artist)
+    if (not title or not artist or not names or not edition or not edition[0]
+            or credit(artist)!=names or portable_recording_edition(title.strip('"“”‘’\''),None)!=edition):
+        return None
+    return NativeTitleOpening(edition,names,tuple(direction.genres))
+
+
+@dataclass(frozen=True)
 class OpeningSelection:
     mode: str
     direction: object = None
     leads: tuple = ()
     continuation_genres: tuple[str, ...] | None = None
+    native_title: NativeTitleOpening | None = None
+    style_hints: tuple[str, ...] = ()
+
+
+def named_genre_directions(text, brief, continuation):
+    """Confirm spoken genre labels without changing their structured scope."""
+    title, artist = (normalized(value.replace('&',' and ')) for value in (brief.title,brief.artist))
+
+    def spoken(value):
+        words = r'[\W_]+'.join(map(re.escape,value.split()))
+        return rf'(?<!\w){words}(?!\w)'
+
+    # A genre in the matching record title or artist is not a genre request.
+    words = text.casefold().replace('&',' and ')
+    subject = (rf'{spoken(title)}[\W_]+(?:by|from)[\W_]+{spoken(artist)}|'
+               rf"{spoken(artist)}['’]s[\W_]+{spoken(title)}")
+    words,count = re.subn(subject,' __recording__ ',words)
+    if not count:
+        # A genre in a recording title or credit is not a separate request.
+        for value in (title,artist):
+            words = re.sub(spoken(value),' __recording__ ',words)
+
+    aliases = playback_requests.spoken_genre_names
+    opening = tuple(dict.fromkeys(aliases(label)[0] for label in brief.genres))
+    following = (tuple(dict.fromkeys(aliases(label)[0] for label in continuation))
+                 if continuation is not None else None)
+    genres = playback_requests.SIMPLE_STYLES | set(opening) | set(following or ())
+    labels = {name:aliases(genre)[0] for genre in genres for name in aliases(genre)}
+    names = '|'.join(map(re.escape,sorted(labels,key=lambda name:(-len(name),name))))
+    pattern = re.compile(rf'(?<!\w)(?:{names})(?!\w)')
+    mentioned = set()
+    for sentence in map(normalized,re.split(r'[.!?;]\s+',words)):
+        for match in pattern.finditer(sentence):
+            if UNSUPPORTED_GENRE_EXCLUSION.search(sentence[:match.start()]):
+                raise ValueError('Genre exclusions for a named opener need a separate instruction. '
+                                 'Please state the genres you want for the opener and the rest of the set.')
+            mentioned.add(labels[match[0]])
+
+    required = tuple(genre for genre in opening if genre in mentioned)
+    follow = tuple(genre for genre in following if genre in mentioned) if following else following
+    if following and not follow:
+        follow = None  # An inferred follow-up cannot replace an explicit set genre.
+    hints = () if follow or (follow is None and required) else tuple(
+        genre for genre in (following if following is not None else opening) if genre not in mentioned)
+    return replace(brief,genres=required),follow,hints
 
 
 def resolve(text, candidates, crate, *, interpreter, recommender=None):
+    from hyphy_curator.musicbrainz import MusicBrainzDeferred
     from hyphy_curator.opening import OpeningBrief, recommend_opening
 
-    decision = local_direction(text,candidates) or interpreter(text)
+    if binding := bound_named_opening(text):
+        title, artist = binding
+        decision = {'mode':'open','artist':artist,'title':title,'genres':[],
+                    'start_year':None,'end_year':None}
+    else:
+        decision = (local_direction(text,candidates) if may_start(text) else None) or interpreter(text)
     mode = decision['mode']
     if mode != 'open':
         return OpeningSelection(mode)
@@ -255,9 +566,20 @@ def resolve(text, candidates, crate, *, interpreter, recommender=None):
     brief = OpeningBrief(decision['artist'], decision['title'], tuple(decision['genres']),
                          decision['start_year'], decision['end_year'])
     downstream = OpeningBrief(genres=tuple(continuation)).genres if continuation is not None else None
+    style_hints = ()
+    if brief.artist and brief.title:
+        brief,downstream,style_hints = named_genre_directions(text,brief,downstream)
     choose = recommender or recommend_opening
-    leads = choose(brief, evidence=catalog_evidence(crate, brief, candidates), limit=3)
-    return OpeningSelection(mode, brief, leads, downstream)
+    evidence = catalog_evidence(crate,brief,candidates)
+    try:
+        leads = choose(brief,evidence=evidence,limit=3)
+    except MusicBrainzDeferred as error:
+        native = named_native_opening(text,brief)
+        if not native or not (error.http_status in (429,503) or error.background_conflict):
+            raise
+        return OpeningSelection(mode,brief,(),downstream,native,style_hints)
+    return OpeningSelection(mode,brief,leads,downstream,
+                            named_native_opening(text,brief) if not leads else None,style_hints)
 
 
 def release_receipt(lead):
@@ -318,13 +640,18 @@ def record_matches(lead, direction, track):
     return True
 
 
-def shortlist(selection, keywords):
-    """Turn ranked leads into exact, predicate-bound native catalog lookups."""
+def shortlist(selection, keywords, *, request_text=None):
+    """Build native lookups from ranked leads or the current exact request."""
     ranked = []
     for lead in selection.leads:
         query = keywords(lead.title, *lead.artists)
         if query and len(query) <= 160 and ';' not in query:
             ranked.append((query, lambda track, lead=lead: record_matches(lead, selection.direction, track)))
+    if (not selection.leads and selection.native_title
+            and selection.native_title==named_native_opening(request_text,selection.direction)):
+        query = keywords(selection.direction.title,selection.direction.artist)
+        if query and len(query)<=160 and ';' not in query:
+            ranked.append((query,selection.native_title.accepts))
     return tuple(ranked)
 
 
@@ -363,15 +690,22 @@ class NativeGenreRecovery:
     query: str
 
     def accepts(self, track, *, cached=False):
+        return self.rejection(track,cached=cached) is None
+
+    def rejection(self, track, *, cached=False):
         from hyphy_curator.opening import opening_genre_matches
 
+        if not exact_native_catalog_reference(track.get('id'),track.get('catalog')):
+            return 'recordingIdentity'
         duration = track.get('duration')
+        if (type(duration) not in (int,float) or not isfinite(duration)
+                or duration < MIN_DURATION_SECONDS or short_or_overlong(track)):
+            return 'duration'
         tag = track.get('genre') or ''
         tags = rolling_native_genre_tags(self.direction.genres, tag) if cached else native_genre_tags(tag)
-        return (bool(exact_native_catalog_reference(track.get('id'), track.get('catalog')))
-                and type(duration) in (int, float) and isfinite(duration) and duration >= MIN_DURATION_SECONDS
-                and not short_or_overlong(track)
-                and opening_genre_matches(self.direction.genres,tags))
+        if not opening_genre_matches(self.direction.genres,tags):
+            return 'genreMismatch' if isinstance(tag,str) and tag.strip() else 'genreMissing'
+        return None
 
     def pick(self, tracks):
         from hyphy_curator.opening import recommend_opening
@@ -384,7 +718,7 @@ class NativeGenreRecovery:
         leads = recommend_opening(self.direction, evidence=records, limit=1, discover=None)
         return by_reference[leads[0].reference]['id'] if leads else None
 
-    def cached_pick(self, crate, folder, provider, availability, *, accepts_candidate=None):
+    def cached_picks(self, crate, folder, provider, availability, *, accepts_candidate=None, alternate=False):
         genres = self.direction.genres
         aliases = (NATIVE_DISCO_COMPOSITE,) if genres == ('disco',) else ()
         rows = crate.opening_style_evidence((*genres, *aliases), limit=8, measured_scope=(folder, provider))
@@ -392,10 +726,18 @@ class NativeGenreRecovery:
                          and (row.get('engine') or {}).get('selection_id')==recording_digest(row['id'],namespace='virtualdj')
                          and not availability.blocked(row['id']) and self.accepts(row,cached=True)
                          and (accepts_candidate is None or accepts_candidate(row)))
-        if not eligible:
-            return None
-        picked = self.pick(eligible)
-        return next((row for row in eligible if row['id']==picked),None)
+        picked = self.pick(eligible) if eligible else None
+        first = next((row for row in eligible if row['id']==picked),None)
+        if first is None:
+            return ()
+        if not alternate:
+            return (first,)
+        remaining = tuple(row for row in eligible if row['id']!=picked)
+        first_credits = credit(first.get('artist'))
+        distinct = tuple(row for row in remaining if first_credits.isdisjoint(credit(row.get('artist'))))
+        next_id = (self.pick(distinct) if distinct else None) or (self.pick(remaining) if remaining else None)
+        second = next((row for row in remaining if row['id']==next_id),None)
+        return (first,second) if second is not None else (first,)
 
 
 def native_genre_recovery(selection, keywords):
@@ -414,6 +756,35 @@ def native_genre_recovery(selection, keywords):
     if not query or len(query)>60 or ';' in query:
         return None
     return NativeGenreRecovery(direction, query)
+
+
+def native_genre_shortlist(selection, keywords, *, request_text):
+    """Start a cold style lookup with structured genres, even without ranked leads."""
+    direction = selection.direction
+    if (selection.mode != 'open' or not getattr(direction,'genres',())
+            or getattr(direction,'artist',None) or getattr(direction,'title',None)
+            or direction.start_year is not None or direction.end_year is not None):
+        return ()
+    query = playback_requests.talk_music_query(playback_requests.normalized_intent(request_text)) or ''
+    # An open genre fallback cannot safely recover a constraint the model dropped.
+    if not query or re.search(
+            rf'\b(?:by|from|no|not|never|avoid|skip|without|except|excluding|other than|instead of|rather than|\d{{2,4}}s?|{playback_requests.DECADE})\b',
+            query):
+        return ()
+    from hyphy_curator.opening import OpeningBrief
+
+    if not isinstance(direction, OpeningBrief):
+        return ()
+    searches = {}
+    for genre in direction.genres:
+        if genre not in playback_requests.SIMPLE_STYLES:
+            continue
+        scoped = replace(selection, direction=replace(direction, genres=(genre,)))
+        recovery = native_genre_recovery(scoped, keywords)
+        if recovery is not None and recovery.query not in searches:
+            searches[recovery.query] = recovery.accepts
+    # Catalog discovery accepts at most three ordered terms.
+    return tuple(searches.items())[:3]
 
 
 def begin(work):

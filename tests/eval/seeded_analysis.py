@@ -1,8 +1,10 @@
 """Fixed decoder feature windows for the semantic playback fixture."""
+from dataclasses import dataclass
 from math import floor
 
 from hyphy_engine import cue_planner
-from seeded_decks import digest
+from hyphy_engine.playback import PlaybackError
+from seeded_decks import SpareClaim, digest
 from seeded_work import DECODE_POLL_SLICE, DECODE_SECONDS
 
 
@@ -66,20 +68,37 @@ class DecodedEvidence:
         return self.reports[key]
 
     def pool(self, session, revision, tracks, cache):
-        return FixturePreparation(revision, tracks, cache, self)
+        return FixturePreparation(session, revision, tracks, cache, self)
+
+
+@dataclass
+class FixturePreparationJob:
+    track: dict
+    deck: int
+    claim: SpareClaim
+    done: bool = False
+
+    @property
+    def loaded(self):
+        return self.claim.selection_id
 
 
 class FixturePreparation:
     """Replace just the native spare audio decode boundary."""
 
-    def __init__(self, revision, tracks, cache, evidence):
+    def __init__(self, session, revision, tracks, cache, evidence):
+        self.session = session
         self.revision = revision
         self.tracks = tracks
+        self.pending = list(tracks)
+        self.jobs = []
         self.cache = dict(cache)
         self.evidence = evidence
         self.result = []
         self.done = False
+        self.closed = False
         self.error = None
+        self.authorize = None
         self.analysis_timed_out = False
         self.catalog_miss = None
         self.analysis_miss = None
@@ -87,9 +106,32 @@ class FixturePreparation:
         self.previous_service_at = None
 
     def step(self, connection, seconds):
-        if seconds < 12 or self.done:
-            self.previous_service_at = None
+        if seconds < 12:
+            self.suspend()
             return
+        if self.done or self.closed:
+            return
+        if self.authorize:
+            self.authorize()
+        held = [job for job in self.jobs if not job.done]
+        spare_decks = self.session.preparation_decks()
+        for job in held:
+            if job.deck not in spare_decks:
+                self.release(connection, job.deck)
+        held = [job for job in self.jobs if not job.done]
+        # Fixture loads settle immediately. Claim at most one per service slice
+        # so another consumer can only see a child after its exact Load.
+        if self.pending and len(held) < 2:
+            for deck in spare_decks:
+                if claim := connection.claim_preparation(deck, self.pending[0]):
+                    child = FixturePreparationJob(self.pending.pop(0), deck, claim)
+                    self.jobs.append(child)
+                    held.append(child)
+                    break
+            if not held:
+                self.error = 'Both fixture preparation decks are occupied.'
+                self.done = True
+                return
         if self.decode_remaining > 1e-9:
             at = connection.monotonic()
             if self.previous_service_at is not None:
@@ -100,20 +142,58 @@ class FixturePreparation:
             self.previous_service_at = at
             if self.decode_remaining > 1e-9:
                 return
-        self.done = True
-        self.result = [self.evidence.report(track) for track in self.tracks]
-        self.cache.update((row['id'], row) for row in self.result)
+        for job in held:
+            self._finish(connection, job)
+            row = self.evidence.report(job.track)
+            self.result.append(row)
+            self.cache[row['id']] = row
+        self.done = not self.pending
+        if not self.done:
+            self.decode_remaining = self.evidence.decode_seconds
+            self.suspend()
+
+    def suspend(self):
+        self.previous_service_at = None
+
+    def _finish(self, connection, job):
+        connection.release_preparation(job.deck, job.claim)
+        job.done = True
+
+    def release(self, connection, deck):
+        for job in self.jobs:
+            if job.deck == deck and not job.done:
+                self._finish(connection, job)
+                self.pending.insert(0, job.track)
+                self.decode_remaining = self.evidence.decode_seconds
+                self.suspend()
+                return
 
     def close(self, connection):
-        pass
+        self.closed = True
+        errors = []
+        for job in self.jobs:
+            if not job.done:
+                try:
+                    self._finish(connection, job)
+                except PlaybackError as error:
+                    errors.append(str(error))
+        if errors:
+            raise PlaybackError('; '.join(errors))
 
     def navigation_idle(self):
-        return True
+        return not self.pending
 
     def invalidate_catalog(self):
+        # All fixture claims use an exact scoped identity and no browser cursor.
         pass
 
+    def invalidate_cached_recording(self, track_id):
+        self.cache.pop(track_id, None)
+
     def snapshot(self):
-        return {'status': 'complete' if self.done else 'analyzing',
-                'message': 'Fixture measured readbacks are ready.' if self.done else 'Fixture decode pending.',
-                'completed': len(self.result), 'total': len(self.tracks), 'decks': []}
+        return {'status': 'blocked' if self.error else 'complete' if self.done else 'analyzing',
+                'message': self.error or ('Fixture measured readbacks are ready.' if self.done
+                                          else 'Fixture decode pending.'),
+                'completed': len(self.result), 'total': len(self.tracks),
+                'decks': [{'deck': job.deck, 'trackId': job.track['id'], 'loaded': True, 'owned': True}
+                          for job in self.jobs if not job.done]}

@@ -777,6 +777,11 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             with s.lock:
                 authorize_solo_opening()
                 if not options.get('actions'):
+                    if s.solo_opening_recovery:
+                        try:s.solo_opening_recovery.arm_solo_opening()
+                        except (OSError,ValueError) as exc:
+                            s.remember_cleanup_failure('solo-opening',None)
+                            raise BridgeError('The opening safety hold could not be saved. No Play was sent.') from exc
                     play_dispatch = time.time()
                     startup.update(deck=1,playDispatchedAt=play_dispatch,playAcknowledged=False)
                     s.update(startup=copy.deepcopy(startup))
@@ -865,6 +870,8 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
         with s.lock:
             if single:
                 authorize_solo_opening()
+                if s.solo_opening_recovery:
+                    s.solo_opening_recovery.clear_solo_opening()
                 startup['deck'] = 1
             startup.update(status='analyzing',playingAt=time.time(),targetBpm=target,skipped=copy.deepcopy(skipped))
             s.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,phase='playing',
@@ -873,6 +880,15 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             s.event('Opening recording confirmed playing before audio analysis.','playing',
                     secondsToPlayback=startup['playingAt']-startup['requestedAt'],**(clock_evidence if single else {}))
     except (BridgeError,OSError,ValueError) as exc:
+        if (single and play_dispatch is not None and s.solo_opening_recovery
+                and (pause_verified or isinstance(exc,OpeningDispatchRefused))):
+            with s.lock:
+                try:s.solo_opening_recovery.clear_solo_opening()
+                except (OSError,ValueError):
+                    s.remember_cleanup_failure('solo-opening',None)
+                    startup['status']='blocked'
+                    s.update(startup=copy.deepcopy(startup))
+                    raise BridgeError('VirtualDJ did not start the opening. Checkpoint cleanup remains unresolved.') from exc
         if (single and (play_dispatch is not None or play_acknowledged) and not pause_verified
                 and not isinstance(exc,OpeningDispatchRefused)):
             exact_playing = False

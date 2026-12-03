@@ -350,6 +350,7 @@ class DJSession:
         self._voice_stop = None
         self._voice_stop_request = threading.local()
         self._transport_generation = 0
+        self.solo_opening_recovery = None
         self._draft_failure_scope = None
         self._draft_failure_ids = ()
         self._voice_stop_admission = None
@@ -2898,6 +2899,8 @@ class DJSession:
             with self.lock:
                 self.check()
                 pending=merge_cleanup_pending(self.state['cleanupPending'])
+                if self.solo_opening_recovery:
+                    self.solo_opening_recovery.clear_solo_opening()
                 pending.pop('soloOpening')
                 if cleanup.get('openingPauseScratch'):
                     pending.pop('openingPauseScratch',None)

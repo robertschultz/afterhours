@@ -595,6 +595,7 @@ def main():
     recovery=None if args.no_recovery else SessionRecovery(RUNTIME/'native-set.json')
     if args.restore_set:
         try:
+            if recovery:recovery.restore_solo_opening(DJ_SESSION)
             if args.restore_set.stat().st_size > 2_000_000:
                 raise ValueError('Saved session is larger than 2 MB.')
             restore_explicit_set(DJ_SESSION, json.loads(args.restore_set.read_text()))

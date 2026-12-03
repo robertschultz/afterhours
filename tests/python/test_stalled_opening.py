@@ -1,5 +1,8 @@
 """Exact single-record stall recovery with test-owned native playback."""
 from contextlib import contextmanager, nullcontext
+import json
+from pathlib import Path
+import tempfile
 from threading import Lock
 import re
 import unittest
@@ -11,6 +14,7 @@ from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
 from hyphy_engine.native_recording import ExactRecording
 from hyphy_engine.opening_playback import start_and_prepare
 from hyphy_engine.playback import PlaybackError
+from hyphy_engine.session_recovery import SessionRecovery
 from hyphy_engine.vdj_catalog import PausedTargetChanged, load_exact_recording, paused_load_target
 from hyphy_engine.vdj_session import DJSession
 from hyphy_engine.virtualdj_playback import VirtualDJConnection
@@ -47,6 +51,7 @@ class OpeningPeer:
         self.guards = []
         self.unscoped = []
         self.opening_reads = 0
+        self.dispatch_hook = None
         self.stage_hook = None
         self.now = 0
         self.deadline = None
@@ -121,6 +126,8 @@ class OpeningPeer:
     def send(self, command):
         self.check_budget()
         if command=='fixture Play':
+            if self.dispatch_hook:
+                self.dispatch_hook()
             return
         if command.startswith(('deck 1 ','deck 2 ','deck 3 ','deck 4 ')):
             self.unscoped.append(command)
@@ -176,10 +183,13 @@ class OpeningPeer:
 
 
 class StalledOpeningTests(unittest.TestCase):
-    def run_opening(self, case='stalled'):
+    def run_opening(self, case='stalled', *, recovery=None, checkpoint=None, expected_starts=1):
         peer = OpeningPeer(case)
         session = DJSession(Lock())
         self.addCleanup(session.crate.close)
+        session.solo_opening_recovery=recovery
+        if checkpoint:
+            peer.dispatch_hook=lambda:checkpoint(session)
         digest = locator_digest(peer.locator)
         identity = recording_id('virtualdj',digest)
         folder_id = locator_digest(peer.folder)
@@ -267,7 +277,7 @@ class StalledOpeningTests(unittest.TestCase):
               patch('hyphy_engine.opening_playback.time.monotonic',side_effect=lambda:peer.now)):
             session.control_lock.acquire()
             session._work(lambda client:start_and_prepare(session,client,[track],single=True,startup_id='a'*32))
-        self.assertEqual(peer.starts,1)
+        self.assertEqual(peer.starts,expected_starts)
         session.load.assert_not_called()
         peer.session = session
         return session.snapshot(),peer,run_rolling
@@ -512,6 +522,77 @@ class StalledOpeningTests(unittest.TestCase):
             peer.playing[0] = True
         self.assertFalse(peer.playing[0])
         self.assertEqual(peer.scratch["'$hyphy_og'"],nonce+3)
+
+    def test_pending_play_checkpoint_restores_only_the_native_hold(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store=SessionRecovery(Path(folder)/'queue.json')
+
+            def checkpoint(session):
+                self.assertTrue(store.solo_opening_path.is_file())
+                # Simulate a restart both before and after the periodic queue save.
+                for queue_written in (False,True):
+                    with self.subTest(queue_written=queue_written):
+                        if queue_written:
+                            store.save(session)
+                            record=json.loads(store.path.read_bytes())
+                            self.assertIsNone(record['session'])
+                            self.assertEqual(record['cleanup'],{'resumeBlocked':True,'cleanupPending':{
+                                'soloOpening':True,'ramps':[],'unknown':False,
+                            }})
+                        native=Mock(side_effect=AssertionError('Recovery must not open the native connection.'))
+                        restored=DJSession(Lock(),client_factory=native)
+                        self.addCleanup(restored.crate.close)
+                        result=SessionRecovery(store.path).restore(restored)
+                        self.assertEqual(result['status'],'cleanup-required')
+                        self.assertFalse(result['autoplay'])
+                        self.assertTrue(restored.state['cleanupPending']['soloOpening'])
+                        self.assertIsNone(restored.state['startup'])
+                        self.assertIsNone(restored.state.get('startedAt'))
+                        native.assert_not_called()
+
+            state,peer,_=self.run_opening('beat rate jumps',recovery=store,checkpoint=checkpoint)
+            self.assertTrue(state['resumeBlocked'])
+            self.assertTrue(store.solo_opening_path.exists())
+            peer.playing[0] = False
+            peer.session.stop()
+            peer.session.worker.join(2)
+            self.assertFalse(peer.session.snapshot()['resumeBlocked'])
+            self.assertFalse(store.solo_opening_path.exists())
+
+    def test_durable_hold_write_must_succeed_before_native_play(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store=SessionRecovery(Path(folder)/'queue.json')
+            with patch.object(store,'_sync_directory',side_effect=OSError('Unavailable storage')):
+                state,peer,rolling=self.run_opening('stalled',recovery=store,expected_starts=0)
+            self.assertIn('No Play was sent',state['message'])
+            self.assertTrue(store.solo_opening_path.exists())
+            self.assertTrue(state['resumeBlocked'])
+            self.assertFalse(any(peer.playing))
+            rolling.assert_not_called()
+
+    def test_pending_play_is_included_in_the_periodic_checkpoint_without_the_marker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store=SessionRecovery(Path(folder)/'queue.json')
+            self.run_opening('stalled',checkpoint=store.save)
+            record=json.loads(store.path.read_bytes())
+            self.assertEqual(record['cleanup'],{'resumeBlocked':True,'cleanupPending':{
+                'soloOpening':True,'ramps':[],'unknown':False,
+            }})
+            self.assertIsNone(record['session'])
+            native=Mock(side_effect=AssertionError('Recovery must not open the native connection.'))
+            restored=DJSession(Lock(),client_factory=native)
+            self.addCleanup(restored.crate.close)
+            self.assertFalse(store.restore(restored)['autoplay'])
+            self.assertTrue(restored.state['cleanupPending']['soloOpening'])
+            self.assertIsNone(restored.state['startup'])
+            native.assert_not_called()
+
+    def test_verified_start_and_stalled_pause_release_the_pending_marker(self):
+        for kind in ('open clock advances','stalled'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as folder:
+                store=SessionRecovery(Path(folder)/'queue.json')
+                self.run_opening(kind,recovery=store)
+                self.assertFalse(store.solo_opening_path.exists())
 
     def test_replacement_load_uses_the_guarded_exact_paused_occupant(self):
         session = DJSession(Lock())

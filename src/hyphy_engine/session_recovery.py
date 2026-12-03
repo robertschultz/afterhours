@@ -10,6 +10,7 @@ import uuid
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.background_analysis import merge_cleanup_pending
+from hyphy_engine.playback_requests import solo_opening_held, solo_play_unverified
 from hyphy_engine.record_crate import WORKING_LIMIT
 
 FIELDS=('candidates','order','setlist','secondsPerTrack','excerptBars','maxTempoShift',
@@ -24,6 +25,7 @@ LEGACY_HISTORY_ROWS = 256
 AUDIT_HISTORY_ROWS = 1024
 SINGLE_RECOVERY_MESSAGE = ('The final remaining recording is retained in Catalog. '
                            'Add another recording to prepare a new queue. Playback remains off.')
+SOLO_OPENING_CLEANUP = {'resumeBlocked':True,'cleanupPending':{'soloOpening':True}}
 
 
 def _operator_draft(session, state, committed):
@@ -328,14 +330,52 @@ class SessionRecovery:
     def __init__(self,path):
         self.path=Path(path);self.digest=None;self.cancel=threading.Event();self.thread=None
         self.last_error=None
+        self.solo_opening_path=self.path.with_name(self.path.name+'.solo-opening')
+
+    def _sync_directory(self):
+        directory=os.open(self.path.parent,os.O_RDONLY)
+        try:os.fsync(directory)
+        finally:os.close(directory)
+
+    def arm_solo_opening(self):
+        """Persist a metadata-only hold before any guarded opening Play."""
+        path=self.solo_opening_path
+        path.parent.mkdir(parents=True,exist_ok=True)
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'wb') as mark:
+            mark.write(b'{"soloOpening":true}\n')
+            mark.flush()
+            os.fsync(mark.fileno())
+        self._sync_directory()
+
+    def clear_solo_opening(self):
+        path=self.solo_opening_path
+        if path.is_symlink():
+            raise ValueError('The solo opening checkpoint must be a regular local file.')
+        if path.exists():
+            path.unlink()
+            self._sync_directory()
+
+    def restore_solo_opening(self,session):
+        session.solo_opening_recovery=self
+        path=self.solo_opening_path
+        if path.exists() or path.is_symlink():
+            # An interrupted marker write still requires verification. No
+            # path, identity, clock or playback authority is ever decoded.
+            _restore_cleanup_metadata(session,SOLO_OPENING_CLEANUP)
 
     def save(self,session):
         with session.lock:
             state=recovery_state(session)
             # A search can leave fewer than two candidates. Ownership of
             # uncertain native automation must survive even without a queue.
-            cleanup=({'resumeBlocked':True,'cleanupPending':copy.deepcopy(session.state.get('cleanupPending'))}
-                     if session.state.get('resumeBlocked') else None)
+            state_cleanup=session.state
+            cleanup=({'resumeBlocked':True,'cleanupPending':copy.deepcopy(state_cleanup.get('cleanupPending'))}
+                     if state_cleanup.get('resumeBlocked') else None)
+            if solo_play_unverified(state_cleanup):
+                pending=SOLO_OPENING_CLEANUP['cleanupPending']
+                earlier=(cleanup['cleanupPending'],) if cleanup else ()
+                cleanup={'resumeBlocked':True,'cleanupPending':merge_cleanup_pending(*earlier,pending)}
         record={'version':VERSION,'session':state,'cleanup':cleanup}
         body=json.dumps(record,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
         if len(body)>MAX_BYTES and state is not None and (state.get('analysis') is not None or state.get('aiReview') is not None):
@@ -358,7 +398,12 @@ class SessionRecovery:
         return True
 
     def restore(self,session):
-        if not self.path.exists() and not self.path.is_symlink():return {'status':'empty','restored':False}
+        self.restore_solo_opening(session)
+        if not self.path.exists() and not self.path.is_symlink():
+            if solo_opening_held(session.state):
+                session.update(message='Native opening verification is unresolved. Check the decks before starting another set.')
+                return {'status':'cleanup-required','restored':False,'cleanupRequired':True,'autoplay':False}
+            return {'status':'empty','restored':False}
         if self.path.is_symlink() or not self.path.is_file() or self.path.stat().st_size>MAX_BYTES:
             raise ValueError('The queue recovery record is not a bounded regular file.')
         record=json.loads(self.path.read_bytes())
@@ -406,6 +451,7 @@ class SessionRecovery:
 
     def start(self,session,interval=1):
         if self.thread and self.thread.is_alive():return
+        session.solo_opening_recovery=self
         def save():
             try:self.save(session)
             except (OSError,ValueError,TypeError,KeyError):

@@ -244,7 +244,8 @@ def native_start_block(snapshot):
 
 
 def solo_opening_held(snapshot):
-    return (snapshot.get('cleanupPending') or {}).get('soloOpening') is True
+    cleanup = snapshot.get('cleanupPending')
+    return isinstance(cleanup,dict) and cleanup.get('soloOpening') is True
 
 
 def solo_play_unverified(snapshot):

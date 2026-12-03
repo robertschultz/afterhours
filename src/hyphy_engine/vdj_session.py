@@ -5450,22 +5450,50 @@ class DJSession:
                                                        current['beatPosition'],proof,cue,expired.tracks,expired.decks)
             if checked is None or time.monotonic()>=cutoff or checked[0] <= goal+1:
                 return None
-            observed,duration,reading,_ = checked
+            observed,duration,reading,sampled_at = checked
             outgoing = {**reading['decks'][active-1], 'beatPosition':observed}
             if abs(outgoing['bpm']-current['bpm'])>.15:
                 return None
+            options = {'entry_interval':interval, 'actual_entry':window, 'elapsed_loop_seconds':elapsed_loop}
             with self.lock:
                 if not owns_retry():
                     return None
-                replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
-                    entry_interval=interval,actual_entry=window,
-                    latest_beat=goal+min(16,outgoing['bpm']*8/60),elapsed_loop_seconds=elapsed_loop)
+                try:
+                    replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
+                        latest_beat=goal+min(16,outgoing['bpm']*8/60),**options)
+                except copilot_commands.NoVerifiedHandoff:
+                    if interval is None or not timed_refill_allowed(self.state):
+                        return None
+                    replacement = None
+            later = replacement is None
+            if later:
+                # The timing target already failed. Keep the exact prepared
+                # pair and look for one later replayed window before the record ends.
+                with deadline(cutoff):
+                    if any(as_bool(self.read(client,'loop_active',deck)) for deck in pair):
+                        return None
+                with self.lock:
+                    if not owns_retry() or not timed_refill_allowed(self.state):
+                        return None
+                    age = max(0,time.monotonic()-sampled_at)
+                    physical = self.recording_preparation_runway(outgoing['id'],outgoing)-duration-age
+                    if physical<=0:
+                        return None
+                    rate = outgoing['bpm']/60
+                    fade = window['fadeBeats']
+                    replacement = copilot_commands.retime(self.snapshot(),outgoing,fade,
+                        latest_beat=observed+physical*rate-fade,
+                        minimum_exit_beat=observed+age*rate+copilot_commands.HANDOFF_LEAD_BEATS,**options)
+            with self.lock:
+                if not owns_retry() or (later and not timed_refill_allowed(self.state)):
+                    return None
                 if time.monotonic()>=cutoff:
                     return None
                 replacement['rescheduledFromBeat'] = goal
-                self.event('The Play window expired before dispatch. Waiting for a nearby measured handoff.',
+                self.event(('The Play window expired before dispatch. Waiting for a later verified handoff.' if later else
+                            'The Play window expired before dispatch. Waiting for a nearby measured handoff.'),
                            'timing', missedBeat=goal, observedBeat=observed, nextBeat=replacement['mixAtBeat'],
-                           readbackSeconds=duration)
+                           readbackSeconds=duration, **({'stage':'rolling-later-verified-exit'} if later else {}))
                 reading['decks'][active-1] = outgoing
                 return reading,replacement
         except (BridgeError,OSError,ValueError):

@@ -1163,6 +1163,15 @@ class SessionTests(unittest.TestCase):
     def test_unlaunched_incoming_loop_fallback_recovers_with_a_plain_verified_fade(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-retry-once',loop_fallback=True)
 
+    def test_unsent_rolling_handoff_uses_first_later_replay_verified_exit(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-retry-later-verified')
+
+    def test_later_verified_retry_requires_physical_runway_and_current_rolling_authority(self):
+        for reason in ('finite','duration','loop','no-proof','new-owner','after-reserve','second'):
+            with self.subTest(reason=reason):
+                self.doCleanups()
+                self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-retry-later-'+reason)
+
     def test_preflight_cannot_retime_twice_across_a_change_to_plain_fade(self):
         self.simulate_run(30,16,128,bpms=[120]*4,control='slow-mixer-retry-legacy-window',loop_fallback=True)
 
@@ -1470,6 +1479,7 @@ class SessionTests(unittest.TestCase):
         slow_mixer = bool(control and control.startswith('slow-mixer'))
         slow_transport = slow_mixer and control not in ('slow-mixer','slow-mixer-takeover')
         timed_retry = control.removeprefix('slow-mixer-retry-') if control and control.startswith('slow-mixer-retry-') else None
+        later_timed_retry = bool(timed_retry and timed_retry.startswith('later-'))
         second_arm_change = timed_retry.removeprefix('second-arm-') if timed_retry and timed_retry.startswith('second-arm-') else None
         if second_arm_change:
             timed_retry = 'second'
@@ -1534,6 +1544,11 @@ class SessionTests(unittest.TestCase):
                 opener['cueCandidates'].append({**opener['cueCandidates'][0],
                     'id':'verified-after-second-miss','exitBeat':152,'exitSeconds':76,
                     'endBeat':184,'endSeconds':92})
+            if later_timed_retry:
+                opener = report['tracks'][0]
+                opener['cueCandidates'].append({**opener['cueCandidates'][0],
+                    'id':'later-verified-exit','exitBeat':164,'exitSeconds':82,'endBeat':196,'endSeconds':98,
+                    'replayVerified':timed_retry!='later-no-proof'})
             if timed_retry=='bass-rescope':
                 from test_bass_swap import bar
                 report['tracks'][0]['cueCandidates'][0]['bassBars']={'exit':[bar(-18)]*4+[bar(-60)]*4}
@@ -1680,6 +1695,14 @@ class SessionTests(unittest.TestCase):
                     controls[2]['eq_mid_freq']=.33333334
                     ramps.pop('hyphy_engine_in_mid',None)
         def telemetry(c,**kwargs):
+            if later_timed_retry:
+                for deck in decks:
+                    deck['position'] = deck['beatPosition']/2
+                if timed_retry=='later-duration':
+                    decks[0]['controls'] = {'durationMs':80_000}
+                if (timed_retry=='later-verified' and s.state['phase']=='playing' and s.state['index']==1
+                        and len(s.state['transitions'])==1 and not s.cancel.is_set()):
+                    s.stop(pause=False)
             if overlap_failure and s.state['index'] >= 2:
                 s.update(rollingQueue=None)
             if overlap_foreign and overlap_restored and s.state['phase']=='playing' and decks[1]['id']=='1':
@@ -2090,6 +2113,7 @@ class SessionTests(unittest.TestCase):
                             (control=='stems-drop' and s.state['index']==0 and deck==2
                              and decks[0]['beatPosition']>=mix_at-9))
             if key=='get_beatpos':return decks[deck-1]['beatPosition']
+            if key=='loop' and later_timed_retry:return timed_retry=='later-loop' and deck==1
             if key=='get_time elapsed absolute' and moved_cue:return decks[deck-1]['position']*1000
             if key=='get_beat_bar':
                 if control=='short-eq-prefader-intro' and s.state['phase']=='mixing':
@@ -2293,7 +2317,8 @@ class SessionTests(unittest.TestCase):
                 # leaves the state lock available to concurrent Stop.
                 deferred_worker.append(fn)
                 return
-            if second_arm_change or arm_expiry or uncertain_play or tail or rolling_rescue not in (None,'exhausted','revoked-scope'):
+            if (second_arm_change or arm_expiry or uncertain_play or tail or later_timed_retry
+                    or rolling_rescue not in (None,'exhausted','revoked-scope')):
                 s.control_lock.acquire()
                 with patch.object(s,'connect',return_value=nullcontext(Peer())):
                     s._work(fn)
@@ -2434,7 +2459,7 @@ class SessionTests(unittest.TestCase):
                         bass_windows.append((window['mixAtBeat'],bool(gate),'bassSwap' in recipe))
                     return gate
                 self.enterContext(patch.object(s,'_arm_measured_bass',side_effect=log_bass_window))
-            if timed_retry=='after-reserve':
+            if timed_retry in ('after-reserve','later-after-reserve'):
                 event = s.event
                 def change_control_after_reserve(message, kind, **fields):
                     if fields.get('nextBeat'):
@@ -2520,8 +2545,8 @@ class SessionTests(unittest.TestCase):
                                 if close_action:
                                     s.background_job=spare
                             if (timed_retry and timed_retry!='preparation' and s.state['index']==0
-                                    and len(missed)<(2 if timed_retry=='second' else 1)):
-                                sleep(9 if timed_retry=='too-late' else 5)
+                                    and len(missed)<(2 if timed_retry in ('second','later-second') else 1)):
+                                sleep(12 if later_timed_retry else 9 if timed_retry=='too-late' else 5)
                                 missed.append(len(sent))
                                 if timed_retry=='owner':
                                     s.state['copilot']['command']={'id':'new-operator-turn','action':'go','status':'confirmed'}
@@ -2529,6 +2554,8 @@ class SessionTests(unittest.TestCase):
                                     s.state['entryCadenceRevision']='new-cadence'
                                 elif timed_retry=='cue':
                                     decks[1]['beatPosition']=65
+                                elif timed_retry=='later-new-owner':
+                                    s.state['copilot']['command']={'id':'new-operator-turn','action':'hold','status':'confirmed'}
                             if control=='slow-mixer-fader':
                                 cross[0]=.2
                         if s.state['phase']=='playing' and field=='master_deck' and control=='slow-mixer-cue':
@@ -2804,6 +2831,35 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(receipts,[])
                     self.assertEqual(controls[2]['eq_low_freq'],.71 if second_arm_change in ('fader-read','stop') else 0)
                 self.assertEqual(decks[1]['id'],'3' if second_arm_change in ('recording-during-eq','stop') else '1')
+                return
+            elif later_timed_retry:
+                s.start(rolling_queue=timed_retry!='later-finite',**timed_options)
+                state = s.snapshot()
+                recovered = [event for event in state['events'] if event.get('nextBeat')]
+                if timed_retry in ('later-verified','later-second','later-after-reserve'):
+                    self.assertEqual(len(recovered),1,state['message'])
+                    event, = recovered
+                    self.assertEqual((event['missedBeat'],event['nextBeat']),(124,164))
+                    self.assertGreater(event['observedBeat'],140)
+                    self.assertEqual(event['stage'],'rolling-later-verified-exit')
+                else:
+                    self.assertEqual(recovered,[])
+                plays = [deck for command,_,deck in sent if command.endswith(' play_sync')]
+                if timed_retry=='later-verified':
+                    transition, = state['transitions']
+                    self.assertEqual((transition['from'],transition['to']),('0','1'))
+                    self.assertTrue(transition['verified'])
+                    self.assertEqual(transition['timing']['mixAtBeat'],164)
+                    self.assertEqual(transition['timing']['requestedEntryInterval'],30)
+                    self.assertEqual(transition['timing']['plannedEntryInterval'],50)
+                    self.assertEqual(len(plays),1)
+                    self.assertEqual(sync_sources,[(2,1)])
+                else:
+                    self.assertEqual(state['transitions'],[])
+                    self.assertEqual(plays,[])
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertFalse(decks[1]['playing'])
+                    self.assertEqual(len(missed),2 if timed_retry=='later-second' else 1)
                 return
             elif timed_retry not in (None,'once','preparation','bass-rescope'):
                 from hyphy_engine.vdj_session import TimedHandoffWindowExpired

@@ -1174,6 +1174,18 @@ class SessionTests(unittest.TestCase):
     def test_unsent_rolling_handoff_uses_first_later_replay_verified_exit(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-retry-later-verified')
 
+    def test_saved_playlist_retries_once_at_a_later_verified_exit_after_the_nearby_exit_misses(self):
+        for mode in ('verified','smart-shuffle'):
+            with self.subTest(mode=mode):
+                self.simulate_run(30,8,128,bpms=[120]*4,background=True,four=True,
+                                  control='slow-mixer-retry-once',fixed_later=mode)
+
+    def test_saved_playlist_later_retry_never_reuses_lost_authority_or_an_uncertain_play(self):
+        for reason in ('lost-owner','changed-cue','missing-later-proof','missed-later','uncertain-nearby','uncertain-later'):
+            with self.subTest(reason=reason):
+                self.simulate_run(30,8,128,bpms=[120]*4,background=True,four=True,
+                                  control='slow-mixer-retry-once',fixed_later=reason)
+
     def test_later_verified_retry_requires_physical_runway_and_current_rolling_authority(self):
         for reason in ('finite','duration','missing-duration','loop','no-proof','fade-edge',
                        'new-owner','after-reserve','second'):
@@ -1694,7 +1706,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(peer.writes,['pitch_lock ? nothing : deck 2 play ? nothing : deck 2 pitch 100.333333%'])
         self.assertTrue(client.read(Reading('linked_pitch')))
 
-    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False,ordinary_mixer=False):
+    def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False,ordinary_mixer=False,fixed_later=None):
         """Deterministic peer simulation; this does not play or assess music."""
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
         solo_successor_drift = bool(control and control.startswith('solo-flat-successor'))
@@ -1712,8 +1724,8 @@ class SessionTests(unittest.TestCase):
         successor_tail_revisions = []
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
-        fixed_playlist = bool(control and control.startswith('fixed-playlist'))
-        playlist_resume = control.removeprefix('fixed-playlist-resume-') if fixed_playlist and control!='fixed-playlist' else None
+        fixed_playlist = bool(fixed_later or control and control.startswith('fixed-playlist'))
+        playlist_resume = control.removeprefix('fixed-playlist-resume-') if control and control.startswith('fixed-playlist-resume-') else None
         band_spare = control.removeprefix('band-fade-spare-') if control and control.startswith('band-fade-spare-') else None
         band_roster = control.removeprefix('band-fade-roster-') if control and control.startswith('band-fade-roster-') else None
         band_roster_reads = []
@@ -1812,6 +1824,9 @@ class SessionTests(unittest.TestCase):
         second_arm_change = timed_retry.removeprefix('second-arm-') if timed_retry and timed_retry.startswith('second-arm-') else None
         if second_arm_change:
             timed_retry = 'second'
+        miss_limit = 2 if fixed_later or timed_retry in ('second','later-second') else 1
+        if fixed_later == 'missed-later':miss_limit = 3
+        if fixed_later == 'uncertain-nearby':miss_limit = 1
         arm_expiry = bool(control and control.startswith('slow-mixer-expired-arm'))
         uncertain_play = control=='slow-mixer-uncertain-arm'
         close_prefix = 'slow-mixer-expired-arm-close-'
@@ -1883,11 +1898,11 @@ class SessionTests(unittest.TestCase):
                 opener['cueCandidates'].append({**opener['cueCandidates'][0],
                     'id':'verified-after-second-miss','exitBeat':152,'exitSeconds':76,
                     'endBeat':184,'endSeconds':92})
-            if later_timed_retry:
+            if later_timed_retry or fixed_later:
                 opener = report['tracks'][0]
                 later_cue = {**opener['cueCandidates'][0],
                     'id':'later-verified-exit','exitBeat':164,'exitSeconds':82,'endBeat':196,'endSeconds':98,
-                    'replayVerified':timed_retry!='later-no-proof'}
+                    'replayVerified':timed_retry!='later-no-proof' and fixed_later!='missing-later-proof'}
                 if timed_retry=='later-fade-edge':
                     later_cue.update(endBeat=172,endSeconds=86,maxBlendBeats=8)
                 opener['cueCandidates'].append(later_cue)
@@ -1925,10 +1940,13 @@ class SessionTests(unittest.TestCase):
                      setlist={**s.state['setlist'],'sourceById':{t['id']:'planner' for t in pool[:length]}})
         if fixed_playlist:
             from hyphy_engine.playlists import FixedPlaylist, loaded_scope
-            playlist=FixedPlaylist.create(playlist_id='playlist',folder={'id':identity('playlist'),'name':'Winter Test'},
+            folder={'id':identity('playlist'),'name':'Winter Test'}
+            playlist=FixedPlaylist.create(playlist_id='playlist',folder=folder,
                                           records=pool,session_id=s.state['id'],loaded_scope=loaded_scope(s.state))
+            if fixed_later=='smart-shuffle':playlist=playlist.shuffled(pool,timing=(30,(30,60)))
             s.fixed_playlist=playlist
             s.active_playlist_id=playlist.id
+            if fixed_later:s.folder=folder
             s.update(playlist=playlist.status(),setlist={'allowReorder':False,'lockedIds':[],
                                                        'sourceById':{t['id']:'operator' for t in pool[:2]}})
         if quick_insert:s.plan(['0','1'],seconds=seconds,excerpt_bars=0,mix_style='quick')
@@ -2075,7 +2093,7 @@ class SessionTests(unittest.TestCase):
                     controls[2]['eq_mid_freq']=.33333334
                     ramps.pop('hyphy_engine_in_mid',None)
         def telemetry(c,**kwargs):
-            if later_timed_retry:
+            if later_timed_retry or fixed_later:
                 for deck in decks:
                     deck['position'] = deck['beatPosition']/2
                 if timed_retry=='later-duration':
@@ -2504,7 +2522,7 @@ class SessionTests(unittest.TestCase):
                     target, reference = decks[incoming-1], decks[master[0]-1]
                     delta = (reference['beatPosition']-target['beatPosition']+.5)%1-.5
                     target['beatPosition'] += delta
-                if uncertain_play:
+                if uncertain_play or fixed_later in ('uncertain-nearby','uncertain-later'):
                     from hyphy_engine.dj_bridge import BridgeDeadlineReached
                     raise BridgeDeadlineReached('Response lost after Play.')
             elif script.endswith(' pause'):
@@ -2651,11 +2669,11 @@ class SessionTests(unittest.TestCase):
                 return position
             if solo_successor_drift and key=='get_time elapsed absolute':
                 return decks[deck-1]['position']*1000
-            if later_timed_retry and key=='loop':
+            if (later_timed_retry or fixed_later) and key=='loop':
                 return deck==1 and (timed_retry=='later-loop' or (later_final_change=='loop' and bool(later_changed)))
-            if later_timed_retry and key=='get_time elapsed absolute':
+            if (later_timed_retry or fixed_later) and key=='get_time elapsed absolute':
                 return decks[deck-1]['beatPosition']*500+later_position_shift.get(deck,0)
-            if later_timed_retry and key=='get_time total absolute':
+            if (later_timed_retry or fixed_later) and key=='get_time total absolute':
                 if timed_retry=='later-missing-duration':
                     from hyphy_engine.playback import PlaybackReadTimeout
                     raise PlaybackReadTimeout('Native recording duration unavailable.')
@@ -2944,7 +2962,7 @@ class SessionTests(unittest.TestCase):
                 # leaves the state lock available to concurrent Stop.
                 deferred_worker.append(fn)
                 return
-            if (second_arm_change or arm_expiry or uncertain_play or tail or later_timed_retry
+            if (second_arm_change or arm_expiry or uncertain_play or tail or later_timed_retry or fixed_later
                     or rolling_rescue not in (None,'exhausted','revoked-scope')):
                 s.control_lock.acquire()
                 with patch.object(s,'connect',return_value=nullcontext(Peer())):
@@ -3145,6 +3163,15 @@ class SessionTests(unittest.TestCase):
                         return runway
 
                     self.enterContext(patch.object(s,'later_exit_physical_runway',side_effect=change_after_runway))
+            if fixed_later=='changed-cue':
+                record_event = s.event
+
+                def edit_fixed_cue(message, kind, **fields):
+                    record_event(message,kind,**fields)
+                    if fields.get('stage') == 'rolling-later-verified-exit':
+                        decks[1]['beatPosition'] += 2
+
+                self.enterContext(patch.object(s,'event',side_effect=edit_fixed_cue))
             if second_arm_change not in (None, 'none'):
                 observe = s.observe_expired_mixer_arm
                 read = s.read
@@ -3224,9 +3251,11 @@ class SessionTests(unittest.TestCase):
                                 if close_action:
                                     s.background_job=spare
                             if (timed_retry and timed_retry!='preparation' and s.state['index']==0
-                                    and len(missed)<(2 if timed_retry in ('second','later-second') else 1)):
+                                    and len(missed)<miss_limit):
                                 sleep(12 if later_timed_retry else 9 if timed_retry=='too-late' else 5)
                                 missed.append(len(sent))
+                                if fixed_later=='lost-owner' and len(missed)==2:
+                                    s.active_playlist_id = None
                                 if timed_retry=='owner':
                                     s.state['copilot']['command']={'id':'new-operator-turn','action':'go','status':'confirmed'}
                                 elif timed_retry=='cadence':
@@ -3297,7 +3326,34 @@ class SessionTests(unittest.TestCase):
                             self.assertEqual(sent,[])
                             self.assertEqual(loads,[])
                         return
-                    s.start(_fixed_playlist=playlist,resume=bool(playlist_resume),resume_paused=playlist_resume=='paused')
+                    s.start(_fixed_playlist=playlist,resume=bool(playlist_resume),resume_paused=playlist_resume=='paused',
+                            **(timed_options if fixed_later else {}))
+                if fixed_later:
+                    result=s.snapshot()
+                    exits=[row for row in result['events'] if row.get('nextBeat')]
+                    self.assertEqual(len(exits),1 if fixed_later in ('lost-owner','missing-later-proof','uncertain-nearby') else 2,
+                                     result['message'])
+                    self.assertEqual(exits[0]['missedBeat'],124)
+                    if len(exits)==2:
+                        self.assertEqual(exits[1]['stage'],'rolling-later-verified-exit')
+                        self.assertEqual(exits[1]['missedBeat'],exits[0]['nextBeat'])
+                        self.assertEqual(exits[1]['nextBeat'],164)
+                    self.assertEqual(len(missed),miss_limit)
+                    if fixed_later in ('verified','smart-shuffle'):
+                        self.assertEqual(result['phase'],'completed',result['message'])
+                        self.assertEqual(result['playlist']['orderMode'],playlist.order_mode)
+                        self.assertEqual([row['id'] for row in result['order']],list(playlist.ids))
+                        self.assertEqual([(row['from'],row['to'],row['verified']) for row in result['transitions']],
+                                         [('0','1',True),('1','2',True),('2','3',True)])
+                        self.assertEqual(result['transitions'][0]['timing']['mixAtBeat'],164)
+                        self.assertEqual(sync_sources,[(2,1),(1,2),(2,1)])
+                    else:
+                        self.assertEqual(result['transitions'],[])
+                        self.assertEqual(sync_sources,[(2,1)] if fixed_later in ('uncertain-nearby','uncertain-later') else [])
+                        self.assertTrue(decks[0]['playing'])
+                        self.assertEqual(cross[0],0)
+                        self.assertTrue(playlist.order_matches(result['order']))
+                    return
                 if playlist_resume:
                     self.assertEqual(sum(script=='deck 1 play' for script,_,_ in sent),int(playlist_resume=='paused'))
                     self.assertNotIn(('0',1),loads)

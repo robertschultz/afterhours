@@ -1559,6 +1559,84 @@ class SessionTests(unittest.TestCase):
     def test_solo_opening_tempo_step_during_successor_setup_preserves_the_paused_cue(self):
         self.simulate_run(30,8,128,control='solo-flat-successor',background=True)
 
+    def test_uncertain_successor_pitch_cleanup_blocks_start_until_explicit_paused_retry(self):
+        from hyphy_engine import playback_requests, session_recovery
+        from hyphy_engine.playback import Reading
+        from hyphy_engine.virtualdj_playback import SuccessorPitchCleanupUnconfirmed
+
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        session.pair_decks = (1,2)
+        tracks = [{'id':name,'engine':{'selection_id':identity(name)}} for name in ('opener','successor')]
+        opener,successor = tracks
+        ramp = Mock(track=opener,observed_flat=False,row={'toBpm':127.2})
+        frame = {'crossfader':0,'sampledAt':100,'decks':[
+            {'deck':1,'id':opener['id'],'playing':True,'bpm':127.2},
+            {'deck':2,'id':successor['id'],'playing':False,'bpm':127.47,'position':4.,'beatPosition':8.},
+        ]}
+        cue = {'replayVerified':True,'trackId':successor['id'],'entryBeat':8.,'entrySeconds':4.}
+        prepared = {'beat':8.,'position':4.,'bpm':127.47,'pitch':.495}
+        values = {Reading('deck_count'):4,Reading('beat_position',2):8.,Reading('position_ms',2):4000.,
+                  Reading('loaded',2):True,Reading('pitch_slider',2):.495,Reading('pitch_range',2):.08,
+                  Reading('bpm',2):127.47, Reading('playing',1):True, Reading('playing',2):False,
+                  Reading('playing',3):False, Reading('playing',4):False}
+        class Peer:
+            def read(self, reading):
+                return values[reading]
+
+            def execute(self, *actions):
+                writes(*actions)
+
+        client = Peer()
+        writes = Mock()
+        client.clear_successor_pitch_scratch = Mock()
+        client.guarded_successor_pitch = Mock()
+        client.guarded_successor_pitch.side_effect = SuccessorPitchCleanupUnconfirmed('The pitch guard remains armed.')
+        authorize = Mock()
+        session.update(index=0,order=tracks,active=True,phase='playing',telemetry=frame)
+        with (patch.object(session,'connect',return_value=nullcontext(client)),
+              patch('hyphy_engine.copilot_commands.time.time',return_value=100),
+              patch('hyphy_engine.opening_playback.require_solo_opening_route'),
+              patch.object(session,'matches_recording',return_value=True),
+              patch.object(session,'recover_solo_opening_tempo',return_value=(frame,100)),
+              patch.object(session,'match_tempo',side_effect=lambda *a,**kw: kw['dispatch_guarded_ratio'](.993,128.1))):
+            session.control_lock.acquire()
+            session._work(lambda c: session.realign_solo_opening_successor(c,ramp,frame,99.8,successor,
+                                                                           cue,prepared,authorize))
+        self.assertEqual(session.state['phase'],'error')
+        self.assertFalse(session.state['active'])
+        self.assertEqual(session.state['lastError'],'The pitch guard remains armed.')
+        self.assertTrue(session.state['resumeBlocked'])
+        self.assertEqual(session.state['cleanupPending'],{'ramps':[],'unknown':False,'successorPitchScratch':True})
+        self.assertEqual(client.guarded_successor_pitch.call_args.args,
+                         ((opener['engine']['selection_id'],successor['engine']['selection_id']),4))
+        writes.assert_not_called()
+
+        restored = DJSession(threading.Lock())
+        self.addCleanup(restored.crate.close)
+        session_recovery._restore_cleanup_metadata(restored,session.snapshot())
+        values[Reading('playing',1)] = False
+        frame['decks'][0]['playing'] = False
+        restored.update(phase='error',telemetry=frame)
+        with self.assertRaisesRegex(playback_requests.FreshSetBlocked,'Stop explicitly with all physical decks paused'):
+            restored.prepare_fresh_set()
+        client.clear_successor_pitch_scratch.assert_not_called()
+        values[Reading('playing',3)] = True  # An operator-owned spare is outside ordinary A/B state.
+        with self.assertRaisesRegex(BridgeError,'All physical decks must be paused'):
+            restored.retry_paused_cleanup(client)
+        self.assertTrue(restored.state['resumeBlocked'])
+        client.clear_successor_pitch_scratch.assert_not_called()
+
+        values[Reading('playing',3)] = False
+        with patch.object(restored,'connect',side_effect=lambda **_: nullcontext(client)):
+            restored.stop(pause=True)
+            restored.worker.join(timeout=2)
+        self.assertFalse(restored.worker.is_alive())
+        self.assertFalse(restored.state['resumeBlocked'])
+        self.assertIsNone(restored.state['cleanupPending'])
+        client.clear_successor_pitch_scratch.assert_called_once_with()
+        self.assertEqual([action.kind for action in writes.call_args.args],['pause','pause'])
+
     def test_solo_opening_tempo_step_after_cached_successor_adopts_uses_the_same_cue(self):
         for change in ('','-cue','-manual-pitch','-tail'):
             with self.subTest(change=change):
@@ -1881,8 +1959,9 @@ class SessionTests(unittest.TestCase):
             catalog_step_budget = (lambda self,seconds:nullcontext()) if ready_priority or tail=='missing' else None
 
             if solo_successor_drift:
-                def guarded_successor_pitch(peer,digest,count,*,beat,position_ms,bpm,pitch,original_bpm,ratio,dispatch):
-                    assert (digest,count) == (identity('1'),4)
+                def guarded_successor_pitch(peer,selections,count,*,beat,position_ms,bpm,pitch,original_bpm,ratio,cutoff,dispatch):
+                    assert (selections,count) == ((identity('0'),identity('1')),4)
+                    assert cutoff > now[0]
                     assert (beat,position_ms) == (decks[1]['beatPosition'],decks[1]['position']*1000)
                     initial_bpm = settled_opening_bpm if fluid_opening_guarded_writes else opening_bpm
                     assert abs(bpm-initial_bpm)<.00001 and original_bpm==pool[1]['bpm']

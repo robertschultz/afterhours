@@ -1,6 +1,6 @@
 """Exercise the semantic playback contract without VirtualDJ scripts or OSC."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import re
 from threading import Lock
 import time
@@ -74,25 +74,49 @@ class TestPlaybackBackend:
 class PlaybackAdapterTests(unittest.TestCase):
     def test_native_successor_pitch_rejects_changes_at_dispatch_and_revokes_receipt(self):
         from hyphy_engine.catalog import locator_digest
-        from hyphy_engine.virtualdj_playback import VirtualDJConnection
+        from hyphy_engine.dj_bridge import BridgeDeadlineReached, VirtualDJ, encode_osc
+        from hyphy_engine.playback import PlaybackReadTimeout
+        from hyphy_engine.virtualdj_playback import SuccessorPitchCleanupUnconfirmed, VirtualDJConnection
 
-        locator = 'netsearch://bp12345678'
+        locators = ('netsearch://ap101','netsearch://bp12345678')
         original = {'get_beatpos':-.008,'get_time elapsed absolute':-4,
                     'get_bpm':127.46810913085938,'get_bpm absolute':128.72154235839844,'pitch':49.5}
-        changes = {'unchanged':{},'load':{'locator':'netsearch://bp87654321'},'seek':{'get_beatpos':4},
-                   'position':{'get_time elapsed absolute':0},'pitch':{'pitch':49.501},
-                   'bpm':{'get_bpm':127.5},'source-tempo':{'get_bpm absolute':128.8},
-                   'playing':{'playing':True},'linked':{'linked':True},'lost-receipt':{}}
+        changes = {
+            'unchanged':{}, 'two-deck':{}, 'outgoing-load':{'deck 1':'netsearch://ap202'},
+            'incoming-load':{'deck 2':'netsearch://bp87654321'}, 'seek':{'get_beatpos':4},
+            'position':{'get_time elapsed absolute':0}, 'pitch':{'pitch':49.501},
+            'bpm':{'get_bpm':127.5}, 'source-tempo':{'get_bpm absolute':128.8},
+            'playing':{'playing':True}, 'linked':{'linked':True}, 'staged-outgoing-swap':{},
+            'revoked':{}, 'lost-receipt':{}, 'receipt-times-out':{}, 'cleanup-times-out':{},
+        }
 
         for case,edit in changes.items():
             with self.subTest(case=case):
                 class Peer:
+                    deadline = 100.9
+                    now = 100
                     variables = {}
                     pitch_writes = []
                     attempts = []
+                    native_scopes = []
+                    scratch_clears = []
+
+                    @contextmanager
+                    def native_deadline(self, cutoff):
+                        prior = self.deadline
+                        self.deadline = min(prior,cutoff)
+                        self.native_scopes.append(self.deadline)
+                        try:
+                            yield
+                        finally:
+                            self.deadline = prior
 
                     def send(self, script):
                         marker,value = re.fullmatch(r"set_var '([^']+)' (\d+)",script).groups()
+                        if self.now >= self.deadline:
+                            raise BridgeDeadlineReached('Test deadline reached.')
+                        if value=='0':
+                            self.scratch_clears.append(marker)
                         self.variables[marker] = value
 
                     def send_text(self, script, text):
@@ -100,24 +124,37 @@ class PlaybackAdapterTests(unittest.TestCase):
                         self.variables[name] = text
 
                     def query(self, script, kind):
+                        if script=='deck 1 get_filepath':
+                            return ('netsearch://ap202' if case=='staged-outgoing-swap' and self.variables
+                                    else locators[0])
                         if script=='deck 2 get_filepath':
-                            return locator
+                            return locators[1]
                         name, = re.fullmatch(r"get_var '([^']+)'",script).groups()
+                        if (case in ('cleanup-times-out','receipt-times-out') and name=='$hpt'
+                                and self.attempts and self.variables[name]!='0'):
+                            self.now = 100.9 if case=='cleanup-times-out' else self.deadline
+                            raise PlaybackReadTimeout('The guarded pitch receipt is late.')
                         return self.variables[name]
 
                     def dispatch(self, script):
                         self.attempts.append(script)
-                        self.assert_literal_operands(script)
+                        self.assert_private_operands(script)
+                        if case=='revoked':
+                            raise PlaybackError('The playback request was revoked.')
+                        if case not in ('lost-receipt','cleanup-times-out','receipt-times-out'):
+                            self.apply(script)
+
+                    def apply(self, script):
                         marker,ready = re.search(r"param_equal `get_var '([^']+)'` (\d+)",script).groups()
-                        if case=='lost-receipt':
-                            return  # No matching outcome ever arrived. Never replay this send.
                         if self.variables[marker] != ready:
                             return
                         self.variables[marker] = str(int(ready)+2)
-                        slot, = re.search(r"param_equal `deck 2 get_filepath` `get_var '([^']+)'`",script).groups()
-                        values = {**original,'locator':locator,**edit}
-                        match = (values['locator'].casefold() == self.variables[slot].casefold()
-                                 and not (edit.get('playing') or edit.get('linked')))
+                        match = not (edit.get('playing') or edit.get('linked'))
+                        for deck,before in enumerate(locators,1):
+                            slot, = re.search(rf"param_equal `deck {deck} get_filepath` `get_var '([^']+)'`",script).groups()
+                            current = edit.get(f'deck {deck}',before)
+                            match = current.casefold()==self.variables[slot].casefold() and match
+                        values = {**original,**edit}
                         for verb in original:
                             operand = re.search(rf'param_equal `deck 2 {re.escape(verb)}` ([-.\d]+)%? \?',script)
                             match = float(operand[1]) == values[verb] and match
@@ -126,47 +163,74 @@ class PlaybackAdapterTests(unittest.TestCase):
                             self.pitch_writes.append(float(correction))
                             self.variables[marker] = str(int(ready)+1)
 
-                    def assert_literal_operands(self, script):
-                        for required in ('pitch_lock ? nothing','deck 2 play ? nothing','deck 4 play ? nothing'):
+                    def assert_private_operands(self, script):
+                        for required in ('pitch_lock ? nothing','deck 2 play ? nothing',
+                                         'param_equal `crossfader` 0%'):
                             if required not in script:
                                 raise AssertionError(f'Missing guard {required}')
-                        if locator in script or 'deck 1 pitch' in script:
-                            raise AssertionError('The pitch command exposed a locator or targeted the playing deck.')
+                        if (case!='two-deck' and 'deck 4 play ? nothing' not in script
+                                or any(locator in script for locator in locators) or 'deck 1 pitch' in script):
+                            raise AssertionError('The pitch guard exposed a locator or targeted the wrong deck.')
 
                 peer = Peer()
                 native = VirtualDJConnection(peer)
+                selections = tuple(locator_digest(locator) for locator in locators)
+                roster = 2 if case=='two-deck' else 4
                 scope = dict(beat=-.008,position_ms=-4,bpm=original['get_bpm'],pitch=.495,
-                             original_bpm=original['get_bpm absolute'],ratio=.98808735,dispatch=peer.dispatch)
-                if case == 'unchanged':
-                    native.guarded_successor_pitch(locator_digest(locator),4,**scope)
+                             original_bpm=original['get_bpm absolute'],ratio=.98808735,cutoff=101.2,
+                             dispatch=peer.dispatch)
+                if case in ('unchanged','two-deck'):
+                    native.guarded_successor_pitch(selections,roster,**scope)
                 else:
-                    pattern = 'could not be confirmed' if case=='lost-receipt' else 'paused successor changed'
-                    with self.assertRaisesRegex(PlaybackError,pattern):
-                        native.guarded_successor_pitch(locator_digest(locator),4,**scope)
-                self.assertEqual(len(peer.attempts),1)
-                self.assertEqual(peer.pitch_writes,[98.808735] if case=='unchanged' else [])
-                self.assertEqual(list(peer.variables.values()),['0','0'])
-                if case=='unchanged':
-                    peer.dispatch(peer.attempts[0])  # A delayed duplicate cannot consume the revoked nonce.
-                    self.assertEqual(peer.pitch_writes,[98.808735])
+                    exception,pattern = {
+                        'revoked':(PlaybackError,'was revoked'),
+                        'lost-receipt':(PlaybackError,'could not be confirmed'),
+                        'receipt-times-out':(PlaybackReadTimeout,'is late'),
+                        'cleanup-times-out':(SuccessorPitchCleanupUnconfirmed,'Stop to verify cleanup'),
+                    }.get(case,(PlaybackError,'live pair changed'))
+                    with self.assertRaisesRegex(exception,pattern):
+                        native.guarded_successor_pitch(selections,roster,**scope)
+                self.assertEqual(len(peer.attempts),0 if case=='staged-outgoing-swap' else 1)
+                self.assertEqual(peer.pitch_writes,[98.808735] if case in ('unchanged','two-deck') else [])
+                self.assertEqual(len(peer.native_scopes),2)
+                self.assertAlmostEqual(peer.native_scopes[0],100.55)
+                self.assertEqual(peer.native_scopes[1],100.9)
+                if peer.attempts:
+                    path = '/vdj/'+VirtualDJ.path(peer.attempts[0])
+                    self.assertLessEqual(len(path.encode('ascii')),950)
+                    self.assertLessEqual(len(encode_osc(path)),960)
+                if case=='cleanup-times-out':
+                    self.assertNotEqual(peer.variables['$hpt'],'0')
+                    self.assertEqual(peer.variables['$hpo'],locators[0])
+                else:
+                    self.assertEqual(peer.scratch_clears,['$hpt','$hpo','$hpl'])
+                    self.assertEqual(list(peer.variables.values()),['0']*3)
+                    if peer.attempts:
+                        peer.apply(peer.attempts[0])  # Duplicate delivery cannot consume a revoked nonce.
+                        self.assertEqual(len(peer.pitch_writes),int(case in ('unchanged','two-deck')))
 
     def test_native_successor_pitch_never_stages_local_or_noncanonical_paths(self):
         from hyphy_engine.catalog import locator_digest
         from hyphy_engine.virtualdj_playback import VirtualDJConnection
 
-        for locator in ('/music/Exact.mp3','/music/exact.mp3','netsearch://bpabc123','netsearch://AP123'):
-            with self.subTest(locator=locator):
-                peer = Mock()
-                peer.query.return_value = locator
-                dispatch = Mock()
-                with self.assertRaisesRegex(PlaybackError,'no verified streaming pitch guard'):
-                    VirtualDJConnection(peer).guarded_successor_pitch(locator_digest(locator),4,
-                        beat=-.008,position_ms=-4,bpm=127.4681,pitch=.495,original_bpm=128.7215,
-                        ratio=.98808735,dispatch=dispatch)
-                peer.query.assert_called_once_with('deck 2 get_filepath','text')
-                peer.send_text.assert_not_called()
-                peer.send.assert_not_called()
-                dispatch.assert_not_called()
+        for bad in ('/music/Exact.mp3','/music/exact.mp3','netsearch://bpabc123','netsearch://AP123'):
+            for target in (0,1):
+                with self.subTest(locator=bad, deck=target+1):
+                    pair = ['netsearch://bp101','netsearch://ap202']
+                    pair[target] = bad
+                    peer = Mock(deadline=None)
+                    peer.native_deadline.return_value = nullcontext()
+                    peer.query.side_effect = pair
+                    dispatch = Mock()
+                    with self.assertRaisesRegex(PlaybackError,'no verified streaming pitch guard'):
+                        VirtualDJConnection(peer).guarded_successor_pitch(tuple(map(locator_digest,pair)),4,
+                            beat=-.008,position_ms=-4,bpm=127.4681,pitch=.495,original_bpm=128.7215,
+                            ratio=.98808735,cutoff=101,dispatch=dispatch)
+                    self.assertEqual([call.args[0] for call in peer.query.call_args_list],
+                                     ['deck 1 get_filepath','deck 2 get_filepath'])
+                    peer.send_text.assert_not_called()
+                    peer.send.assert_not_called()
+                    dispatch.assert_not_called()
 
     def test_virtualdj_pre_fader_read_is_independent_of_measured_transitions(self):
         from hyphy_engine.virtualdj_playback import VirtualDJConnection

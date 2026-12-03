@@ -58,6 +58,7 @@ class OpeningPeer:
         self.deadline = None
         self.in_flight = None
         self.moving_stop_stage = None
+        self.fail_pause_cleanup = False
 
     def read(self, reading):
         return self.connection.read(reading)
@@ -93,8 +94,8 @@ class OpeningPeer:
     def guarded_held_opening_pause(self, witness, **options):
         return self.connection.guarded_held_opening_pause(witness,**options)
 
-    def clear_stalled_opening_scratch(self):
-        return self.connection.clear_stalled_opening_scratch()
+    def clear_stalled_opening_scratch(self, **options):
+        return self.connection.clear_stalled_opening_scratch(**options)
 
     def clear_service_opening_scratch(self):
         return self.connection.clear_service_opening_scratch()
@@ -109,7 +110,7 @@ class OpeningPeer:
         if script=='get_browsed_folder':
             return 'Apple Music'
         if script.startswith('get_var '):
-            return self.scratch[script.split()[1]]
+            return self.scratch.get(script.split()[1],0)
         if script.startswith('deck '):
             _, deck, command = script.split(maxsplit=2)
             return {'get_deck':int(deck), 'play':self.playing[int(deck)-1], 'loaded':deck=='1',
@@ -144,6 +145,8 @@ class OpeningPeer:
             return
         if command.startswith('set_var '):
             _, slot, value = command.split()
+            if self.fail_pause_cleanup and slot in ("'$hop'","'$hor'") and value=='0':
+                raise OSError('Synthetic moving Pause cleanup failure.')
             if self.case in ('unclear guard cleanup','positive frozen unclear cleanup') and slot=="'$hop'" and value=='0':
                 raise OSError('Synthetic guard cleanup failure.')
             self.scratch[slot] = int(value)
@@ -727,6 +730,77 @@ class StalledOpeningTests(unittest.TestCase):
         self.assertEqual(peer.pauses,0)
         self.assertFalse(peer.guards)
         self.assertTrue(peer.session.snapshot()['resumeBlocked'])
+
+    def test_same_recording_without_elapsed_progress_cannot_receive_a_moving_stop(self):
+        _,peer,_=self.run_opening('beat rate jumps')
+        session=peer.session
+        peer.now+=.125  # A same-recording restart now reports the same cue again.
+        peer.moving_stop_stage='normal'
+        with patch('hyphy_engine.opening_playback.time.monotonic',side_effect=lambda:peer.now):
+            session.stop()
+            session.worker.join(2)
+        self.assertTrue(peer.playing[0])
+        self.assertFalse(peer.guards)
+        self.assertEqual(peer.pauses,0)
+        self.assertTrue(session.snapshot()['resumeBlocked'])
+
+    def test_paused_stop_must_disarm_a_delayed_moving_pause_before_releasing_the_hold(self):
+        for restarted in (False,True):
+            with self.subTest(restarted=restarted), tempfile.TemporaryDirectory() as folder:
+                store=SessionRecovery(Path(folder)/'queue.json')
+                _,peer,_=self.run_opening('beat rate jumps',recovery=store)
+                session=peer.session
+                peer.now+=1
+                peer.position_ms+=1000
+                peer.beat+=121/60
+                peer.moving_stop_stage='unreceived'
+                peer.fail_pause_cleanup=True
+                with patch('hyphy_engine.opening_playback.time.monotonic',side_effect=lambda:peer.now):
+                    session.stop()
+                    session.worker.join(2)
+                command=peer.in_flight
+                self.assertIsNotNone(command)
+                self.assertTrue(session.snapshot()['cleanupPending']['openingPauseScratch'])
+                self.assertTrue(store.solo_opening_path.exists())
+                self.assertTrue(peer.scratch["'$hop'"])
+                self.assertEqual(peer.scratch["'$hor'"],peer.locator)
+                if restarted:
+                    session=DJSession(Lock(),client_factory=Mock(side_effect=AssertionError('No native connection.')))
+                    self.addCleanup(session.crate.close)
+                    session.connect=lambda **_:nullcontext(peer)
+                    session.telemetry=lambda _client,**_: {
+                        'decks':[{'deck':deck,'playing':playing} for deck,playing in enumerate(peer.playing,1)],
+                        'crossfader':peer.fader,
+                    }
+                    SessionRecovery(store.path).restore_solo_opening(session)  # --no-recovery path
+                    self.assertFalse(store.path.exists())
+
+                peer.playing[0]=False
+                session.stop()
+                session.worker.join(2)
+                if session.snapshot()['phase']=='stopped':
+                    # Replay the unchanged packet against the later exact-title
+                    # run the engine had just claimed was safe to begin.
+                    peer.playing[0]=True
+                    peer.moving_stop_stage='normal'
+                    peer.apply_guard(command)
+                    self.assertTrue(peer.playing[0],'A delayed Stop paused the later run.')
+                self.assertTrue(store.solo_opening_path.exists())
+                self.assertTrue(session.snapshot()['cleanupPending']['openingPauseScratch'])
+                self.assertEqual(session.snapshot()['phase'],'takeover')
+                self.assertEqual(peer.pauses,0)
+
+                peer.fail_pause_cleanup=False
+                session.stop()
+                session.worker.join(2)
+                self.assertEqual(session.snapshot()['phase'],'stopped')
+                self.assertFalse(store.solo_opening_path.exists())
+                self.assertEqual((peer.scratch["'$hop'"],peer.scratch["'$hor'"]),(0,0))
+                peer.playing[0]=True
+                peer.moving_stop_stage='normal'
+                peer.apply_guard(command)
+                self.assertTrue(peer.playing[0])
+                self.assertEqual(peer.pauses,0)
 
     def test_replacement_load_uses_the_guarded_exact_paused_occupant(self):
         session = DJSession(Lock())

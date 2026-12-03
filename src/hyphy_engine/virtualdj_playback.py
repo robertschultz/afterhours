@@ -617,7 +617,9 @@ class VirtualDJConnection:
 
     def _dispatch_guarded_opening_pause(self, locator, required, forbidden, cutoff, dispatch, moving=None):
         from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
-        from hyphy_engine.opening_playback import OPENING_CONFIRM_CLOCK_SLACK_SECONDS, OPENING_TEMPO_GUARD_BPM
+        from hyphy_engine.opening_playback import (
+            OPENING_CONFIRM_CLOCK_SLACK_SECONDS, OPENING_STALL_SECONDS_LIMIT, OPENING_TEMPO_GUARD_BPM,
+        )
         from hyphy_engine.vdj_catalog import fixed_native_clock
 
         client = self.client
@@ -678,8 +680,9 @@ class VirtualDJConnection:
                                 or position/1000<=moving['entrySeconds']+clock_slack):
                             return False
                         advance = (position-moving['positionMs'])/1000
-                        if not (max(0,sampled_from-moving['sampleTo']-clock_slack)
-                                <= advance <= sampled_to-moving['sampleFrom']+clock_slack):
+                        if (advance<=OPENING_STALL_SECONDS_LIMIT
+                                or not sampled_from-moving['sampleTo']-clock_slack
+                                    <=advance<=sampled_to-moving['sampleFrom']+clock_slack):
                             return False
                         for term,value,growth in ((position_script,position,1000*window),
                                                   (beat_script,beat,bpm*window/60)):

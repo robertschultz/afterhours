@@ -2882,6 +2882,8 @@ class DJSession:
 
     def verify_held_solo_opening(self, client, *, voice_digest=None, requested_at):
         """Stop the exact held recording, or verify a manual pause without touching a foreign deck."""
+        from hyphy_engine.virtualdj_playback import StalledOpeningCleanupUnconfirmed
+
         with self.lock:
             transport_generation = self._transport_generation
             witness = self._held_solo_opening
@@ -2923,11 +2925,13 @@ class DJSession:
 
                 if not pause(witness,cutoff=time.monotonic()+1.4,dispatch=dispatch):
                     raise BridgeError('The exact playing opening changed before Stop.')
-            if cleanup.get('openingPauseScratch'):
+            if not stopped:
+                # A previous moving Pause may still be in flight. The durable
+                # solo hold survives even if its scratch error was never saved.
                 clear_stalled=getattr(client,'clear_stalled_opening_scratch',None)
                 if not callable(clear_stalled) or not paused():
                     raise BridgeError('The paused opening guard could not be verified.')
-                clear_stalled()
+                clear_stalled(pause_only=not cleanup.get('openingPauseScratch',False))
             frame=self.telemetry(client,clock_only=True)
             cutoff = time.monotonic()+.25
             deadline = getattr(client,'native_deadline',None)
@@ -2967,11 +2971,15 @@ class DJSession:
                 self.state.update(phase='stopped',endedAt=ended_at,resumeBlocked=bool(remaining),
                                   cleanupPending=pending if remaining else None,
                                   message='VirtualDJ confirmed every physical deck is paused.')
-        except (BridgeError,OSError,ValueError):
+        except (BridgeError,OSError,ValueError) as exc:
             with self.lock:
                 if self._transport_generation==transport_generation and self.state['id']==snapshot['id']:
-                    self.update(phase='takeover',
-                                message='Stop could not verify the opener is paused. Pause any playing decks in VirtualDJ and try again.')
+                    if isinstance(exc,StalledOpeningCleanupUnconfirmed):
+                        self.remember_cleanup_failure('stalled-opener-guard',None)
+                        message='Stop could not clear the native opening Pause guard. Check the decks in VirtualDJ and try again.'
+                    else:
+                        message='Stop could not verify the opener is paused. Pause any playing decks in VirtualDJ and try again.'
+                    self.update(phase='takeover', message=message)
 
     def discover(self, query, artist='', genre='', bpm_min=40, bpm_max=300):
         terms = search_terms(query, self.catalog)

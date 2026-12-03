@@ -35,7 +35,7 @@ from hyphy_engine.vdj_mixing import (
 from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadataReadTimeout, track_analysis
 from hyphy_engine.audio_analysis import MAX_SCAN_SECONDS, exceeds_scan_duration, scan_track, verified_energy
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
-from hyphy_engine.opening_playback import OpeningHandoffHeld, confirm_started, timed_opening_window
+from hyphy_engine.opening_playback import OpeningHandoffHeld, SoloOpeningUnconfirmed, confirm_started, timed_opening_window
 from hyphy_engine.bass_swap import loop_swap_for_cues, support_swap_for_cues, swap_for_cues
 from hyphy_engine import cue_planner, curated_opening
 from hyphy_engine import ai_mix
@@ -1109,6 +1109,8 @@ class DJSession:
         """Retry one owned idle cleanup before admitting a fresh playback scope."""
         with self.lock:
             state = self.state
+            if playback_requests.solo_opening_held(state):
+                raise playback_requests.FreshSetBlocked(playback_requests.native_start_block(state))
             session_id = state['id']
             scope = session_id,self._transport_generation
             if expected_session_id is not None and session_id != expected_session_id:
@@ -1153,6 +1155,8 @@ class DJSession:
     def new_set(self, *, verify_cleanup=False):
         expected = self.prepare_fresh_set() if verify_cleanup else None
         with self.lock:
+            if playback_requests.solo_opening_held(self.state):
+                raise playback_requests.FreshSetBlocked(playback_requests.native_start_block(self.state))
             if (self.state['active'] or self.worker and self.worker.is_alive()
                     or any(d.get('playing') for d in (self.state.get('telemetry') or {}).get('decks',[]))):
                 raise ValueError('Pause playback and finish preparation before starting a fresh set.')
@@ -2109,6 +2113,8 @@ class DJSession:
         with self.lock:
             if self.state['active']:
                 raise ValueError("A session operation is already running.")
+            if phase!='stopping' and playback_requests.solo_opening_held(self.state):
+                raise ValueError(playback_requests.native_start_block(self.state))
             acquired=self.control_lock.acquire(blocking=False)
             if not acquired and not (wait_for_control or self.observing):
                 raise ValueError(f"{self.backend_name} is busy. Wait for its current command to finish.")
@@ -2154,9 +2160,11 @@ class DJSession:
         with self.lock:
             opening_pause_scratch = kind=='stalled-opener-guard'
             successor_pitch_scratch = kind=='successor-pitch-guard'
+            solo_opening = kind=='solo-opening'
             sources=[{'ramps':names,'analysis':analysis,'loops':loops,'openingPauseScratch':opening_pause_scratch,
-                      'successorPitchScratch':successor_pitch_scratch,
-                      'unknown':not (names or analysis or loops or opening_pause_scratch or successor_pitch_scratch)}]
+                      'successorPitchScratch':successor_pitch_scratch,'soloOpening':solo_opening,
+                      'unknown':not (names or analysis or loops or opening_pause_scratch
+                                     or successor_pitch_scratch or solo_opening)}]
             if self.state.get('resumeBlocked'):sources.insert(0,self.state.get('cleanupPending'))
             self.state.update(resumeBlocked=True,cleanupPending=merge_cleanup_pending(*sources))
 
@@ -2236,6 +2244,7 @@ class DJSession:
         if retained_loops:result['loops']=retained_loops
         if opening_pause_scratch:result['openingPauseScratch']=True
         if successor_pitch_scratch:result['successorPitchScratch']=True
+        if pending.get('soloOpening'):result['soloOpening']=True
         # A final read timeout must retain the updated restoration stage, so a
         # later explicit Stop can verify success without overwriting controls.
         self.update(resumeBlocked=True,cleanupPending=pending)
@@ -2243,7 +2252,8 @@ class DJSession:
             result['unknown']=True
             self.update(resumeBlocked=True,cleanupPending=result)
             raise BridgeError('A deck started during automation cleanup; recovery remains blocked.')
-        blocked=unknown or bool(remaining or retained_loops or result['ramps'] or opening_pause_scratch or successor_pitch_scratch)
+        blocked=unknown or bool(remaining or retained_loops or result['ramps'] or opening_pause_scratch
+                                or successor_pitch_scratch or result.get('soloOpening'))
         self.update(resumeBlocked=blocked,cleanupPending=result if blocked else None)
         if errors:raise BridgeError('Native automation cleanup remains unconfirmed: '+'; '.join(errors))
 
@@ -2592,6 +2602,12 @@ class DJSession:
                     state.update(mode='off',held=False,selectionEpoch=state.get('selectionEpoch',0)+1)
                     self.state.update(phase='takeover',message=message,lastError=None)
                 self.event(message,'takeover',reason=str(exc))
+        except SoloOpeningUnconfirmed as exc:
+            message=str(exc)+' No second Play or Pause was sent.'
+            with self.lock:
+                self.state['copilot'].update(mode='off',held=False)
+                self.state.update(phase='takeover',message=message,lastError=None)
+            self.event(message,'opening',status='held',reason=str(exc.__cause__))
         except OpeningHandoffHeld as exc:
             message=('The opening is playing. The next handoff is on hold. '+str(exc)
                      if not cleanup_failed else 'The opening was confirmed playing. Check the preparation deck before mixing.')
@@ -2789,6 +2805,8 @@ class DJSession:
                 state['scopedStop'] = {**expected,'status':'pending'}
             elif not pause or not self.state['active'] or not self.cancel.is_set():
                 self.state.pop('scopedStop',None)
+            if pause and playback_requests.solo_opening_held(state) and state['active']:
+                return self.snapshot()  # A hold check never escalates to an all-deck Pause.
             voice = (getattr(self._voice_stop_request, 'intent', None)
                      if pause and expected is _UNSCOPED_STOP else None)
             previous_generation = self._transport_generation
@@ -2818,6 +2836,10 @@ class DJSession:
                 if not pause:
                     self.state.update(phase='takeover', message='You have control. Individual deck transport is available; audio is unchanged.', updated=time.time())
                     return self.snapshot()
+                if playback_requests.solo_opening_held(state):
+                    self._launch(self.verify_held_solo_opening, 'stopping', wait_for_control=True)
+                    self.state['message'] = 'Checking whether every physical deck is paused…'
+                    return self.snapshot()
                 def stop_idle(client):
                     self.stop_audio = True
                     raise Cancelled()
@@ -2829,6 +2851,46 @@ class DJSession:
                                               self._voice_stop_clock())
             self.state['message'] = 'Stopping…' if pause else 'Handing control back…'
         return self.snapshot()
+
+    def verify_held_solo_opening(self, client):
+        """Release a solo Play hold only after Stop proves every physical deck paused."""
+        try:
+            count=number(self.read(client,'deck_count'),2,4)
+            snapshot=self.snapshot()
+            cleanup=merge_cleanup_pending(snapshot.get('cleanupPending'))
+
+            def paused():
+                return (count in (2,4) and self.read(client,'deck_count')==count
+                        and self.read(client,'automix') in (False,0)
+                        and all(self.read(client,'playing',deck) in (False,0) for deck in range(1,int(count)+1)))
+
+            clear=getattr(client,'clear_service_opening_scratch',None)
+            if not paused() or not callable(clear):
+                raise BridgeError('The physical decks or opening guard could not be verified.')
+            clear()
+            if cleanup.get('openingPauseScratch'):
+                clear_stalled=getattr(client,'clear_stalled_opening_scratch',None)
+                if not callable(clear_stalled) or not paused():
+                    raise BridgeError('The paused opening guard could not be verified.')
+                clear_stalled()
+            frame=self.telemetry(client)
+            if any(row.get('playing') is not False for row in frame['decks']) or not paused():
+                raise BridgeError('The physical decks changed during the Stop check.')
+            with self.lock:
+                self.check()
+                pending=merge_cleanup_pending(self.state['cleanupPending'])
+                pending.pop('soloOpening')
+                if cleanup.get('openingPauseScratch'):
+                    pending.pop('openingPauseScratch',None)
+                remaining = pending['unknown'] or any(value for key,value in pending.items() if key!='unknown')
+                startup=self.state.get('startup')
+                if startup:
+                    startup.update(status='playback-paused',pauseVerified=True)
+                self.state.update(phase='stopped',endedAt=time.time(),resumeBlocked=bool(remaining),
+                                  cleanupPending=pending if remaining else None,
+                                  message='VirtualDJ confirmed every physical deck is paused.')
+        except (BridgeError,OSError,ValueError):
+            self.update(phase='takeover', message='Stop could not verify the opener is paused. Pause any playing decks in VirtualDJ and try again.')
 
     def discover(self, query, artist='', genre='', bpm_min=40, bpm_max=300):
         terms = search_terms(query, self.catalog)

@@ -222,6 +222,8 @@ def manual_playing_scope(snapshot):
 
 def native_start_block(snapshot):
     """Describe the same cleanup guard that prevents a fresh native start."""
+    if solo_opening_held(snapshot):
+        return 'Opening verification is unresolved. Pause any playing decks in VirtualDJ, then use Stop to verify before starting a new set.'
     if snapshot.get('resumeBlocked') is not True or not idle_decks(snapshot):
         return None
     cleanup = snapshot.get('cleanupPending')
@@ -239,6 +241,10 @@ def native_start_block(snapshot):
     if isinstance(rows,list) and any(isinstance(row,dict) and row.get('loadPending') is True for row in rows):
         return 'A spare deck has an unconfirmed load. Stop explicitly and check VirtualDJ before restarting.'
     return 'Native automation cleanup is unconfirmed. Stop playback and verify cleanup before restarting.'
+
+
+def solo_opening_held(snapshot):
+    return (snapshot.get('cleanupPending') or {}).get('soloOpening') is True
 
 
 def named_recording(query):

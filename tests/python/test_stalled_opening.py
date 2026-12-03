@@ -69,6 +69,7 @@ class OpeningPeer:
 
     def guarded_service_opening(self, **options):
         if options.get('actions') is None:
+            options['dispatch']('fixture Play')
             self.starts += 1
             self.playing[0] = True
             if self.case=='lost Play receipt':
@@ -83,6 +84,9 @@ class OpeningPeer:
 
     def clear_stalled_opening_scratch(self):
         return self.connection.clear_stalled_opening_scratch()
+
+    def clear_service_opening_scratch(self):
+        return self.connection.clear_service_opening_scratch()
 
     def query(self, script, _kind=None):
         self.check_budget()
@@ -115,6 +119,8 @@ class OpeningPeer:
 
     def send(self, command):
         self.check_budget()
+        if command=='fixture Play':
+            return
         if command.startswith('set_var '):
             _, slot, value = command.split()
             if self.case in ('unclear guard cleanup','positive frozen unclear cleanup') and slot=="'$hop'" and value=='0':
@@ -311,7 +317,7 @@ class StalledOpeningTests(unittest.TestCase):
                 sends = stage in ('clock moves at dispatch','meter changes at dispatch','clock moves after Pause',
                                   'lost Pause receipt','delayed packet','unclear cleanup')
                 self.assertEqual(len(peer.guards),int(sends))
-                self.assertEqual(bool(state.get('resumeBlocked')),stage=='unclear cleanup')
+                self.assertTrue(state.get('resumeBlocked'))
                 rolling.assert_not_called()
                 if stage=='delayed packet':
                     self.assertTrue(all(value==0 for value in peer.scratch.values()))
@@ -382,13 +388,14 @@ class StalledOpeningTests(unittest.TestCase):
         state,peer,_ = self.run_opening('unclear guard cleanup')
         self.assertNotIn('stalledOpening',state['startup'])
         self.assertTrue(state['resumeBlocked'])
-        self.assertEqual(state['cleanupPending'],{'ramps':[],'unknown':False,'openingPauseScratch':True})
+        self.assertEqual(state['cleanupPending'],{'ramps':[],'unknown':False,'openingPauseScratch':True,'soloOpening':True})
         self.assertEqual(peer.scratch["'$hor'"],0)
         self.assertTrue(peer.playing[0])
         self.assertEqual(peer.pauses,0)
         peer.case = 'stalled'
         peer.playing[0] = False
-        peer.session.retry_paused_cleanup(peer)
+        peer.session.stop()
+        peer.session.worker.join(2)
         self.assertFalse(peer.session.snapshot()['resumeBlocked'])
         self.assertTrue(all(value==0 for value in peer.scratch.values()))
 
@@ -413,11 +420,75 @@ class StalledOpeningTests(unittest.TestCase):
                      'automix starts','opening request loses its epoch','recording changes after frame'):
             with self.subTest(case=case):
                 state,peer,rolling = self.run_opening(case)
-                self.assertEqual(state['phase'],'error')
+                self.assertEqual(state['phase'],'takeover')
                 self.assertIsNone(state['startedAt'])
+                held = ('beat jumps without elapsed movement','cue seek after Play','cue seek before first read','beat rate jumps')
+                self.assertEqual(state['startup']['status'],'playback-held' if case in held else 'playback-unconfirmed')
+                self.assertTrue(state['cleanupPending']['soloOpening'])
                 self.assertNotIn('stalledOpening',state['startup'])
                 self.assertEqual(peer.pauses,0)
                 rolling.assert_not_called()
+
+    def test_opening_hold_blocks_automatic_work_and_explicit_stop_never_pauses_foreign_decks(self):
+        state, peer, _ = self.run_opening('beat rate jumps')
+        session = peer.session
+        self.assertTrue(peer.playing[0])
+        self.assertEqual(state['phase'],'takeover')
+        self.assertEqual(state['startup']['status'],'playback-held')
+        self.assertTrue(state['startup']['playAcknowledged'])
+        self.assertIsNotNone(state['startup']['playDispatchedAt'])
+        with self.assertRaisesRegex(ValueError,'Opening verification is unresolved'):
+            session.discover('different artist')
+        with self.assertRaisesRegex(ValueError,'Opening verification is unresolved'):
+            session.prepare_fresh_set()
+        peer.locator = 'netsearch://ap987654'
+        session.stop()
+        session.worker.join(2)
+        self.assertEqual(session.snapshot()['phase'],'takeover')
+        self.assertTrue(session.snapshot()['resumeBlocked'])
+        self.assertTrue(peer.playing[0])
+        self.assertEqual(peer.pauses,0)
+        self.assertEqual(peer.starts,1)
+
+        # The operator physically paused the transport. Stop verifies that state.
+        peer.playing[0] = False
+        peer.playing[3] = True
+        session.stop()
+        session.worker.join(2)
+        self.assertTrue(session.snapshot()['resumeBlocked'])
+        self.assertTrue(peer.playing[3])
+        peer.playing[3] = False
+        session.stop()
+        session.worker.join(2)
+        after = session.snapshot()
+        self.assertEqual(after['phase'],'stopped')
+        self.assertFalse(after['resumeBlocked'])
+        self.assertTrue(after['startup']['pauseVerified'])
+        self.assertEqual(peer.pauses,0)
+
+    def test_unacknowledged_play_cannot_execute_after_its_native_nonce_is_revoked(self):
+        peer = OpeningPeer('staged but unacknowledged Play')
+        locator = locator_digest(peer.locator)
+        folder = locator_digest(peer.folder)
+        pending = []
+        with self.assertRaisesRegex(PlaybackError,'Opening dispatch is unconfirmed'):
+            peer.connection.guarded_service_opening(selection_id=locator,folder_id=folder,deck_count=4,
+                                                    level=.7,dispatch=pending.append)
+        self.assertEqual(len(pending),1)
+        command, = pending
+        self.assertLessEqual(len(('/vdj/'+command).encode()),NATIVE_SCRIPT_LIMIT)
+        marker = re.match(r"\( param_equal `get_var '\$hyphy_og'` (\d+) \?",command)
+        self.assertIsNotNone(marker)
+        nonce = int(marker[1])
+        self.assertTrue(command.endswith(': nothing )'))
+        self.assertEqual(peer.scratch["'$hyphy_og'"],0)
+        self.assertEqual(peer.scratch["'$hyphy_or'"],0)
+        peer.scratch["'$hyphy_og'"] = nonce+3
+        peer.scratch["'$hyphy_or'"] = peer.locator
+        if peer.scratch["'$hyphy_og'"]==nonce:
+            peer.playing[0] = True
+        self.assertFalse(peer.playing[0])
+        self.assertEqual(peer.scratch["'$hyphy_og'"],nonce+3)
 
     def test_replacement_load_uses_the_guarded_exact_paused_occupant(self):
         session = DJSession(Lock())

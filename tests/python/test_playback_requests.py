@@ -990,6 +990,24 @@ class PlaybackRequestTests(unittest.TestCase):
                     s.start.assert_called_once()
                     e.assert_not_called()
 
+    def test_unverified_solo_play_is_a_distinct_outcome_for_only_the_owning_request(self):
+        for opening_status, expected in (('playback-held','manual'),('playback-unconfirmed','unconfirmed')):
+            for same_request in (True,False):
+                with self.subTest(opening_status=opening_status,same_request=same_request):
+                    s,a,e=self.make()
+                    s.start=Mock(side_effect=lambda **_:s.update(active=True,phase='loading'))
+                    a.message('start playing',message_id='pending')
+                    startup={'id':a.playback_request['startupId'] if same_request else 'another-worker',
+                             'requestedIds':['a','b','c'],'openingId':'a','status':opening_status}
+                    s.update(startup=startup,active=False,phase='takeover',message='Opening clock unverified.',
+                             telemetry={'decks':[{'playing':True,'id':'a'}]})
+                    a.settle_interrupted_start(s.snapshot())
+                    self.assertEqual(a.playback_request['status'],expected if same_request else 'cancelled')
+                    self.assertEqual(a.state['status'],'held')
+                    self.assertEqual(a.playback_request['message'],'Opening clock unverified.')
+                    s.start.assert_called_once()
+                    e.assert_not_called()
+
     def test_replacing_an_existing_tail_does_not_stamp_an_append_receipt(self):
         s,a,e=self.make()
         s.start=Mock()

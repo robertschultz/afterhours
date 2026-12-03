@@ -318,7 +318,7 @@ class CuratorOpeningCorpusTests(unittest.TestCase):
                     self.marker = int(command.split()[-1])
                 elif command == "set_var '$hyphy_or' 0":
                     self.scratch = '0'
-                elif command.startswith('( param_equal `get_decks` 2'):
+                elif command.startswith(('( param_equal `get_decks` 2',"( param_equal `get_var '$hyphy_og'`")):
                     assert self.scratch==locator
                     self.marker += 1
                     if 'deck 1 goto_first_beat' not in command:

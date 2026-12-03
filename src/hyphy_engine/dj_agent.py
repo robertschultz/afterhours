@@ -1957,6 +1957,10 @@ class DJAgent:
                             return self.hold_start(text,message_id,self.session.snapshot(),queue_mode,source,str(error))
             if source in ('typed','voice') and surface is None and queue_mode in ('steer','fresh-start'):
                 current=self.session.snapshot()
+                if (playback_requests.solo_opening_held(current)
+                        and (literal_opening or curated_opening.may_start(text))):
+                    return self.hold_start(text,message_id,current,queue_mode,source,
+                                           playback_requests.native_start_block(current))
                 lead=dj_settings.lead(current)
                 idle=playback_requests.idle_decks(current)
                 manual_mode = lead=='off' or (lead=='all' and not current.get('active') and not idle)
@@ -4240,6 +4244,16 @@ class DJAgent:
                 or session.get('active') is not False):
             return
         opening=session.get('startup') or {}
+        if (session.get('phase')=='takeover' and opening.get('status') in ('playback-held','playback-unconfirmed')
+                and opening.get('id')==request.get('startupId') and opening.get('requestedIds')==request['orderIds']):
+            message=session['message']
+            request.update(status='manual' if opening['status']=='playback-held' else 'unconfirmed',message=message)
+            if request.get('curatedOpening'):
+                self.release_typed_opening_turn(request)
+            if request['revision']==self.state['revision']:
+                self.state.update(status='held',message=message)
+            self.save()
+            return
         if (opening.get('status')=='handoff-held' and
                 (not request.get('startupId') or (request['revision']==self.state['revision']
                     and _owns_confirmed_startup(request,session,opening))) and

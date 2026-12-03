@@ -44,6 +44,10 @@ class OpeningHandoffHeld(BridgeError):
     pass
 
 
+class SoloOpeningUnconfirmed(BridgeError):
+    """A solo native Play was sent without a confirmed opening clock."""
+
+
 class OpeningAlternateRevoked(OpeningHandoffHeld):
     """Only the optional pick lost authority. The original handoff still owns the slot."""
 
@@ -624,6 +628,7 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
     from hyphy_engine.catalog import LoadCleanupUnconfirmed
     from hyphy_engine.vdj_catalog import valid_stalled_opening_cue
     from hyphy_engine.vdj_session import NativeStreamRejected,RecordingUnavailable,TrackMetadataChanged,number,validate_order
+    from hyphy_engine.virtualdj_playback import OpeningDispatchRefused
     s=session;snapshot=s.snapshot();order=copy.deepcopy(requested);skipped=[]
     transport_generation=s._transport_generation
     startup={'id':startup_id or uuid.uuid4().hex,'status':'loading','requestedIds':[t['id'] for t in order],
@@ -762,12 +767,23 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
             skipped.append({'trackId':first['id'],'code':'recording-unavailable','reason':str(exc)})
             order.pop(0)
     first=order[0]
+    play_dispatch = None
+
     def guarded_opening(**options):
         require_paused_opening('prepare-cue' if options.get('actions') else 'play')
+
+        def dispatch(command):
+            nonlocal play_dispatch
+            with s.lock:
+                authorize_solo_opening()
+                if not options.get('actions'):
+                    play_dispatch = time.time()
+                return s.send(client,command)
+
         with s.preparation_authority(authorize_solo_opening):
             dispatch_opening(selection_id=first['engine']['selection_id'],folder_id=folder_id,
                 deck_count=len(single_roster),level=(s.mixer.baselines.get(1) or {}).get('level'),
-                dispatch=lambda command:s.send(client,command),**options)
+                dispatch=dispatch,**options)
 
     # The opening is the only audible deck. Start at native speed and use
     # the running deck's measured tempo when preparing the first handoff.
@@ -791,56 +807,95 @@ def start_and_prepare(session,client,requested,*,startup_id=None,opening_variety
     s.update(order=order,startup=copy.deepcopy(startup),mixerBaselines=copy.deepcopy(s.mixer.baselines))
     s.availability.require_track(first)
     play_requested_at = time.monotonic() if single else None
-    if single:guarded_opening()
-    else:s.execute(client, Action('start', 1))
-    try:
-        t=confirm_started(s,client,1,first['id'],startup['entryBeat'],
-                          **({'stalled_entry':startup['entrySeconds'],'play_requested_at':play_requested_at,
-                              'solo_roster':single_roster}
-                             if single else {}))
-    except OpeningClockFrozenWithMeter as exc:
-        startup['status']='blocked'
-        if pause_stalled_opening(s,client,first,startup,folder_id,single_roster,authorize_solo_opening,
-                                 frozen=exc.evidence):
-            with s.lock:
-                authorize_solo_opening()
-                startup['frozenOpeningPause']={'trackId':first['id'],'pauseVerified':True}
-                s.update(startup=copy.deepcopy(startup))
-                message = 'The opening playhead froze. VirtualDJ confirmed Deck A paused.'
-                s.event(message,'opening',deck=1,trackId=first['id'],status='paused',basis='frozen-native-clock-with-meter')
-            raise BridgeError(message) from exc
-        s.update(startup=copy.deepcopy(startup))
-        raise
-    except OpeningClockStalled:
-        startup['status']='blocked'
-        paused_cue = pause_stalled_opening(s,client,first,startup,folder_id,single_roster,authorize_solo_opening)
-        if paused_cue:
-            with s.lock:
-                authorize_solo_opening()
-                startup['stalledOpening']={'trackId':first['id'],'selectionId':first['engine']['selection_id'],
-                                          'folderId':folder_id,'pauseVerified':True,'pausedCue':paused_cue}
-                s.update(startup=copy.deepcopy(startup))
-                s.event('Paused the exact silent opening after its clock failed to advance.',
-                        'opening',deck=1,trackId=first['id'],status='paused')
-        else:
-            s.update(startup=copy.deepcopy(startup))
-        raise
-    except BridgeError:
-        startup['status']='blocked';s.update(startup=copy.deepcopy(startup));raise
-    target=number(t['decks'][0]['bpm'],40,300)
-    signal = t['decks'][0].get('level')
-    clock_evidence = {'clockBasis':'native-elapsed-and-beat',
-                      'deckSignalObserved':signal>0 if type(signal) in (float,int) and math.isfinite(signal) else None}
-    with s.lock:
+    play_acknowledged = False
+    pause_verified = False
+
+    def confirm_opening():
+        nonlocal play_acknowledged, pause_verified
         if single:
-            authorize_solo_opening()
-            startup['deck'] = 1
-        startup.update(status='analyzing',playingAt=time.time(),targetBpm=target,skipped=copy.deepcopy(skipped))
-        s.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,phase='playing',
-                 message=f'Playing {first["title"]}. Preparing the next handoff on muted spare decks.')
-        s.state['copilot'].update(mode='mix' if s.state['copilot']['mode']=='mix' else 'leading',held=False)
-        s.event('Opening recording confirmed playing before audio analysis.','playing',
-                secondsToPlayback=startup['playingAt']-startup['requestedAt'],**(clock_evidence if single else {}))
+            guarded_opening()
+            play_acknowledged = True
+        else:
+            s.execute(client, Action('start', 1))
+        try:
+            return confirm_started(s,client,1,first['id'],startup['entryBeat'],
+                                  **({'stalled_entry':startup['entrySeconds'],'play_requested_at':play_requested_at,
+                                      'solo_roster':single_roster}
+                                     if single else {}))
+        except OpeningClockFrozenWithMeter as exc:
+            startup['status']='blocked'
+            if pause_stalled_opening(s,client,first,startup,folder_id,single_roster,authorize_solo_opening,
+                                     frozen=exc.evidence):
+                pause_verified = True
+                with s.lock:
+                    authorize_solo_opening()
+                    startup['frozenOpeningPause']={'trackId':first['id'],'pauseVerified':True}
+                    s.update(startup=copy.deepcopy(startup))
+                    message = 'The opening playhead froze. VirtualDJ confirmed Deck A paused.'
+                    s.event(message,'opening',deck=1,trackId=first['id'],status='paused',basis='frozen-native-clock-with-meter')
+                raise BridgeError(message) from exc
+            raise
+        except OpeningClockStalled:
+            startup['status']='blocked'
+            paused_cue = pause_stalled_opening(s,client,first,startup,folder_id,single_roster,authorize_solo_opening)
+            if paused_cue:
+                pause_verified = True
+                with s.lock:
+                    authorize_solo_opening()
+                    startup['stalledOpening']={'trackId':first['id'],'selectionId':first['engine']['selection_id'],
+                                              'folderId':folder_id,'pauseVerified':True,'pausedCue':paused_cue}
+                    s.update(startup=copy.deepcopy(startup))
+                    s.event('Paused the exact silent opening after its clock failed to advance.',
+                            'opening',deck=1,trackId=first['id'],status='paused')
+            raise
+
+    try:
+        t=confirm_opening()
+        target=number(t['decks'][0]['bpm'],40,300)
+        signal = t['decks'][0].get('level')
+        clock_evidence = {'clockBasis':'native-elapsed-and-beat',
+                          'deckSignalObserved':signal>0 if type(signal) in (float,int) and math.isfinite(signal) else None}
+        with s.lock:
+            if single:
+                authorize_solo_opening()
+                startup['deck'] = 1
+            startup.update(status='analyzing',playingAt=time.time(),targetBpm=target,skipped=copy.deepcopy(skipped))
+            s.update(startup=copy.deepcopy(startup),startedAt=startup['playingAt'],endedAt=None,phase='playing',
+                     message=f'Playing {first["title"]}. Preparing the next handoff on muted spare decks.')
+            s.state['copilot'].update(mode='mix' if s.state['copilot']['mode']=='mix' else 'leading',held=False)
+            s.event('Opening recording confirmed playing before audio analysis.','playing',
+                    secondsToPlayback=startup['playingAt']-startup['requestedAt'],**(clock_evidence if single else {}))
+    except (BridgeError,OSError,ValueError) as exc:
+        if (single and (play_dispatch is not None or play_acknowledged) and not pause_verified
+                and not isinstance(exc,OpeningDispatchRefused)):
+            exact_playing = False
+            if play_acknowledged:
+                with suppress(BridgeError,OSError,ValueError):
+                    cutoff = time.monotonic()+.6
+                    limit = getattr(client,'native_deadline',None)
+                    with limit(cutoff) if callable(limit) else nullcontext():
+                        frame = s.telemetry(client)
+                        require_solo_opening_route(s,client,1,first['id'],single_roster,frame)
+                        if frame['decks'][0].get('id')!=first['id'] or s.read(client,'recording_id',1)!=first['id']:
+                            raise BridgeError('The opening recording changed before the hold could be verified.')
+                    with s.lock:
+                        authorize_solo_opening()
+                        exact_playing = time.monotonic()<cutoff
+            with s.lock:
+                s.check()
+                if (s.state['id']!=snapshot['id'] or s._transport_generation!=transport_generation
+                        or (s.state.get('startup') or {}).get('id')!=startup['id']):
+                    raise
+                status = 'playback-held' if exact_playing else 'playback-unconfirmed'
+                startup.update(status=status,deck=1,playDispatchedAt=play_dispatch,
+                               playAcknowledged=play_acknowledged)
+                s.remember_cleanup_failure('solo-opening',None)
+                s.update(startup=copy.deepcopy(startup))
+            raise SoloOpeningUnconfirmed(
+                'VirtualDJ still reports the exact opening on Deck A playing. Its playback clock could not be verified.'
+                if exact_playing else
+                'VirtualDJ opening playback could not be verified. Check the native deck before continuing.') from exc
+        startup['status']='blocked';s.update(startup=copy.deepcopy(startup));raise
     initial_incoming=t['decks'][1].get('id')
     committed_ids=[row['id'] for row in order]
     rejected={}

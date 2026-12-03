@@ -198,6 +198,37 @@ class CueTests(unittest.TestCase):
         state['queuedUpdate'] = queued
         return state,order,queued
 
+    def test_ramp_adjustment_protects_downstream_exits_that_fit_both_clock_previews(self):
+        order = [{'id': name, 'cueCandidates': []} for name in ('active', 'next', 'tail')]
+        route = [{'trackId': 'active', 'fromBpm': 117, 'toBpm': 118, 'durationBeats': 32,
+                  'startOffsetBeats': 20, 'maxPitchPercent': 8},
+                 {'trackId': 'next', 'durationBeats': 0}, {'trackId': 'tail', 'durationBeats': 0}]
+        plan = {'tempoSchedule': route, 'selections': [], 'transitions': [], 'targetBpm': 117}
+        report = {'tracks': order, 'entryCadence': [30, 60]}
+
+        def compile_candidate(*_args, frozen):
+            return [*frozen, *route[len(frozen):]]
+
+        for original_wall_error, allowed in ((2.16, True), (1.95, False)):
+            with self.subTest(original_wall_error=original_wall_error):
+                def preview(plan, index, *_args, wall_clock, **_options):
+                    shortened = plan['tempoSchedule'][0]['durationBeats'] < 32
+                    if index == 0:
+                        return (1.1 if wall_clock else .7) if shortened else (2.7 if wall_clock else .8)
+                    if shortened:
+                        return 2.19 if wall_clock else 2.03
+                    return original_wall_error if wall_clock else 2.0
+
+                with (patch.object(cp.tempo_planner, 'schedule', side_effect=compile_candidate),
+                      patch.object(cp, '_verified_cadence_error', side_effect=preview)):
+                    prefix = cp._cadence_tempo_prefix(plan, report, order, eligible={'active'},
+                                                      retained=set(), anchor=0)
+                if allowed:
+                    self.assertIsNotNone(prefix)
+                    self.assertEqual([(row['durationBeats'], row['toBpm']) for row in prefix], [(28, 117.875)])
+                else:
+                    self.assertIsNone(prefix)
+
     def test_rolling_tempo_keeps_verified_cadence_without_changing_a_protected_route(self):
         for policy in ('automatic','frozen','explicit tempo','unverified exit','tempo incompatible',
                        'outside short cadence','operator choice','downstream operator','downstream pinned'):

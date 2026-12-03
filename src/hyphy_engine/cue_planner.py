@@ -568,6 +568,9 @@ def _cadence_tempo_prefix(plan, report, order, *, eligible, retained, anchor):
         return _verified_cadence_error({**plan,'tempoSchedule':candidate},index,exits[order[index]['id']],interval,
                                       ramp_margin=tempo_planner.LATE_START_TOLERANCE_BEATS,wall_clock=wall_clock)
 
+    def worst_cadence_error(candidate, index):
+        return max(cadence_error(candidate,index),cadence_error(candidate,index,wall_clock=True))
+
     for index, track in enumerate(order[frozen:-1],start=frozen):
         row = route[index]
         if track['id'] not in eligible or not row['durationBeats']:
@@ -592,15 +595,15 @@ def _cadence_tempo_prefix(plan, report, order, *, eligible, retained, anchor):
                                                    row['maxPitchPercent'],frozen=[*route[:index],replacement])
             except ValueError:
                 continue
-            if any(cadence_error(candidate,index,wall_clock=clock) > TIMED_CUE_FIT_SECONDS for clock in (False,True)):
+            if worst_cadence_error(candidate,index) > TIMED_CUE_FIT_SECONDS:
                 continue
             # Keep any downstream locked or operator tempo row exactly as compiled.
             if any(row['trackId'] in retained and row != candidate[i] for i,row in enumerate(route)):
                 continue
-            # A local improvement cannot push another measured handoff outside cadence.
-            if any(cadence_error(route,i,wall_clock=clock) <= TIMED_CUE_FIT_SECONDS
-                   < cadence_error(candidate,i,wall_clock=clock)
-                   for i in range(index+1,len(order)-1) for clock in (False,True)):
+            # An exit fits only if both previews fit. Protect those exits
+            # while allowing already-late rows to be reconsidered in turn.
+            if any(worst_cadence_error(route,i) <= TIMED_CUE_FIT_SECONDS < worst_cadence_error(candidate,i)
+                   for i in range(index+1,len(order)-1)):
                 continue
             route,through = candidate,index+1
             break

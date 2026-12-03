@@ -16,7 +16,7 @@ import time
 import uuid
 from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError, as_bool
 from hyphy_engine.catalog import locator_digest as identity
-from hyphy_engine.catalog import LoadCleanupUnconfirmed, is_digest
+from hyphy_engine.catalog import LoadCleanupUnconfirmed, is_digest, recording_id
 from hyphy_engine.audio_analysis import (
     AudioAnalysisTimeout, AudioEndMarkerMissing, DecodedDurationMismatch, MAX_SCAN_SECONDS,
     scan_track, restore_effect, PLUGIN, PLUGIN_BUNDLE,
@@ -565,6 +565,31 @@ class BackgroundAnalysis:
                 return self.send(client,script)
         except BridgeDeadlineReached:
             raise OptionalCueBudgetReached() from None
+
+    def read_owned_vocal_meter(self, client, position_ms, cue_budget):
+        """Expose the probe to the sole native worker during an owned optional read."""
+        read=getattr(client,'read_isolated_vocal_meter',None)
+        if not callable(read):return None
+
+        def authority():
+            self.check()
+            owner=self.session.background_job
+            if (self.done or self.suspended or not self.owned or not is_digest(self.loaded)
+                    or self.session.worker is not threading.current_thread()
+                    or self.deck in (self.session.pair_decks or ())
+                    or not (owner is self or self in getattr(owner,'jobs',()))):
+                raise OptionalCueBudgetReached()
+            return self.loaded,self.guard_optional_cue(cue_budget)
+
+        try:
+            with self.session.lock:
+                selection,cutoff=authority()
+            receipt=read(self.deck,expected_recording_id=recording_id('virtualdj',selection),
+                         expected_position_ms=position_ms,cutoff=cutoff)
+            with self.session.lock:
+                return receipt if authority()[0]==selection else None
+        except (AnalysisCancelled,OptionalCueBudgetReached,BridgeError,OSError):
+            return None
 
     def step(self,client,seconds_available):
         self.clock(suspended=seconds_available<12,seconds_available=seconds_available)

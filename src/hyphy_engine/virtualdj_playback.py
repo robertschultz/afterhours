@@ -1,14 +1,17 @@
 """Translate Hyphy Engine deck and mixer operations to VirtualDJ OSC."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 from itertools import count
 import math
 import secrets
+from time import monotonic
 from hyphy_engine.paths import setting
 
-from hyphy_engine.catalog import is_digest, locator_digest, recording_id
+from hyphy_engine.catalog import is_digest, locator_digest, recording_digest, recording_id
 from hyphy_engine.dj_bridge import VirtualDJ
 from hyphy_engine.native_sources import catalog_reference
-from hyphy_engine.playback import Action, PlaybackError
+from hyphy_engine.playback import Action, PlaybackError, Reading, as_bool
+from hyphy_engine.track_metadata import finite_number
 
 LOOP_BACK_SETTING = "setting 'loopBackMode'"
 STALLED_OPENER_SCRATCH = ('$hop', '$hor')
@@ -16,6 +19,7 @@ SERVICE_OPENING_NONCE_RANGE = 4_000_000
 SERVICE_OPENING_NONCES = count(secrets.randbelow(SERVICE_OPENING_NONCE_RANGE))
 SUCCESSOR_PITCH_SCRATCH = ('$hpt', '$hpo', '$hpl')
 SUCCESSOR_PITCH_CLEANUP_SECONDS = .35
+STEM_METER_MAX_SECONDS = .5
 
 # Field names are independent of wire commands and return normalized identities.
 READ_FIELDS = {
@@ -201,6 +205,16 @@ class SuccessorPitchCleanupUnconfirmed(PlaybackError):
     """The paused successor pitch guard still needs native cleanup."""
 
 
+@dataclass(frozen=True)
+class IsolatedVocalMeterReading:
+    """One raw paused-deck observation. Its audio meaning is unverified."""
+
+    deck: int
+    recording_id: str
+    position_ms: float
+    level: float
+
+
 class VirtualDJConnection:
     supports_local_first_beat = True
     supports_stems = True
@@ -216,6 +230,52 @@ class VirtualDJConnection:
 
     def read(self, reading):
         return native_read(lambda c, script, kind: c.query(script, kind), self.client, reading)
+
+    def read_isolated_vocal_meter(self, deck, *, expected_recording_id, expected_position_ms, cutoff):
+        """Read one deck-scoped vocal meter without seeking or changing controls."""
+        digest=recording_digest(expected_recording_id,namespace='virtualdj')
+        native_deadline=getattr(self.client,'native_deadline',None)
+        if (type(deck) is not int or deck not in (3,4) or digest is None
+                or type(expected_position_ms) not in (int,float)
+                or finite_number(expected_position_ms,0,86_400_000) is None
+                or type(cutoff) not in (int,float) or finite_number(cutoff,0,1e11) is None
+                or not callable(native_deadline)):
+            return None
+        now=monotonic()
+        deadline=min(cutoff,now+STEM_METER_MAX_SECONDS)
+        inherited=finite_number(getattr(self.client,'deadline',None),0,1e11)
+        if inherited is not None:deadline=min(deadline,inherited)
+        if deadline<=now:return None
+        prefix=deck_prefix(deck)
+
+        def isolated_recording_ready():
+            if (finite_number(self.read(Reading('deck_count')),4,4) is None
+                    or finite_number(self.read(Reading('deck_number',deck)),deck,deck) is None
+                    or as_bool(self.read(Reading('playing',deck)))
+                    or finite_number(self.client.query(prefix+'volume'),0,1)!=0
+                    or as_bool(self.client.query(prefix+'pfl','bool'))
+                    or not as_bool(self.read(Reading('loaded',deck)))
+                    or as_bool(self.read(Reading('load_error',deck)))):
+                return False
+            locator=self.client.query(prefix+'get_filepath','text')
+            return (isinstance(locator,str) and bool(locator.strip()) and locator_digest(locator)==digest
+                    and as_bool(self.read(Reading('stems_ready',deck))))
+
+        def position_matches():
+            position=finite_number(self.read(Reading('position_ms',deck)),0,86_400_000)
+            return position is not None and position==expected_position_ms
+
+        try:
+            with native_deadline(deadline):
+                if not isolated_recording_ready() or not position_matches():
+                    return None
+                level=finite_number(self.client.query(prefix+"get_level 'vocal'"),0,1)
+                if (level is None or not position_matches() or not isolated_recording_ready()
+                        or monotonic()>=deadline):
+                    return None
+        except (PlaybackError,OSError):
+            return None
+        return IsolatedVocalMeterReading(deck,expected_recording_id,float(expected_position_ms),level)
 
     def execute(self, *actions):
         return self.client.send(' & '.join(native_action(action) for action in actions))

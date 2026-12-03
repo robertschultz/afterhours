@@ -431,6 +431,7 @@ class DJSession:
                     'entryCadence', 'entryCadenceAnchor', 'entryCadenceRevision', 'cadenceControl')
             result = copy.deepcopy({key: state[key] for key in keys if key in state})
             result['fixedPlaylistActive'] = self.has_running_playlist()
+            result['playlistOwnsQueue'] = self.active_playlist_id is not None
             result['order'] = [{'id': track['id']} for track in state['order']]
             result['setlist'] = {'allowReorder': (state.get('setlist') or {}).get('allowReorder', True)}
             plan = state.get('executionPlan')

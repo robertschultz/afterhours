@@ -1,14 +1,16 @@
 """Clocked operator plans and real queue policy; no providers or audio."""
 import copy
+import json
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from hyphy_engine import dj_settings as settings
 from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.playlists import FixedPlaylist, loaded_scope
 from test_agent_scenarios import ScenarioSession
 from test_dj_agent import decision,settled
 
@@ -101,6 +103,93 @@ class NightSettingsTests(unittest.TestCase):
         self.change(a,'rule',{'id':'reorder','on':False})
         self.assertEqual(s.snapshot()['order'],before);self.assertTrue(s.snapshot()['active'])
         p.assert_not_called()
+
+    def test_playlist_lock_never_becomes_a_standing_reorder_preference(self):
+        for phase in ('stopped', 'error'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)/'conversation.json'
+                session, agent, provider = self.make(path)
+                self.addCleanup(session.crate.close)
+                session.active_playlist_id = 'saved-order'
+                session.update(playlist={'id':'saved-order','status':'ready'}, active=True, phase='playing',
+                               setlist={**session.state['setlist'], 'allowReorder':False})
+                revision = agent.settings.state['revision']
+                agent.save()  # A conversation checkpoint can be written during the playlist.
+                self.assertTrue(json.loads(path.read_text())['settings']['allowReorder'])
+                self.assertEqual(agent.settings.state['revision'], revision)
+
+                session.update(active=False, phase=phase)
+                agent.tick(force=True)
+                self.assertTrue(agent.settings.state['preferenceBase']['allowReorder'])
+                agent.save()
+                restored = DJAgent(session, path, provider)
+                restored.restore_settings()
+                self.assertTrue(restored.snapshot()['settings']['rules'][0]['on'])
+                self.assertFalse(session.state['setlist']['allowReorder'])
+
+                with patch.object(session, 'prepare_fresh_set',
+                                  return_value=(session.state['id'], session._transport_generation)):
+                    restored.fresh()
+                self.assertIsNone(session.active_playlist_id)
+                self.assertTrue(session.state['setlist']['allowReorder'])
+                provider.assert_not_called()
+                session.factory.assert_not_called()
+
+    def test_explicit_reorder_edit_during_playlist_is_used_by_the_next_set(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/'conversation.json'
+            session, agent, provider = self.make(path)
+            self.addCleanup(session.crate.close)
+            session.active_playlist_id = 'saved-order'
+            session.update(playlist={'id':'saved-order','status':'ready'}, active=True, phase='playing',
+                           setlist={**session.state['setlist'], 'allowReorder':False})
+            order = copy.deepcopy(session.state['order'])
+            for enabled in (False, True, False):
+                reply = self.change(agent, 'rule', {'id':'reorder','on':enabled}, f'edit-{agent.settings.state["revision"]}')
+                self.assertEqual(reply['settings']['expected']['allowReorder'], enabled)
+                self.assertEqual(reply['settings']['rules'][0]['on'], enabled)
+                self.assertEqual(reply['settings']['receipt']['status'], 'confirmed')
+                self.assertFalse(session.state['setlist']['allowReorder'])
+                self.assertEqual(session.state['order'], order)
+            self.assertFalse(json.loads(path.read_text())['settings']['allowReorder'])
+
+            session.update(active=False, phase='stopped')
+            with patch.object(session, 'prepare_fresh_set',
+                              return_value=(session.state['id'], session._transport_generation)):
+                agent.fresh()
+            self.assertFalse(session.state['setlist']['allowReorder'])
+            provider.assert_not_called()
+            session.factory.assert_not_called()
+
+    def test_immediate_legacy_edit_is_saved_even_if_playlist_start_fails(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)/'conversation.json'
+                session, agent, provider = self.make(path)
+                self.addCleanup(session.crate.close)
+                self.change(agent, 'rule', {'id':'reorder','on':not enabled})
+                playlist = FixedPlaylist.create(playlist_id='saved-order', folder={'id':'fixture','name':'Test'},
+                                                records=session.records[:2], session_id=session.state['id'],
+                                                loaded_scope=loaded_scope(session.state))
+                session.fixed_playlist = playlist
+                session.update(playlist=playlist.status())
+                session.edit_setlist('allow-reorder', value=enabled)
+
+                def interrupted(**_):
+                    self.assertTrue(session.snapshot()['playlistOwnsQueue'])
+                    self.assertFalse(session.state['setlist']['allowReorder'])
+                    agent.save()
+                    self.assertEqual(json.loads(path.read_text())['settings']['allowReorder'], enabled)
+                    raise ValueError('Playlist launch interrupted')
+
+                with patch.object(session, 'start', side_effect=interrupted), \
+                     self.assertRaisesRegex(ValueError, 'Playlist launch interrupted'):
+                    agent.start_playlist({'sessionId':session.state['id'],'playlistId':playlist.id})
+                self.assertFalse(session.snapshot()['playlistOwnsQueue'])
+                self.assertEqual(session.state['setlist']['allowReorder'], enabled)
+                self.assertEqual(agent.settings.state['preferenceBase']['allowReorder'], enabled)
+                provider.assert_not_called()
+                session.factory.assert_not_called()
 
     def test_planner_receives_the_clocked_intention_and_queue_policy(self):
         s,a,p=self.make()

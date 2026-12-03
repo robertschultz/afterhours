@@ -171,6 +171,7 @@ def merge_cleanup_pending(*sources):
     opening_pause_scratch = False
     successor_pitch_scratch = False
     solo_opening = False
+    landed_eq_scratch = False
     for source in sources:
         if not isinstance(source,dict):unknown=True;continue
         ramps=source.get('ramps',[])
@@ -209,16 +210,19 @@ def merge_cleanup_pending(*sources):
         opening_pause_scratch |= source.get('openingPauseScratch') is True
         successor_pitch_scratch |= source.get('successorPitchScratch') is True
         solo_opening |= source.get('soloOpening') is True
+        landed_eq_scratch |= source.get('landedEqScratch') is True
         unknown=unknown or bool(source.get('unknown'))
     analysis=[row for deck,row in sorted(decks.items()) if deck not in conflicts]
     retained_loops = [row for deck, row in sorted(loops.items()) if deck not in loop_conflicts]
     result={'ramps':sorted(set(names)), 'unknown':unknown or not (
-        names or analysis or retained_loops or opening_pause_scratch or successor_pitch_scratch or solo_opening)}
+        names or analysis or retained_loops or opening_pause_scratch or successor_pitch_scratch
+        or solo_opening or landed_eq_scratch)}
     if analysis:result['analysis']=analysis
     if retained_loops:result['loops']=retained_loops
     if opening_pause_scratch:result['openingPauseScratch']=True
     if successor_pitch_scratch:result['successorPitchScratch']=True
     if solo_opening:result['soloOpening']=True
+    if landed_eq_scratch:result['landedEqScratch']=True
     return result
 
 def cleanup_analysis_deck(client, descriptor, *, verify_only=False):

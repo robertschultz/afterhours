@@ -3,12 +3,13 @@ from contextlib import contextmanager
 from itertools import count
 import math
 import secrets
+from itertools import count
 from hyphy_engine.paths import setting
 
 from hyphy_engine.catalog import is_digest, locator_digest, recording_id
 from hyphy_engine.dj_bridge import VirtualDJ
 from hyphy_engine.native_sources import catalog_reference
-from hyphy_engine.playback import Action, PlaybackError
+from hyphy_engine.playback import Action, PlaybackError, Reading
 
 LOOP_BACK_SETTING = "setting 'loopBackMode'"
 STALLED_OPENER_SCRATCH = ('$hop', '$hor')
@@ -16,6 +17,8 @@ SERVICE_OPENING_NONCE_RANGE = 4_000_000
 SERVICE_OPENING_NONCES = count(secrets.randbelow(SERVICE_OPENING_NONCE_RANGE))
 SUCCESSOR_PITCH_SCRATCH = ('$hpt', '$hpo', '$hpl')
 SUCCESSOR_PITCH_CLEANUP_SECONDS = .35
+LANDED_EQ_SCRATCH = ('$heq','$heo','$hei')
+LANDED_EQ_NONCES = count(secrets.randbelow(4_000_000))
 
 # Field names are independent of wire commands and return normalized identities.
 READ_FIELDS = {
@@ -195,6 +198,10 @@ class StalledOpeningCleanupUnconfirmed(PlaybackError):
 
 class OpeningDispatchRefused(PlaybackError):
     """The native opening guard explicitly rejected before any deck action."""
+
+
+class LandedEQCleanupUnconfirmed(PlaybackError):
+    """The fixed, paused EQ restore guard needs scratch revocation."""
 
 
 class SuccessorPitchCleanupUnconfirmed(PlaybackError):
@@ -450,6 +457,93 @@ class VirtualDJConnection:
         finally:
             for slot in staged:
                 client.send(f"set_var '{slot}' 0")
+
+    def clear_landed_eq_scratch(self):
+        failed = False
+        for slot in LANDED_EQ_SCRATCH:
+            try:
+                self.client.send(f"set_var '{slot}' 0")
+            except (PlaybackError,OSError):
+                failed = True
+        try:
+            if failed or any(self.client.query(f"get_var '{slot}'",'text') not in (0,0.0,'0','0.0')
+                             for slot in LANDED_EQ_SCRATCH):
+                raise PlaybackError('The paused EQ guard was not cleared.')
+        except (PlaybackError,OSError) as exc:
+            raise LandedEQCleanupUnconfirmed('Paused EQ guard cleanup is unconfirmed.') from exc
+
+    def guarded_landed_eq_restore(self, proof, *, cutoff, dispatch):
+        """Write only the two zeroed outgoing frequency bands on the exact paused pair."""
+        from hyphy_engine import deck_rotation
+        from hyphy_engine.landed_short_eq import BANDS
+        from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
+        from hyphy_engine.vdj_catalog import fixed_native_clock
+
+        client = self.client
+        pair, ids = proof.pair, proof.ids
+        out = pair[0]
+        if (pair not in ((1,2),(2,1)) or proof.count not in (2,4)
+                or proof.fader != (.4 if out==1 else .6)):
+            return False
+        locators = [client.query(f'deck {deck} get_filepath','text') for deck in pair]
+        if any(not isinstance(locator,str) or not catalog_reference(locator)[0]
+               or recording_id('virtualdj',locator_digest(locator))!=expected
+               for locator,expected in zip(locators,ids,strict=True)):
+            return False
+
+        marker,*slots = LANDED_EQ_SCRATCH
+        ready=3*(next(LANDED_EQ_NONCES)%4_000_000+1)
+        accepted,rejected = ready+1,ready+2
+        require = [f'get_decks {proof.count}','mixermode',f'param_equal `crossfader` {proof.fader:.0%}']
+        for deck,slot,position in zip(pair,slots,proof.positions,strict=True):
+            require.extend((f"param_equal `deck {deck} get_filepath` `get_var '{slot}'`",
+                            f"deck {deck} cross_assign '{deck_rotation.side(deck)}'",
+                            f'param_equal `deck {deck} get_time elapsed absolute` {fixed_native_clock(position)}'))
+        require.extend(f'param_equal `deck {out} {band}` 0%' for band in BANDS)
+        forbid = ['automix','fake_eq','fake_mixer']
+        forbid.extend(f'deck {deck} play' for deck in range(1,proof.count+1))
+        action = ' & '.join([*(f'deck {out} {band} 50%' for band in BANDS),
+                              f"set_var '{marker}' {accepted}"])
+        for condition in reversed(forbid):
+            action = f'{condition} ? nothing : ( {action} )'
+        for condition in reversed(require):
+            action = f'{condition} ? ( {action} ) : nothing'
+        command = (f"( param_equal `get_var '{marker}'` {ready} ? "
+                   f"( set_var '{marker}' {rejected} & ( {action} ) ) : nothing )")
+        if len(('/vdj/'+command).encode('ascii')) > NATIVE_SCRIPT_LIMIT:
+            return False
+
+        def receipt():
+            return str(client.query(f"get_var '{marker}'",'text')).removesuffix('.0')
+
+        staged = False
+        try:
+            with client.native_deadline(cutoff-.35):
+                client.check_budget()
+                staged=True
+                for slot,locator in zip(slots,locators,strict=True):
+                    client.send_text(f"set_var '{slot}'",locator)
+                    if client.query(f"get_var '{slot}'",'text')!=locator:
+                        return False
+                client.send(f"set_var '{marker}' {ready}")
+                if receipt()!=str(ready):
+                    return False
+                if any(client.query(control,'bool') not in (False,0)
+                       for control in ('crossfader_disable','crossfader_hamster')):
+                    return False
+                dispatch(command)
+                outcome = receipt()
+                if outcome==str(rejected):
+                    return False
+                if outcome!=str(accepted):
+                    raise PlaybackError('Paused EQ restore is unconfirmed. No mixer command was repeated.')
+                if (any(self.read(Reading('recording_id',deck))!=expected for deck,expected in zip(pair,ids,strict=True))
+                        or any(self.read(Reading('control',out,band))!=.5 for band in BANDS)):
+                    raise PlaybackError('Paused EQ restore readback is unconfirmed.')
+                return True
+        finally:
+            if staged:
+                self.clear_landed_eq_scratch()
 
     def guarded_service_opening(self, *, selection_id, folder_id, deck_count, level, dispatch,
                                 actions=None, expected_fader=0):

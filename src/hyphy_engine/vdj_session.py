@@ -43,7 +43,7 @@ from hyphy_engine import tempo_planner
 from hyphy_engine import copilot_commands
 from hyphy_engine import dj_settings
 from hyphy_engine import playback_requests
-from hyphy_engine import genre_redirect, genre_trajectory
+from hyphy_engine import genre_redirect, genre_trajectory, landed_short_eq
 from hyphy_engine import deck_rotation
 from hyphy_engine.incoming_loop import find_short_intro, schedule_loop
 from hyphy_engine.preparation_pool import PreparationPool as BackgroundAnalysis, fresh_queue_recording_ids
@@ -358,6 +358,7 @@ class DJSession:
         self._voice_stop_clock = time.monotonic
         self.worker = None
         self.mixer = None
+        self._landed_eq = None
         self.handoff = None
         self.positions = {}
         self.folder = None
@@ -1118,7 +1119,7 @@ class DJSession:
                 raise playback_requests.FreshSetBlocked('The queue changed. Ask again to start a new set.')
             if not playback_requests.idle_decks(state) or self.worker and self.worker.is_alive():
                 raise playback_requests.FreshSetBlocked('Pause playback and finish preparation before starting a fresh set.')
-            if not state.get('resumeBlocked'):
+            if not state.get('resumeBlocked') and self._landed_eq is None:
                 return scope
         if not self.control_lock.acquire(timeout=.35):
             raise playback_requests.FreshSetBlocked(f'{self.backend_name} is busy. Try the new set again after its current check.')
@@ -1129,6 +1130,12 @@ class DJSession:
                         or self.worker and self.worker.is_alive()):
                     raise playback_requests.FreshSetBlocked('The decks changed. Ask again to start a fresh set.')
                 if not state.get('resumeBlocked'):
+                    if self._landed_eq is not None:
+                        try:
+                            with self.connect(timeout=.5,budget_seconds=3) as client:
+                                self.restore_landed_eq_before_load(client)
+                        except (BridgeError,OSError,ValueError) as error:
+                            raise playback_requests.FreshSetBlocked(str(error)) from error
                     return scope
                 pending = merge_cleanup_pending(state.get('cleanupPending'))
                 reason = playback_requests.native_start_block(state)
@@ -1143,6 +1150,8 @@ class DJSession:
                         if any(as_bool(read_playback(client, Reading('playing', deck))) for deck in decks):
                             raise playback_requests.FreshSetBlocked('A deck is playing in the DJ app. Pause it before starting a fresh set.')
                         self.retry_paused_cleanup(client, fresh_set_decks=decks)
+                        if not state.get('resumeBlocked') and self._landed_eq is not None:
+                            self.restore_landed_eq_before_load(client)
                 except (BridgeError,OSError,ValueError) as error:
                     if isinstance(error, playback_requests.FreshSetBlocked):
                         raise
@@ -1154,6 +1163,7 @@ class DJSession:
             self.control_lock.release()
 
     def new_set(self, *, verify_cleanup=False):
+        verify_cleanup=verify_cleanup or self._landed_eq is not None
         expected = self.prepare_fresh_set() if verify_cleanup else None
         with self.lock:
             if playback_requests.solo_opening_held(self.state):
@@ -1177,6 +1187,7 @@ class DJSession:
             self.state['candidates']=catalog
             self.state.update(cleanup)
             self.state['operatorFresh']=True
+            self._landed_eq=None
             self.eq_readings={}
             self.catalog_job=None
             self.analysis_cache={}
@@ -1185,6 +1196,40 @@ class DJSession:
             self.pending_cadence=None
             self.state['message']='Fresh set. Tell the DJ what you want to hear.'
             return self.snapshot()
+
+    def landed_eq_scope(self):
+        return (self.state['id'],self.state.get('startedAt'),self._transport_generation,
+                self.state['copilot'].get('selectionEpoch'))
+
+    def restore_landed_eq_before_load(self,client):
+        """Consume one in-process witness while the old paused pair is still loaded."""
+        from hyphy_engine.virtualdj_playback import LandedEQCleanupUnconfirmed
+
+        owner, prior = self._landed_eq
+        scope=self.landed_eq_scope()
+        self._landed_eq=scope,None
+        guarded=getattr(client,'guarded_landed_eq_restore',None)
+        deadline=getattr(client,'native_deadline',None)
+        cutoff=time.monotonic()+1.2
+        if prior is not None and owner==scope and not self.state['active'] and callable(guarded) and callable(deadline):
+            try:
+                with deadline(cutoff):
+                    current=landed_short_eq.paused_cuts(client,prior)
+                    if current is not None:
+                        def dispatch(command):
+                            if self.landed_eq_scope()!=scope or self.state['active']:
+                                raise BridgeError('The held mixer owner changed. No mixer control was sent.')
+                            client.send(command)
+                        if guarded(current,cutoff=cutoff,dispatch=dispatch):
+                            self.event('Restored the owned outgoing bass and midrange on the paused decks.','mixer-cleanup')
+            except LandedEQCleanupUnconfirmed:
+                self.remember_cleanup_failure('landed-eq-guard',None)
+                raise
+        # A refusal or an unowned incoming band must surface before Load.
+        TransitionMixer(None,None).preflight(client)
+        if self.landed_eq_scope()!=scope or self.state['active']:
+            raise BridgeError('The held mixer owner changed. No recording was loaded.')
+        self._landed_eq=None
 
     def new_set_when_clean(self):
         return self.new_set(verify_cleanup=True)
@@ -2162,10 +2207,11 @@ class DJSession:
             opening_pause_scratch = kind=='stalled-opener-guard'
             successor_pitch_scratch = kind=='successor-pitch-guard'
             solo_opening = kind=='solo-opening'
+            landed_eq_scratch = kind=='landed-eq-guard'
             sources=[{'ramps':names,'analysis':analysis,'loops':loops,'openingPauseScratch':opening_pause_scratch,
                       'successorPitchScratch':successor_pitch_scratch,'soloOpening':solo_opening,
-                      'unknown':not (names or analysis or loops or opening_pause_scratch
-                                     or successor_pitch_scratch or solo_opening)}]
+                      'landedEqScratch':landed_eq_scratch,'unknown':not (names or analysis or loops
+                                or opening_pause_scratch or successor_pitch_scratch or solo_opening or landed_eq_scratch)}]
             if self.state.get('resumeBlocked'):sources.insert(0,self.state.get('cleanupPending'))
             self.state.update(resumeBlocked=True,cleanupPending=merge_cleanup_pending(*sources))
 
@@ -2221,6 +2267,26 @@ class DJSession:
                 successor_pitch_scratch = False
             except (BridgeError,OSError,ValueError) as exc:
                 errors.append(str(exc))
+        landed_eq_scratch = pending.get('landedEqScratch',False)
+        if landed_eq_scratch:
+            clear = getattr(client,'clear_landed_eq_scratch',None)
+            try:
+                count = read_playback(client, Reading('deck_count'))
+
+                def paused_roster():
+                    return (type(count) in (float,int) and count in (2,4)
+                            and read_playback(client, Reading('deck_count'))==count
+                            and all(read_playback(client,Reading('playing',deck)) in (False,0)
+                                    for deck in range(1,int(count)+1)))
+
+                if fresh_set_decks is not None or not callable(clear) or not paused_roster():
+                    raise BridgeError('Stop explicitly with all physical decks paused before clearing the EQ guard.')
+                clear()
+                if not paused_roster():
+                    raise BridgeError('The physical decks changed during EQ guard cleanup.')
+                landed_eq_scratch=False
+            except (BridgeError,OSError,ValueError) as exc:
+                errors.append(str(exc))
         for descriptor in pending.get('analysis',[]):
             try:
                 if fresh_set_decks is None:cleanup_analysis_deck(client,descriptor)
@@ -2246,6 +2312,7 @@ class DJSession:
         if opening_pause_scratch:result['openingPauseScratch']=True
         if successor_pitch_scratch:result['successorPitchScratch']=True
         if pending.get('soloOpening'):result['soloOpening']=True
+        if landed_eq_scratch:result['landedEqScratch']=True
         # A final read timeout must retain the updated restoration stage, so a
         # later explicit Stop can verify success without overwriting controls.
         self.update(resumeBlocked=True,cleanupPending=pending)
@@ -2254,7 +2321,7 @@ class DJSession:
             self.update(resumeBlocked=True,cleanupPending=result)
             raise BridgeError('A deck started during automation cleanup; recovery remains blocked.')
         blocked=unknown or bool(remaining or retained_loops or result['ramps'] or opening_pause_scratch
-                                or successor_pitch_scratch or result.get('soloOpening'))
+                                 or successor_pitch_scratch or landed_eq_scratch or result.get('soloOpening'))
         self.update(resumeBlocked=blocked,cleanupPending=result if blocked else None)
         if errors:raise BridgeError('Native automation cleanup remains unconfirmed: '+'; '.join(errors))
 
@@ -2533,12 +2600,24 @@ class DJSession:
         client = None
         cleanup_failed = False
         expired_window = None
+        landed_context = None
+        landed_witness = None
         try:
             with self.connect(timeout=.45) as client:
                 try:
                     fn(client)
                 except TimedHandoffWindowExpired as exc:
                     expired_window = exc
+                    raise
+                except ShortEQControlUnverified:
+                    with self.lock:
+                        control=self.state['copilot']
+                        if (self.state['active'] and self.state['phase']=='mixing' and control['mode']=='leading'
+                                and not control.get('held') and (control.get('command') or {}).get('status')!='pending'
+                                and not self.cancel.is_set()):
+                            context=landed_short_eq.landed_context(self)
+                            if context is not None:
+                                landed_context=self.landed_eq_scope(),context
                     raise
                 finally:
                     if self.tempo_ramp:
@@ -2565,6 +2644,14 @@ class DJSession:
                             cleanup_failed=True
                             self.remember_cleanup_failure('mixer',self.mixer)
                             self.event('Native EQ ramp cancellation unconfirmed; inspect the mixer.', 'error')
+                    if landed_context is not None and not cleanup_failed and not self.cancel.is_set():
+                        limit=getattr(client,'native_deadline',None)
+                        if callable(limit) and callable(getattr(client,'guarded_landed_eq_restore',None)):
+                            try:
+                                with limit(time.monotonic()+landed_short_eq.MAX_SAMPLE_SECONDS):
+                                    landed_witness=landed_short_eq.observe(client,landed_context[1],paused=False)
+                            except (BridgeError,OSError,ValueError):
+                                pass  # Missing evidence cannot authorize a later mixer write.
                     if expired_window is not None and not cleanup_failed:
                         expired_window.mixer_arm = self.observe_expired_mixer_arm(client,expired_window)
                     # Stop audible automation before potentially slow decoder
@@ -2613,8 +2700,12 @@ class DJSession:
                     message = 'Mixer controls changed. You have control; the current track keeps playing.'
                 with self.lock:
                     state=self.state['copilot']
+                    owns_landed=(landed_context is not None and self.landed_eq_scope()==landed_context[0]
+                                 and not self.cancel.is_set())
                     state.update(mode='off',held=False,selectionEpoch=state.get('selectionEpoch',0)+1)
                     self.state.update(phase='takeover',message=message,lastError=None)
+                    if owns_landed:
+                        self._landed_eq=self.landed_eq_scope(),landed_witness
                 self.event(message,'takeover',reason=str(exc))
         except SoloOpeningUnconfirmed as exc:
             message=str(exc)+' No command was repeated.'
@@ -2693,7 +2784,7 @@ class DJSession:
                                 except (BridgeError,OSError):pass
                         # Pausing after a terminal pre-Play miss does not
                         # establish ownership of the current mixer controls.
-                        if paused and self.mixer and expired_window is None:
+                        if paused and self.mixer and expired_window is None and landed_context is None:
                             for deck,controls in self.mixer.baselines.items():
                                 execute_playback(stop, *(Action('set_control', deck, (name, v)) for name, v in controls.items()))
                         if paused:
@@ -2844,6 +2935,8 @@ class DJSession:
             self.state['copilot']['held'] = False
             if not pause:
                 self._transport_generation += 1
+                if self._landed_eq is not None:
+                    self._landed_eq=self.landed_eq_scope(),None
                 self._voice_stop = None
                 self._voice_stop_confirmation = None
                 if self.state['copilot']['mode']!='off':
@@ -2863,7 +2956,11 @@ class DJSession:
                 def stop_idle(client):
                     self.stop_audio = True
                     raise Cancelled()
+                parked=self._landed_eq
+                scope=self.landed_eq_scope()
                 self._launch(stop_idle, 'stopping', wait_for_control=True)
+                if parked is not None:
+                    self._landed_eq=self.landed_eq_scope(),parked[1] if parked[0]==scope else None
             self.stop_audio = pause
             self.cancel.set()
             if voice:
@@ -6181,6 +6278,9 @@ class DJSession:
                                        or not re.fullmatch(r'[0-9a-f]{32}', startup_id)):
             raise ValueError('An opening receipt requires one immediate start. No control was sent.')
         snapshot = self.snapshot()
+        if not resume and self._landed_eq is not None:
+            self.prepare_fresh_set(expected_session_id=snapshot['id'])
+            snapshot=self.snapshot()
         for track in snapshot['order']:
             self.require_recording_identity(track)
         self.dig_restart()
@@ -8902,6 +9002,9 @@ class DJSession:
             s=self.snapshot()
             if s['active'] or s['phase']!='takeover':
                 raise ValueError('Take over the set before using manual console controls.')
+            with self.lock:
+                if self._landed_eq is not None:
+                    self._landed_eq=self.landed_eq_scope(),None
             with self.connect(timeout=.3,budget_seconds=4) as client:
                 result=console_control(client,data)
                 self.console_readings={};self.eq_readings={}

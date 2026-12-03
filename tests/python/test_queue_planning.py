@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from importlib.util import find_spec
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, patch
 
@@ -3941,6 +3942,61 @@ class QueuePlanningTests(unittest.TestCase):
             reserve.authorize()
         self.assertIsNone(session.state['queuedUpdate'])
         self.assertIs(session.state['executionPlan'],plan)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_explicit_genre_reserve_prefers_the_measured_less_exposed_anchor(self):
+        for scenario in ('preferred ready','preferred cold','no measured preference'):
+            with self.subTest(scenario=scenario):
+                if scenario!='preferred ready':
+                    self.setUp()
+                session,native,ids,_,roller = self.generic_timed_reserve(committed_count=4,explicit=True,genre='Disco')
+                self.addCleanup(session.crate.close)
+                preferred_eligible = scenario!='no measured preference'
+                a,b,f,g = session.state['order']
+                order = [
+                    {**a,'artist':'Frequent Artist','engineChecked':preferred_eligible},
+                    {**b,'artist':'New Artist, New Collaborator, Third Artist',
+                     'bpm':155. if preferred_eligible else 110.,'engineChecked':True},
+                    {**f,'bpm':110.,'engineChecked':True},
+                    {**g,'artist':'Frequent Artist, Frequent Collaborator','engineChecked':preferred_eligible},
+                ]
+                session.update(order=order,index=2,telemetry={'sampledAt':time.time(),'crossfader':0.,'decks':[
+                    {'deck':1,'id':ids[2],'playing':True,'loaded':True},
+                    {'deck':2,'id':ids[3],'playing':False,'loaded':True}]})
+                frequent = self.genre_peer(native['d']['artist'],order[0]['artist'])
+                fresh = self.genre_peer(native['e']['artist'],order[1]['artist'])
+                cached = {frequent.anchor:frequent}
+                if scenario=='preferred ready':
+                    cached[fresh.anchor] = fresh
+
+                def view(name):
+                    edge = cached.get(name)
+                    if edge is None:
+                        return SimpleNamespace(status='missing',radio=None)
+                    radio = SimpleNamespace(source_url=edge.source_url,observed_at=edge.observed_at,
+                                            related_artists=((edge.artist_id,edge.name),))
+                    return SimpleNamespace(status='ready',radio=radio)
+
+                cache = Mock(get=Mock(side_effect=view))
+                curator = HyphyCuratorRefill(enabled=True,artist_relations=cache,clock=lambda:100.)
+                curator.relation_requested_at = 100.
+                curator.hints = Mock(return_value=())
+                roller.hyphy_curator = curator
+                roller.tick(session,45,lookahead_seconds=45)
+                reserve = session.catalog_job
+                self.assertEqual(reserve.terms,[fresh.name if scenario=='preferred ready' else frequent.name])
+                reads = [call.args[0] for call in cache.get.call_args_list]
+                self.assertEqual(reads[:4],[order[3]['artist'],frequent.anchor,'Frequent Collaborator',f['artist']])
+                self.assertEqual(reads[4:],[fresh.anchor] if preferred_eligible else [])
+                cache.refresh.assert_not_called()
+                if scenario=='preferred ready':
+                    self.assertTrue(reserve.rolling_accepts(native['e']))
+                    self.assertFalse(reserve.rolling_accepts({**native['e'],'genre':'Tech House'}))
+                    reserve.authorize()
+                    session.update(order=[order[0],{**order[1],'bpm':110.},*order[2:]])
+                    with self.assertRaises(BridgeError):
+                        reserve.authorize()
+                self.assertIsNone(session.state['queuedUpdate'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_explicit_genre_retry_uses_peer_instead_of_current_credit_and_stages_only_native_match(self):

@@ -898,6 +898,9 @@ class RollingQueue:
                 exact_landing = landing_style and candidate_style == landing_style
                 distinct_landing = distinct and (exact_landing or bool(landing_families & families))
                 preferred_credit = distinct_landing and camelot_compatible(tail.get('camelot'), candidate.get('camelot'))
+                if (ordinary_exposure is not None and preferred_credit
+                        and candidate['id'] not in pins and candidate['id'] not in operator_deferred):
+                    musical_cost += self.artist_concentration(ordinary_exposure, names, len(order))
                 member = genre_trajectory.genre_label(candidate.get('genre')) if trajectory else None
                 outside_target = bool(trajectory and member not in trajectory['genres'])
                 phase_rotation = bool(trajectory and not (distinct and camelot_compatible(tail.get('camelot'), candidate.get('camelot'))))
@@ -963,6 +966,11 @@ class RollingQueue:
             redirect = genre_redirect.active(state)
             crate_only_redirect = genre_redirect.crate_only(state)
             rotate_artists = timed_set and not (direction_limit or era or trajectory or redirect or crate_only_redirect)
+            ordinary_exposure = None
+            if (self.artist_concentration and candidates and not (timed_set or quick or era or strict_era
+                    or trajectory or redirect or crate_only_redirect) and ordinary_curator_allowed(state)
+                    and not timed_direction_limit(state.get('agentDirection'), ())):
+                ordinary_exposure = Counter(name for row in order for name in credit(row.get('artist')))
             tail_retry = self.ordinary_tail_retry
             if (tail_retry and tail_retry.index == state['index']
                     and (not tail_retry.closed or ordinary_tail_scope(session.state,session.folder)==tail_retry.scope)):

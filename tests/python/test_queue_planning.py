@@ -1691,6 +1691,36 @@ class QueuePlanningTests(unittest.TestCase):
                             executionPlan={'id':'measured', 'applied':True, 'targetBpm':124, 'tempoSchedule':route})
         return order, edition, distinct, route
 
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'optional Hyphy Curator is not installed')
+    def test_ordinary_measured_refill_uses_whole_set_artist_exposure(self):
+        session = self.session
+        frequent = 'Familiar Artist'
+        order = [catalog_track(f'exposure-{index}', f'Record {index}', frequent if index in {0, 2, 4}
+                               else f'Artist {index}') for index in range(10)]
+        popular = catalog_track('exposure-popular', 'One more from a familiar artist', frequent)
+        fresh = catalog_track('exposure-fresh', 'A new artist', 'Independent Artist', bpm=126)
+        incompatible = {**fresh, 'camelot':'11B'}
+        route = tempo_planner.estimate(order, seconds=60)
+        curator = HyphyCuratorRefill(enabled=True)
+        roller = RollingQueue(curator)
+        if roller.artist_concentration is None:
+            self.skipTest('installed Curator predates the whole-set signal')
+
+        for available, expected in (([popular, fresh], fresh), ([popular], popular),
+                                    ([popular, incompatible], popular)):
+            with self.subTest(available=len(available), expected=expected['artist']):
+                session.update(candidates=[*order, *available], order=order, index=7, active=True,
+                               phase='playing', startedAt=1, secondsPerTrack=60, mixStyle='phrase',
+                               rollingQueue={'status':'ready'}, queuedUpdate=None,
+                               executionPlan={'id':'measured','applied':True,'targetBpm':125,'tempoSchedule':route})
+                with patch.object(curator, 'related_artists', return_value=()), \
+                     patch.object(curator, 'hints', return_value=()):
+                    roller.tick(session, 35)
+                draft = session.state['queuedUpdate']
+                self.assertEqual(draft['rollingTrackId'], expected['id'])
+                self.assertEqual(draft['protectedIds'], [row['id'] for row in order[:9]])
+                self.assertEqual(session.state['order'], order)
+
     def test_rolling_refill_after_256_heard_tracks_validates_only_the_tempo_suffix(self):
         for heard in (256,257,720):
             with self.subTest(heard=heard):

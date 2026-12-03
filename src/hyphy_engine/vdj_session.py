@@ -204,6 +204,14 @@ def paused_cue_clock_matches(beat, position, witness, *, replay=False):
     return abs(beat-witness['beat']) <= max_beats and abs(position-witness['position']) <= max_seconds
 
 
+def guarded_incoming_cue(recording_id, deck, beat, position, cue):
+    """The exact paused readback accepted by the existing native Play guard."""
+    return {'recordingId':recording_id,'deck':deck,'paused':True,
+            'observedBeat':beat,'observedPositionSeconds':position,
+            'intendedBeat':cue['entryBeat'],'intendedPositionSeconds':cue['entrySeconds'],
+            'checkedAt':time.time()}
+
+
 def number(value, low, high):
     if isinstance(value, bool):
         raise BridgeError("Invalid numeric engine reading")
@@ -6192,7 +6200,7 @@ class DJSession:
                 cued_tempo = number(read_launch('bpm',incoming),40,300)
                 if (not self.matches_recording(client,tracks[0],active)
                         or not self.matches_recording(client,tracks[1],incoming)
-                        or abs(number(read_launch('beat_position',incoming),-10000,100000)-cue['entryBeat'])>.2
+                        or abs((paused_beat:=number(read_launch('beat_position',incoming),-10000,100000))-cue['entryBeat'])>.2
                         or (position is not None and abs(position-cue['entrySeconds'])>.2)
                         or abs(native_tempo-cued_tempo)>.15
                         or not self.timed_handoff_route_matches(read_launch,active,incoming,physical_decks)):
@@ -6208,6 +6216,8 @@ class DJSession:
             if observed < beat-.2:
                 raise MixerControlChanged('The outgoing beat clock moved before the handoff. No transition was sent.')
             if observed >= goal or attempt == 2:
+                if prepared_handoff is not None and type(position) in (int,float) and math.isfinite(position):
+                    reading['incomingCueProof'] = guarded_incoming_cue(expected_id,incoming,paused_beat,position,cue)
                 return observed, duration, reading, sampled_at
             # Aim just inside the one-beat window using the cost of this
             # connection's last read group. The next group is fully re-read.
@@ -8065,6 +8075,7 @@ class DJSession:
                             final_budget = native_deadline(deadline) if callable(native_deadline) else nullcontext()
                             with self.lock, self.availability.lock, final_budget, ExitStack() as refreshed_budget:
                                 require_launch_scope(play_scope,'playing')
+                                incoming_cue = reading.get('incomingCueProof')
                                 if _fixed_playlist is not None and index == 0 and (
                                         immediate and entry_cadence or 'playlistOpeningNativeBpm' in (self.state.get('startup') or {})):
                                     self.require_playlist_opening_exit(window,outgoing,readback_duration)
@@ -8108,11 +8119,15 @@ class DJSession:
                                     if runway < fade_beats*60/outgoing['bpm']+time.monotonic()-runway_sampled_at:
                                         raise MixerControlChanged('The later handoff lost verified physical runway. No Play was sent.')
                                     require_launch_scope(play_scope,'playing')
+                                    incoming_cue = guarded_incoming_cue(expected['id'],incoming,incoming_beat,incoming_position,cue)
                                 self.availability.require_track(expected)
                                 if time.monotonic()>=deadline:
                                     raise expired_window()
                                 self.state['phase']='mixing'
-                                yield {'at':time.time(), 'beat':last}
+                                receipt = {'at':time.time(), 'beat':last}
+                                if incoming_cue is not None:
+                                    receipt['incomingCueProof'] = incoming_cue
+                                yield receipt
 
                     handoff_options['play_guard'] = play_guard
                 elif not guarded_band_start:
@@ -9221,6 +9236,8 @@ class DJSession:
                         except (BridgeError,OSError,ValueError) as exc:
                             record_band_hold(exc)
                             raise
+                    if self.handoff.play_receipt and (cue_proof:=self.handoff.play_receipt.get('incomingCueProof')):
+                        evidence['incomingCueProof'] = cue_proof
                     evidence['verified'] = True
                     self.state['transitions'].append(evidence)
                 self.event(f"Handoff confirmed · {expected['title']}", 'transition', syncObserved=evidence['syncObserved'])

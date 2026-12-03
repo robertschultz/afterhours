@@ -10,6 +10,7 @@ import uuid
 from hyphy_engine.catalog import recording_digest
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.background_analysis import merge_cleanup_pending
+from hyphy_engine.playback_requests import solo_opening_held, solo_play_unverified
 from hyphy_engine.record_crate import WORKING_LIMIT
 
 FIELDS=('candidates','order','setlist','secondsPerTrack','excerptBars','maxTempoShift',
@@ -22,6 +23,9 @@ MAX_REMAINING = 12
 LEGACY_HISTORY_ROWS = 256
 # At the shortest supported 15-second cadence, three hours need 720 rows.
 AUDIT_HISTORY_ROWS = 1024
+SINGLE_RECOVERY_MESSAGE = ('The final remaining recording is retained in Catalog. '
+                           'Add another recording to prepare a new queue. Playback remains off.')
+SOLO_OPENING_CLEANUP = {'resumeBlocked':True,'cleanupPending':{'soloOpening':True}}
 
 
 def _operator_draft(session, state, committed):
@@ -48,7 +52,7 @@ def recovery_state(session):
     with session.lock:
         state = session.state
         catalog = state.get('candidates', [])
-        if len(catalog) < 2:
+        if not catalog:
             return None
         current_order = state.get('order', [])
         pending = _operator_draft(session, state, current_order)
@@ -141,6 +145,18 @@ def _restore_window(saved, version, session):
                               namespace=namespace if version==VERSION else None)
     window = saved.get('recoveryWindow')
     if window is None:
+        order = saved.get('order')
+        if isinstance(order, list) and len(order) == 1:
+            track = order[0]
+            candidates = saved.get('candidates')
+            if (not isinstance(track, dict) or recording_digest(track.get('id'), namespace=namespace) is None
+                    or not isinstance(candidates, list)):
+                raise ValueError('The saved single recording is invalid.')
+            selected = next((row for row in candidates if isinstance(row, dict) and row.get('id') == track['id']), None)
+            if selected is None:
+                raise ValueError('The saved single recording is missing from the catalog.')
+            saved.setdefault('setlist', {'allowReorder': True, 'lockedIds': [], 'sourceById': {}})
+            return _restore_tail(saved, [selected], history, {selected['id']})
         # A new selected queue supersedes the old final-single recovery note.
         if saved.get('order'):
             remainder = []
@@ -211,6 +227,70 @@ def _restore_tail(saved, tail, history, ids):
     return saved,history,remainder,True
 
 
+def _compact_explicit_snapshot(session, state, order):
+    """Project a paused runtime snapshot onto the durable recovery window."""
+    if state.get('active') is not False or state.get('phase') != 'stopped':
+        raise ValueError('A long saved set must have a confirmed stopped boundary.')
+    if 'recoveryHistoryTruncated' in state and type(state['recoveryHistoryTruncated']) is not bool:
+        raise ValueError('The recovery history retention marker is invalid.')
+    catalog = state.get('candidates')
+    if (not isinstance(catalog, list) or
+            any(not isinstance(row, dict) or not isinstance(row.get('id'), str)
+                for rows in (order, catalog) for row in rows)):
+        raise ValueError('Saved long queue catalog or order is invalid.')
+    ids = [row['id'] for row in order]
+    namespace = session.loader.namespace
+    excluded = {'order', 'candidates', 'analysis', 'aiReview'}
+    compacted = {key: copy.deepcopy(state[key])
+                 for key in (*FIELDS, 'catalogFolder', 'recordingAvailability')
+                 if key in state and key not in excluded}
+    compacted.setdefault('setlist', {'allowReorder': True, 'lockedIds': [], 'sourceById': {}})
+    _compact_window(compacted, order, ids, order, state.get('index'), catalog, namespace)
+    # Verify even catalog rows that are removed from the playable window.
+    _, folders = session._restore_catalog_bindings(catalog)
+    if compacted.get('catalogFolder') is None and len(folders) != 1:
+        raise ValueError('A saved multi-catalog crate needs a current catalog folder binding.')
+    return compacted
+
+
+def _window_message(order, remainder):
+    if remainder:
+        return SINGLE_RECOVERY_MESSAGE
+    return (f'The remaining {len(order)} records are restored, paused and awaiting fresh preparation. '
+            'Earlier played records are retained in recovery history.')
+
+
+def restore_explicit_set(session, saved):
+    """Recover a manually supplied snapshot or an archive's final set without playback."""
+    state = saved.get('final', saved) if isinstance(saved, dict) else None
+    order = state.get('order') if isinstance(state, dict) else None
+    if not isinstance(order, list):
+        return session.restore(saved)
+    if len(order) > MAX_REMAINING and state.get('recoveryWindow') is None:
+        state = _compact_explicit_snapshot(session, state, order)
+    if len(order) != 1 and state.get('recoveryWindow') is None:
+        if not _restore_paused_order(session, state):
+            session.update(message='The saved queue is restored. Its previous mix analysis needs refreshing.')
+        return session.snapshot()
+    projected, history, remainder, _ = _restore_window(state, VERSION, session)
+    session.restore(projected)
+    session.update(recoveryHistory=history, recoveryRemainder=remainder,
+                   recoveryHistoryTruncated=projected.get('recoveryHistoryTruncated', False),
+                   message=_window_message(projected['order'], remainder))
+    return session.snapshot()
+
+
+def _restore_paused_order(session, state):
+    try:
+        session.restore(state)
+    except (ValueError, OSError, BridgeError):
+        if not state.get('analysis') and not state.get('aiReview'):
+            raise
+        session.restore({**state, 'analysis':None, 'aiReview':None})
+        return False
+    return True
+
+
 def _project_window_preferences(saved, ids, kept):
     policy=saved.get('setlist')
     if not isinstance(policy,dict):raise ValueError('Saved setlist preferences are invalid.')
@@ -246,19 +326,66 @@ def _restore_cleanup_metadata(session, saved):
             *(source.get('cleanupPending') for source in sources)))
 
 
+def _without_solo_projection(saved):
+    if not isinstance(saved,dict) or not solo_opening_held(saved):
+        return saved
+    pending = merge_cleanup_pending(saved['cleanupPending'])
+    pending.pop('soloOpening')
+    blocked = any(pending.values())
+    return {**saved,'resumeBlocked':blocked,'cleanupPending':pending if blocked else None}
+
+
 class SessionRecovery:
     def __init__(self,path):
         self.path=Path(path);self.digest=None;self.cancel=threading.Event();self.thread=None
         self.last_error=None
+        self.solo_opening_path=self.path.with_name(self.path.name+'.solo-opening')
+
+    def _sync_directory(self):
+        directory=os.open(self.path.parent,os.O_RDONLY)
+        try:os.fsync(directory)
+        finally:os.close(directory)
+
+    def arm_solo_opening(self):
+        """Persist a metadata-only hold before any guarded opening Play."""
+        path=self.solo_opening_path
+        path.parent.mkdir(parents=True,exist_ok=True)
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+        with os.fdopen(fd,'wb') as mark:
+            mark.write(b'{"soloOpening":true}\n')
+            mark.flush()
+            os.fsync(mark.fileno())
+        self._sync_directory()
+
+    def clear_solo_opening(self):
+        path=self.solo_opening_path
+        if path.is_symlink():
+            raise ValueError('The solo opening checkpoint must be a regular local file.')
+        if path.exists():
+            path.unlink()
+            self._sync_directory()
+
+    def restore_solo_opening(self,session):
+        session.solo_opening_recovery=self
+        path=self.solo_opening_path
+        if path.exists() or path.is_symlink():
+            # An interrupted marker write still requires verification. No
+            # path, identity, clock or playback authority is ever decoded.
+            _restore_cleanup_metadata(session,SOLO_OPENING_CLEANUP)
 
     def save(self,session):
         with session.lock:
             state=recovery_state(session)
             # A search can leave fewer than two candidates. Ownership of
             # uncertain native automation must survive even without a queue.
-            cleanup=({'resumeBlocked':True,'cleanupPending':copy.deepcopy(session.state.get('cleanupPending'))}
-                     if session.state.get('resumeBlocked') else None)
-        record={'version':VERSION,'session':state,'cleanup':cleanup}
+            state_cleanup=session.state
+            cleanup=({'resumeBlocked':True,'cleanupPending':copy.deepcopy(state_cleanup.get('cleanupPending'))}
+                     if state_cleanup.get('resumeBlocked') else None)
+            if solo_play_unverified(state_cleanup):
+                pending=SOLO_OPENING_CLEANUP['cleanupPending']
+                earlier=(cleanup['cleanupPending'],) if cleanup else ()
+                cleanup={'resumeBlocked':True,'cleanupPending':merge_cleanup_pending(*earlier,pending)}
+        record={'version':VERSION,'session':state,'cleanup':cleanup,'soloOpeningMarker':True}
         body=json.dumps(record,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
         if len(body)>MAX_BYTES and state is not None and (state.get('analysis') is not None or state.get('aiReview') is not None):
             state['analysis']=None;state['aiReview']=None
@@ -280,15 +407,26 @@ class SessionRecovery:
         return True
 
     def restore(self,session):
-        if not self.path.exists() and not self.path.is_symlink():return {'status':'empty','restored':False}
+        self.restore_solo_opening(session)
+        if not self.path.exists() and not self.path.is_symlink():
+            if solo_opening_held(session.state):
+                session.update(message='Native opening verification is unresolved. Check the decks before starting another set.')
+                return {'status':'cleanup-required','restored':False,'cleanupRequired':True,'autoplay':False}
+            return {'status':'empty','restored':False}
         if self.path.is_symlink() or not self.path.is_file() or self.path.stat().st_size>MAX_BYTES:
             raise ValueError('The queue recovery record is not a bounded regular file.')
         record=json.loads(self.path.read_bytes())
         if (not isinstance(record,dict) or type(record.get('version')) is not int or
                 record['version'] not in (1, VERSION) or 'session' not in record):
             raise ValueError('The queue recovery record has an unsupported format.')
-        _restore_cleanup_metadata(session,record.get('cleanup'))
+        cleanup=record.get('cleanup')
         state=record['session']
+        if record.get('soloOpeningMarker') is True:
+            # A periodic save can finish after the dedicated hold was cleared.
+            # The file's presence, checked above, governs the solo latch.
+            cleanup=_without_solo_projection(cleanup)
+            state=_without_solo_projection(state)
+        _restore_cleanup_metadata(session,cleanup)
         if state is None:
             if session.state.get('resumeBlocked'):
                 session.update(message='Native automation cleanup remains unconfirmed. Stop playback and verify cleanup before starting another set.')
@@ -303,28 +441,21 @@ class SessionRecovery:
         state,history,remainder,windowed=_restore_window(state, record['version'], session)
         # The existing restore transaction validates exact recording identity,
         # catalog scope, ordering, cue digests and policy before committing.
-        try:
-            session.restore(state)
+        if _restore_paused_order(session, state):
             truncated = state.get('recoveryHistoryTruncated', False)
             session.update(recoveryHistory=history, recoveryRemainder=remainder, recoveryHistoryTruncated=truncated)
             if windowed or remainder:
-                message=('The final remaining recording is retained in Catalog. Add another recording to prepare a new queue; playback is paused.' if remainder else
-                    f'The remaining {len(state["order"])} records are restored, paused and awaiting fresh preparation. Earlier played records are retained in recovery history.')
-                session.update(message=message)
+                session.update(message=_window_message(state['order'], remainder))
                 return {'status':'needs-analysis' if not remainder else 'catalog-only','restored':True,'tracks':len(state['order']),
                     'playedHistoryCount':len(history),'playedHistoryTruncated':truncated,
                     'remainingInCatalog':len(remainder),'analysisPreserved':False,'autoplay':False}
             return {'status':'restored','restored':True,'tracks':len(state['order']),
                     'analysisPreserved':bool(state.get('analysis')),'autoplay':False}
-        except (ValueError,OSError,BridgeError):
-            if not state.get('analysis') and not state.get('aiReview'):raise
-            crate=copy.deepcopy(state);crate.update(analysis=None,aiReview=None)
-            session.restore(crate)
-            session.update(recoveryHistory=history, recoveryRemainder=remainder,
-                           recoveryHistoryTruncated=state.get('recoveryHistoryTruncated', False))
-            session.update(message='The saved queue is restored. Its previous mix analysis needs refreshing.')
-            return {'status':'needs-analysis','restored':True,'tracks':len(crate['order']),
-                    'analysisPreserved':False,'autoplay':False}
+        session.update(recoveryHistory=history, recoveryRemainder=remainder,
+                       recoveryHistoryTruncated=state.get('recoveryHistoryTruncated', False))
+        session.update(message='The saved queue is restored. Its previous mix analysis needs refreshing.')
+        return {'status':'needs-analysis','restored':True,'tracks':len(state['order']),
+                'analysisPreserved':False,'autoplay':False}
 
     def retain_invalid(self):
         if self.path.is_file() and not self.path.is_symlink():
@@ -335,6 +466,7 @@ class SessionRecovery:
 
     def start(self,session,interval=1):
         if self.thread and self.thread.is_alive():return
+        session.solo_opening_recovery=self
         def save():
             try:self.save(session)
             except (OSError,ValueError,TypeError,KeyError):

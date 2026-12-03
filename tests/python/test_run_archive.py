@@ -115,6 +115,32 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(self.finish(a)['landed'], [])
         n.assert_not_called()
 
+    def test_cadence_selection_is_immutable_and_bounded_in_the_saved_handoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            c, a, s, native = self.make(directory)
+            emit(s,c)
+            c.advance(1)
+            emit(s,c,b=True,phase='mixing',cross=1)
+            owner = s.state['id'], s.state['startedAt']
+            pair = records()[:2]
+            selection = {'stage':'prepared-pair', 'earliestExitGuard':'playhead-lead', 'playheadBeat':57,
+                         'targetBeat':62.5, 'leadMinimumBeat':65, 'earliestExitBeat':65, 'selectedExitBeat':67.99}
+            expected = {**selection, 'requestedEntryInterval':30, 'plannedEntryInterval':32.6352,
+                        'observedStartBeat':68.1}
+            receipt = {'verified':True, 'from':pair[0]['id'], 'to':pair[1]['id'], 'completedAt':c.now,
+                       'observedStartBeat':68.1, 'timing':{'cadenceSelection':selection,
+                           'requestedEntryInterval':30, 'plannedEntryInterval':32.6352}}
+            selection.update(latestExitBeat=float('nan'), unused='ignored')
+            s.archive_verified_transition(receipt, owner, s.snapshot()['telemetry'], (1,2), pair, None)
+            selection['playheadBeat'] = 100
+            c.advance(1)
+            emit(s,c,a=False,b=False,phase='stopped',active=False)
+            run_id = self.finish(a)['id']
+            a.close()
+            with closing(RunArchive(directory)) as reopened:
+                self.assertEqual(reopened.get(run_id)['landed'][0]['cadenceSelection'], expected)
+            native.assert_not_called()
+
     def test_old_endpoint_cannot_attach_to_the_same_record_reopened_on_the_same_deck(self):
         for wall_step in (0, -.5, -2.5):
             with self.subTest(wall_step=wall_step):

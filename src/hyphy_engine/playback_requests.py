@@ -2,6 +2,7 @@
 import re
 from difflib import SequenceMatcher
 
+from hyphy_engine.catalog import recording_digest
 from hyphy_engine.dj_discovery import HOUSE_STYLES, credit, normalized
 from hyphy_engine.genre_trajectory import MAX_ENTRIES, genre_label
 
@@ -38,7 +39,9 @@ TRACK_COUNT = (
     rf"{TRACK_KIND}(?![\w -]*\bevery\b)"
 )
 SPOKEN_BOUND = re.compile(
-    r"\b(?:and then stop|then stop|keep it to|stick to|only play|play only|only$|exclusively$|"
+    r"\b(?:and then stop|then stop|"
+    r"(?:keep it to|stick to|only play|play only)(?! (?:songs?|tracks?|recordings?) (?:first )?released\b)|"
+    r"only$|exclusively$|"
     r"(?:play|start) (?:the |this |whole |full )?album|the (?:whole|entire) album|album$|"
     r"from start to finish|front to back|until (?:noon|midnight|\d)|"
     rf"{TRACK_COUNT}|"
@@ -52,7 +55,8 @@ TALK_LIMIT_COMMAND = re.compile(
     r"(?:play|start|put|hear|keep|stick|open|begin|kick off)\b"
 )
 OPENING_COUNT = re.compile(
-    rf"\b(?:(?:opening|first|initial)|(?:open|start|begin|kick off)(?: the set)? with) {COUNT_NUMBER}\b"
+    rf"\b(?:(?:opening|first|initial)|(?:open|start|begin|kick off)(?: the set)? with) "
+    rf"(?:{COUNT_NUMBER}(?: [\w'-]+){{0,6}} {TRACK_KIND}\b|{COUNT_NUMBER}(?=[,.;!?]|$))"
 )
 PLAY_PREFACE = re.compile(
     rf"(?:play(?: me)?(?: (?:a set|the set|{DURATION}|a (?:{WORD_NUMBER})-(?:minute|hour) set))?|"
@@ -94,6 +98,12 @@ OPENING_STYLES = frozenset((
     'no wave', 'ambient', 'downtempo',
 ))
 SIMPLE_STYLES = OPENING_STYLES | {'dance', 'electronic', 'electronica'}
+SPOKEN_GENRE_NAMES = (
+    ('drum and bass','drum n bass','d and b','dnb'),
+    ('r and b','rhythm and blues','rnb'),
+    ('uk garage','u k garage','ukg','u k g'),
+    ('french house','french touch'),
+)
 DECADE_WORDS = {
     'thirties': 1930, 'forties': 1940, 'fifties': 1950, 'sixties': 1960,
     'seventies': 1970, 'eighties': 1980, 'nineties': 1990, 'noughties': 2000,
@@ -108,6 +118,11 @@ def supported_count(number):
         return len(number) <= len(str(MAX_ENTRIES)) and 1 <= int(number) <= MAX_ENTRIES
     tens, _, units = number.replace('-', ' ').partition(' ')
     return 1 <= NUMBER_VALUES.get(tens, 0) + NUMBER_VALUES.get(units, 0) <= MAX_ENTRIES
+
+
+def spoken_genre_names(genre):
+    """Equivalent spoken labels for the same catalog genre."""
+    return next((names for names in SPOKEN_GENRE_NAMES if genre in names),(genre,))
 
 
 def genre_group(words):
@@ -187,11 +202,33 @@ def idle_decks(snapshot):
             and not any(deck.get('playing') for deck in (snapshot.get('telemetry') or {}).get('decks', [])))
 
 
+def manual_playing_scope(snapshot):
+    """Capture a single manual program deck for a request-scoped replacement."""
+    telemetry = snapshot.get('telemetry') or {}
+    decks = telemetry.get('decks') or ()
+    if any(deck.get('playing') not in (True, False) for deck in decks):
+        return None
+    playing = [deck for deck in decks if deck.get('playing') is True]
+    if len(playing) != 1:
+        return None
+    current = playing[0]
+    deck, identifier = current.get('deck'), current.get('id')
+    fader = telemetry.get('crossfader')
+    if (deck not in (1, 2) or not recording_digest(identifier)
+            or type(fader) not in (int, float) or not 0 <= fader <= 1):
+        return None
+    return {'deck': deck, 'id': identifier, 'crossfader': fader}
+
+
 def native_start_block(snapshot):
     """Describe the same cleanup guard that prevents a fresh native start."""
+    if solo_opening_held(snapshot):
+        return 'Opening verification is unresolved. Pause any playing decks in VirtualDJ, then use Stop to verify before starting a new set.'
     if snapshot.get('resumeBlocked') is not True or not idle_decks(snapshot):
         return None
     cleanup = snapshot.get('cleanupPending')
+    if isinstance(cleanup, dict) and cleanup.get('successorPitchScratch') is True:
+        return 'Stop explicitly with all physical decks paused to verify the retained pitch guard before restarting.'
     rows = cleanup.get('analysis') if isinstance(cleanup, dict) else None
     changed = {row['deck'] for row in rows if isinstance(row, dict) and type(row.get('deck')) is int
                and row['deck'] in (3,4)
@@ -204,6 +241,17 @@ def native_start_block(snapshot):
     if isinstance(rows,list) and any(isinstance(row,dict) and row.get('loadPending') is True for row in rows):
         return 'A spare deck has an unconfirmed load. Stop explicitly and check VirtualDJ before restarting.'
     return 'Native automation cleanup is unconfirmed. Stop playback and verify cleanup before restarting.'
+
+
+def solo_opening_held(snapshot):
+    cleanup = snapshot.get('cleanupPending')
+    return isinstance(cleanup,dict) and cleanup.get('soloOpening') is True
+
+
+def solo_play_unverified(snapshot):
+    startup = snapshot.get('startup') or {}
+    return (startup.get('status')=='starting' and startup.get('deck')==1
+            and startup.get('playDispatchedAt') is not None)
 
 
 def named_recording(query):
@@ -256,6 +304,15 @@ def exact_artist_credit(artist, track):
     return bool(artist) and (artist == normalized(names) or artist in credit(names))
 
 
+def requested_genre_label(query):
+    genre = re.sub(r'^(?:some|a|an|the) ', '', query)
+    genre = re.sub(r' (?:for me|for us)$', '', genre)
+    genre = re.sub(r' (?:set|mix)$', '', genre)
+    genre = re.sub(r' (?:music|tracks|songs)$', '', genre)
+    style = genre_label(genre)
+    return style if re.fullmatch(GENRE_WORDS, genre) and style in SIMPLE_STYLES else None
+
+
 def opening_selector(text, catalog=()):
     """Classify a simple opening only when its genre, era, or exact artist can be checked."""
     value = normalized_intent(text) or ''
@@ -273,12 +330,10 @@ def opening_selector(text, catalog=()):
     if named_recording(query)[0] and artist == clean:
         return None
     exact_artist = any(exact_artist_credit(artist, row) for row in catalog)
-    genre = re.sub(r'^some | music$', '', query)
-    style = genre_label(genre)
-    known_style = bool(re.fullmatch(GENRE_WORDS, genre) and style in SIMPLE_STYLES)
-    if exact_artist and not known_style:
+    style = requested_genre_label(query)
+    if exact_artist and not style:
         return {'kind':'artist', 'value':artist}
-    if known_style and not exact_artist:
+    if style and not exact_artist:
         return {'kind':'genre', 'value':style}
     return None
 
@@ -295,7 +350,11 @@ def matches_opening_selector(track, selector):
         provenance = track.get('provenance') or {}
         source = (provenance.get('year') or {}) if isinstance(provenance, dict) else None
         start = selector['startYear']
-        return (type(year) is int and start <= year < start+10 and isinstance(source, dict)
+        if selector.get('genres'):
+            from hyphy_curator.opening import opening_genre_matches
+            if not opening_genre_matches(tuple(selector['genres']),(track.get('genre') or '',)):
+                return False
+        return (type(year) is int and start <= year <= selector.get('endYear',start+9) and isinstance(source, dict)
                 and source.get('estimated') is not True
                 and (not selector['genre'] or style == selector['genre']))
     return False
@@ -393,7 +452,8 @@ def queue_intent(value):
 def normalized_intent(text):
     if not isinstance(text, str):return None
     value=' '.join(text.casefold().replace('’',"'").split()).strip(' .!?')
-    value=re.sub(r'^(?:hey )?dot[, ]+', '', value)
+    value=re.sub(r'^(?:hey[, ]+)?dot[, ]+', '', value)
+    value=re.sub(r'^(?:hey|actually|alright)(?:,\s*|\s+(?=can |could |would |will |please |play |start |put |begin ))', '', value)
     value=re.sub(r'^(?:ok(?:ay)?[, ]+|yes[, ]+)', '', value)
     value=re.sub(r'^(?:can|could|would|will) (?:you|we) (?:please )?', '', value)
     value=re.sub(r'^please |[, ]+please$', '', value).strip()
@@ -411,7 +471,9 @@ def fresh_voice_request(text, snapshot):
     if opening_track_phase(command,snapshot.get('candidates',[])):return False
     meaning=intent(text)
     if meaning not in ('start','select-and-start','fresh-start'):return False
-    if meaning=='select-and-start' and not (named_query(text) or requested_decade(text)):return False
+    if meaning=='select-and-start' and not (
+            named_query(text) or requested_decade(text) or requested_genre_label(talk_music_query(command))):
+        return False
     return idle_decks(snapshot)
 
 
@@ -429,11 +491,12 @@ def intent(text):
                  'pause', 'pause it', 'pause playback', 'pause the set', 'pause the track', 'pause this',
                  'stop it', 'stop the track', 'stop playback', 'stop this', 'hold the music'}:return 'stop'
     if (re.search(r"\b(?:not|never|later|tomorrow|tonight|after|when|until|unless|before|once|if|don't|dont)\b",value)
+            or re.search(r'\bnext (?:week|month|year|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b',value)
             or re.search(r'\bin (?:\d+|a|an|one|two|three|four|five|ten|fifteen|twenty|thirty|sixty) (?:seconds?|minutes?|hours?|days?)\b',value)):
         return None
     existing=queue_intent(value)
     if existing:return existing
-    if re.fullmatch(r'(?:start|play) (?:a )?(?:new|fresh) (?:queue|set)(?: now)?',value):
+    if re.fullmatch(r'(?:start|play|begin) (?:(?:a )?(?:new|fresh|different)|another) (?:queue|set)(?: now)?',value):
         return 'fresh-start'
     if value in {'play', 'play music', 'play the music', 'play now', 'play it', 'play the set',
                  'play the queue', 'start', 'start playing', 'start playing music', 'start music',
@@ -446,5 +509,6 @@ def intent(text):
                  'start djing now','just play','just play music','just start playing'}:return 'start'
     # A request naming music must first pass normal discovery/selection. Never
     # start the old queue just because the sentence begins with "play".
-    if NAMED_PLAY.fullmatch(value) or requested_decade(text):return 'select-and-start'
+    if NAMED_PLAY.fullmatch(value) or requested_decade(text) or requested_genre_label(talk_music_query(value)):
+        return 'select-and-start'
     return None

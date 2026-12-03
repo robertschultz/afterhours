@@ -177,6 +177,21 @@ class CopilotControlTests(unittest.TestCase):
         self.assertEqual(opening['entryBeat'], 0)
         self.assertEqual(opening['mixAtBeat'], 144)
 
+    def test_retime_avoids_generic_donation_from_a_paired_bass_cue(self):
+        s=running()
+        current=copy.deepcopy(s.state['telemetry']['decks'][0])
+        current['beatPosition']=140
+        plan=s.state['executionPlan']
+        paired={**plan['selections'][0],'id':'paired-cue','bassMatchFromTrackId':'exact-predecessor',
+                'exitBeat':192,'exitSeconds':192*60/155,'endBeat':224,'endSeconds':224*60/155}
+        s.state['analysis']['tracks'][0]['cueCandidates'].append(paired)
+        with self.assertRaisesRegex(ValueError,'No verified'):
+            cc.retime(s.snapshot(),current,32)
+        plan['selections'][0]=paired
+        window=cc.retime(s.snapshot(),current,32)
+        self.assertEqual(window['candidateId'],'paired-cue')
+        self.assertEqual(window['entryBeat'],paired['entryBeat'])
+
     def test_alternating_cadence_counts_incoming_loop_time(self):
         session = running()
         original = session.state['executionPlan']['selections'][0]
@@ -223,6 +238,40 @@ class CopilotControlTests(unittest.TestCase):
         self.assertEqual(window['mixAtBeat'], 132)
         self.assertEqual(window['endBeat'], 148)
         self.assertLessEqual(window['endBeat'], s.state['executionPlan']['selections'][0]['endBeat'])
+
+    def test_cadence_evidence_captures_which_guard_moved_the_same_verified_outro(self):
+        s = running()
+        plan = s.state['executionPlan']
+        cue = {**plan['selections'][0], 'exitBeat':63.99, 'endBeat':95.99,
+               'exitSeconds':30.7152, 'endSeconds':46.0752, 'maxBlendBeats':32}
+        s.state['analysis']['tracks'][0]['cueCandidates'] = [cue]
+        plan['tempoSchedule'] = [{'startOffsetBeats':12,'durationBeats':0,'settleBeats':8}]
+        actual_entry = {'entryBeat':0, 'entrySeconds':0}
+        current = {**s.state['telemetry']['decks'][0], 'bpm':125, 'beatPosition':54}
+        options = {'entry_interval':30, 'actual_entry':actual_entry, 'latest_beat':70, 'cadence_stage':'prepared-pair'}
+
+        on_time = cc.retime(s.snapshot(), current, 16, **options)
+        self.assertAlmostEqual(on_time['mixAtBeat'], 63.99)
+        late = cc.retime(s.snapshot(), {**current,'beatPosition':57}, 16, **options)
+        self.assertAlmostEqual(late['mixAtBeat'], 67.99)
+        self.assertEqual(late['candidateId'], on_time['candidateId'])
+        self.assertEqual(late['cadenceSelection'], {
+            'stage':'prepared-pair', 'playheadBeat':57, 'targetBeat':62.5, 'leadMinimumBeat':65,
+            'earliestExitBeat':65, 'earliestExitGuard':'playhead-lead',
+            'selectedExitBeat':late['mixAtBeat'], 'tempoMinimumBeat':20, 'latestExitBeat':70,
+        })
+        reserved = cc.retime(s.snapshot(), current, 16, minimum_exit_beat=66, **options)
+        self.assertEqual(reserved['cadenceSelection']['earliestExitGuard'], 'explicit-minimum')
+        self.assertEqual(reserved['cadenceSelection']['explicitMinimumBeat'], 66)
+        self.assertEqual(reserved['mixAtBeat'], late['mixAtBeat'])
+
+        plan['tempoSchedule'][0]['startOffsetBeats'] = 58
+        ramp = cc.retime(s.snapshot(), current, 16, **options)
+        self.assertEqual(ramp['cadenceSelection']['earliestExitGuard'], 'tempo-settle')
+        self.assertEqual(ramp['cadenceSelection']['earliestExitBeat'], 66)
+        self.assertEqual(ramp['mixAtBeat'], late['mixAtBeat'])
+        ordinary = cc.retime(s.snapshot(), current, 16, actual_entry=actual_entry, allow_bar_shift=True)
+        self.assertNotIn('cadenceSelection', ordinary)
 
     def test_rolling_continuation_recovers_the_full_measured_fade_after_late_load(self):
         session = running()

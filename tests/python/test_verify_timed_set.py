@@ -23,13 +23,33 @@ def handoff(started_at, from_id, to_id, elapsed):
 
 
 class NativeRehearsalObserverTests(unittest.TestCase):
-    def observe(self, *arguments, count=1, seconds=105, restart=False, final_verified=True, launch=False):
+    def test_short_fade_treble_uses_the_exact_live_overlap_receipt(self):
+        spec = spec_from_file_location('verify_timed_set', SCRIPT)
+        script = module_from_spec(spec)
+        spec.loader.exec_module(script)
+        row = handoff(1000,'one','two',30)
+        row['completedAt'] = 1034
+        row['mixerSamples'][0]['outgoingDeck'] = 1
+        row['mixerSamples'][0]['outgoing']['eq_high_freq'] = .5
+        proven = {'status':'verified','deck':1,'value':.28,'crossfader':.85,'sampledAt':1033.75}
+        row['shortFade'] = {'finalDispatchedAt':1033}
+        for changes, expected in (({},True),({'deck':2},False),({'value':.34},False),
+                                  ({'crossfader':1},False),({'sampledAt':1034},False),
+                                  ({'status':'unverified'},False)):
+            with self.subTest(changes=changes):
+                row['shortFade']['outgoingTreble'] = {**proven,**changes}
+                checks = script.handoff_checks(row,1000,30,'none')
+                self.assertEqual(checks['eqReadbacks']['treble'],expected)
+                self.assertEqual(checks['checks']['eq'],expected)
+
+    def observe(self, *arguments, count=1, seconds=105, restart=False, final_verified=True,
+                launch=False, cadence=(30, 60), second_entry=90):
         spec = spec_from_file_location('verify_timed_set', SCRIPT)
         script = module_from_spec(spec)
         spec.loader.exec_module(script)
         started = 1000
         tracks = ('one', 'two', 'three')
-        transitions = [handoff(started, 'one', 'two', 30), handoff(started, 'two', 'three', 90)]
+        transitions = [handoff(started, 'one', 'two', 30), handoff(started, 'two', 'three', second_entry)]
         transitions[1]['verified'] = final_verified
         offsets = iter(range(seconds+1) if launch else [0, *range(seconds+1)])
         previous_start = started - 400
@@ -58,7 +78,7 @@ class NativeRehearsalObserverTests(unittest.TestCase):
             return {
                 'id': 'rehearsal', 'active': True, 'phase': 'playing',
                 'startedAt': started + int(restart and elapsed > 0),
-                'index': finished, 'entryCadence': [30, 60],
+                'index': finished, 'entryCadence': list(cadence),
                 'order': [{'id': item, 'title': item} for item in tracks],
                 'telemetry': {'sampledAt': started + elapsed, 'decks': [
                     {'id': tracks[finished], 'playing': True, 'level': .5}
@@ -110,6 +130,15 @@ class NativeRehearsalObserverTests(unittest.TestCase):
     def test_restarted_run_with_same_session_id_invalidates_observation(self):
         with self.assertRaisesRegex(RuntimeError, 'different run'):
             self.observe(restart=True)
+
+    def test_fixed_cadence_requires_the_live_configuration_and_matching_entries(self):
+        with self.assertRaisesRegex(RuntimeError, 'requested entry cadence'):
+            self.observe('--entry-interval', '30')
+        options = ('--entry-interval', '30', '--entry-tolerance', '2', '--minimum-handoffs', '2')
+        result, receipt = self.observe(*options, cadence=(30,), second_entry=61, count=2, seconds=72)
+        self.assertEqual((result, receipt['passedHandoffs']), (0, 2))
+        result, receipt = self.observe(*options, cadence=(30,), second_entry=33, count=2, seconds=72)
+        self.assertEqual((result, receipt['passedHandoffs']), (1, 1))
 
     def test_start_waits_for_new_playing_run_before_counting_retained_receipts(self):
         result, receipt = self.observe('--start', '--minimum-handoffs', '2', count=2, launch=True)

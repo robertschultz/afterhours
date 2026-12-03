@@ -1,9 +1,12 @@
 """Source-aware restoration and owned C/D cleanup using a synthetic native peer."""
 import copy
 from pathlib import Path
+from contextlib import nullcontext
 import queue
+import re
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -11,10 +14,11 @@ from unittest.mock import Mock, patch
 from hyphy_engine.background_analysis import BackgroundAnalysis
 from hyphy_engine.dj_bridge import BridgeError, VirtualDJ
 from hyphy_engine.native_recording import ExactRecording, NativeRecordings
+from hyphy_engine.playback import PlaybackReadTimeout
 from test_native_recording import database
 from hyphy_engine.vdj_catalog import (identity, paused_load_target, load_exact_recording, dispatch_exact_load,
-                         ExactRestoreCleanupUnconfirmed)
-from hyphy_engine.vdj_session import DJSession, Cancelled, RecordingLookupIncomplete
+                         ExactRestoreCleanupUnconfirmed, ExactRestoreFolderChanged, PausedTargetChanged)
+from hyphy_engine.vdj_session import DJSession, Cancelled, RecordingLookupIncomplete, TimedRefillRevoked
 
 
 LOCATOR = 'netsearch://va347920'
@@ -32,6 +36,8 @@ class Peer:
         self.after_stage = None
         self.after_guards = None
         self.bad_stage = False
+        self.lost_gate_seed = False
+        self.lost_gate_receipt = False
         self.clear_failure = False
         self.reads = []
         self.wrong = False
@@ -50,37 +56,50 @@ class Peer:
         if self.lost and self.sent:
             raise BridgeError('Synthetic lost readback')
         if script.startswith('get_var '):
-            return self.variables.get(script.split("'")[1],0)
+            name = script.split("'")[1]
+            if name.startswith('$hyphy_engine_spare_gate_') and name not in self.variables:
+                raise PlaybackReadTimeout('An unset marker has no response')
+            return self.variables.get(name, 0)
         return self.values[script]
 
     def send(self, script):
         if script.startswith('set_var '):
             name = script.split("'")[1]
-            self.clears.append(script)
-            if not self.clear_failure:
-                self.variables[name] = '0.0'
+            if name.startswith('$hyphy_engine_spare_gate_'):
+                if not self.lost_gate_seed:
+                    self.variables[name] = int(script.rsplit(' ', 1)[1])
+            else:
+                self.clears.append(script)
+                if not self.clear_failure:
+                    self.variables[name] = '0.0'
         elif " & param_cast 'text' & " in script and ' load ) & ' in script:
             name = f'$hyphy_engine_restore_{self.deck}'
             clear = f"set_var '{name}' 0"
             literal = f"( get_var '{name}' & param_cast 'text' & deck {self.deck} load ) & {clear}"
             marker = f'$hyphy_engine_spare_gate_{self.deck}'
-            applied = 4 if float(self.variables.get(marker,0)) in (2,3) else 2
-            rejected = f"{clear} & set_var '{marker}' {applied+1}"
+            applied = int(self.variables[marker]) + 1 if marker in self.variables else None
+            rejected = f"{clear} & set_var '{marker}' {applied+1}" if applied is not None else None
             exact_spare = (f"deck {self.deck} play ? ( {rejected} ) : deck {self.deck} loaded ? ( {rejected} ) : "
                            f"( {literal} & set_var '{marker}' {applied} )")
             automatic = script == exact_spare
+            guard = f'$hyphy_engine_failed_occupant_{self.deck}'
+            failed_replacement = f"param_equal `deck {self.deck} get_filepath` `get_var '{guard}'`" in script
             expected = f"deck {self.deck} play ? {clear} : {literal}"
-            if script != expected and not automatic:
+            if script != expected and not automatic and not failed_replacement:
                 raise AssertionError('Unexpected load expression')
             value = self.variables[name]
             self.sent.append((script, value))
             if self.after_guards:
                 self.after_guards()
             occupied = self.values[f'deck {self.deck} play'] or (automatic and self.values[f'deck {self.deck} loaded'])
+            if failed_replacement:
+                occupied = (occupied or not self.values[f'deck {self.deck} loaded']
+                            or not self.values[f'deck {self.deck} deck_has_error']
+                            or self.values[f'deck {self.deck} get_filepath'] != self.variables[guard])
             if not occupied:
                 self.values[f'deck {self.deck} loaded'] = True
                 self.values[f'deck {self.deck} get_filepath'] = 'netsearch://bpDifferent' if self.wrong else value
-            if automatic:
+            if (automatic or failed_replacement) and not self.lost_gate_receipt:
                 self.variables[marker] = applied+int(occupied)
             if not self.clear_failure:
                 self.variables[name] = '0.0'
@@ -91,12 +110,124 @@ class Peer:
         return '/vdj/' + VirtualDJ.path(script)
 
     def send_text(self, script, value):
-        if script != f"set_var '$hyphy_engine_restore_{self.deck}'":
+        if script not in (f"set_var '$hyphy_engine_restore_{self.deck}'",
+                          f"set_var '$hyphy_engine_failed_occupant_{self.deck}'"):
             raise AssertionError('Text data must only be staged with set_var')
         self.stages.append((script, value))
         self.variables[script.split("'")[1]] = 'different' if self.bad_stage else value
         if self.after_stage:
             self.after_stage()
+        return '/vdj/' + VirtualDJ.path(script)
+
+
+class AtomicTargetPeer(Peer):
+    def __init__(self, occupant):
+        super().__init__()
+        self.values.update({'get_browsed_folder_path':'applemusic:','get_browsed_folder':'Apple Music',
+                            'deck 2 loaded':bool(occupant),'deck 2 get_filepath':occupant or ''})
+        self.actual_loads = []
+        self.browser_selected = 'netsearch://ap987'
+        self.before_native_gate = lambda: None
+
+    def send_text(self, script, value):
+        if script!="set_var '$hyphy_engine_owner_2'":
+            return super().send_text(script,value)
+        self.variables['$hyphy_engine_owner_2'] = value
+        self.stages.append((script,value))
+        return '/vdj/' + VirtualDJ.path(script)
+
+    def send(self, script):
+        marker = '$hyphy_engine_spare_gate_2'
+        if not script.startswith('deck 2 play ?') or f"set_var '{marker}'" not in script:
+            return super().send(script)
+        self.before_native_gate()
+        owner_slot = '$hyphy_engine_owner_2'
+        occupied_guard = f"param_equal `deck 2 get_filepath` `get_var '{owner_slot}'`"
+        occupied = self.values['deck 2 loaded']
+        if occupied_guard in script:
+            same = occupied and self.values['deck 2 get_filepath']==self.variables[owner_slot]
+        else:
+            assert 'deck 2 loaded ?' in script
+            same = not occupied
+        applied = same and not self.values['deck 2 play']
+        assert 'deck_has_error' not in script
+        restore_slot = '$hyphy_engine_restore_2'
+        assert "param_cast 'text'" in script
+        desired = self.variables[restore_slot]
+        self.sent.append((script,desired))
+        if applied:
+            # The installed host used the selected browser record when the
+            # occupied guard split the private input and cleanup into groups.
+            literal = f"get_var '{restore_slot}' & param_cast 'text' & deck 2 load & set_var '{marker}' "
+            flat = literal in script and '(' not in script and f"set_var '{restore_slot}' 0" not in script
+            loaded = desired if flat else self.browser_selected
+            self.actual_loads.append(loaded)
+            self.values.update({'deck 2 loaded':True,'deck 2 get_filepath':loaded})
+        if not self.clear_failure and applied and f"set_var '{restore_slot}' 0" in script:
+            self.variables[restore_slot] = '0.0'
+        if not self.lost_gate_receipt:
+            self.variables[marker] += 1 if applied else 2
+        return '/vdj/' + VirtualDJ.path(script)
+
+
+class RollingTargetPeer(Peer):
+    def __init__(self, deck=2):
+        super().__init__(deck)
+        outgoing = 3-deck
+        self.before_native_gate = lambda: None
+        self.actual_loads = []
+        self.values.update({'get_browsed_folder_path':'applemusic:','get_browsed_folder':'Apple Music',
+                            f'deck {deck} loaded':True,f'deck {deck} get_filepath':'netsearch://bp19',
+                            f'deck {outgoing} get_filepath':'netsearch://bp11',f'deck {outgoing} play':True,
+                            'crossfader':float(outgoing-1),
+                            'mixermode':True,'fake_mixer':False,'crossfader_disable':False,'crossfader_hamster':False,
+                            "deck 1 cross_assign 'left'":True, "deck 2 cross_assign 'right'":True,
+                            'deck 3 play':False,'deck 4 play':False})
+
+    def send_text(self, script, value):
+        name = script.split("'")[1]
+        assert name in (f'$hro{self.deck}',f'$hri{self.deck}',f'$hrr{self.deck}')
+        self.variables[name] = value
+        return '/vdj/' + VirtualDJ.path(script)
+
+    def condition(self, condition):
+        if condition.startswith('get_decks '):
+            return self.values['get_decks']==int(condition.split()[-1])
+        if condition.startswith('param_equal '):
+            lhs, ref, literal, pct = re.fullmatch(r'param_equal `([^`]+)` (?:`([^`]+)`|"([^"]+)"|(\d+)%)', condition).groups()
+            expected = self.query(ref) if ref else literal if literal else int(pct)/100
+            return self.query(lhs)==expected
+        return self.values[condition]
+
+    def send(self, script):
+        deck = self.deck
+        marker = f'$hr{deck}'
+        if script.startswith(f"set_var '{marker}' "):
+            self.variables[marker] = int(script.rsplit(' ',1)[1])
+            return '/vdj/' + VirtualDJ.path(script)
+        if not script.startswith(f'deck {deck} play ?') or f"set_var '{marker}'" not in script:
+            return super().send(script)
+        self.before_native_gate()
+        tokens = re.split(r' ([?:]) ',script)
+
+        def branch(index):
+            expression = tokens[index]
+            if index+1>=len(tokens) or tokens[index+1]!='?':
+                return expression,index+1
+            yes,divider = branch(index+2)
+            assert tokens[divider]==':'
+            no,end = branch(divider+1)
+            return (yes if self.condition(expression) else no),end
+
+        action,end = branch(0)
+        assert end==len(tokens) and '(' not in script
+        desired = self.variables[f'$hrr{deck}']
+        self.sent.append((script,desired))
+        if f" & param_cast 'text' & deck {deck} load & " in action:
+            self.actual_loads.append(desired)
+            self.values.update({f'deck {deck} loaded':True,f'deck {deck} get_filepath':desired})
+        if not self.lost_gate_receipt:
+            self.variables[marker] = int(action.rsplit(' ',1)[1])
         return '/vdj/' + VirtualDJ.path(script)
 
 
@@ -160,6 +291,200 @@ class ExactRestoreTests(unittest.TestCase):
                     session.load(peer, TRACK, 2)
                 self.assertFalse(peer.sent)
 
+    def test_failed_occupant_is_bound_in_the_native_load_and_uncertain_receipts_are_not_replayed(self):
+        failed = 'netsearch://bp710'
+        for change in ('unchanged','foreign native load','unconfirmed receipt'):
+            with self.subTest(change=change):
+                peer = Peer()
+                peer.values.update({'deck 2 loaded':True,'deck 2 get_filepath':failed,'deck 2 deck_has_error':True})
+                target = paused_load_target(peer,2)
+                if change == 'foreign native load':
+                    peer.after_guards = lambda:peer.values.update({'deck 2 get_filepath':'Operator record'})
+                if change == 'unconfirmed receipt':
+                    peer.lost_gate_receipt = True
+
+                def dispatch():
+                    return dispatch_exact_load(peer,2,ExactRecording(identity(LOCATOR),LOCATOR),identity(LOCATOR),
+                        identity('beatport:'),target,expected_occupant=identity(failed))
+
+                if change == 'unchanged':
+                    dispatch()
+                    self.assertEqual(peer.values['deck 2 get_filepath'],LOCATOR)
+                elif change == 'foreign native load':
+                    with self.assertRaisesRegex(BridgeError,'failed incoming recording changed'):
+                        dispatch()
+                    self.assertEqual(peer.values['deck 2 get_filepath'],'Operator record')
+                else:
+                    with self.assertRaisesRegex(BridgeError,'remains unconfirmed'):
+                        dispatch()
+                self.assertEqual(len(peer.sent),1)
+                script, _ = peer.sent[0]
+                self.assertIn('deck 2 deck_has_error ?',script)
+                self.assertNotIn(failed,script)
+                self.assertEqual(peer.variables['$hyphy_engine_failed_occupant_2'],'0.0')
+                self.assertEqual(peer.variables['$hyphy_engine_restore_2'],'0.0')
+
+    def test_overlap_rearm_does_not_accept_a_foreign_paused_target_sample(self):
+        session = self.session()
+        peer = Peer()
+        failed = identity('netsearch://bp710')
+        replacement = identity('netsearch://bp711')
+        track = {**TRACK,'id':'virtualdj:'+replacement,'engine':{'selection_id':replacement},
+                 'catalog':{'provider':'beatport','track_id':'711'}}
+        peer.values.update({'deck 2 loaded':True,'deck 2 get_filepath':'netsearch://bp799'})
+        with (patch.object(session,'select',side_effect=AssertionError('No browser fallback')),
+              session.preparation_authority(lambda:None,failed_occupant=(2,failed)),
+              self.assertRaisesRegex(BridgeError,'failed incoming recording changed')):
+            session.load(peer,track,2,measured_rearm=True)
+        self.assertEqual(peer.sent,[])
+        self.assertEqual(peer.stages,[])
+        self.assertEqual(peer.values['deck 2 get_filepath'],'netsearch://bp799')
+
+    def test_failed_occupant_guard_requires_a_canonical_service_locator(self):
+        for original in ('netsearch://BP710','netsearch://va710','/Music/local.mp3'):
+            with self.subTest(original=original):
+                peer = Peer()
+                peer.values.update({'deck 2 loaded':True,'deck 2 get_filepath':original,'deck 2 deck_has_error':True})
+                target = paused_load_target(peer,2)
+                with self.assertRaisesRegex(BridgeError,'No replacement was loaded'):
+                    dispatch_exact_load(peer,2,ExactRecording(identity(LOCATOR),LOCATOR),identity(LOCATOR),
+                        identity('beatport:'),target,expected_occupant=identity(original))
+                self.assertEqual(peer.sent,[])
+                self.assertEqual(peer.values['deck 2 get_filepath'],original)
+                self.assertNotIn('$hyphy_engine_failed_occupant_2',peer.variables)
+
+    def test_first_successor_load_checks_the_occupant_inside_the_native_action(self):
+        desired = 'netsearch://ap123'
+        source = identity('applemusic:')
+        track = {'id':'virtualdj:'+identity(desired),'title':'Incoming',
+                 'engine':{'selection_id':identity(desired),'folder_id':source},
+                 'catalog':{'provider':'apple-music','track_id':'123'}}
+        manual = 'netsearch://bp456'
+        local = "/Private Music/Set 'demo'.flac"
+        foreign = '/Private Music/Another song.flac'
+        cases = (
+            ('empty',None,None,False,True),
+            ('inserted',None,foreign,False,False),
+            ('unchanged manual',manual,manual,False,True),
+            ('unchanged local',local,local,False,True),
+            ('replaced',manual,foreign,False,False),
+            ('unloaded',manual,None,False,False),
+            ('started',manual,manual,True,False),
+        )
+        for name, initial, actual, playing, allowed in cases:
+            with self.subTest(name=name):
+                session = self.session()
+                session.folder = {'id':source}
+                observed = self.first_successor_pair(session,initial)
+                peer = AtomicTargetPeer(initial)
+                peer.before_native_gate = lambda: peer.values.update({
+                    'deck 2 loaded':bool(actual),'deck 2 get_filepath':actual or '', 'deck 2 play':playing})
+                refusal = nullcontext() if allowed else self.assertRaises(PausedTargetChanged)
+                with (patch.object(session,'select') as browse,
+                      session.preparation_authority(lambda:None,first_successor_target=observed),refusal):
+                    session.load(peer,track,2,measured_rearm=True)
+                browse.assert_not_called()
+                self.assertEqual(peer.actual_loads,[desired] if allowed else [])
+                self.assertEqual(len(peer.sent),1)
+                script, _ = peer.sent[0]
+                self.assertLess(len(('/vdj/' + VirtualDJ.path(script)).encode()),512)
+                self.assertNotIn('(',script)
+                self.assertNotIn("set_var '$hyphy_engine_restore_2' 0",script)
+                self.assertIn("get_var '$hyphy_engine_restore_2' & param_cast 'text' & deck 2 load &",script)
+                self.assertNotIn(desired,script)
+                if initial:
+                    self.assertNotIn(initial,script)
+                    self.assertEqual(peer.variables['$hyphy_engine_owner_2'],'0.0')
+                self.assertEqual(peer.variables['$hyphy_engine_restore_2'],'0.0')
+                self.assertEqual(peer.values['deck 2 get_filepath'],desired if allowed else (actual or ''))
+                self.assertEqual(peer.values['deck 2 play'],playing)
+
+    def test_first_successor_refuses_unproven_or_stale_target_without_a_second_route(self):
+        desired = 'netsearch://ap123'
+        source = identity('applemusic:')
+        track = {'id':'virtualdj:'+identity(desired),'title':'Incoming',
+                 'engine':{'selection_id':identity(desired),'folder_id':source},
+                 'catalog':{'provider':'apple-music','track_id':'123'}}
+        manual = 'netsearch://bp456'
+        for outcome in ('before first target read','uncomparable','stale scope','uncertain native result',
+                        'operator changed before foreground read','current telemetry changed during staging','lost handle'):
+            with self.subTest(outcome=outcome):
+                session = self.session()
+                session.folder = {'id':source}
+                locator = 'https://private.example/secret.ogg' if outcome=='uncomparable' else manual
+                observed = self.first_successor_pair(session,None if outcome=='before first target read' else locator)
+                peer = AtomicTargetPeer(locator)
+                scope_current = [True]
+                if outcome=='stale scope':
+                    peer.after_stage = lambda: scope_current.__setitem__(0,False)
+                if outcome=='uncertain native result':
+                    peer.lost_gate_receipt = True
+                if outcome=='operator changed before foreground read':
+                    self.first_successor_pair(session,'/Private Music/Operator.flac')
+                if outcome=='current telemetry changed during staging':
+                    peer.after_stage = lambda: self.first_successor_pair(session,'/Private Music/Operator.flac')
+                handle = (patch.object(session.loader,'automatic_preparation_handle',return_value=None)
+                          if outcome=='lost handle' else nullcontext())
+
+                def authorize():
+                    if not scope_current[0]:
+                        raise TimedRefillRevoked('The scope changed.')
+
+                with (handle,patch.object(session,'select') as browse,
+                      session.preparation_authority(authorize,first_successor_target=observed),
+                      self.assertRaises(BridgeError) as refused):
+                    session.load(peer,track,2,measured_rearm=True)
+                self.assertNotIn(locator,str(refused.exception))
+                browse.assert_not_called()
+                sent = int(outcome=='uncertain native result')
+                self.assertEqual(len(peer.sent),sent)
+                self.assertEqual(peer.actual_loads,[desired] if sent else [])
+                self.assertEqual(peer.values['deck 2 get_filepath'],desired if sent else locator)
+                if outcome in ('uncomparable','stale scope','uncertain native result','current telemetry changed during staging'):
+                    self.assertEqual(peer.variables['$hyphy_engine_restore_2'],'0.0')
+                elif outcome in ('operator changed before foreground read','lost handle'):
+                    self.assertEqual(peer.stages,[])
+
+    def first_successor_pair(self, session, paused_locator):
+        import time
+
+        playing = {'deck':1,'loaded':True,'playing':True,'id':TRACK['id']}
+        paused_id = 'virtualdj:'+identity(paused_locator) if paused_locator else None
+        paused = {'deck':2,'loaded':bool(paused_locator),'playing':False,'id':paused_id}
+        session.update(order=[{'id':TRACK['id']}],index=0,telemetry={
+            'sampledAt':time.time(),'crossfader':0,'decks':[playing,paused]})
+        return [1,2,paused_id,bool(paused_locator)]
+
+    def test_steady_recovery_into_empty_deck_refuses_native_occupancy_and_never_replays(self):
+        digest = identity('netsearch://bp711')
+        track = {**TRACK,'id':'virtualdj:'+digest,'engine':{'selection_id':digest},
+                 'catalog':{'provider':'beatport','track_id':'711'}}
+        for change in ('unchanged','sample already occupied','occupied during dispatch','unconfirmed receipt'):
+            with self.subTest(change=change):
+                session,peer = self.session(),Peer()
+                occupy = lambda:peer.values.update({'deck 2 loaded':True,'deck 2 get_filepath':'Operator record'})
+                if change == 'sample already occupied':
+                    occupy()
+                if change == 'occupied during dispatch':
+                    peer.after_guards = occupy
+                if change == 'unconfirmed receipt':
+                    peer.lost_gate_receipt = True
+                with (patch.object(session,'select',side_effect=AssertionError('No browser fallback')),
+                      session.preparation_authority(lambda:None,failed_occupant=(2,None))):
+                    if change == 'unchanged':
+                        session.load(peer,track,2,measured_rearm=True)
+                        self.assertEqual(peer.values['deck 2 get_filepath'],'netsearch://bp711')
+                    else:
+                        with self.assertRaises(BridgeError):
+                            session.load(peer,track,2,measured_rearm=True)
+                        if change != 'unconfirmed receipt':
+                            self.assertEqual(peer.values['deck 2 get_filepath'],'Operator record')
+                self.assertEqual(len(peer.sent),0 if change == 'sample already occupied' else 1)
+                if peer.sent:
+                    script, _ = peer.sent[0]
+                    self.assertIn('deck 2 play ?',script)
+                    self.assertIn('deck 2 loaded ?',script)
+
     def test_manual_cancellation_during_lookup_prevents_load(self):
         session = self.session()
         peer = Peer()
@@ -185,6 +510,74 @@ class ExactRestoreTests(unittest.TestCase):
                 self.assertEqual(len(peer.sent), 1)
                 self.assertFalse(peer.values['deck 2 play'])
                 self.assertEqual(session.snapshot()['order'][0]['id'], TRACK['id'])
+
+    def test_rolling_exact_load_fences_host_scope_and_final_native_pair(self):
+        changes = {
+            'play':{'deck 1 play':False},
+            'outgoing recording':{'deck 1 get_filepath':'netsearch://bp22'},
+            'crossfader':{'crossfader':.55},
+            'outgoing assignment':{"deck 1 cross_assign 'left'":False},
+            'incoming assignment':{"deck 2 cross_assign 'right'":False},
+            'automix':{'automix':True},
+            'folder':{'get_browsed_folder_path':'beatport:'},
+            'deck count':{'get_decks':2},
+            'spare':{'deck 3 play':True},
+            'paused recording':{'deck 2 get_filepath':'netsearch://bp44'},
+        }
+        verified = ('verified','verified reverse','verified two decks')
+        for case in (*verified,'scope','lost',*changes):
+            with self.subTest(case=case):
+                target_deck = 1 if case=='verified reverse' else 2
+                outgoing_deck = 3-target_deck
+                session,peer = self.session(),RollingTargetPeer(target_deck)
+                if case=='verified two decks':
+                    peer.values['get_decks'] = 2
+                session.folder = {'id':identity('applemusic:')}
+                outgoing = {'id':'virtualdj:'+identity('netsearch://bp11'),
+                            'catalog':{'provider':'beatport','track_id':'11'}}
+                owner = session.loader.atomic_rolling_owner(outgoing,session.folder['id'])
+                self.assertEqual(owner,identity('netsearch://bp11'))
+                self.assertIsNone(session.loader.atomic_rolling_owner(outgoing,identity('other:')))
+                self.assertIsNone(session.loader.atomic_rolling_owner({**outgoing,'catalog':{}},session.folder['id']))
+                incoming_id = 'virtualdj:'+identity('netsearch://bp19')
+                decks = [{'deck':outgoing_deck,'loaded':True,'playing':True,'id':outgoing['id']},
+                         {'deck':target_deck,'loaded':True,'playing':False,'id':incoming_id}]
+                session.update(phase='playing',active=True,order=[outgoing],index=0,telemetry={
+                    'crossfader':float(outgoing_deck-1),'sampledAt':time.time(),
+                    'decks':sorted(decks,key=lambda row:row['deck'])})
+                track = {**TRACK,'catalog':{'provider':'beatport','track_id':'33'},
+                         'id':'virtualdj:'+identity('netsearch://bp33'),
+                         'engine':{'selection_id':identity('netsearch://bp33')}}
+                original_authority = session.send
+                authorized = True
+
+                def authorize():
+                    if not authorized:
+                        raise TimedRefillRevoked('The timed queue scope changed.')
+
+                def dispatch(client, script):
+                    nonlocal authorized
+                    if case=='scope':
+                        authorized = False
+                    return original_authority(client,script)
+
+                peer.before_native_gate = lambda: peer.values.update(changes.get(case,{}))
+                peer.lost_gate_receipt = case=='lost'
+                with (patch.object(session,'locate_for_load',side_effect=AssertionError('No browser retry')),
+                      patch.object(session,'send',side_effect=dispatch),
+                      patch('hyphy_engine.vdj_catalog.secrets.randbelow',return_value=999_998),
+                      session.preparation_authority(authorize,
+                          first_successor_target=[outgoing_deck,target_deck,incoming_id,True],
+                          rolling_load_owner=(outgoing_deck,owner))):
+                    if case in verified:
+                        session.load(peer,track,target_deck,measured_rearm=True)
+                    else:
+                        error = TimedRefillRevoked if case=='scope' else BridgeError if case=='lost' else PausedTargetChanged
+                        with self.assertRaises(error):
+                            session.load(peer,track,target_deck,measured_rearm=True)
+                self.assertEqual(peer.actual_loads,['netsearch://bp33'] if case in (*verified,'lost') else [])
+                self.assertEqual(len(peer.sent),int(case!='scope'))
+                self.assertTrue(all(peer.variables[f'{slot}{target_deck}']=='0.0' for slot in ('$hro','$hri','$hrr')))
 
     def test_public_load_receipt_contains_only_exact_digest(self):
         peer = Peer()
@@ -234,6 +627,70 @@ class ExactRestoreTests(unittest.TestCase):
             return result
         job.request = request
         return peer, job, helper
+
+    def test_spare_exact_restore_reports_each_folder_check_without_loading(self):
+        for checkpoint in ('before-target', 'before-dispatch'):
+            with self.subTest(checkpoint=checkpoint):
+                session = self.session()
+                peer, job, helper = self.background(session=session)
+                job.exact_preparation = ExactRecording(identity(LOCATOR), LOCATOR)
+                helper.loader = session.loader
+                changed = 'synthetic:/private-operator-folder'
+
+                def move_browser():
+                    peer.values['get_browsed_folder_path'] = changed
+                    if checkpoint == 'before-dispatch':
+                        session.folder = {'id': identity(changed)}
+                        session.catalog_job = SimpleNamespace(done=False,service_navigation=('prior-root',10))
+
+                read = peer.query
+
+                def query(script, kind=None):
+                    if script == 'automix' and checkpoint == 'before-dispatch':
+                        move_browser()
+                    return read(script, kind)
+
+                if checkpoint == 'before-target':
+                    peer.after_stage = move_browser
+                peer.query = query
+                with self.assertRaisesRegex(BridgeError, 'catalog folder changed'):
+                    job.load(helper, peer, TRACK, 3)
+                self.assertFalse(peer.sent)
+                self.assertEqual(len(peer.stages), 1)
+                self.assertEqual(peer.variables['$hyphy_engine_restore_3'], '0.0')
+                self.assertEqual(job.load_dispatches, 0)
+                self.assertIsNone(job.requested_load)
+                details = session.state['events'][-1]['restoreScope']
+                self.assertEqual(details['checkpoint'], checkpoint)
+                pending = checkpoint == 'before-dispatch'
+                self.assertEqual(details['requestedFolderMatchesSession'], not pending)
+                self.assertEqual(details['observedFolderMatchesSession'], pending)
+                self.assertEqual(details['knownRootNavigationPending'], pending)
+                self.assertTrue(details['emptyTargetRequired'])
+                self.assertFalse(details['recordingFolderMatchesRequest'])
+                self.assertNotIn(changed, str(details))
+                self.assertNotIn(LOCATOR, str(details))
+
+    def test_spare_exact_restore_preserves_folder_refusal_if_diagnostics_fail(self):
+        query_counts = []
+        for diagnostic_error in (None, RuntimeError('Event sink unavailable')):
+            with self.subTest(diagnostic_error=diagnostic_error):
+                session = self.session()
+                peer, job, helper = self.background(session=session)
+                job.exact_preparation = ExactRecording(identity(LOCATOR), LOCATOR)
+                helper.loader = session.loader
+                peer.after_stage = lambda: peer.values.update(get_browsed_folder_path='synthetic:/changed')
+                peer.query = Mock(wraps=peer.query)
+                with patch.object(job, 'record_restore_scope', side_effect=diagnostic_error) as diagnose:
+                    with self.assertRaisesRegex(ExactRestoreFolderChanged, 'catalog folder changed') as raised:
+                        job.load(helper, peer, TRACK, 3)
+                self.assertEqual(raised.exception.checkpoint, 'before-target')
+                self.assertIs(diagnose.call_args.args[1], raised.exception)
+                self.assertFalse(peer.sent)
+                self.assertEqual(job.load_dispatches, 0)
+                self.assertEqual(peer.variables['$hyphy_engine_restore_3'], '0.0')
+                query_counts.append(peer.query.call_count)
+        self.assertEqual(query_counts[0], query_counts[1])
 
     def test_spare_same_folder_prefers_exact_provider_locator_over_browser_selection(self):
         beatport, apple_music = 'netsearch://bp317', 'netsearch://ap9317'
@@ -333,7 +790,7 @@ class ExactRestoreTests(unittest.TestCase):
                 peer,job,helper = self.background(session,native_lookup=True,track=track)
                 job.exact_preparation = session.loader.automatic_preparation_handle(track)
                 if scenario=='unavailable-before':
-                    peer.variables[marker] = 'invalid'
+                    peer.lost_gate_seed = True
                 else:
                     peer.variables[marker] = '2'
                     peer.after_send = lambda:peer.variables.update({marker:'2'})

@@ -26,12 +26,12 @@ from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine import tempo_planner
 from hyphy_engine import music_facts
 from hyphy_engine import copilot_commands
-from hyphy_engine import playback_requests
+from hyphy_engine import curated_opening, playback_requests
 from hyphy_engine.opening_artist import CORRECTED_SEARCH_SECONDS, OpeningArtistLookup, literal_match, verified_native_match
 from hyphy_engine import opening_recovery, session_curation, queue_planning
 from hyphy_engine import prompt_plan
 from hyphy_engine import genre_trajectory
-from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, skipped_message
+from hyphy_engine.queue_eligibility import preview_tail, QueueEligibilityHeld, requires_distinct_artist_rotation, skipped_message
 from hyphy_engine.planner_journal import PlannerJournal, comparison
 from hyphy_engine import conversation_feed
 from hyphy_engine import catalog_browser
@@ -72,6 +72,7 @@ LOOP_TURN_CEILING = .10
 LOOP_SECONDS = 40
 # Leave enough runway for preparation after a live decision.
 HANDOFF_PREPARATION_SECONDS = 16
+STALLED_OPENING_RECOVERY_SECONDS = 20
 OVERTAKEN_LIMIT = 3           # automatic evaluations in a row the music may overtake before the work stops re-asking
 MAX_CUE_CHOICES = 8           # queued recordings the planner may pick a mix window for in one decision
 SURFACED_FLOOR = 4            # the newest lookup finds are the last lookup material to be trimmed
@@ -1019,10 +1020,14 @@ class DJAgent:
     text_turn=allowance_field('text_turn')
     background_allowance=allowance_field('background_allowance')
 
-    def __init__(self,session,path=None,evaluator=evaluate,clock=time.time, *, artist_resolver=None,artist_clock=time.monotonic):
+    def __init__(self,session,path=None,evaluator=evaluate,clock=time.time, *, artist_resolver=None,artist_clock=time.monotonic,
+                 opening_resolver=None):
         self.session=session;self.path=Path(path) if path else None;self.evaluator=evaluator;self.clock=clock
         self.opener=urlopen
         self.opening_artist=OpeningArtistLookup(artist_resolver,artist_clock)
+        self.opening_resolver=opening_resolver
+        self.curated_job=None
+        self.curated_opening_match=None
         # Provider requests left for the operator's current turn.
         self.turn_budget=0
         # Whether the search now awaited was asked for by the operator's turn.
@@ -1037,7 +1042,7 @@ class DJAgent:
         self.reset_profile=lambda:None
         self.mentioned_agents=[]
         self.lock=threading.RLock();self.worker=None;self.seen_context=None;self.overtaken_runs=0
-        self._operator_allowance=SimpleNamespace(deadline=0,remaining=0,text_turn=False,background_allowance=False)
+        self._operator_allowance=SimpleNamespace(deadline=0,remaining=0,text_turn=False,background_allowance=False,talk=False)
         self._external_allowance=None
         self._external_grants={}
         self.external_receipt=lambda:None
@@ -1049,6 +1054,7 @@ class DJAgent:
         self.preparation_grant=None;self.auto_prepare_turn=False;self.suspended_preparation=None
         self.preparation_requests=[]
         self.playback_request=None;self.session_scope=None;self.clarification=None;self.start_candidate=None
+        self.opening_timing_question = None
         self.active_fresh_request=None
         self.voice_stop_requests = VoiceStopRequests()
         self.queue_control_request=None
@@ -1113,6 +1119,34 @@ class DJAgent:
     def playback_pending(self):
         return (self.playback_request or {}).get('status') in ('choosing','preparing','starting')
 
+    def current_opening_timing_question(self, session, pending=None):
+        pending = self.opening_timing_question if pending is None else pending
+        now = self.clock()
+        if not pending or now>=pending['expiresAt']:
+            return None
+        allowance = self._operator_allowance
+        if pending['source']=='voice' and (not allowance.talk or not allowance.remaining or now>=allowance.deadline):
+            return None
+        control = session.get('copilot') or {}
+        latest = next((m for m in reversed(self.state['messages']) if m['role']=='user'),None)
+        current = (session['id'],self.generation,self.state['revision'],dj_settings.selection_epoch(session),
+                   getattr(self.session,'_transport_generation',None))
+        if (current!=pending['authority'] or not latest or latest['id']!=pending['requestId']
+                or latest['source']!=pending['source'] or session.get('active') or session.get('resumeBlocked')
+                or not playback_requests.idle_decks(session) or self.playback_pending() or self.curated_job
+                or control.get('held') or (control.get('command') or {}).get('status')=='pending'):
+            return None
+        return pending
+
+    def opening_timing_reply(self, text, message_id, source, reply, *, current=True):
+        now = self.clock()
+        self.state['messages'] = (self.state['messages']+[
+            {'id':message_id,'role':'user','source':source,'text':text.strip(),'at':now,'queueMode':'steer'},
+            {'id':message_id+'-reply','role':'assistant','source':'engine','text':reply,'at':now},
+        ])[-24:]
+        if current:
+            self.state.update(revision=self.state['revision']+1,status='ready',message=reply)
+
     def _origin(self,source,external=None):
         grant=external if source=='mcp' else None
         return {'source':source,**({'sourceIdentity':dict(grant.client)} if grant else {})}
@@ -1135,6 +1169,9 @@ class DJAgent:
             if hasattr(self.session,'set_reorder_preference'):
                 self.session.set_reorder_preference(self.settings.state['allowReorder'])
             self.session.standing_style=copy.deepcopy(self.settings.state['style'])
+            mode=self.settings.state.get('mixCadence')
+            self.session.standing_mix_cadence=mode or 'measured'
+            self.session.mix_cadence_saved=mode is not None
             if hasattr(self.session,'set_pins'):
                 known=[tid for tid in self.settings.state['pins'] if self.session.crate.get(tid)]
                 self.session.set_pins(known,restoring=True)
@@ -1349,7 +1386,7 @@ class DJAgent:
             if mode_action in ('on','mix','off') and dj_settings.selection_epoch(result)!=dj_settings.selection_epoch(before):
                 receipt=result['copilot']['command']
                 self.invalidate_selection('Copilot mode changed before a new track decision was accepted.')
-                if mode_action=='off':self.disable()
+                if mode_action=='off':self.disable(preserve_voice_allowance=True)
                 self.settings.confirmed(request_id,{'kind':'lead','value':{'on':'all','mix':'mix','off':'off'}[mode_action]},
                     settings_expected,result,self.state['revision'],self.clock(),receipt['message'],receipt['status'])
                 self.state.update(message=receipt['message'],copilotControl=copy.deepcopy(receipt))
@@ -1367,7 +1404,21 @@ class DJAgent:
                 reply['settings']['receipt']=copy.deepcopy(prior)
                 return reply
             change=dj_settings.validate_change(change)
-            if change['kind']=='lead':
+            if change['kind']=='mixCadence':
+                mode=change['value']
+                previous=copy.deepcopy(self.settings.state)
+                self.settings.state['mixCadence']=mode
+                label=dj_settings.MIX_CADENCE_LABELS[mode]
+                self.settings.confirmed(request_id,change,expected,s,self.state['revision'],self.clock(),
+                                        f'{label} saved for the next set.')
+                try:self.save()
+                except OSError as exc:
+                    self.settings.state=previous
+                    self.state['settings']=copy.deepcopy(previous)
+                    raise ValueError('The mix cadence could not be saved. Try again.') from exc
+                self.session.standing_mix_cadence=mode
+                self.session.mix_cadence_saved=True
+            elif change['kind']=='lead':
                 action={'all':'on','mix':'mix','off':'off'}[change['value']]
                 self.copilot_action(action,request_id,copilot_commands.context(s))
             else:
@@ -1409,7 +1460,7 @@ class DJAgent:
                         raise ValueError('That recap has no supported lesson with this identity.')
                     prospective=copy.deepcopy(self.settings.state)
                     effective=learned_preferences.adopt(prospective,archive,lesson,value['keep'],self.clock())
-                    if effective['allowReorder']!=(s.get('setlist') or {}).get('allowReorder',True):
+                    if not s.get('playlistOwnsQueue') and effective['allowReorder']!=self.settings.reorder_preference(s):
                         self.session.set_reorder_preference(effective['allowReorder'])
                     self.settings.state=prospective
                     self.session.standing_style=copy.deepcopy(effective['style'])
@@ -1419,7 +1470,8 @@ class DJAgent:
                     if reorder is not None:
                         if not hasattr(self.session,'set_reorder_preference'):
                             raise ValueError('Queue-order preferences need the updated engine.')
-                        self.session.set_reorder_preference(reorder)
+                        if not s.get('playlistOwnsQueue'):
+                            self.session.set_reorder_preference(reorder)
                     self.settings.state['plan']=plan
                     if changed:self.settings.state['ruleChanged'][changed]=self.clock()
                 learned_preferences.manual(self.settings.state,change)
@@ -1436,6 +1488,14 @@ class DJAgent:
                 if archive:self.session.archive_call('preference',change,self.settings.state['receipts'][-1])
                 self.save()
             return self.snapshot()
+
+    def start_playlist(self, expected):
+        """Save a newly edited standing policy before a playlist locks its queue."""
+        with self.lock, self.session.lock:
+            session = self.session.reconciliation_snapshot()
+            if self.settings.state['allowReorder'] != self.settings.reorder_preference(session):
+                self.save()
+            return self.session.start_playlist(expected)
 
     def record_track_feedback(self, track_id, preference, reason=''):
         if (not isinstance(track_id,str) or preference not in ('prefer','avoid','clear')
@@ -1471,7 +1531,7 @@ class DJAgent:
         session = self.session.snapshot()
         self.conversation_snapshot(session)
         self.settings.state['lead']=dj_settings.lead(session)
-        reorder=(session.get('setlist') or {}).get('allowReorder',True)
+        reorder=self.settings.reorder_preference(session)
         if reorder!=self.settings.state['allowReorder']:
             learned_preferences.manual(self.settings.state,{'kind':'rule','value':{'id':'reorder','on':reorder}})
             self.settings.state['revision']+=1
@@ -1522,7 +1582,14 @@ class DJAgent:
             stop_progress = getattr(self.session, 'voice_stop_progress', None)
             stop_session = stop_progress() if callable(stop_progress) and self.voice_stop_requests.current_id else session
             voice_stop = self.voice_stop_requests.snapshot(stop_session, self.playback_request, message_id=voice_stop_request_id)
-            return {**{k:copy.deepcopy(v) for k,v in self.state.items() if k!='conversationHistory'},
+            timing = self.current_opening_timing_question(session)
+            timing_view = ({key:timing[key] for key in ('requestId','question','sessionId','expiresAt','kind')}
+                           if timing else None)
+            visible = {k:copy.deepcopy(v) for k,v in self.state.items() if k!='conversationHistory'}
+            for row in visible['messages']:
+                if 'openingTimingResponse' in row:
+                    row['text'] = row.pop('openingTimingResponse')
+            return {**visible,
                     'externalReceipt':external_receipt,
                     **({'lastSet':latest} if latest else {}),
                     'settings':self.settings.snapshot(session,self.state['direction'],self.state['revision'],hasattr(self.session,'copilot_command'),
@@ -1537,7 +1604,7 @@ class DJAgent:
                     'curationSecondsRemaining':max(0,math.ceil(curation['expiresAt']-now))
                         if curation and curation['status'] in ('preparing','active') else 0,
                     'queueRunwaySeconds':queue_planning.runway(session,now),
-                    'clarification':copy.deepcopy(self.clarification),
+                    'clarification':copy.deepcopy(self.clarification or timing_view),
                     'sessionScope':copy.deepcopy(self.session_scope),
                     'playbackCommands':['start','stop','start-new-queue'],
                     'evaluating':bool(self.worker and self.worker.is_alive()),
@@ -1602,17 +1669,20 @@ class DJAgent:
             if hasattr(self.session,'restore_lead_mode'):
                 self.session.restore_lead_mode(dj_settings.lead(previous))
             if hasattr(self.session,'set_reorder_preference'):
-                self.session.set_reorder_preference((previous.get('setlist') or {}).get('allowReorder',True))
+                self.session.set_reorder_preference(self.settings.reorder_preference(previous))
             self.remember(self.state['direction'],previous.get('order') or previous.get('candidates',[]),
                           'previous set' if previous.get('order') else 'previous search')
             self.generation+=1;self.seen_context=None
-            if not preserve_voice:self.deadline=0;self.remaining=0
+            if not preserve_voice:
+                self.deadline=0;self.remaining=0
+                self._operator_allowance.talk=False
             self.background_allowance=False
             self.curation.end('revoked','A fresh set ended the previous run’s curation allowance.')
             self.catalog_curation=None
             self.planner=PlannerJournal(self.clock)
             self.awaiting_catalog=False;self.search_rounds=0;self.searches=set();self.last_refill=None
             self.pipeline=None
+            self.curated_job=None
             self.playback_request=None;self.session_scope=None;self.clarification=None;self.start_candidate=None
             self.active_fresh_request=None
             self.trajectory_request=None
@@ -1627,7 +1697,7 @@ class DJAgent:
             self.mentioned_agents=[]
             self.save();return self.snapshot()
 
-    def enable(self,approved=False,seconds=120,requests=6):
+    def enable(self,approved=False,seconds=120,requests=6,*,talk=False):
         if approved is not True:raise ValueError('Approve the bounded conversation before using OpenAI.')
         with self.lock:
             self._use_allowance()
@@ -1635,6 +1705,7 @@ class DJAgent:
                 raise ValueError('A conversation allowance is already active.')
             self.generation+=1;self.deadline=self.clock()+seconds;self.remaining=requests
             self.background_allowance=False
+            self._operator_allowance.talk=talk
             # A fresh conversation allowance (typed or Talk) starts a fresh turn budget.
             self.turn_budget=TEXT_REQUESTS*LOOP_REQUESTS
             self.text_turn=False
@@ -1642,8 +1713,11 @@ class DJAgent:
             self.seen_context=context_key(self.session.snapshot())
             return self.snapshot()
 
-    def disable(self,preserve_playback=False):
+    def disable(self,preserve_playback=False,*,preserve_voice_allowance=False):
         with self.lock:
+            keep_voice=(preserve_voice_allowance and self._operator_allowance.talk and not self._external_allowance
+                        and not self.text_turn
+                        and not self.background_allowance and self.remaining>0 and self.clock()<self.deadline)
             self.cancel_cadence_turn(voice_only=preserve_playback)
             request=self.queue_control_request
             if preserve_playback and request and request['source']=='voice':
@@ -1657,6 +1731,7 @@ class DJAgent:
                 # retract or fund a separately paired external request.
                 self._operator_allowance.remaining=0;self._operator_allowance.deadline=0
                 self._operator_allowance.background_allowance=False
+                self._operator_allowance.talk=False
                 if preserve_playback:return self.snapshot()
             # Closing the microphone does not retract an explicit start. The
             # existing decision count and original deadline can keep that set
@@ -1666,7 +1741,10 @@ class DJAgent:
                 self.background_allowance=True
                 self.save();return self.snapshot()
             committed=preserve_playback and self.playback_request and self.playback_request['status']=='preparing' and self.pipeline and 'reviewRemaining' in self.pipeline
-            self.generation+=1;self.deadline=0;self.remaining=0
+            self.generation+=1
+            if not keep_voice:
+                self.deadline=0;self.remaining=0
+                self._operator_allowance.talk=False
             self.background_allowance=False
             self.planner.cancel_evaluating('Evaluation ended before the decision was accepted.')
             if not committed:
@@ -1764,12 +1842,19 @@ class DJAgent:
         if external and (queue_mode!='steer' or performance_context or native_context or recap_context or surface=='recap'):
             raise ValueError('External directions support the current music queue only.')
         if not isinstance(message_id,str) or not 1<=len(message_id)<=100:raise ValueError('A message ID is required.')
-        if source!='voice' and queue_mode=='steer' and playback_requests.intent(text)=='fresh-start':
+        no_new_start=curated_opening.withholds_start(text)
+        literal_opening=curated_opening.bound_named_opening(text) if no_new_start else None
+        if source!='voice' and queue_mode=='steer' and not no_new_start and playback_requests.intent(text)=='fresh-start':
             queue_mode='fresh-start'
         if queue_mode not in ('steer','replace','fresh-start'):
             raise ValueError('Choose Fresh queue, Start new queue, or Steer this queue.')
         if queue_mode=='fresh-start' and (source not in ('typed','voice') or approved is not True):
             raise ValueError('Approve planning to start a new queue from Operator.')
+        if no_new_start and queue_mode=='fresh-start':
+            queue_mode='steer'
+        timing_brief = (curated_opening.ambiguous_scene_opening(text)
+                        if approved is True and no_new_start and source in ('typed','voice')
+                        and queue_mode=='steer' and surface in (None,'set') else None)
         if surface not in (None,'catalog','settings','set','recap'):raise ValueError('Unknown conversation surface.')
         if surface=='recap':return self.recap_message(text,source,message_id,recap_context)
         context=performance_context or {}
@@ -1787,22 +1872,78 @@ class DJAgent:
             if any(m['id']==message_id for m in self.state['messages']):return self.snapshot()
             voice_start=(source=='voice' and not self.text_turn and not self.background_allowance
                          and self.remaining>0 and self.clock()<self.deadline)
-            voice_choice=source=='voice' and playback_requests.open_choice(text)
+            if self.opening_timing_question or timing_brief:
+                timing_state = self.session.snapshot()
+                timing = self.current_opening_timing_question(timing_state)
+                former_timing = self.opening_timing_question
+                self.opening_timing_question = None
+                talk_authorized = voice_start and not self._external_allowance and self._operator_allowance.talk
+                permitted = (approved is True and surface in (None,'set') and
+                             (talk_authorized or source=='typed' and approve_preparation is True))
+                answer = playback_requests.normalized_intent(text) or ''
+                immediate = re.fullmatch(r'(?:(?:start|play|begin)(?: (?:it|the set|the music))?|put (?:it|the music) on) '
+                                         r'(?:right )?now',answer) or answer in ('now','right now')
+                if (former_timing and source in ('typed','voice') and immediate
+                        and queue_mode in ('steer','fresh-start')):
+                    with self.session.lock:
+                        current = timing and self.current_opening_timing_question(self.session.snapshot(),timing)
+                        if not current or current['source']!=source or not permitted:
+                            self.opening_timing_reply(text,message_id,source,
+                                'That timing question is no longer active. Tell me which set to play.',current=False)
+                        else:
+                            self.message(current['confirmedBrief'],source=source,message_id=message_id,
+                                         approved=approved,approve_preparation=approve_preparation,
+                                         performance_context=performance_context,surface=surface,
+                                         native_context=native_context,approve_session_curation=approve_session_curation)
+                            latest = next((m for m in reversed(self.state['messages']) if m['id']==message_id),None)
+                            if latest:
+                                latest['openingTimingResponse'] = text.strip()
+                    self.save()
+                    return self.snapshot()
+                if (timing and timing['source']==source and permitted and queue_mode=='steer'
+                        and re.fullmatch(r'(?:(?:just )?planning(?: for later)?|(?:for )?later|not now|(?:after|before) [^.!?;]+)',answer)):
+                    self.opening_timing_reply(text,message_id,source,'I’ll keep this as a plan. Playback stays unchanged.')
+                    self.save()
+                    return self.snapshot()
+                control = timing_state.get('copilot') or {}
+                if (timing_brief and permitted and not timing_state.get('active') and not timing_state.get('resumeBlocked')
+                        and playback_requests.idle_decks(timing_state) and not self.playback_pending()
+                        and not self.clarification and not self.curated_job and not self.awaiting_catalog
+                        and not self.pipeline and not (self.worker and self.worker.is_alive())
+                        and not control.get('held') and (control.get('command') or {}).get('status')!='pending'):
+                    question = 'Do you want me to play this now, or are you planning a set for later?'
+                    self.opening_timing_reply(text,message_id,source,question)
+                    authority = (timing_state['id'],self.generation,self.state['revision'],
+                                 dj_settings.selection_epoch(timing_state),getattr(self.session,'_transport_generation',None))
+                    expires_at = self.clock()+90
+                    if source=='voice':
+                        expires_at = min(expires_at,self._operator_allowance.deadline)
+                    self.opening_timing_question = {'kind':'opening-timing','requestId':message_id,'source':source,
+                        'question':question,'sessionId':timing_state['id'],'expiresAt':expires_at,
+                        'authority':authority,'confirmedBrief':timing_brief}
+                    self.save()
+                    return self.snapshot()
+            voice_choice=source=='voice' and not no_new_start and playback_requests.open_choice(text)
+            manual_opening=False
+            manual_playing=None
+            manual_witness=None
             active_fresh=False
             if source=='voice':
                 current=self.session.snapshot()
-                if queue_mode=='steer' and playback_requests.intent(text)=='fresh-start' and not playback_requests.idle_decks(current):
+                if (queue_mode=='steer' and not no_new_start and playback_requests.intent(text)=='fresh-start'
+                        and not playback_requests.idle_decks(current)):
                     voice_choice=True
-                    if not current.get('active') or current.get('phase') not in ('playing','mixing'):
-                        return self.hold_voice_start(text,message_id,current,queue_mode,
+                    manual_fresh=not current.get('active') and dj_settings.lead(current) in ('off','all')
+                    if not manual_fresh and (not current.get('active') or current.get('phase') not in ('playing','mixing')):
+                        return self.hold_start(text,message_id,current,queue_mode,source,
                             'The DJ does not own an active set. Pause manual playback before starting a new set.')
-                    active_fresh=True
+                    active_fresh=not manual_fresh
                 if ((voice_start or approved is True)
                         and playback_requests.intent(text) not in ('start','stop','status','continue')
                         and playback_requests.explicit_talk_limit(text,current.get('candidates',[]),
                                                                   clarification=bool(self.clarification))):
                     return self.hold_talk_limit(text,message_id,current,queue_mode)
-                voice_fresh=(approved is True and voice_start and
+                voice_fresh=(approved is True and voice_start and not no_new_start and
                              playback_requests.fresh_voice_request(text,current))
                 if queue_mode=='fresh-start' and not voice_fresh:
                     raise ValueError('A fresh voice set requires an explicit play request while the decks are idle.')
@@ -1812,20 +1953,47 @@ class DJAgent:
                     raise ValueError('This choice needs an active Talk session with a remaining DJ decision.')
                 if voice_choice and any(playback_requests.talk_track_matches(text,row)
                                        for row in (*(current.get('candidates') or ()),*(current.get('order') or ()))):
-                    return self.hold_voice_start(text,message_id,current,queue_mode,
+                    return self.hold_start(text,message_id,current,queue_mode,source,
                         'That also matches a track title in the crate. Name its artist, or say “surprise me” to let me choose.')
                 if queue_mode=='fresh-start' or (voice_choice and playback_requests.idle_decks(current)):
-                    if dj_settings.lead(current)=='off':
-                        return self.hold_voice_start(text,message_id,current,queue_mode,
-                            'The booth is in manual mode. Turn on automatic selection and mixing before starting a new set.')
                     if voice_choice and (blocked:=playback_requests.native_start_block(current)):
                         prepare=getattr(self.session,'prepare_fresh_set',None)
                         if not callable(prepare):
-                            return self.hold_voice_start(text,message_id,current,queue_mode,blocked)
+                            return self.hold_start(text,message_id,current,queue_mode,source,blocked)
                         try:
                             prepare(expected_session_id=current['id'])
                         except playback_requests.FreshSetBlocked as error:
-                            return self.hold_voice_start(text,message_id,self.session.snapshot(),queue_mode,str(error))
+                            return self.hold_start(text,message_id,self.session.snapshot(),queue_mode,source,str(error))
+            if source in ('typed','voice') and surface is None and queue_mode in ('steer','fresh-start'):
+                current=self.session.snapshot()
+                if (playback_requests.solo_opening_held(current)
+                        and (literal_opening or curated_opening.may_start(text))):
+                    return self.hold_start(text,message_id,current,queue_mode,source,
+                                           playback_requests.native_start_block(current))
+                lead=dj_settings.lead(current)
+                idle=playback_requests.idle_decks(current)
+                manual_mode = lead=='off' or (lead=='all' and not current.get('active') and not idle)
+                manual_opening=(manual_mode and approved is True and (not no_new_start or literal_opening)
+                                and (voice_start or source=='typed' and approve_preparation is True)
+                                and (literal_opening or curated_opening.may_start(text))
+                                and not playback_requests.queue_intent(playback_requests.normalized_intent(text) or ''))
+                if manual_opening and not idle:
+                    if not current.get('active') and not current.get('resumeBlocked'):
+                        manual_playing=playback_requests.manual_playing_scope(current)
+                    if not manual_playing:
+                        return self.hold_start(text,message_id,current,queue_mode,source,
+                            f'{getattr(self.session,"backend_name","The DJ app")} is playing under manual control. I need one identifiable playing deck in the main pair to take over.')
+                    try:
+                        manual_witness=self.session.capture_manual_opening(manual_playing)
+                    except (OSError,ValueError,BridgeError) as error:
+                        return self.hold_start(text,message_id,current,queue_mode,source,str(error))
+                if manual_opening:
+                    if source=='typed' and approve_session_curation is True:
+                        return self.hold_start(text,message_id,current,queue_mode,source,
+                            'Turn on automatic selection and mixing before starting a set with session curation.')
+                    # Resolve the user's words while manual mode still owns the
+                    # booth. A question or a failed selection cannot change it.
+                    queue_mode='steer'
             if external:external.check()
             character=self.roster_command(text) if queue_mode=='steer' else None
             if external and (character or native_settings.intent(text)):
@@ -1953,6 +2121,8 @@ class DJAgent:
                 self.save();return self.snapshot()
             self.catalog_browser.browse=None
             transport=playback_requests.intent(text) if queue_mode=='steer' and not voice_choice else None
+            if no_new_start and transport in ('start','continue','select-and-start','fresh-start'):
+                transport=None
             go_opening=control=='go' and playback_requests.ready_opening(self.session.snapshot())
             if go_opening:
                 # The same word starts a prepared opening or advances a running
@@ -1976,7 +2146,7 @@ class DJAgent:
                     self.state.update(status='held',message=continuation_message)
                     transport='status'
                 else:transport='start'
-            if transport in ('start','stop','status'):
+            if transport in ('start','stop','status') and not manual_opening:
                 if transport=='status':
                     current=self.session.snapshot()
                     message=continuation_message or execution_error(current) or current.get('message') or self.state['message']
@@ -2033,10 +2203,12 @@ class DJAgent:
                 self.seen_context = context_key(result)
                 self.save()
                 return self.snapshot()
-            followup=bool(self.clarification and self.playback_request and
+            awaiting_answer=bool(self.clarification and self.playback_request and
                 self.playback_request.get('status')=='clarifying' and
                 self.playback_request['sessionId']==self.session.snapshot()['id'] and
                 self.clock()<self.playback_request['expiresAt'] and queue_mode=='steer')
+            followup=awaiting_answer and not no_new_start
+            interlude=awaiting_answer and no_new_start and curated_opening.read_only_interlude(text)
             if queue_mode in ('replace','fresh-start'):
                 if (source!='typed' and not (source=='voice' and voice_fresh)) or approved is not True:
                     raise ValueError('Use Fresh queue in Operator to replace the stopped set.')
@@ -2046,9 +2218,9 @@ class DJAgent:
                     self.fresh(preserve_voice=source=='voice')
                 except playback_requests.FreshSetBlocked as error:
                     if source!='voice':raise
-                    return self.hold_voice_start(text,message_id,self.session.snapshot(),queue_mode,str(error))
+                    return self.hold_start(text,message_id,self.session.snapshot(),queue_mode,source,str(error))
                 if queue_mode=='fresh-start':transport='fresh-start'
-            elif not followup:
+            elif not followup and not interlude:
                 self.cancel_playback('A newer direction replaced the pending start.')
                 self.clarification=None
             if hasattr(self.session,'recall_records'):
@@ -2100,7 +2272,8 @@ class DJAgent:
                 opening_state=self.session.snapshot()
                 fresh_voice=source=='voice' and transport=='fresh-start'
                 query=playback_requests.named_query(text,opening_state.get('candidates',())) if fresh_voice else None
-                if fresh_voice and self.settings.state['discover'] and dj_settings.lead(opening_state)=='all':
+                if (fresh_voice and self.opening_resolver is None and self.settings.state['discover']
+                        and dj_settings.lead(opening_state)=='all'):
                     _,artist=playback_requests.named_recording(query)
                     direct=self.direct_opening_query(text,opening_state,query,artist)
                 else:direct=None
@@ -2127,12 +2300,14 @@ class DJAgent:
                     self.state.update(status='searching',message=summary)
             elif followup:
                 self.playback_request['revision']=self.state['revision']
-            if (transport in (None,'select-and-start') and not followup and queue_mode=='steer' and surface in (None,'set')
+            if (not no_new_start and transport in (None,'select-and-start') and not followup
+                    and queue_mode=='steer' and surface in (None,'set')
                     and ((source=='typed' and approved is True and approve_preparation is True) or voice_start)):
                 self.start_candidate={'id':message_id,'text':text.strip(),'source':source,
                     'sessionId':self.session.snapshot()['id'],'revision':self.state['revision'],'generation':self.generation,
                     'decisionExpiresAt':min(self.deadline,self.clock()+180),'expiresAt':self.clock()+900,
                     'prepareApproved':source=='typed' and approved is True and approve_preparation is True,
+                    'transportRequested':curated_opening.authorizes_start(text),
                     'curationApproved':source=='typed' and approved is True and approve_preparation is True and approve_session_curation is True}
             self.queue_control_request=None
             action=copilot_commands.conversational_queue_action(text)
@@ -2178,6 +2353,17 @@ class DJAgent:
                     'sessionId':current['id'],'revision':self.state['revision'],'generation':self.generation,
                     'decisionExpiresAt':min(self.deadline,self.clock()+180),
                     'expected':self.settings.expected(current,self.state['revision'])}
+            typed_opening = (source=='typed' and self.text_turn and approve_preparation is True
+                             and not approve_session_curation)
+            if ((not no_new_start or literal_opening) and approved is True and (voice_start or typed_opening)
+                    and surface is None and not followup
+                    and (transport in (None,'fresh-start','select-and-start') or manual_opening)
+                    and not self.queue_control_request and not self.cadence_request
+                    and not self.genre_redirect_request and not self.mentioned_agents):
+                self.begin_curated_opening(text,message_id,self.session.snapshot(),source=source,
+                                           manual=manual_opening,manual_playing=manual_playing,manual_witness=manual_witness)
+                if manual_opening and (self.curated_job or {}).get('id')!=message_id:
+                    self.fail_curated_opening(message_id,'A curated opening is unavailable. The booth is still in manual mode.')
             self.save()
         self.tick(force=True)
         return self.snapshot()
@@ -2196,15 +2382,32 @@ class DJAgent:
                     self.state.update(status='held',message=str(exc));self.save();return
             reconciliation = getattr(self.session, 'reconciliation_snapshot', self.session.snapshot)
             s = reconciliation()
+            if s.get('fixedPlaylistActive'):
+                return  # The operator's saved order supplies the measured playlist worker.
             self.curation.reconcile(s,self.playback_request,dj_settings.lead(s))
             if self.remember_played_pins(s):
                 self.save();s=reconciliation()
-            if self.settings.state['lead']!=dj_settings.lead(s) or self.settings.state['allowReorder']!=(s.get('setlist') or {}).get('allowReorder',True):
+            if (self.settings.state['lead']!=dj_settings.lead(s)
+                    or self.settings.state['allowReorder']!=self.settings.reorder_preference(s)):
                 self.save()
+            request = self.playback_request
+            startup = s.get('startup') or {}
+            if (request and request.get('status')=='starting' and s.get('active') is False
+                    and (startup.get('rejectedLoad') or startup.get('stalledOpening'))
+                    and self.retry_rejected_curated_opening(request,startup)):
+                return
             self.settle_interrupted_start(s)
             if (s.get('copilot') or {}).get('mode')=='off':
-                if self.remaining or self.pipeline or self.state['status'] in ('pending','evaluating'):
-                    self.disable()
+                if self.curated_job is not None and self.curated_job.get('manual'):
+                    if self.advance_curated_opening(self.session.snapshot()):return
+                if request and request.get('manualPlaying'):
+                    if request['status']=='choosing' and self.awaiting_catalog:
+                        if self.settle_opening_search(self.session.snapshot()):return
+                    if request['status']=='starting' and s.get('active'):
+                        return
+                if ((self.remaining and (not self._operator_allowance.talk or self.text_turn or self.background_allowance or external))
+                        or self.pipeline or self.state['status'] in ('pending','evaluating')):
+                    self.disable(preserve_voice_allowance=True)
                 return
             self.reconcile_playback(s)
             if self.background_allowance and (not self.playback_owns_session(s) or self.clock()>=self.deadline):
@@ -2212,7 +2415,8 @@ class DJAgent:
             if self.worker and self.worker.is_alive():return
             if self.advance_preparation():return
             if self.advance_playback():return
-            if self.awaiting_catalog and self.advance_first_record(self.session.snapshot()):return
+            if self.curated_job is not None and self.advance_curated_opening(self.session.snapshot()):return
+            if self.awaiting_catalog and self.settle_opening_search(self.session.snapshot()):return
             if self.catalog_browser.active():return
             pending=self.state['status']=='pending'
             queue_control=self.queue_control_request if pending else None
@@ -2309,7 +2513,8 @@ class DJAgent:
                                 self.fail_planning('The catalog or operator control changed before the corrected artist could be started.')
                                 return
                         try:
-                            self.session.plan(pair,s.get('secondsPerTrack',30),0,s.get('maxTempoShift',8),'phrase')
+                            self.session.plan(pair,s.get('secondsPerTrack',30),0,s.get('maxTempoShift',8),'phrase',
+                                              use_mix_cadence=s.get('useMixCadence',False))
                         except (ValueError,OSError,BridgeError) as exc:
                             if correction:
                                 self.fail_planning(f'The corrected opening could not be planned. {exc}')
@@ -2361,7 +2566,10 @@ class DJAgent:
             recheck=(s.get('active') and s.get('phase')=='playing' and upcoming>=3 and
                      not s.get('queuedUpdate') and self.seen_context is not None and key!=self.seen_context)
             if not pending and not catalog_ready and (self.playback_request or {}).get('scope')=='finite':return
-            if not pending and not catalog_ready and genre_trajectory.refill_target(s):return
+            curator_direction = (s.get('active') and s.get('rollingQueue')
+                                 and (s.get('rollingEra') or s.get('curatorOpeningGenres'))
+                                 and getattr(getattr(self.session, 'discovery', None), 'enabled', False) is True)
+            if not pending and not catalog_ready and (curator_direction or genre_trajectory.refill_target(s)):return
             if not pending and not catalog_ready and not refill and not recheck and not guest_work:return
             if not pending and not catalog_ready and not self.state['direction']:return
             if use_curation and (s.get('copilot') or {}).get('held'):return
@@ -2477,12 +2685,13 @@ class DJAgent:
             if ((pending or catalog_ready) and self.trajectory_current(self.trajectory_request,operator,s,rev,generation)
                     and not request.get('genreTrajectory')):
                 packet['genreTrajectoryPolicy']={'requestId':operator['id']}
-            if (pending and candidate.get('id')==(operator or {}).get('id') and
+            if (pending and candidate.get('transportRequested') is True and candidate.get('id')==(operator or {}).get('id') and
                     candidate.get('revision')==rev and candidate.get('generation')==generation and
                     candidate.get('sessionId')==s['id'] and self.clock()<candidate.get('decisionExpiresAt',0) and
                     not s.get('active') and not any(d.get('playing') for d in (s.get('telemetry') or {}).get('decks',[]))):
                 packet['canRequestStart']=True
-            if request.get('status') in ('choosing','clarifying') and request.get('sessionId')==s['id'] and self.clock()<request['expiresAt']:
+            if (request.get('status') in ('choosing','clarifying') and request.get('sessionId')==s['id']
+                    and request.get('revision')==rev and self.clock()<request['expiresAt']):
                 grant=self.curation.grant or {}
                 end=(grant['expiresAt'] if grant.get('requestId')==request.get('id') else
                      self.curation.expiry(night_end(self.settings.state.get('plan'),self.clock())))
@@ -2876,6 +3085,256 @@ class DJAgent:
                 rows=[{**r,'verdict':by_request.get(r['requestId'],{}).get('verdict','wait')} for r in packet['requestCandidates']]
                 self.guest_requests.submit('finish',s['id'],round_id,rows)
 
+    def begin_curated_opening(self, text, message_id, snapshot, *, source='voice', manual=False,
+                              manual_playing=None, manual_witness=None):
+        lead=dj_settings.lead(snapshot)
+        literal = curated_opening.bound_named_opening(text)
+        explicit = curated_opening.may_start(text)
+        candidate = self.start_candidate or {}
+        semantic = (not explicit and not manual and not snapshot.get('order') and not snapshot.get('resumeBlocked')
+                    and candidate.get('id')==message_id and candidate.get('source')==source
+                    and candidate.get('text')==text.strip() and candidate.get('sessionId')==snapshot['id']
+                    and candidate.get('revision')==self.state['revision']
+                    and candidate.get('generation')==self.generation
+                    and self.clock()<candidate.get('decisionExpiresAt',0)
+                    and curated_opening.may_interpret_opening(text))
+        if (self.opening_resolver is None or not self.remaining or not self.turn_budget
+                or (literal is None and (curated_opening.withholds_start(text) or not (explicit or semantic)))
+                or snapshot.get('active') or (not manual_playing and not playback_requests.idle_decks(snapshot))
+                or lead not in (('off','all') if manual_playing else ('off',) if manual else ('all',))
+                or not self.settings.state['discover'] or self.catalog_browser.active()
+                or not getattr(self.session,'native_analysis',False)):
+            return
+        candidates=tuple(snapshot.get('candidates',()))
+        direction=playback_requests.normalized_intent(text) or ''
+        if playback_requests.opening_track_phase(direction,candidates):
+            return
+        if source=='typed' and (playback_requests.explicit_talk_limit(text,candidates)
+                                or literal is None and playback_requests.talk_scope(text,candidates)=='finite'):
+            return
+        crate=self.session.crate
+        known_direction = literal or (curated_opening.local_direction(text,candidates) if explicit else None)
+        if known_direction is None:
+            self.remaining-=1
+            self.turn_budget-=1
+        self.curated_job={
+            'started': self.clock(),
+            'requireNewOpening':bool(manual or known_direction or (self.playback_request or {}).get('freshQueue')),
+            'manual':manual,
+            'lead':lead,
+            'manualPlaying':manual_playing,
+            'manualWitness':manual_witness,
+            'literalOpening':literal,
+            'transportRequested':bool(literal or curated_opening.authorizes_start(text)),
+            'manualOrderIds':tuple(row['id'] for row in snapshot.get('order',())) if manual_playing else (),
+            'controlContext':copilot_commands.context(snapshot) if manual else None,
+            'id':message_id, 'source':source, 'revision':self.state['revision'], 'generation':self.generation,
+            'selectionEpoch':dj_settings.selection_epoch(snapshot), 'sessionId':snapshot['id'],
+            'expiresAt':min(self.deadline,self.clock()+curated_opening.OPENING_TIMEOUT),
+            'future':curated_opening.begin(lambda:self.opening_resolver(text,candidates,crate)),
+        }
+        self.state.update(status='pending',message='Choosing a short list of opening recordings.')
+
+    def advance_curated_opening(self, snapshot):
+        job=self.curated_job
+        if job is None:
+            return False
+        if job['revision']!=self.state['revision'] or job['generation']!=self.generation:
+            self.curated_job=None
+            return False
+        manual=job.get('manual',False)
+        manual_playing=job.get('manualPlaying')
+        if (job['sessionId']!=snapshot['id'] or job['selectionEpoch']!=dj_settings.selection_epoch(snapshot)
+                or snapshot.get('active') or dj_settings.lead(snapshot)!=job['lead']
+                or (playback_requests.manual_playing_scope(snapshot)!=manual_playing if manual_playing
+                    else not playback_requests.idle_decks(snapshot))
+                or not self.settings.state['discover']):
+            self.curated_job=None
+            self.fail_curated_opening(job['id'],'Deck or control state changed while choosing the opener.')
+            return True
+        if self.clock()>=job['expiresAt']:
+            self.curated_job=None
+            self.fail_curated_opening(job['id'],'The opening shortlist did not arrive in time.',
+                                     diagnostics={'shortlistSeconds':round(self.clock()-job['started'],3),
+                                                  'shortlistOutcome':'deadline'})
+            return True
+        if not job['future'].done():
+            return True
+        self.curated_job=None
+        diagnostics = {'shortlistSeconds': round(self.clock() - job['started'], 3)}
+        try:
+            opening=job['future'].result()
+        except (ValueError,TypeError,KeyError,OSError,ImportError) as error:
+            self.fail_curated_opening(job['id'],'The opening shortlist could not be resolved. '+str(error),
+                                     diagnostics={**diagnostics, 'shortlistOutcome':'lookup-error'})
+            return True
+        request=self.playback_request or {}
+        if opening.mode!='open':
+            if job.get('requireNewOpening'):
+                self.fail_curated_opening(job['id'], 'Curator could not resolve a new opener for this request.',
+                                         diagnostics={**diagnostics, 'shortlistOutcome':'no-opening'})
+                return True
+            self.state.update(status='pending',message='Checking what the request needs.')
+            return False
+        latest=next((row for row in reversed(self.state['messages']) if row.get('role')=='user'),{})
+        if latest.get('id')!=job['id'] or latest.get('source')!=job['source']:
+            return False
+        if not job['transportRequested']:
+            self.state.update(status='pending',message='Checking what the request needs.')
+            return False
+        if literal := job.get('literalOpening'):
+            opening = curated_opening.restrict_literal_opening(opening,literal)
+        catalog = self.session.catalog
+        qualify = getattr(catalog,'ranked_opening_keywords',None) if not manual and not literal else None
+        searches=curated_opening.shortlist(opening,catalog.keywords,request_text=latest['text'],qualify_ranked=qualify)
+        genre_seed = () if searches or literal else curated_opening.native_genre_shortlist(
+            opening,self.session.catalog.keywords,request_text=latest['text'])
+        searches = searches or genre_seed
+        if not searches:
+            self.fail_curated_opening(job['id'],'No catalog-backed opening matched that direction.',
+                                     diagnostics={**diagnostics, 'shortlistOutcome':'no-match'})
+            return True
+        native_title = opening.native_title is not None
+        diagnostics.update(shortlistOutcome=('native-genre' if genre_seed else
+                           'native-exact-title' if native_title else 'ranked'),
+                           rankedSearches=0 if genre_seed else len(searches))
+        if manual_playing:
+            try:
+                copilot_commands.check_context(snapshot,job['controlContext'])
+                if tuple(row['id'] for row in snapshot.get('order',()))!=job['manualOrderIds']:
+                    raise ValueError('The queue changed while choosing the opener. The manual recording keeps playing.')
+            except ValueError as error:
+                self.fail_curated_opening(job['id'],str(error))
+                return True
+        if not manual_playing and (request.get('id')!=job['id'] or not request.get('freshQueue') or snapshot.get('order')):
+            try:
+                if manual:
+                    self.session.verify_manual_opening(job['controlContext'],job['selectionEpoch'])
+                self.fresh(preserve_voice=True)
+                if manual:
+                    self.session.restore_lead_mode('all')
+            except (OSError,ValueError,BridgeError) as error:
+                self.fail_curated_opening(job['id'],str(error))
+                return True
+            self.state['messages'].append({**latest,'queueMode':'fresh-start'})
+            self.queue_mode='fresh-start'
+            self.text_turn=job['source']=='typed'
+            snapshot=self.session.snapshot()
+        nonce=uuid.uuid4().hex
+        self.playback_request={
+            'id':job['id'], 'sessionId':snapshot['id'], 'revision':self.state['revision'],
+            'status':'choosing', 'orderIds':None, 'expiresAt':self.clock()+900, 'source':job['source'],
+            'freshQueue':True, 'intent':latest['text'], 'scope':'ongoing',
+            'firstRecordSearch':nonce, 'firstRecordEpoch':dj_settings.selection_epoch(snapshot),
+            'firstRecordDeadline':self.clock()+35,
+            'curatedOpening':True, 'openingDiagnostics':diagnostics,
+            'message':('Checking the requested styles in VirtualDJ.' if genre_seed else
+                       'Checking the exact requested recording in VirtualDJ.' if native_title else
+                       'Verifying the top opening recordings in VirtualDJ.'),
+        }
+        if manual_playing:
+            self.playback_request.update(manualPlaying=manual_playing,manualContext=job['controlContext'],
+                manualOrderIds=job['manualOrderIds'],
+                manualWitness=job['manualWitness'],manualLead=job['lead'],message='Finding the requested set while your track plays.')
+        self.curated_opening_match=(nonce,searches,opening)
+        recovery=None if genre_seed else curated_opening.native_genre_recovery(
+            opening,self.session.catalog.keywords,
+            request_text=None if manual or manual_playing else latest['text'],candidates=snapshot['candidates'])
+        try:
+            self.session.discover_more(None,opening_shortlist=searches,
+                opening_nonce=nonce, search_services=True,
+                authorize=self.general_catalog_authority(snapshot,manual_playing=manual_playing),
+                **({'exact_native_opening':True} if native_title else {}),
+                **({'native_genre_opening':True} if genre_seed else {}),
+                **({'manual_playing':manual_playing} if manual_playing else {}),
+                **({'opening_recovery':recovery} if recovery else {}))
+        except (OSError,ValueError,BridgeError) as error:
+            self.fail_curated_opening(job['id'],str(error))
+            return True
+        self.search_rounds=1
+        self.searches={query.casefold() for query,_ in searches}
+        self.awaiting_catalog=True
+        self.search_from_turn=True
+        self.state.update(status='searching',message=self.playback_request['message'])
+        self.save()
+        return True
+
+    def settle_opening_search(self, snapshot):
+        request=self.playback_request or {}
+        if not request.get('curatedOpening') or request.get('status')!='choosing':
+            return self.advance_first_record(snapshot)
+        nonce=request.get('firstRecordSearch')
+        current_revision=request.get('revision')==self.state['revision']
+        if not current_revision or request.get('sessionId')!=snapshot['id']:
+            message='The booth or music request changed before the opening could start.'
+            self.awaiting_catalog=False
+            if self.curated_opening_match and self.curated_opening_match[0]==nonce:
+                self.curated_opening_match=None
+            request.update(status='cancelled',message=message)
+            if current_revision:
+                self.release_typed_opening_turn(request)
+                self.state.update(status='idle',message=message)
+            self.save()
+            return True
+        catalog=snapshot.get('catalogSearch') or {}
+        same_search=bool(nonce and catalog.get('openingNonce')==nonce)
+        status=catalog.get('status') if same_search else None
+        native_diagnostics=catalog.get('openingDiagnostics') if status in ('complete','error') else None
+        if native_diagnostics:
+            request.setdefault('openingDiagnostics',{})['native']=native_diagnostics
+        verified=status=='complete' and bool(catalog.get('firstPlayableId'))
+        expired=self.clock()>=request.get('firstRecordDeadline',float('inf'))
+        worker=self.session.worker
+        if verified and (snapshot.get('active') or (worker and worker.is_alive())):
+            # The catalog publishes its match before the worker releases the native bridge.
+            if expired:
+                self.fail_curated_opening(request['id'],
+                    'VirtualDJ found an opening recording, but the catalog operation did not release the booth in time.')
+            return True
+        if self.advance_first_record(snapshot):
+            return True
+        if status=='error':
+            message=catalog.get('message') or 'VirtualDJ could not check the opening recordings.'
+        elif expired:
+            message='The VirtualDJ opening lookup expired.'
+        elif verified:
+            message='VirtualDJ found an opening recording, but the booth or catalog changed before it could start.'
+        elif status=='complete':
+            message=catalog.get('message') or 'VirtualDJ could not verify a playable recording from the opening shortlist.'
+        else:
+            return True
+        self.fail_curated_opening(request['id'],message)
+        return True
+
+    def fail_curated_opening(self, message_id, message, *, diagnostics=None):
+        request=self.playback_request or {}
+        if request.get('id')!=message_id:
+            latest=next((row for row in reversed(self.state['messages']) if row.get('id')==message_id),{})
+            self.playback_request={
+                'id':message_id, 'sessionId':self.session.snapshot()['id'], 'revision':self.state['revision'],
+                'status':'choosing', 'orderIds':None, 'source':latest.get('source','voice'),'intent':latest.get('text',''),
+                'expiresAt':self.clock()+900,
+            }
+        self.awaiting_catalog=False
+        self.curated_opening_match=None
+        self.release_typed_opening_turn(self.playback_request)
+        self.playback_request.update(status='failed', message=message)
+        if diagnostics is not None:
+            self.playback_request['openingDiagnostics'] = diagnostics
+        self.state.update(status='error',message=message)
+        self.save()
+
+    def release_typed_opening_turn(self, request):
+        allowance = self._operator_allowance
+        if (request.get('source') == 'typed' and request.get('revision') == self.state['revision']
+                and self._external_allowance is None and allowance.text_turn and not allowance.talk):
+            allowance.remaining = 0
+            allowance.deadline = 0
+            self.turn_budget = 0
+            if (self.preparation_grant or {}).get('revision') == request['revision']:
+                self.preparation_grant = None
+            self.auto_prepare_turn = False
+
     def direct_opening_query(self, text, snapshot, query, artist):
         selector=playback_requests.opening_selector(text,snapshot.get('candidates',()))
         if selector and selector['kind']=='era':
@@ -2927,6 +3386,7 @@ class DJAgent:
 
     def advance_first_record(self, snapshot):
         request=self.playback_request or {}
+        manual_playing=request.get('manualPlaying')
         catalog=snapshot.get('catalogSearch') or {}
         folder=(snapshot.get('catalogFolder') or {}).get('id')
         identifier=catalog.get('firstPlayableId')
@@ -2935,39 +3395,99 @@ class DJAgent:
                 or catalog.get('folder')!=folder or identifier not in catalog.get('foundIds',())
                 or request.get('status')!='choosing' or request.get('revision')!=self.state['revision']
                 or request.get('sessionId')!=snapshot['id'] or self.clock()>=request.get('expiresAt',0)
+                or self.clock()>=request.get('firstRecordDeadline',float('inf'))
                 or request.get('firstRecordEpoch')!=dj_settings.selection_epoch(snapshot)
-                or not playback_requests.idle_decks(snapshot) or snapshot.get('order')
-                or not self.settings.state['discover'] or dj_settings.lead(snapshot)!='all'):
+                or snapshot.get('active') or not self.settings.state['discover']
+                or dj_settings.lead(snapshot)!=request.get('manualLead','all')
+                or (playback_requests.manual_playing_scope(snapshot)!=manual_playing if manual_playing else
+                    (not playback_requests.idle_decks(snapshot) or snapshot.get('order')))):
             return False
         candidates=snapshot.get('candidates',())
         track=next((row for row in candidates if row['id']==identifier),None)
-        if not track or not self.matches_first_record(request,candidates,track):
+        curated=request.get('curatedOpening')
+        match=self.curated_opening_match if curated else None
+        matched=False
+        cached=catalog.get('openingRecovery')=='cached-native-genre'
+        recovered=cached or catalog.get('openingRecovery')=='native-genre'
+        if track and match and match[0]==catalog.get('openingNonce'):
+            if recovered:
+                recovery=curated_opening.native_genre_recovery(match[2],self.session.catalog.keywords)
+                matched=bool(recovery and (track.get('engine') or {}).get('folder_id')==folder
+                             and recovery.accepts(track,cached=cached))
+            else:
+                native_genre = (request.get('openingDiagnostics') or {}).get('shortlistOutcome') == 'native-genre'
+                matched=((not (match[2].native_title or native_genre) or (track.get('engine') or {}).get('folder_id')==folder)
+                         and any(predicate(track) for _,predicate in match[1]))
+        elif track and not curated:
+            matched=self.matches_first_record(request,candidates,track)
+        if not matched:
             self.fail_planning('The catalog match changed before starting. No recording was selected.')
             return True
         if (blocked:=playback_requests.native_start_block(snapshot)):
             self.fail_planning(blocked)
             return True
         startup_id=uuid.uuid4().hex
-        selector=playback_requests.opening_selector(request['intent'],candidates)
+        selector=playback_requests.opening_selector(request['intent'],candidates) if not curated else None
+        proof = None
+        brief = match[2].direction if match else None
+        requested_artist = getattr(brief,'artist',None)
+        continuation = match[2].continuation_genres if match else None
+        rolling_genres = list(brief.genres if continuation is None else continuation) if brief else []
+        if brief and (brief.start_year is not None or brief.end_year is not None):
+            selector={'kind':'era','startYear':brief.start_year or 1900,'endYear':brief.end_year or 2100,
+                      'genre':None,'genres':rolling_genres}
+            lead = next(candidate for candidate in match[2].leads
+                        if curated_opening.record_matches(candidate, brief, track))
+            proof = curated_opening.release_receipt(lead)
         try:
             with self.session.lock:
+                if manual_playing:
+                    current=self.session.state
+                    copilot_commands.check_context(current,request['manualContext'])
+                    if tuple(row['id'] for row in current.get('order',()))!=request['manualOrderIds']:
+                        raise ValueError('The queue changed before the handoff. The manual recording keeps playing.')
                 self.session.start_rolling_opening(identifier,startup_id=startup_id,
-                    expected_session_id=snapshot['id'],expected_folder=folder)
+                    expected_session_id=snapshot['id'],expected_folder=folder,
+                    **({'curator_artist':requested_artist} if requested_artist else {}),
+                    **({'first_release':proof} if proof else {}),
+                    **({'manual_playing':request['manualWitness'],'authorize_request':self.manual_opening_authority(request)}
+                       if manual_playing else {}),
+                    **({'replaces_rejected':request['replacesRejected']} if request.get('replacesRejected') else {}),
+                    **({'replaces_stalled':request['replacesStalled']} if request.get('replacesStalled') else {}))
                 self.session.update(agentDirection=request['intent'],
-                    rollingEra=selector if selector and selector['kind']=='era' else None)
+                    rollingEra=selector if selector and selector['kind']=='era' else None,
+                    curatorOpeningGenres=rolling_genres if not selector else [],
+                    curatorNamedOpener=bool(brief and getattr(brief,'title',None) and requested_artist),
+                    curatorOpeningStyleHints=list(match[2].style_hints) if match and not (selector or rolling_genres) else [])
         except (ValueError,BridgeError,OSError) as exc:
             self.fail_planning(str(exc))
             return True
         self.awaiting_catalog=False
         request.update(status='starting',scope='ongoing',orderIds=[identifier],startupId=startup_id,
                        message='Waiting for VirtualDJ to confirm the opening record.')
+        if recovered:request['openingRecovery']=catalog['openingRecovery']
+        elif match and match[2].native_title:request['openingRecovery']='native-exact-title'
         self.state.update(status='starting',message=request['message'],direction=request['intent'])
         self.save()
         return True
 
-    def general_catalog_authority(self, snapshot, external=None):
+    def manual_opening_authority(self, request):
+        revision,generation=self.state['revision'],self.generation
+        expires_at=min(self.clock()+25,request['expiresAt'])
+
+        def authorize():
+            if (self.playback_request is not request or self.state['revision']!=revision
+                    or self.generation!=generation or not self.settings.state['discover']
+                    or self.clock()>=expires_at):
+                raise BridgeError('The music request changed before the manual handoff.')
+
+        return authorize
+
+    def general_catalog_authority(self, snapshot, external=None, *, manual_playing=None):
         revision,generation=self.state['revision'],self.generation
         epoch=dj_settings.selection_epoch(snapshot)
+        lead=dj_settings.lead(snapshot) if manual_playing else 'all'
+        order=tuple(row['id'] for row in snapshot.get('order',())) if manual_playing else ()
 
         def authorize():
             # The native worker holds the session lock. Never acquire the
@@ -2976,9 +3496,10 @@ class DJAgent:
             control=current.get('copilot') or {}
             if (self.state['revision']!=revision or self.generation!=generation
                     or current.get('id')!=snapshot['id'] or dj_settings.selection_epoch(current)!=epoch
-                    or not self.settings.state['discover'] or dj_settings.lead(current)!='all'
+                    or not self.settings.state['discover'] or dj_settings.lead(current)!=lead
                     or control.get('held') or (control.get('command') or {}).get('status')=='pending'
-                    or current.get('resumeBlocked') or current.get('order')):
+                    or current.get('resumeBlocked') or tuple(row['id'] for row in current.get('order',()))!=order
+                    or (manual_playing and playback_requests.manual_playing_scope(current)!=manual_playing)):
                 raise BridgeError('The music request changed before the catalog search could continue.')
             if external:
                 external.check()
@@ -3170,6 +3691,8 @@ class DJAgent:
         else:self.remaining=0
         self.awaiting_catalog=False;self.catalog_curation=None
         if self.playback_request and self.playback_request['status']=='choosing':
+            if self.playback_request.get('curatedOpening'):
+                self.release_typed_opening_turn(self.playback_request)
             self.playback_request.update(status='failed',message=message)
         self.state.update(status='error',message=message);self.save()
 
@@ -3243,10 +3766,14 @@ class DJAgent:
                         if chosen!=verified:
                             raise ValueError('VirtualDJ has not verified the requested release decade for the proposed tracks.')
                 era=s.get('rollingEra')
-                if not paused and era and not p.get('freshActiveSet') and not self.evaluation_from_turn:
+                scoped_genres=s.get('curatorOpeningGenres')
+                if not paused and (era or scoped_genres) and not p.get('freshActiveSet') and not self.evaluation_from_turn:
                     new_ids=set(p['trackIds'])-{track['id'] for track in current}
-                    if any(row['id'] in new_ids and not playback_requests.matches_opening_selector(row,era)
-                           for row in s['candidates']):
+                    if new_ids and getattr(getattr(self.session, 'discovery', None), 'enabled', False) is True:
+                        constraint = 'verified first-release dates' if era else 'the requested genres'
+                        raise ValueError(f'Curator is selecting successors that match {constraint} for this set.')
+                    if era and any(row['id'] in new_ids and not playback_requests.matches_opening_selector(row,era)
+                                   for row in s['candidates']):
                         raise ValueError('The automatic continuation needs tracks verified for this set’s release decade.')
                 same=p['trackIds']==[t['id'] for t in current]
                 if p.get('freshActiveSet') and (paused or same):
@@ -3276,6 +3803,8 @@ class DJAgent:
                             targets=staged.get('tempoTargets') if staged else s.get('tempoTargets')
                             if blends is None and isinstance(source,list) and len(source)==len(p['trackIds'])-1:blends=copy.deepcopy(source)
                             if 'tempo_targets' not in tempo and targets is not None:tempo['tempo_targets']=copy.deepcopy(targets)
+                    if not paused and not self.evaluation_from_turn and requires_distinct_artist_rotation(s):
+                        tempo['source'] = 'planner'
                     self.session.revise_queue(p['trackIds'],reason=p['reason'],mix_transitions=blends,**tempo)
                     message=self.session.snapshot()['message']
                 elif (error:=execution_error(s)):
@@ -3293,7 +3822,8 @@ class DJAgent:
                         self.settings.state['revision']+=1
                     self.state.update(direction=p['direction'],deferredTracks=[])
                     self.session.update(agentDirection=p['direction'],genreRedirect=None,genreTrajectory=None,timedContinuation=[],
-                                        rollingEra=None)
+                                        rollingEra=None,curatorOpeningGenres=[],curatorOpeningArtist=None,
+                                        curatorNamedOpener=False,curatorOpeningStyleHints=[])
                 self.state['deferredTracks']=[t for t in self.state['deferredTracks'] if t['trackId'] not in p['trackIds']]
                 starting=bool(self.playback_request and self.playback_request['status']=='choosing')
                 if paused and not starting and not (latest.get('executionPlan') or {}).get('applied'):
@@ -3423,6 +3953,8 @@ class DJAgent:
         self.active_fresh_request=None
         self.prompt_plan_request=None
         self.trajectory_request=None
+        self.curated_job=None
+        self.curated_opening_match=None
         if self.playback_request and self.playback_request['status'] in ('choosing','preparing','clarifying'):
             self.playback_request.update(status='cancelled',message=message)
             self.clarification=None
@@ -3526,7 +4058,8 @@ class DJAgent:
             if not pair:
                 return False
             try:
-                self.session.plan(pair,session.get('secondsPerTrack',30),0,session.get('maxTempoShift',8),'phrase')
+                self.session.plan(pair,session.get('secondsPerTrack',30),0,session.get('maxTempoShift',8),'phrase',
+                                  use_mix_cadence=session.get('useMixCadence',False))
             except (ValueError,OSError,BridgeError):
                 return False
             self.awaiting_catalog=False
@@ -3574,7 +4107,8 @@ class DJAgent:
             return
         operator=packet.get('operatorRequest') or {}
         latest=next((m for m in reversed(self.state['messages']) if m.get('role')=='user'),{})
-        if (not packet.get('canRequestStart') or packet['reason']!='operator message' or
+        if (not packet.get('canRequestStart') or candidate.get('transportRequested') is not True
+                or packet['reason']!='operator message' or
                 action['requestId']!=candidate.get('id') or candidate.get('id')!=operator.get('id') or
                 any(candidate.get(k)!=latest.get(k) for k in ('id','text','source')) or
                 candidate.get('sessionId')!=session['id'] or candidate.get('revision')!=revision or
@@ -3606,18 +4140,19 @@ class DJAgent:
                 'message':message}
         self.state['messages'].extend([
             {'id':message_id,'role':'user','source':'voice','text':text.strip(),'at':now,'queueMode':queue_mode},
-            {'id':message_id+'-reply','role':'assistant','source':'engine','text':message,'at':now}])
+            {'id':message_id+'-reply','role':'assistant','source':'engine','text':message,'at':now,
+             'playbackStatus':'blocked'}])
         self.state['messages']=self.state['messages'][-24:]
         self.state.update(status='held',message=message)
         self.save()
         return self.snapshot()
 
-    def hold_voice_start(self,text,message_id,current,queue_mode,message):
+    def hold_start(self,text,message_id,current,queue_mode,source,message):
         now=self.clock()
         if playback_requests.idle_decks(current):
             self.generation+=1
             self.state['revision']+=1
-            self.planner.cancel_evaluating('A new Talk request replaced this decision.')
+            self.planner.cancel_evaluating('A new playback request replaced this decision.')
             self.cancel_playback(message)
             self.awaiting_catalog=False
             self.catalog_curation=None
@@ -3627,11 +4162,12 @@ class DJAgent:
             self.clarification=None
             self.state['proposal']=None
             self.playback_request={'id':message_id,'sessionId':current['id'],'revision':self.state['revision'],
-                'status':'failed','orderIds':None,'expiresAt':now+900,'source':'voice','intent':text.strip(),
+                'status':'failed','orderIds':None,'expiresAt':now+900,'source':source,'intent':text.strip(),
                 'message':message}
         self.state['messages'].extend([
-            {'id':message_id,'role':'user','source':'voice','text':text.strip(),'at':now,'queueMode':queue_mode},
-            {'id':message_id+'-reply','role':'assistant','source':'engine','text':message,'at':now}])
+            {'id':message_id,'role':'user','source':source,'text':text.strip(),'at':now,'queueMode':queue_mode},
+            {'id':message_id+'-reply','role':'assistant','source':'engine','text':message,'at':now,
+             'playbackStatus':'blocked'}])
         self.state['messages']=self.state['messages'][-24:]
         self.state.update(status='held',message=message)
         self.save()
@@ -3724,12 +4260,24 @@ class DJAgent:
                 or session.get('active') is not False):
             return
         opening=session.get('startup') or {}
+        if (session.get('phase')=='takeover' and opening.get('status') in ('playback-held','playback-unconfirmed')
+                and opening.get('id')==request.get('startupId') and opening.get('requestedIds')==request['orderIds']):
+            message=session['message']
+            request.update(status='manual' if opening['status']=='playback-held' else 'unconfirmed',message=message)
+            if request.get('curatedOpening'):
+                self.release_typed_opening_turn(request)
+            if request['revision']==self.state['revision']:
+                self.state.update(status='held',message=message)
+            self.save()
+            return
         if (opening.get('status')=='handoff-held' and
                 (not request.get('startupId') or (request['revision']==self.state['revision']
                     and _owns_confirmed_startup(request,session,opening))) and
                 any(deck.get('playing') and deck.get('id')==opening.get('openingId')
                     for deck in (session.get('telemetry') or {}).get('decks',[]))):
             request.update(status='playing',message=session['message'])
+            if request.get('curatedOpening'):
+                self.release_typed_opening_turn(request)
             if request['revision']==self.state['revision']:
                 self.state.update(status='playing',message=session['message'])
             self.save()
@@ -3746,6 +4294,8 @@ class DJAgent:
                 self.state.update(status='held' if session['phase'] == 'takeover' else 'idle', message=message)
         else:
             return
+        if request.get('curatedOpening'):
+            self.release_typed_opening_turn(request)
         self.save()
 
     def reserve_playback_review(self):
@@ -3830,11 +4380,123 @@ class DJAgent:
                         pending.update(status='blocked',error=str(exc),failure=copy.deepcopy(exc.failure))
             self.playback_request.update(status='failed',message=str(exc));raise
 
+    def retry_rejected_curated_opening(self, request, startup):
+        """Reuse this shortlist after a rejected Load or verified paused stall."""
+        from hyphy_engine.vdj_catalog import valid_stalled_opening_cue
+
+        match = self.curated_opening_match
+        stall = startup.get('stalledOpening') or {}
+        cue = stall.get('pausedCue')
+        stalled = (stall.get('pauseVerified') is True and not startup.get('rejectedLoad')
+                   and valid_stalled_opening_cue(cue,stall.get('selectionId')))
+        rejection = stall if stalled else startup.get('rejectedLoad') or {}
+        rejected = tuple(request.get('rejectedOpeners') or ())
+        track_id = rejection.get('trackId')
+        selection = rejection.get('selectionId')
+        latest = next((row for row in reversed(self.state['messages']) if row.get('role')=='user'), {})
+        now = self.clock()
+        lookup_deadline = request.get('firstRecordDeadline', 0)
+        grant_recovery = stalled and not request.get('stalledRecoveryGranted')
+        if grant_recovery:
+            # Give the verified, paused opener one extra lookup window. Later
+            # alternates share it, whether or not a Load had already failed.
+            lookup_deadline += STALLED_OPENING_RECOVERY_SECONDS
+        cutoff = min(self.deadline, lookup_deadline, request['expiresAt'])
+        if (not request.get('curatedOpening') or request.get('source') not in ('voice','typed') or not request.get('freshQueue')
+                or not match or match[0]!=request.get('firstRecordSearch') or not track_id or not selection
+                or startup.get('status')!='blocked' or startup.get('id')!=request.get('startupId')
+                or startup.get('playingAt') is not None or startup.get('requestedIds')!=[track_id] or request['orderIds']!=[track_id]
+                or latest.get('id')!=request['id'] or latest.get('source')!=request['source']
+                or len(rejected)>=2 or track_id in rejected
+                or not self.settings.state['discover'] or now>=cutoff):
+            return False
+        excluded = {*rejected, track_id}
+        native_genre = (request.get('openingDiagnostics') or {}).get('shortlistOutcome') == 'native-genre'
+        searches = curated_opening.exclude_rejected_openings(match[1],excluded)
+        if not searches:
+            return False
+
+        with self.session.lock:
+            snapshot = self.session.snapshot()
+            control = snapshot['copilot']
+            order = snapshot['order']
+            if stalled:
+                telemetry = snapshot.get('telemetry') or {}
+                decks = telemetry.get('decks') or ()
+                paused = next((row for row in decks if row.get('deck')==1),{})
+                position = paused.get('position')
+                if (telemetry.get('crossfader')!=cue['crossfader'] or not all(row.get('playing') is False for row in decks)
+                        or paused.get('id')!=track_id or paused.get('beatPosition')!=cue['beat']
+                        or type(position) not in (float,int) or not math.isfinite(position)
+                        or abs(position*1000-cue['positionMs'])>.000001):
+                    return False
+            if (self.playback_request is not request or request['revision']!=self.state['revision']
+                    or snapshot['id']!=request['sessionId'] or snapshot.get('startup')!=startup
+                    or [row['id'] for row in order]!=[track_id]
+                    or (order[0].get('engine') or {}).get('selection_id')!=selection
+                    or (snapshot.get('catalogFolder') or {}).get('id')!=rejection.get('folderId')
+                    or snapshot['phase']!='error' or not playback_requests.idle_decks(snapshot)
+                    or snapshot.get('startedAt') is not None or snapshot.get('transitions') or snapshot.get('queuedUpdate')
+                    or snapshot.get('setPins') or snapshot['setlist'].get('lockedIds')
+                    or not snapshot['setlist'].get('allowReorder')
+                    or snapshot.get('resumeBlocked') or dj_settings.lead(snapshot)!='all'
+                    or control.get('held') or (control.get('command') or {}).get('status')=='pending'
+                    or dj_settings.selection_epoch(snapshot)!=request.get('firstRecordEpoch')):
+                return False
+            if self.session.worker and self.session.worker.is_alive():
+                return True  # The old worker still owns the native connection.
+            try:
+                fresh = self.session.new_set()
+            except (OSError,ValueError,BridgeError):
+                return False
+            authorize = self.general_catalog_authority(fresh)
+            nonce = uuid.uuid4().hex
+
+            def authorize_retry():
+                authorize()
+                if (self.playback_request is not request or request['status']!='choosing'
+                        or request['firstRecordSearch']!=nonce):
+                    raise BridgeError('The replacement opening lookup no longer owns its playback request.')
+                if self.clock()>=cutoff:
+                    raise BridgeError('The replacement opening lookup timed out while checking VirtualDJ.')
+
+            request.update(sessionId=fresh['id'],status='choosing',orderIds=None,firstRecordSearch=nonce,
+                           firstRecordEpoch=dj_settings.selection_epoch(fresh),firstRecordDeadline=cutoff,
+                           rejectedOpeners=[*rejected,track_id],replacesRejected=selection,
+                           replacesStalled=copy.deepcopy(cue) if stalled else None,
+                           message=('The stalled opening is paused. Checking the next verified option.' if stalled
+                                    else 'The opening stream was rejected. Checking the next verified option.'))
+            if grant_recovery:
+                request['stalledRecoveryGranted'] = True
+            request.pop('startupId',None)
+            (request.get('openingDiagnostics') or {}).pop('native',None)
+            self.curated_opening_match=(nonce,searches,match[2])
+            self.session.event(('The opening clock did not advance. Checking the next verified recording.' if stalled
+                                else 'Opening stream rejected before Play. Checking another provider or recording.'),
+                               'queue-skipped',trackId=track_id,
+                               code='native-opener-stalled' if stalled else 'native-stream-rejected')
+            try:
+                self.session.discover_more(None,opening_shortlist=searches,opening_nonce=nonce,
+                                           search_services=True,authorize=authorize_retry,
+                                           **({'native_genre_opening':True} if native_genre else {}),
+                                           **({'exact_native_opening':True} if match[2].native_title else {}))
+            except (OSError,ValueError,BridgeError) as exc:
+                self.curated_opening_match=None
+                self.fail_curated_opening(request['id'],str(exc))
+                return True
+        self.awaiting_catalog=True
+        self.state.update(status='searching',message=request['message'])
+        self.save()
+        return True
+
     def advance_playback(self):
         request=self.playback_request
         if not request or request['status'] not in ('preparing','starting'):return False
         s=self.session.snapshot()
         def fail(message):
+            self.curated_opening_match=None
+            if request.get('curatedOpening'):
+                self.release_typed_opening_turn(request)
             request.update(status='failed',message=message)
             self.state.update(status='error',message=message);self.save();return True
         try:self._external_for(request)
@@ -3847,6 +4509,8 @@ class DJAgent:
         if (request['status']=='starting' and request.get('startupId') and startup.get('id')==request['startupId']
                 and startup.get('requestedIds')==request['orderIds'] and s.get('active') is False
                 and (error:=execution_error(s))):
+            if self.retry_rejected_curated_opening(request,startup):
+                return True
             return fail(error)
         if request['orderIds']!=actual and not _start_confirmed_after_queue_growth(request,s,actual):
             skipped={r['trackId'] for r in startup.get('skipped',[])
@@ -3883,7 +4547,10 @@ class DJAgent:
                     return fail('The pending start did not match the confirmed opening.')
                 if request.get('startupId') and not _current_recording_playing(s,actual):
                     return True
+                self.curated_opening_match=None
                 request.update(status='playing',message=s.get('message','Music is playing.'))
+                if request.get('curatedOpening') and s.get('curatorOpeningGenres'):
+                    self.release_typed_opening_turn(request)
                 self.curation.reconcile(s,request,dj_settings.lead(s))
                 self.state.update(status='playing',message=request['message']);self.save()
             elif not s.get('active') and s.get('phase') not in ('loading','preparing'):
@@ -3976,11 +4643,14 @@ class DJAgent:
         # edits still cancel the pending start and never inherit its permission.
         selection=s.get('preparationSelection') or {}
         actual=[t['id'] for t in s.get('order',[])]
+        timed_plan=bool(s.get('entryCadence') and (s.get('executionPlan') or {}).get('applied'))
+        skip_codes=('limited-decoded-audio','recording-unavailable','native-stream-rejected') if timed_plan else (
+            'limited-decoded-audio','recording-unavailable')
         if (p['stage']=='wait-analysis' and not s.get('active') and s.get('analysis')
                 and selection.get('fromIds')==p['ids'] and selection.get('orderIds')==actual
                 and len(actual)>=2 and actual==[i for i in p['ids'] if i in actual]
                 and {r.get('trackId') for r in selection.get('skipped',[])}==set(p['ids'])-set(actual)
-                and all(r.get('code') in ('limited-decoded-audio','recording-unavailable') for r in selection.get('skipped',[]))):
+                and all(r.get('code') in skip_codes for r in selection.get('skipped',[]))):
             if self.playback_request and self.playback_request.get('orderIds')==p['ids']:
                 self.playback_request['orderIds']=actual
             p['ids']=actual
@@ -4000,6 +4670,7 @@ class DJAgent:
             external=self._external_for(p)
             if s.get('phase')=='error' and not p.pop('initialError',False):raise ValueError(s.get('message','Queue preparation stopped.'))
             stage=p['stage']
+            if stage=='wait-analysis' and timed_plan:stage='wait-apply'
             if stage=='analyze':
                 self.session.prepare_analysis();p['stage']='wait-analysis'
                 self.state['message']=f'{len(p["ids"])} tracks queued. Checking their audio and mix points.'

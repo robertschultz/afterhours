@@ -9,7 +9,7 @@ import threading
 import time
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
-from hyphy_engine import ai_mix
+from hyphy_engine import ai_mix, playback_requests
 
 MODEL='gpt-live-1.1'
 SECONDS=1800
@@ -165,13 +165,14 @@ No camera or direct music audio is supplied.'''
             if self.cancel_connect:
                 self.end(sid)
                 raise ValueError('Voice connection was cancelled.')
-            self.agent.enable(True,max_seconds,decisions)
+            self.agent.enable(True,max_seconds,decisions,talk=True)
             self.timer=threading.Timer(max_seconds,self.end,args=(sid,));self.timer.daemon=True;self.timer.start()
             if client_lease:
                 self.lease_deadline=time.monotonic()+CLIENT_LEASE_SECONDS
                 self.schedule_lease(sid,CLIENT_LEASE_SECONDS)
         return {'session':{'id':sid},'transport':{'type':'webrtc','sdp':answer},'expiresAt':self.state['expiresAt'],
                 'startedAt':self.state['startedAt'],'maxSeconds':max_seconds,
+                'musicStyles':sorted(playback_requests.SIMPLE_STYLES),
                 **({'clientLeaseSeconds':CLIENT_LEASE_SECONDS} if client_lease else {})}
 
     def schedule_lease(self,sid,delay):

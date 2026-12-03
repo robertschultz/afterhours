@@ -1,11 +1,12 @@
 """Durable queue recovery with native transport and provider calls forbidden."""
 import copy,json,stat,tempfile,threading,unittest
+import sys
 from pathlib import Path
 from unittest.mock import patch
 from hyphy_engine.catalog_browser import CatalogBrowser, context
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.library_actions import library_action
-from hyphy_engine.session_recovery import AUDIT_HISTORY_ROWS, MAX_BYTES, VERSION, SessionRecovery, recovery_state
+from hyphy_engine.session_recovery import AUDIT_HISTORY_ROWS, MAX_BYTES, VERSION, SessionRecovery, recovery_state, restore_explicit_set
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession
 
@@ -19,14 +20,222 @@ def session():
 
 
 class RecoveryTests(unittest.TestCase):
-    def long_session(self, index=24, size=28, extras=4):
+    def test_no_automatic_queue_recovery_still_restores_native_opening_hold(self):
+        from hyphy_engine import server
+
+        class BeforeHTTP(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            recovery=SessionRecovery(root/'native-set.json')
+            recovery.arm_solo_opening()
+            recovery.path.write_text('This automatic queue file must not be read.')
+            target=DJSession(threading.Lock(),
+                             client_factory=lambda *a,**k:self.fail('Startup must not touch native playback.'))
+            self.addCleanup(target.crate.close)
+            with (patch.object(sys,'argv',['engine','--no-recovery']),patch.object(server,'RUNTIME',root),
+                  patch.object(server,'DJ_SESSION',target),
+                  patch.object(server.DJ_AGENT,'restore_settings',side_effect=BeforeHTTP),
+                  patch.object(SessionRecovery,'restore',side_effect=AssertionError('Automatic recovery is disabled.'))):
+                with self.assertRaises(BeforeHTTP):
+                    server.main()
+            self.assertTrue(target.state['cleanupPending']['soloOpening'])
+            self.assertIsNone(target.state['startup'])
+            self.assertIsNotNone(target.solo_opening_recovery)
+
+    def test_solo_projection_cannot_reappear_through_the_saved_queue(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source=session()
+            self.addCleanup(source.crate.close)
+            source.update(resumeBlocked=True,cleanupPending={'soloOpening':True,'unknown':True})
+            recovery=SessionRecovery(Path(directory)/'native-set.json')
+            recovery.save(source)
+            row=json.loads(recovery.path.read_bytes())
+            self.assertTrue(row['session']['cleanupPending']['soloOpening'])
+            target=DJSession(threading.Lock(),
+                             client_factory=lambda *a,**k:self.fail('Restore must not touch native playback.'))
+            self.addCleanup(target.crate.close)
+            self.assertTrue(recovery.restore(target)['restored'])
+            self.assertTrue(target.state['resumeBlocked'])
+            self.assertEqual(target.state['cleanupPending'],{'ramps':[],'unknown':True})
+
+    def single_opening(self):
+        source = session()
+        self.addCleanup(source.crate.close)
+        track = source.state['order'][0]
+        source.update(candidates=[track], order=[track], index=0, phase='stopped',
+                      setlist={'allowReorder': False, 'lockedIds': [track['id']], 'sourceById': {track['id']: 'planner'}},
+                      analysis={'cueVersion': 'old'}, aiReview={'appliedToPlayback': True}, resumeBlocked=True,
+                      cleanupPending={'unknown': True}, telemetry={'decks': [{'playing': True}]})
+        source.availability.record(track['id'], 'native-stream-rejected', 'Previous provider stream failure.')
+        return source, track
+
+    def assert_catalog_only_opening(self, state, track):
+        self.assertEqual(state['recoveryRemainder'], [{key: track[key] for key in ('id', 'title', 'artist')}])
+        self.assertEqual([row['id'] for row in state['candidates']], [track['id']])
+        self.assertEqual(state['setlist'], {'allowReorder': False, 'lockedIds': [], 'sourceById': {}})
+        self.assertEqual(state['order'], [])
+        self.assertEqual(state['index'], -1)
+        self.assertFalse(state['active'])
+        self.assertTrue(state['resumeBlocked'])
+        self.assertIsNone(state['telemetry'])
+        self.assertIsNone(state['analysis'])
+        self.assertIsNone(state['aiReview'])
+        self.assertIsNone(state['executionPlan'])
+
+    def test_single_record_checkpoint_remains_catalog_only_across_two_restarts(self):
+        source, track = self.single_opening()
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionRecovery(Path(directory) / 'queue.json')
+            for current in range(2):
+                target = session()
+                self.addCleanup(target.crate.close)
+                # Automatic checkpoint start takes exactly this path.
+                store.save(source)
+                receipt = store.restore(target)
+                self.assertTrue(receipt['restored'], current)
+                self.assertEqual(receipt['status'], 'catalog-only')
+                self.assertEqual(receipt['remainingInCatalog'], 1)
+                self.assertFalse(receipt['autoplay'])
+                self.assert_catalog_only_opening(target.snapshot(), track)
+                self.assertEqual(target.availability.snapshot(), source.availability.snapshot())
+                source = target
+
+    def test_explicit_single_record_snapshot_or_archive_restores_without_transport(self):
+        source, track = self.single_opening()
+        saved = recovery_state(source)
+        # An archive includes the selected record; the catalog is authoritative for its metadata.
+        saved['order'][0]['title'] = 'Stale display name'
+        for restore in (saved, {'final': saved}):
+            with self.subTest(wrapped='final' in restore):
+                target = session()
+                self.addCleanup(target.crate.close)
+                self.assert_catalog_only_opening(restore_explicit_set(target, restore), track)
+                self.assertEqual(target.availability.snapshot(), source.availability.snapshot())
+
+    def test_explicit_single_record_missing_from_catalog_leaves_session_unchanged(self):
+        source, _ = self.single_opening()
+        saved = recovery_state(source)
+        saved['order'][0]['id'] = 'virtualdj:' + identity('different')
+        target = session()
+        self.addCleanup(target.crate.close)
+        before = target.snapshot()
+        with self.assertRaisesRegex(ValueError, 'missing from the catalog'):
+            restore_explicit_set(target, saved)
+        self.assertEqual(target.snapshot(), before)
+
+    def test_explicit_restore_keeps_exact_order_when_saved_cues_are_stale(self):
+        source, target = session(), session()
+        self.addCleanup(source.crate.close)
+        self.addCleanup(target.crate.close)
+        source.update(order=list(reversed(source.state['order'])), analysis={'cueVersion':'old'})
+        saved = source.snapshot()
+
+        result = restore_explicit_set(target, {'final':saved})
+
+        self.assertEqual(result['order'], saved['order'])
+        self.assertEqual(result['phase'], 'stopped')
+        self.assertIsNone(result['analysis'])
+        self.assertIsNone(result['executionPlan'])
+        self.assertIn('analysis needs refreshing', result['message'])
+        self.assertEqual(saved['analysis'], {'cueVersion':'old'})
+
+    def test_explicit_paused_long_snapshot_restores_exact_tail_and_played_history(self):
+        source = self.long_session(index=8, size=13, extras=43, rolling=True)
+        self.addCleanup(source.crate.close)
+        original = source.state['order']
+        prior = {key: source.state['candidates'][-1][key] for key in ('id','title','artist')}
+        source.update(active=False, phase='stopped', telemetry=None, recoveryHistory=[prior], mixStyle='phrase',
+                      analysis={'cueVersion':'old'}, aiReview={'appliedToPlayback':True},
+                      setlist={'allowReorder':False, 'lockedIds':[original[1]['id'],original[9]['id']],
+                               'sourceById':{track['id']:'operator' for track in original}},
+                      tempoTargets=[{'trackId':original[i]['id'], 'bpm':125} for i in (2,9)])
+        saved = source.snapshot()
+        self.assertEqual(len(saved['candidates']),56)
+        for payload in (saved, {'final':saved}):
+            with self.subTest(wrapped='final' in payload):
+                target = session()
+                self.addCleanup(target.crate.close)
+                result = restore_explicit_set(target,payload)
+                self.assertEqual(result['order'],original[8:])
+                self.assertEqual([row['id'] for row in result['recoveryHistory']],
+                                 [prior['id']] + [track['id'] for track in original[:8]])
+                self.assertEqual(result['setlist']['lockedIds'],[original[9]['id']])
+                self.assertEqual(set(result['setlist']['sourceById']),{track['id'] for track in original[8:]})
+                self.assertEqual(result['tempoTargets'],[{'trackId':original[9]['id'],'bpm':125}])
+                self.assertEqual(len(result['candidates']),48)
+                self.assertFalse({track['id'] for track in original[:8]} &
+                                 {track['id'] for track in result['candidates']})
+                self.assertEqual(result['index'],-1)
+                self.assertEqual(result['phase'],'stopped')
+                self.assertFalse(result['active'])
+                for field in ('analysis','aiReview','executionPlan','telemetry'):
+                    self.assertIsNone(result[field])
+                self.assertIn('remaining 5 records',result['message'])
+        self.assertEqual(saved['setlist']['lockedIds'],[original[1]['id'],original[9]['id']])
+
+    def test_explicit_paused_long_snapshot_rejects_ambiguous_or_invalid_boundary(self):
+        source = self.long_session(index=5, size=15)
+        target = session()
+        self.addCleanup(source.crate.close)
+        self.addCleanup(target.crate.close)
+        source.update(active=False, phase='stopped', telemetry=None)
+        valid = source.snapshot()
+        before = target.snapshot()
+        for change in ({'index':None}, {'index':True}, {'index':-1}, {'index':0}, {'index':2}, {'index':15},
+                       {'active':None}, {'active':True}, {'phase':None}, {'phase':'playing'}):
+            with self.subTest(change=change):
+                with self.assertRaisesRegex(ValueError,'boundary'):
+                    restore_explicit_set(target,{**valid,**change})
+                self.assertEqual(target.snapshot(),before)
+        forged = copy.deepcopy(valid)
+        forged['candidates'][0]['engine']['selection_id'] = identity('unrelated')
+        with self.assertRaisesRegex(ValueError,'identity'):
+            restore_explicit_set(target,forged)
+        self.assertEqual(target.snapshot(),before)
+
+    def test_explicit_completed_long_snapshot_does_not_recover_last_played_record(self):
+        source = self.long_session(index=12, size=13, extras=0)
+        target = session()
+        self.addCleanup(source.crate.close)
+        self.addCleanup(target.crate.close)
+        source.update(active=False, phase='completed', telemetry=None)
+        before = target.snapshot()
+        with self.assertRaisesRegex(ValueError,'confirmed stopped boundary'):
+            restore_explicit_set(target,source.snapshot())
+        self.assertEqual(target.snapshot(),before)
+
+    def test_explicit_paused_long_snapshot_retains_one_final_record_in_catalog(self):
+        source = self.long_session(index=12, size=13, extras=0)
+        target = session()
+        self.addCleanup(source.crate.close)
+        self.addCleanup(target.crate.close)
+        source.update(active=False, phase='stopped', telemetry=None)
+        # Use the same input for the raw runtime and durable-window paths.
+        for saved in (source.snapshot(), recovery_state(source)):
+            with self.subTest(compacted='recoveryWindow' in saved):
+                result = restore_explicit_set(target,{'final':saved})
+                tail = source.state['order'][-1]
+                self.assertEqual(result['order'],[])
+                self.assertEqual(result['recoveryRemainder'],[{key:tail[key] for key in ('id','title','artist')}])
+                self.assertEqual(len(result['recoveryHistory']),12)
+                self.assertIn(tail['id'],[track['id'] for track in result['candidates']])
+                self.assertFalse(result['active'])
+                self.assertEqual(result['index'],-1)
+                self.assertIsNone(result['telemetry'])
+                self.assertIsNone(result['executionPlan'])
+                self.assertIn('final remaining',result['message'])
+
+    def long_session(self, index=24, size=28, extras=4, rolling=False):
         source = session()
         tracks = [{'id':'virtualdj:'+identity('long-'+str(i)), 'title':f'House record {i}',
                    'artist':'Fixture', 'bpm':125,
                    'engine':{'selection_id':identity('long-'+str(i)), 'folder_id':identity('long-folder')}}
                   for i in range(size+extras)]
         source.update(candidates=tracks, order=tracks[:size], active=True, phase='playing', index=index,
-                      telemetry={'decks':[{'playing':True}]}, executionPlan={'applied':True})
+                      telemetry={'decks':[{'playing':True}]}, executionPlan={'applied':True},
+                      rollingQueue={'status':'playing'} if rolling else None)
         return source
 
     def legacy_window(self, source):

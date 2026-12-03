@@ -4,6 +4,7 @@ from unittest.mock import Mock,patch
 from hyphy_engine.background_analysis import BackgroundAnalysis,MailboxClient,AnalysisCancelled,SpareLoadIdentityUnconfirmed,SpareStreamRejected,guard_deck,guard_isolation,allowed
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.playback import PlaybackReadTimeout
+from hyphy_engine.preparation_pool import PreparationPool
 from hyphy_engine.vdj_catalog import identity
 from hyphy_engine.vdj_session import DJSession
 
@@ -24,6 +25,49 @@ class Peer:
 
 class BackgroundTests(unittest.TestCase):
     def job(self):return BackgroundAnalysis(DJSession(threading.Lock()),'revision',[{'id':'test','title':'Test'}])
+    def test_pool_suspends_both_child_budgets_and_restarts_with_the_next_slice(self):
+        now = [100.]
+        with patch('hyphy_engine.background_analysis.time.monotonic',side_effect=lambda:now[0]):
+            session = DJSession(threading.Lock())
+            self.addCleanup(session.crate.close)
+            pool = PreparationPool(session,'revision',[])
+            jobs = [BackgroundAnalysis(session,'revision',[{'id':f'test-{deck}'}],deck=deck) for deck in (3,4)]
+            for job in jobs:
+                job.thread = Mock()
+                job.loaded = identity(job.tracks[0]['id'])
+            pool.jobs = jobs
+            session.background_job = pool
+            client = Mock()
+
+            # Both children begin with full service. A native handoff takes
+            # a long wall-clock gap without using their analysis budget.
+            pool.step(client,24)
+            pool.step(client,24)
+            now[0] = 102
+            pool.step(client,11.99)
+            now[0] = 124
+            self.assertTrue(pool.suspended)
+            self.assertEqual([job.clock() for job in jobs],[2,2])
+            self.assertTrue(all(job.suspended for job in jobs))
+
+            pool.step(client,12)
+            pool.step(client,12)
+            self.assertFalse(pool.suspended)
+            self.assertTrue(all(not job.suspended for job in jobs))
+            now[0] = 128
+            self.assertEqual([job.clock() for job in jobs],[6,6])
+
+            # A direct transport cutoff can occur without another low-slack
+            # pool service call. The hard wall-clock guard still runs.
+            session.suspend_background_preparation()
+            now[0] = 140
+            self.assertEqual([job.clock() for job in jobs],[6,6])
+            now[0] = 1001
+            for job in jobs:
+                with self.assertRaisesRegex(BridgeError,'exceeded its time limit'):
+                    job.check()
+            self.assertEqual(client.mock_calls,[])
+
     def test_two_deck_alias_and_in_use_deck_send_nothing(self):
         for values in ({'get_decks':2,'deck 3 get_deck':1},{'deck 3 loaded':True},{'deck 3 play':True},{'deck 3 effect_active 1':True}):
             peer=Peer();peer.values.update(values);job=self.job();job.start(peer)
@@ -34,6 +78,33 @@ class BackgroundTests(unittest.TestCase):
         job.close(peer);self.assertFalse(job.owned)
         self.assertTrue(all('deck 3' in c and 'deck 1' not in c and 'deck 2' not in c for c in peer.commands))
         self.assertFalse(peer.values['deck 3 loaded']);self.assertEqual(peer.values['deck 3 volume'],1)
+
+    def test_playlist_stream_retry_needs_the_unchanged_spare_baseline(self):
+        for changed in (None,'deck 3 volume','deck 3 pfl','deck 3 get_effect_name 1','deck 3 loaded'):
+            with self.subTest(changed=changed):
+                peer,job = Peer(),self.job()
+                self.addCleanup(job.session.crate.close)
+                job.playlist_retry_baseline = {'volume':1.,'pfl':False,'effect':'Flanger'}
+                if changed:
+                    peer.values[changed] = .5 if changed.endswith('volume') else 'Echo' if changed.endswith('name 1') else True
+
+                def dispatch_claim(client,deck,action,*,dispatch):
+                    self.assertIs(client,peer)
+                    self.assertEqual(deck,3)
+                    return dispatch(action),True
+
+                with patch('hyphy_engine.background_analysis.dispatch_empty_spare',side_effect=dispatch_claim) as claim:
+                    if changed:
+                        with self.assertRaises(BridgeError):
+                            job.acquire(peer)
+                        claim.assert_not_called()
+                        self.assertEqual(peer.commands,[])
+                        self.assertFalse(job.owned)
+                    else:
+                        job.acquire(peer)
+                        claim.assert_called_once()
+                        self.assertTrue(job.owned)
+                        self.assertEqual(peer.commands,['deck 3 volume 0% & deck 3 pfl off'])
     def test_cold_start_empty_spare_slot_initializes_inactive_analyzer(self):
         from hyphy_engine.audio_analysis import PLUGIN
         peer=Peer();peer.values['deck 3 get_effect_name 1']='';job=self.job()
@@ -58,7 +129,7 @@ class BackgroundTests(unittest.TestCase):
             def __init__(self, takeover):
                 super().__init__()
                 self.takeover=takeover
-                self.receipt=0
+                self.receipt=None
                 self.foreign_controls={'deck 3 loaded':True,'deck 3 get_filepath':'operator recording',
                     'deck 3 volume':.71,'deck 3 pfl':True,'deck 3 get_effect_name 1':'Filter'}
                 if takeover=='effect':
@@ -66,11 +137,16 @@ class BackgroundTests(unittest.TestCase):
 
             def query(self,script,kind=None):
                 if script==f"get_var '{marker}'":
+                    if self.receipt is None:
+                        raise PlaybackReadTimeout('An unset marker has no response')
                     return self.receipt
                 return super().query(script,kind)
 
             def send(self,script):
-                applied = 4 if self.receipt in (2,3) else 2
+                if script.startswith(f"set_var '{marker}' "):
+                    self.receipt = int(script.rsplit(' ', 1)[1])
+                    return
+                applied = self.receipt + 1
                 reject = f"set_var '{marker}' {applied+1}"
                 prefix = f"deck 3 play ? ( {reject} ) : deck 3 loaded ? ( {reject} ) : ( "
                 suffix = f" & set_var '{marker}' {applied} )"
@@ -170,6 +246,97 @@ class BackgroundTests(unittest.TestCase):
         job.step(peer,40)
         self.assertIsInstance(second.get_nowait(),BridgeError)
         self.assertEqual(peer.commands,[seek])
+
+    def test_optional_cue_mailbox_preserves_ordinary_runway_after_queueing(self):
+        from contextlib import contextmanager
+        from hyphy_engine.background_analysis import OptionalCueBudgetReached
+
+        now = 20.0
+        peer = Peer()
+        job = self.job()
+        job.acquire(peer)
+        peer.commands.clear()
+        job.thread = Mock()
+        job.loaded = identity('test')
+        sought = 'deck 3 goto 25%'
+        deadlines = []
+
+        @contextmanager
+        def budget(cutoff):
+            deadlines.append(cutoff)
+            yield
+
+        peer.native_deadline = budget
+        with patch('hyphy_engine.background_analysis.time.monotonic', side_effect=lambda:now):
+            job.clock(suspended=False,seconds_available=19)
+            self.assertIsNone(job.begin_midtrack_cues())
+            job.clock(suspended=False,seconds_available=21)
+            cue_budget = job.begin_midtrack_cues()
+            self.assertEqual(job.guard_optional_cue(cue_budget),24)
+            positive = queue.Queue()
+            job.pending.put(('send',sought,None,positive,cue_budget))
+            job.step(peer,21)
+            self.assertIsNone(positive.get_nowait())
+            self.assertEqual(deadlines,[24])
+
+            shrinking = queue.Queue()
+            job.pending.put(('send',sought,None,shrinking,cue_budget))
+            now = 21.0
+            job.step(peer,15)
+            self.assertIsInstance(shrinking.get_nowait(),OptionalCueBudgetReached)
+            self.assertEqual(peer.commands,[sought])
+
+            resumed = queue.Queue()
+            job.pending.put(('query','get_decks',None,resumed,cue_budget))
+            now = 22.0
+            job.step(peer,40)
+            self.assertIsInstance(resumed.get_nowait(),OptionalCueBudgetReached)
+
+            replacement = job.begin_midtrack_cues()
+            self.assertEqual(job.guard_optional_cue(replacement),26)
+            with self.assertRaises(OptionalCueBudgetReached):
+                job.guard_optional_cue(cue_budget)
+            expired = queue.Queue()
+            job.pending.put(('query','get_decks',None,expired,replacement))
+            now = 26.0
+            job.step(peer,40)
+            self.assertIsInstance(expired.get_nowait(),OptionalCueBudgetReached)
+            self.assertEqual(deadlines,[24])
+
+    def test_optional_cue_mailbox_distinguishes_guard_reads_from_dispatch_errors(self):
+        from contextlib import nullcontext
+        from hyphy_engine.background_analysis import OptionalCueReadUnavailable
+
+        peer = Peer()
+        job = self.job()
+        job.acquire(peer)
+        job.loaded = identity('test')
+        peer.native_deadline = lambda cutoff: nullcontext()
+        job.clock(suspended=False,seconds_available=40)
+        cue_budget = job.begin_midtrack_cues()
+        seek = 'deck 3 goto 25%'
+        read = peer.query
+
+        for getter in ('deck 3 play', 'deck 3 get_filepath'):
+            with self.subTest(getter=getter):
+                def timeout(script, kind=None):
+                    if script == getter:
+                        raise PlaybackReadTimeout('Missing read')
+                    return read(script,kind)
+
+                with (patch.object(peer,'query',side_effect=timeout),
+                      patch.object(peer,'send') as send,
+                      self.assertRaises(OptionalCueReadUnavailable)):
+                    job.service_optional_cue(peer,'send',seek,None,cue_budget)
+                send.assert_not_called()
+
+        with (patch.object(peer,'send',side_effect=PlaybackReadTimeout('Dispatch error')) as send,
+              self.assertRaisesRegex(PlaybackReadTimeout,'Dispatch error')):
+            job.service_optional_cue(peer,'send',seek,None,cue_budget)
+        send.assert_called_once_with(seek)
+        peer.values['deck 3 get_filepath'] = 'changed'
+        with self.assertRaisesRegex(BridgeError,'recording changed'):
+            job.service_optional_cue(peer,'send',seek,None,cue_budget)
 
     def test_provisional_spare_authority_is_checked_after_native_read_before_write(self):
         peer=Peer();job=self.job();job.acquire(peer);job.thread=Mock();peer.commands.clear()

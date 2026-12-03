@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import Mock, patch
 from hyphy_engine.background_analysis import BackgroundAnalysis
 from hyphy_engine.catalog import locator_digest, recording_id
-from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.dj_bridge import BridgeDeadlineReached, BridgeError
+from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.preparation_pool import PreparationPool
 from hyphy_engine.vdj_discovery import CatalogSearch, timed_catalog_scope
 from hyphy_engine.vdj_session import DJSession, NativeStreamRejected, TrackMetadataChanged
@@ -16,6 +17,48 @@ from hyphy_engine import cue_planner
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_portable_exact_catalog_lead_requires_evidence_for_a_named_edition(self):
+        session = DJSession(threading.Lock())
+        job = CatalogSearch(session,['Make Me Feel'],'','',40,300)
+        base = {'title':'Make Me Feel','artist':'John Summit'}
+        job.set_rolling_seed('John Summit','Make Me Feel',exact_credits=True,strict_edition=True)
+        self.assertTrue(job.matches_rolling_seed(base))
+        self.assertTrue(job.matches_rolling_seed({**base,'remix':'Original Mix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'remix':'Extended Mix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'remix':'Unrelated VIP Remix'}))
+
+        job.set_rolling_seed('John Summit','Make Me Feel (Extended Mix)',exact_credits=True,strict_edition=True)
+        self.assertTrue(job.matches_rolling_seed({**base,'remix':'Extended Mix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'remix':'Unrelated VIP Remix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)','remix':'Original Mix'}))
+        self.assertTrue(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)','remix':'Extended Mix'}))
+        job.set_rolling_seed('John Summit','Make Me Feel',version='Extended Mix',exact_credits=True,strict_edition=True)
+        self.assertTrue(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)'}))
+        self.assertTrue(job.matches_rolling_seed({**base,'title':'Make Me Feel [Extended Mix]','remix':'Extended Mix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'title':'Make Me Feel (Extended Mix)','remix':'Unrelated VIP Remix'}))
+        self.assertFalse(job.matches_rolling_seed({**base,'artist':'Different Artist','remix':'Extended Mix'}))
+
+    def test_ordinary_related_prefetch_continues_after_row_timeout_but_yields_at_deadline(self):
+        session = DJSession(threading.Lock())
+        job = CatalogSearch(session, ['Related Artist'], '', '', 110, 130)
+        job.related_prefetch = True
+        job.phase = 'read'
+        client = Mock()
+        with (patch.object(session.catalog,'folder',return_value={'id':'folder'}),
+              patch.object(session.catalog,'selected',side_effect=[
+                  PlaybackReadTimeout('No OSC response'), BridgeDeadlineReached('Slice ended'),
+              ]),
+              patch.object(session.catalog,'advance') as advance):
+            job.step(client)
+            advance.assert_called_once_with(client,1,send=session.send)
+            self.assertFalse(job.done)
+            self.assertEqual(job.examined,1)
+            with self.assertRaises(BridgeDeadlineReached):
+                job.step(client)
+            advance.assert_called_once()
+            self.assertEqual(job.examined,1)
+        self.assertFalse(job.seen)
+
     def test_hyphy_curator_search_only_keeps_the_matching_native_recording(self):
         session = DJSession(threading.Lock())
         now = [0.0]
@@ -217,6 +260,27 @@ class QueueRevisionTests(unittest.TestCase):
         self.assertEqual(s.state['index'],1)
         self.assertIsNone(s.state['queuedUpdate'])
         send.assert_not_called()
+
+    def test_ordinary_rolling_skips_only_the_exact_rejected_automatic_stream(self):
+        s,original,_ = self.changed_preload()
+        s.update(entryCadence=None, rollingQueue={'status':'ready'})
+        s.state['telemetry']['decks'][0].update(loaded=False,id=None)
+        with (patch('hyphy_engine.cue_planner.verify_receipts'), patch.object(s,'send') as send,
+              patch.object(s.availability,'record') as record):
+            order,plan=s.substitute_rejected_preload(2)
+        self.assertEqual([row['id'] for row in order],['0','1','3'])
+        self.assertEqual(plan['selections'][:2],original['selections'][:2])
+        self.assertEqual(record.call_args.args[:2],('2','native-stream-rejected'))
+        send.assert_not_called()
+
+    def test_ordinary_rolling_does_not_skip_a_rejected_stream_after_deck_change(self):
+        s,_,_ = self.changed_preload()
+        s.update(entryCadence=None, rollingQueue={'status':'ready'})
+        s.state['telemetry']['decks'][0].update(loaded=True,id='another')
+        with self.assertRaises(NativeStreamRejected):
+            s.substitute_rejected_preload(2)
+        self.assertIsNone(s.availability.blocked('2'))
+        self.assertEqual(len(s.state['order']),4)
 
     def test_rejected_preload_keeps_operator_queue_intact(self):
         s,_ = self.prepared()

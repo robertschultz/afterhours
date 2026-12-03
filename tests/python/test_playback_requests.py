@@ -69,6 +69,18 @@ class PlaybackSession(ScenarioSession):
 
 
 class PlaybackRequestTests(unittest.TestCase):
+    def test_fresh_spoken_set_admission_handles_conversational_lead_ins(self):
+        paused = {'active':False,'phase':'stopped'}
+        request = 'Hey, can you play a funky house set for me'
+        self.assertEqual(intent(request),'select-and-start')
+        self.assertTrue(fresh_voice_request(request,paused))
+        self.assertTrue(fresh_voice_request(request.replace(',',''),paused))
+        self.assertEqual(opening_selector(request),{'kind':'genre','value':'funky house'})
+        self.assertFalse(fresh_voice_request(request,{'active':True,'phase':'playing'}))
+        self.assertEqual(intent('Actually, can you start another set?'),'fresh-start')
+        self.assertEqual(intent('Hey, Dot, can you stop?'),'stop')
+        self.assertFalse(fresh_voice_request('Hey, can you play a funky house set later?',paused))
+
     def test_simple_decade_requests_preserve_exact_dates_and_scope(self):
         for text, expected_year, expected_genre in (
             ('Play 90s music', 1990, None),
@@ -330,7 +342,7 @@ class PlaybackRequestTests(unittest.TestCase):
             clear.assert_not_called()
         request = state['playbackRequest']
         self.assertEqual((request['id'], request['status']), ('fresh-after-takeover','failed'))
-        self.assertEqual(request['message'], 'The booth is in manual mode. Turn on automatic selection and mixing before starting a new set.')
+        self.assertEqual(request['message'], 'A curated opening is unavailable. The booth is still in manual mode.')
         self.assertEqual(duplicates['messages'], state['messages'])
         agent.tick(force=True)
         self.assertEqual(agent.snapshot()['playbackRequest'], request)
@@ -975,6 +987,24 @@ class PlaybackRequestTests(unittest.TestCase):
                     else:a.advance_playback()
                     failed='cancelled' if held else 'failed'
                     self.assertEqual(a.playback_request['status'],'playing' if owned else failed)
+                    s.start.assert_called_once()
+                    e.assert_not_called()
+
+    def test_unverified_solo_play_is_a_distinct_outcome_for_only_the_owning_request(self):
+        for opening_status, expected in (('playback-held','manual'),('playback-unconfirmed','unconfirmed')):
+            for same_request in (True,False):
+                with self.subTest(opening_status=opening_status,same_request=same_request):
+                    s,a,e=self.make()
+                    s.start=Mock(side_effect=lambda **_:s.update(active=True,phase='loading'))
+                    a.message('start playing',message_id='pending')
+                    startup={'id':a.playback_request['startupId'] if same_request else 'another-worker',
+                             'requestedIds':['a','b','c'],'openingId':'a','status':opening_status}
+                    s.update(startup=startup,active=False,phase='takeover',message='Opening clock unverified.',
+                             telemetry={'decks':[{'playing':True,'id':'a'}]})
+                    a.settle_interrupted_start(s.snapshot())
+                    self.assertEqual(a.playback_request['status'],expected if same_request else 'cancelled')
+                    self.assertEqual(a.state['status'],'held')
+                    self.assertEqual(a.playback_request['message'],'Opening clock unverified.')
                     s.start.assert_called_once()
                     e.assert_not_called()
 

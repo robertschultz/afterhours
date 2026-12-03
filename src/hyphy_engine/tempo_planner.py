@@ -33,6 +33,20 @@ class FlatTempoChanged(BridgeError):
         super().__init__('Tempo changed outside the prepared route. Take over or prepare again.')
 
 
+def ramp_seconds(row, beats, *, start_delay=0):
+    """Estimate elapsed seconds over an entry tempo and a linear per-beat ramp."""
+    entry_tempo, exit_tempo = row['fromBpm'], row['toBpm']
+    duration = row['durationBeats']
+    if not duration or entry_tempo == exit_tempo:
+        return beats * 60 / entry_tempo
+    before = min(beats,row['startOffsetBeats']+start_delay)
+    during = min(beats-before,duration)
+    slope = (exit_tempo-entry_tempo) / duration
+    elapsed = before * 60 / entry_tempo
+    elapsed += 60 / slope * math.log1p(slope*during/entry_tempo)
+    return elapsed + (beats-before-during) * 60 / exit_tempo
+
+
 def ramp_start_bar(start, beat):
     delay = beat - start
     if delay > MAX_LATE_START_BEATS:
@@ -54,6 +68,42 @@ def finite(value, low, high):
     if type(value) not in (int,float) or not math.isfinite(value) or not low <= value <= high:
         raise ValueError('Invalid tempo plan value.')
     return float(value)
+
+def required_ramp_beats(change):
+    # Allow floating-point noise at an exact bar boundary.
+    return math.ceil((abs(change)-1e-6)/(BPM_PER_BEAT*4))*4 if abs(change)>.02 else 0
+
+def protected_handoff_tempo(state, order=None):
+    """Tempo and pitch limit the exact applied route promises to a new recording."""
+    recorded = state.get('order') or ()
+    index = state.get('index')
+    # A single-recording opener ranks with its separate startup tempo witness.
+    if (len(recorded) < 2 or not state.get('entryCadence') or state.get('active') is not True or type(index) is not int
+            or not 0 <= index < len(recorded) <= index + 2):
+        return None
+    if order is not None and order is not recorded and tuple(row['id'] for row in order) != tuple(
+            row['id'] for row in recorded):
+        return None  # A staged or reordered tail has no applied departure yet.
+    if 'protectedHandoffTempo' in state:
+        return state['protectedHandoffTempo']
+    plan = state.get('executionPlan') or {}
+    rows = plan.get('tempoSchedule') or ()
+    if (plan.get('applied') is not True or len(rows) != len(recorded)
+            or tuple(plan.get('orderIds') or ()) != tuple(track['id'] for track in recorded)):
+        return None
+    tail = rows[-1]
+    limit = state.get('maxTempoShift',8)
+    if tail.get('trackId') != recorded[-1]['id'] or tail.get('maxPitchPercent') != limit:
+        return None
+    try:
+        return finite(tail.get('toBpm'),40,300), finite(limit,0,8)
+    except ValueError:
+        return None
+
+def native_recording_tempo_window(target, max_pitch):
+    """Invert the deck's pitch rule: native BPM × (1 + pitch) = handoff BPM."""
+    shift = max_pitch / 100
+    return max(40,(target-1e-6)/(1 + shift)), min(300,(target+1e-6)/(1 - shift))
 
 def _requests(order, targets):
     if targets is None:
@@ -126,7 +176,7 @@ def schedule(order, cues, transitions, opening=None, limit=8, targets=None, froz
         # Native BPM readings are floats. Rounding a target to six decimals
         # can put an exact bar-length ramp a fraction of a micro-BPM above
         # its boundary; do not invent another four beats for that noise.
-        ramp_beats=math.ceil((abs(change)-1e-6)/(BPM_PER_BEAT*4))*4 if abs(change)>.02 else 0
+        ramp_beats=required_ramp_beats(change)
         if ramp_beats==0:target=bpm
         if ramp_beats>beats:raise ValueError('Tempo ramp exceeds the available measured body.')
         rows.append({'trackId':track['id'],'fromBpm':round(bpm,6),'toBpm':target,
@@ -186,12 +236,14 @@ class TempoRamp(PlaybackAutomation):
         self.q=q;self.send=send;self.event=event;self.running=False;self.done=False
         self.row=None;self.samples=[];self.reserved_exit=None;self.reserved_owner=None
         self.observed_flat=False;self.original_target=None
+        self.opening_refinements=0;self.opening_successor_committed=False
     def arm(self,track,deck,row,entry):
         self.track=track;self.deck=deck;self.row=dict(row);self.entry=entry
         self.running=False;self.done=not row['durationBeats'];self.samples=[]
         self.reserved_exit=None;self.reserved_owner=None
         self.observed_flat=False
         self.original_target=row['toBpm']
+        self.opening_refinements=0;self.opening_successor_committed=False
 
     def accept_observed_flat(self, current):
         bpm=current['bpm']
@@ -213,7 +265,9 @@ class TempoRamp(PlaybackAutomation):
             self.cancel(client);raise BridgeError('The other deck started during a solo tempo ramp. Scheduling stopped.')
         if self.done:
             if abs(current['bpm']-row['toBpm'])>.2:
-                if not row['durationBeats'] and not self.observed_flat:raise FlatTempoChanged()
+                if (not row['durationBeats'] and (not self.observed_flat
+                        or self.opening_successor_committed and self.opening_refinements==1)):
+                    raise FlatTempoChanged()
                 raise BridgeError('Tempo changed outside the prepared route. Take over or prepare again.')
             result={'status':'complete','targetBpm':row['toBpm']}
             if self.observed_flat:

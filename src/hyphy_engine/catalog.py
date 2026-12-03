@@ -9,10 +9,14 @@ import hashlib
 import re
 from typing import Iterable, Protocol
 
-from hyphy_engine.playback import PlaybackError
+from hyphy_engine.playback import PlaybackError, PlaybackReadTimeout
 
 _DIGEST = re.compile(r"[a-f0-9]{64}")
 _NAMESPACE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+
+
+class CatalogSelectionNotObserved(PlaybackReadTimeout):
+    """The first catalog locator read timed out before a row was identified."""
 
 
 def locator_digest(value: str) -> str:
@@ -97,10 +101,24 @@ class RecordingLoader(Protocol):
     on both load methods. Use it for the final Load operation after
     `before_dispatch`. Keep confirmation waits and private cleanup separate.
 
+    Adapters advertising `supports_guarded_occupant = True` accept
+    `expected_occupant` or `require_empty` on `load_restored`. The native
+    Load guard requires the exact failed recording or an empty, paused deck.
+
+    Adapters advertising `supports_atomic_target = True` accept a paused
+    target from `paused_target` as `atomic_target` on `load_restored`. They
+    require the same occupant (or empty deck) and paused state in the native
+    Load action, without requiring a stream error.
+
     Adapters may also advertise `supports_exact_automatic_preparation = True`.
     Their `automatic_preparation_handle(track)` performs a bounded in-memory
     lookup for a verified restoration handle before any spare deck is claimed.
     An absent handle defers the automatic candidate without a browser Load.
+
+    Adapters can expose `atomic_rolling_owner(track, scope)` for verified
+    provider recordings. Their `load_restored` accepts `rolling_owner` as the
+    outgoing deck and identity. Load requires that pair, route, and scope in
+    the same native operation as the paused-target check.
     """
 
     namespace: str

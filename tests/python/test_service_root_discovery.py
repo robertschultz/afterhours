@@ -2,6 +2,7 @@
 
 from threading import Lock
 import unittest
+from unittest.mock import patch
 
 from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.vdj_catalog import VirtualDJCatalog, identity
@@ -54,6 +55,18 @@ class BrowserPeer:
             "get_browsed_song 'year'": str(artists[1]) if len(artists)>1 else '',
             "get_browsed_song 'length' 'ms'": duration,
         }[script]
+
+
+class ExactSearchPeer(BrowserPeer):
+    def __init__(self, folder, results, unavailable=()):
+        super().__init__(folder, {}, unavailable)
+        self.results = results
+
+    def send(self, script):
+        if script.startswith('search "'):
+            term = script.removeprefix('search "').removesuffix('"')
+            self.tracks = {self.folder: self.results.get((self.folder, term), ())}
+        super().send(script)
 
 
 class ServiceRootDiscoveryTests(unittest.TestCase):
@@ -169,3 +182,107 @@ class ServiceRootDiscoveryTests(unittest.TestCase):
         self.run_search(self.job(required_folder=identity(self.child)), peer)
         self.assertEqual(peer.commands[0], (self.child, 'search "The Orb"'))
         self.assertTrue(all(not script.startswith('browser_gotofolder') for _, script in peer.commands))
+
+    def curated_job(self, *leads, authorize=lambda: None):
+        shortlist = tuple((query, lambda row, a=artist, t=title: row['artist'] == a and row['title'] == t)
+                          for query, artist, title in leads)
+        jobs = []
+        def capture(*args, **kwargs):
+            job = CatalogSearch(*args, clock=lambda: self.now, **kwargs)
+            jobs.append(job)
+            return job
+        with patch('hyphy_engine.vdj_session.CatalogSearch', side_effect=capture), \
+                patch.object(self.session, '_launch'):
+            self.session.discover_more(None, opening_shortlist=shortlist, search_services=True,
+                                       authorize=authorize, opening_nonce='a' * 32)
+        return jobs[0]
+
+    def test_curated_opening_tries_top_rank_in_all_services_before_next_rank(self):
+        first = 'First Artist Original'
+        second = 'Second Artist Backup'
+        peer = ExactSearchPeer(self.child, {
+            (self.beatport, first): (
+                ('netsearch://bp11', 'Original', 300_000, 'Cover Artist'),
+                ('netsearch://bp12', 'Backup', 300_000, 'Second Artist'),
+            ),
+            (self.beatport, second): (('netsearch://bp12', 'Backup', 300_000, 'Second Artist'),),
+            (self.apple, first): (
+                ('netsearch://bp13', 'Original', 300_000, 'First Artist'),
+                ('netsearch://ap14', 'Original', 300_000, 'First Artist'),
+            ),
+        })
+        job = self.curated_job((first, 'First Artist', 'Original'), (second, 'Second Artist', 'Backup'))
+        self.run_search(job, peer)
+        searches = [(folder, script) for folder, script in peer.commands if script.startswith('search ')]
+        self.assertEqual(searches, [(self.beatport, f'search "{first}"'), (self.apple, f'search "{first}"')])
+        self.assertEqual([(track['artist'], track['title'], track['catalog']['provider'])
+                          for track in self.session.state['candidates']], [('First Artist', 'Original', 'apple-music')])
+        receipt = self.session.state['catalogSearch']
+        self.assertEqual(receipt['firstPlayableId'], self.session.state['candidates'][0]['id'])
+        self.assertEqual(receipt['folder'], identity(self.apple))
+        self.assertEqual(receipt['foundIds'], [receipt['firstPlayableId']])
+
+    def test_curated_opening_falls_back_by_rank_after_both_services_miss(self):
+        first, second, third = 'First Artist Original', 'Second Artist Backup', 'Third Artist Last'
+        peer = ExactSearchPeer(self.beatport, {
+            (self.apple, first): (('netsearch://ap14', 'Original', 4_000_000, 'First Artist'),),
+            (self.beatport, second): (('netsearch://bp15', 'Backup', 300_000, 'Second Artist'),),
+        })
+        job = self.curated_job((first, 'First Artist', 'Original'), (second, 'Second Artist', 'Backup'),
+                               (third, 'Third Artist', 'Last'))
+        self.run_search(job, peer)
+        searches = [(folder, script) for folder, script in peer.commands if script.startswith('search ')]
+        self.assertEqual(searches, [(self.beatport, f'search "{first}"'), (self.apple, f'search "{first}"'),
+                                    (self.beatport, f'search "{second}"')])
+        self.assertEqual([track['title'] for track in self.session.state['candidates']], ['Backup'])
+
+    def test_curated_opening_all_misses_exhaust_only_the_ranked_terms(self):
+        lead_names = ('First', 'Second', 'Third')
+        peer = ExactSearchPeer(self.beatport, {})
+        job = self.curated_job(*((f'{n} Artist', 'Artist', n) for n in lead_names))
+        self.run_search(job, peer)
+        searches = [(folder, script) for folder, script in peer.commands if script.startswith('search ')]
+        self.assertEqual(searches, [(root, f'search "{name} Artist"') for name in lead_names
+                                   for root in (self.beatport, self.apple)])
+        self.assertEqual(job.examined, 6)
+        self.assertEqual(self.session.state['catalogSearch']['foundIds'], [])
+        self.assertNotIn('firstPlayableId', self.session.state['catalogSearch'])
+        self.assertIn('No proposed opening recording was verified', self.session.state['catalogSearch']['message'])
+
+    def test_curated_opening_ignores_native_read_that_finishes_after_deadline(self):
+        term = 'First Artist Original'
+        peer = ExactSearchPeer(self.beatport, {
+            (self.beatport, term): (('netsearch://bp12', 'Original', 300_000, 'First Artist'),),
+        })
+        job = self.curated_job((term, 'First Artist', 'Original'))
+        select = self.session.catalog.selected
+        def late_select(*args):
+            row = select(*args)
+            self.now = job.deadline + .1
+            return row
+        with patch.object(self.session.catalog, 'selected', side_effect=late_select):
+            self.run_search(job, peer)
+        self.assertFalse(self.session.state['candidates'])
+        self.assertNotIn('firstPlayableId', self.session.state['catalogSearch'])
+
+    def test_revoked_curated_request_does_not_navigate_or_publish_a_playable_id(self):
+        first = 'First Artist Original'
+        current = True
+        def authorize():
+            if not current:
+                raise BridgeError('Superseded by Stop.')
+        peer = ExactSearchPeer(self.beatport, {})
+        job = self.curated_job((first, 'First Artist', 'Original'), authorize=authorize)
+        for _ in range(20):
+            job.step(peer)
+            self.now += .25
+            if job.service_index == 1:
+                break
+        else:
+            self.fail('Alternate provider was not scheduled')
+        current = False
+        commands = peer.commands.copy()
+        with self.assertRaisesRegex(BridgeError, 'Superseded by Stop'):
+            job.step(peer)
+        self.assertEqual(peer.commands, commands)
+        self.assertIsNone(job.first_playable)

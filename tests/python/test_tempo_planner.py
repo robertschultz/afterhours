@@ -12,6 +12,19 @@ def tracks(bpms):
     return [{'id':str(i),'title':f'Track {i}','bpm':b,'engine':{'selection_id':identity(str(i))}} for i,b in enumerate(bpms)]
 
 class Routes(unittest.TestCase):
+    def test_ramp_clock_integrates_entry_ramp_and_settled_tempo(self):
+        from hyphy_engine.tempo_planner import ramp_seconds
+
+        row = {'fromBpm':120,'toBpm':124,'startOffsetBeats':20,'durationBeats':128}
+        self.assertEqual(ramp_seconds(row,10),5)
+        self.assertGreater(ramp_seconds(row,160),160*60/124)
+        self.assertLess(ramp_seconds(row,160),80)
+        self.assertGreater(ramp_seconds(row,160,start_delay=2),ramp_seconds(row,160))
+        self.assertAlmostEqual(ramp_seconds(row,164)-ramp_seconds(row,160),4*60/124)
+        decelerating = {**row,'fromBpm':124,'toBpm':120}
+        self.assertLess(ramp_seconds(decelerating,160,start_delay=2),ramp_seconds(decelerating,160))
+        self.assertEqual(ramp_seconds({**row,'durationBeats':0,'toBpm':120},160),80)
+
     def test_native_float_bpm_does_not_add_a_bar_at_the_ramp_boundary(self):
         pool=tracks([118.76122283935547,121.94110107421875,127.99922943115234])
         route=estimate(pool,30)

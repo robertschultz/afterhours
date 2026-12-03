@@ -19,12 +19,12 @@ from hyphy_engine.dj_bridge import BridgeError
 from hyphy_engine.vdj_api import request as vdj_request
 from hyphy_engine.vdj_session import DJSession
 from hyphy_engine.hyphy_curator_refill import HyphyCuratorRefill
-from hyphy_engine.dj_agent import DJAgent
+from hyphy_engine.dj_agent import DJAgent, provider_call
 from hyphy_engine.live_voice import LiveVoice
 from hyphy_engine.agent_profiles import AgentProfiles
 from hyphy_engine.library_actions import library_action
 from hyphy_engine.recording_availability import RecordingAvailability
-from hyphy_engine.session_recovery import SessionRecovery
+from hyphy_engine.session_recovery import SessionRecovery, restore_explicit_set
 from hyphy_engine.room_requests import RoomRequests
 from hyphy_engine.track_artwork import TrackArtwork
 from hyphy_engine.record_crate import RecordCrate, page_parameters
@@ -35,7 +35,7 @@ from hyphy_engine.guest_protocol import GuestProtocol
 from hyphy_engine.guest_polls import GuestPolls
 from hyphy_engine.guest_poll_coordinator import PollCoordinator
 from hyphy_engine.web_runtime import LoopbackHTTPServer, RuntimeStaticHandler
-from hyphy_engine import mcp_http
+from hyphy_engine import curated_opening, mcp_http
 from hyphy_engine.mcp_control import MCPControl
 from hyphy_engine.mcp_receipts import ReceiptStore
 
@@ -52,8 +52,15 @@ RUN_ARCHIVE = RunArchive(RUNTIME/'recaps')
 DJ_SESSION = DJSession(VDJ_LOCK, availability=RecordingAvailability(RUNTIME/'recording-availability.json'),
                        crate=RecordCrate(RUNTIME/'record-crate.sqlite3'),archive=RUN_ARCHIVE,
                        discovery=HyphyCuratorRefill())
+def resolve_curated_opening(text, candidates, crate):
+    return curated_opening.resolve(text,candidates,crate,
+        interpreter=lambda direction:curated_opening.interpret(direction,
+            opener=DJ_AGENT.opener,provider_call=provider_call))
+
+
 DJ_AGENT = DJAgent(DJ_SESSION, RUNTIME/'dj-conversation.json',
-                   artist_resolver=DJ_SESSION.discovery.suggest_opening_artist if DJ_SESSION.discovery.enabled else None)
+                   artist_resolver=DJ_SESSION.discovery.suggest_opening_artist if DJ_SESSION.discovery.enabled else None,
+                   opening_resolver=resolve_curated_opening if DJ_SESSION.discovery.enabled and curated_opening.available() else None)
 TRACK_ARTWORK = TrackArtwork(on_refresh=DJ_SESSION.crate.refresh_artwork)
 PROFILES = AgentProfiles(ROOT)
 GUEST_LEDGER = GUEST_COORDINATOR = GUEST_PROTOCOL = GUEST_POLLS = POLL_COORDINATOR = None
@@ -280,8 +287,8 @@ class Handler(RuntimeStaticHandler):
                 return self.reply(TRACK_ARTWORK.decorate(program))
             with LOCK:
                 return self.reply(dict(STATE, connected=time.time()-OWNER['seen'] < 5))
-        read_actions = {"/api/vdj/status": "status", "/api/vdj/catalog": "catalog-status",
-                        "/api/vdj/queue": "queue-status"}
+        read_actions = {"/api/vdj/status": "status", "/api/vdj/transport": "transport-status",
+                        "/api/vdj/catalog": "catalog-status", "/api/vdj/queue": "queue-status"}
         if path.path in read_actions:
             if self.headers.get("X-DJ-Token") != TOKEN:
                 return self.reply({"error":"Missing local session token"},403)
@@ -448,7 +455,25 @@ class Handler(RuntimeStaticHandler):
                 if action == 'discover':
                     result = DJ_SESSION.discover(data.get('query'), data.get('artist',''),data.get('genre',''),data.get('bpmMin',40),data.get('bpmMax',300))
                 elif action == 'plan':
-                    result = DJ_SESSION.plan(data.get('ids'), data.get('seconds',track_seconds()), data.get('excerptBars',16),data.get('maxTempoShift',8),data.get('mixStyle','phrase'),quick_blend_seconds=data.get('quickBlendSeconds'))
+                    use_mix_cadence=data.get('useMixCadence',False)
+                    if type(use_mix_cadence) is not bool or use_mix_cadence and 'seconds' in data:
+                        raise ValueError('Choose a mix cadence preference or an explicit track span.')
+                    result = DJ_SESSION.plan(data.get('ids'), data.get('seconds',track_seconds()), data.get('excerptBars',16),data.get('maxTempoShift',8),data.get('mixStyle','phrase'),quick_blend_seconds=data.get('quickBlendSeconds'),use_mix_cadence=use_mix_cadence)
+                elif action in ('playlist-load','playlist-start'):
+                    fields={'action','expected','path'} if action=='playlist-load' else {'action','expected'}
+                    mode={'orderMode'} if action=='playlist-load' and 'orderMode' in data else set()
+                    if set(data)!=fields|mode or not isinstance(data['expected'],dict):
+                        raise ValueError('The playlist operation needs the current booth identity.')
+                    with LIVE_VOICE.lock,DJ_AGENT.lock:
+                        if LIVE_VOICE.status()['status'] not in ('idle','closed','error'):
+                            raise ValueError('Close Talk before loading or starting a saved playlist.')
+                        if DJ_AGENT.playback_pending() or DJ_AGENT.worker and DJ_AGENT.worker.is_alive():
+                            raise ValueError('Wait for the current DJ request to finish before using a saved playlist.')
+                        if action=='playlist-load':
+                            options={'order_mode':data['orderMode']} if mode else {}
+                            result = DJ_SESSION.load_playlist(data['path'],data['expected'],**options)
+                        else:
+                            result = DJ_AGENT.start_playlist(data['expected'])
                 elif action == 'start':
                     options={'rolling_queue':True} if data.get('rollingQueue') is True else {}
                     if 'entryCadence' in data:
@@ -582,12 +607,15 @@ def main():
         parser.error('--vdj-port must be 1024..65535')
     if not 1024<=args.vdj_reply_port<=65535 or args.vdj_reply_port==args.vdj_port:
         parser.error('--vdj-reply-port must be a different port in 1024..65535')
-    recovery=None if args.no_recovery else SessionRecovery(RUNTIME/'native-set.json')
+    native_recovery=SessionRecovery(RUNTIME/'native-set.json')
+    recovery=None if args.no_recovery else native_recovery
+    if args.no_recovery or args.restore_set:
+        native_recovery.restore_solo_opening(DJ_SESSION)
     if args.restore_set:
         try:
             if args.restore_set.stat().st_size > 2_000_000:
                 raise ValueError('Saved session is larger than 2 MB.')
-            DJ_SESSION.restore(json.loads(args.restore_set.read_text()))
+            restore_explicit_set(DJ_SESSION, json.loads(args.restore_set.read_text()))
         except (OSError, ValueError, BridgeError) as exc:
             parser.error(f'Cannot restore saved set: {exc}')
     elif recovery:

@@ -4,6 +4,12 @@ from hyphy_engine import dj_discovery, queue_planning
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_incorporated_artist_stays_a_single_searchable_credit(self):
+        self.assertEqual(dj_discovery.credited_names('Lipps, Inc.'), {'lipps inc': 'Lipps, Inc.'})
+        self.assertEqual(dj_discovery.credit('Lipps Inc'), dj_discovery.credit('Lipps, Inc.'))
+        self.assertEqual(dj_discovery.credited_names('Lipps, Inc. & Alex, Quinn'),
+                         {'lipps inc': 'Lipps, Inc.', 'alex': 'Alex', 'quinn': 'Quinn'})
+
     def test_rolling_hints_reach_records_beyond_the_first_six(self):
         discovery = dj_discovery.Discovery(clock=lambda: 1)
         discovery.feeds['house'] = {'observedAt': 1, 'source': 'Test house chart',

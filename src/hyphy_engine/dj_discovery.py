@@ -16,6 +16,10 @@ LISTENBRAINZ = 'https://api.listenbrainz.org/1/'
 HOUSE_STYLES = ('house', 'deep house', 'tech house')
 MAX_AGE = 3 * 86400
 FEED_ERRORS = (OSError, URLError, ValueError, KeyError, TypeError, AttributeError)
+ARTIST_SEPARATOR = re.compile(
+    r',(?!(?:\s*Inc\.)(?=\s*(?:[,;]|$)|\s+(?:&|feat\.?|ft\.?)\s))|;|\s+(?:&|feat\.?|ft\.?)\s+',
+    re.I,
+)
 
 
 def normalized(value):
@@ -28,8 +32,9 @@ def credit(value):
 
 def credited_names(value):
     """Map normalized credit names to their original spelling."""
+    # An incorporated name such as "Lipps, Inc." is one searchable credit.
     return {key: name.strip()
-            for name in re.split(r'[,;]|\s+(?:&|feat\.?|ft\.?)\s+', str(value or ''), flags=re.I)
+            for name in ARTIST_SEPARATOR.split(str(value or ''))
             if (key := normalized(name))}
 
 
@@ -219,7 +224,8 @@ def relationships(track, anchors, played):
     return facts
 
 
-def rank_candidates(tracks, requested_style, anchors, recent, preferred, discovery=DISCOVERY, set_slot=None):
+def rank_candidates(tracks, requested_style, anchors, recent, preferred, discovery=DISCOVERY, set_slot=None,
+                    style_hints=()):
     """Weigh evidence and diversify supply without claiming that a candidate is loadable."""
     tracks=list(tracks)
     graph={}
@@ -243,6 +249,9 @@ def rank_candidates(tracks, requested_style, anchors, recent, preferred, discove
         score = (3 if requested_style and genre == requested_style else 0)
         if not requested_style and edges.get('sharedGenre'):
             score += 1.25
+        if style_hints and normalized(str(track.get('genre') or '').replace('&',' and ')) in style_hints:
+            score += .65
+            facts[track_id]['matchesOpeningStyleHint'] = True
         score += 1.2 if edges.get('sharedLabel') else 0
         score += .7 if edges.get('sharedArtists') else 0
         score += .8 if related_credit else 0

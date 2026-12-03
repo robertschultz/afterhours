@@ -7,6 +7,7 @@ import copy
 
 from hyphy_engine import copilot_commands, dj_settings, genre_redirect, genre_trajectory
 from hyphy_engine.dj_bridge import BridgeError
+from hyphy_engine.dj_discovery import credit
 from hyphy_engine.recording_availability import PREVIEW_ONLY
 from hyphy_engine.vdj_discovery import ordinary_tail_catalog_witness
 
@@ -15,6 +16,38 @@ class QueueEligibilityHeld(BridgeError):
     def __init__(self, failure):
         self.failure=copy.deepcopy(failure)
         super().__init__(failure['reason'])
+
+
+def requires_distinct_artist_rotation(state):
+    """An ongoing set started from one recording delegates its remaining selection."""
+    startup = state.get('startup') or {}
+    order = state.get('order') or ()
+    started = state.get('startedAt')
+    if (not state.get('rollingQueue') or not order or started is None
+            or startup.get('playingAt') != started
+            or startup.get('requestedIds') != [order[0]['id']]):
+        return False
+    from hyphy_engine.rolling_queue import timed_direction_limit
+
+    limit = timed_direction_limit(state.get('agentDirection'), order)
+    return not limit or limit.kind != 'artist'
+
+
+def require_distinct_artist_additions(state, order, new_sources):
+    """Validate newly planned handoffs while keeping the original and manual choices."""
+    if not requires_distinct_artist_rotation(state):
+        return
+    current = state['order']
+    kept_edges = {(left['id'], right['id']) for left, right in zip(current, current[1:])}
+    sources = {**state['setlist'].get('sourceById', {}), **new_sources}
+    pinned = set(state.get('setPins', ()))
+    for outgoing, incoming in zip(order, order[1:]):
+        edge = outgoing['id'], incoming['id']
+        if edge in kept_edges or sources.get(incoming['id']) != 'planner' or incoming['id'] in pinned:
+            continue
+        outgoing_credits, incoming_credits = credit(outgoing.get('artist')), credit(incoming.get('artist'))
+        if not outgoing_credits or not incoming_credits or not outgoing_credits.isdisjoint(incoming_credits):
+            raise ValueError('Automatic continuation needs a different credited artist for the next track.')
 
 
 def unprotected_automatic_choice(state, queued, track_id, *, keep_siblings=False):
@@ -39,15 +72,24 @@ def automatic_scan_miss(state):
     queued = state.get('queuedUpdate') or {}
     exact_miss = queued.get('durationMissId') or queued.get('metadataMissId') or queued.get('exactLoadMissId')
     miss = exact_miss or (not state.get('entryCadence') and queued.get('endMarkerMissId'))
+    return _automatic_failure_choice(state, queued, miss, keep_siblings=bool(exact_miss))
+
+
+def automatic_measured_fit_miss(state):
+    """Return a measured rejection only when the entire draft can be reranked."""
+    queued = state.get('queuedUpdate') or {}
+    return _automatic_failure_choice(state, queued, queued.get('measuredFitMissId'), keep_siblings=True)
+
+
+def _automatic_failure_choice(state, queued, miss, *, keep_siblings):
     copilot = state.get('copilot') or {}
     if (queued.get('status') != 'blocked' or state.get('resumeBlocked') or copilot.get('held')
             or copilot.get('mode') == 'off' or (copilot.get('command') or {}).get('status') == 'pending'):
         return None
-    return miss if unprotected_automatic_choice(state, queued, miss, keep_siblings=bool(exact_miss)) else None
+    return miss if unprotected_automatic_choice(state, queued, miss, keep_siblings=keep_siblings) else None
 
 
-def ordinary_tail_scope(state, folder):
-    """Exact operator, plan and observed deck authority for a final-record retry."""
+def ordinary_tail_owner(state, folder):
     control = state['copilot']
     command = control.get('command') or {}
     plan = state.get('executionPlan') or {}
@@ -57,32 +99,70 @@ def ordinary_tail_scope(state, folder):
             or state['phase']!='playing' or state.get('resumeBlocked') or state.get('entryCadence')
             or state['mixStyle']!='phrase' or control.get('mode')!='leading' or control.get('held')
             or command.get('status')=='pending' or not state['setlist']['allowReorder']
+            or dj_settings.lead(state) != 'all'
             or not plan.get('applied') or not order or index!=len(order)-1
             or genre_redirect.active(state) or genre_redirect.crate_only(state)
             or genre_trajectory.refill_target(state)):
         return None
-    try:
-        outgoing, _ = copilot_commands.playing_pair(state)
-    except ValueError:
-        return None
+    track_id = order[index]['id']
     selections = plan.get('selections') or ()
     cue = selections[index] if len(selections)>index else {}
-    if (cue.get('replayVerified') is not True or cue.get('trackId')!=outgoing['id'] or not cue.get('id')
-            or outgoing.get('loaded') is not True or any(row.get('playing') is not False
-                for row in state['telemetry']['decks'] if row['deck']!=outgoing['deck'])):
+    if cue.get('replayVerified') is not True or cue.get('trackId')!=track_id or not cue.get('id'):
         return None
     return (state['id'], state['startedAt'], folder_id, state.get('agentDirection'),
             dj_settings.selection_epoch(state), command.get('id'), command.get('status'), plan.get('id'),
-            index, cue['id'], outgoing['id'], outgoing['deck'])
+            index, cue['id'], track_id)
+
+
+def ordinary_tail_pair(state):
+    try:
+        outgoing, incoming = copilot_commands.playing_pair(state)
+    except ValueError:
+        return None
+    if (outgoing.get('loaded') is not True or any(row.get('playing') is not False
+            for row in state['telemetry']['decks'] if row['deck']!=outgoing['deck'])):
+        return None
+    return outgoing, incoming
+
+
+def ordinary_tail_scope(state, folder):
+    """Exact operator, plan and observed deck authority for a final-record retry."""
+    owner = ordinary_tail_owner(state,folder)
+    pair = ordinary_tail_pair(state) if owner else None
+    return (*owner,pair[0]['deck']) if pair else None
+
+
+def ordinary_metadata_occupancy(draft, state, folder):
+    stamp = draft.get('ordinaryTailScope') or {}
+    recording = draft.get('metadataRecheckId')
+    if not recording or recording != stamp.get('trackId') or stamp.get('recordingChanged'):
+        return None
+    previous = tuple(stamp['scope'])
+    if previous[:-1] != ordinary_tail_owner(state,folder):
+        return None
+    pair = ordinary_tail_pair(state)
+    if not pair:
+        return 'unverified'
+    outgoing, incoming = pair
+    if outgoing['deck'] != previous[-1]:
+        return None
+    if incoming.get('loaded') is not True or not incoming.get('id'):
+        return 'unverified'
+    return 'original' if incoming['id'] == recording else 'foreign'
 
 
 def ordinary_tail_draft_authorized(draft, state, folder):
     stamp = draft.get('ordinaryTailScope')
     if not stamp:
         return True
-    if stamp.get('recordingChanged') or tuple(stamp['scope'])!=ordinary_tail_scope(state,folder):
+    if stamp.get('recordingChanged') or draft.get('metadataOperatorCue'):
         return False
     recording = stamp['trackId']
+    if draft.get('metadataRecheckId') == recording:
+        if ordinary_metadata_occupancy(draft,state,folder) != 'original':
+            return False
+    elif tuple(stamp['scope']) != ordinary_tail_scope(state,folder):
+        return False
     body = tuple(stamp.get('body') or ())
     current = next((row for row in state['candidates'] if row['id']==recording),None)
     if current is None or ordinary_tail_catalog_witness(current)!=body:

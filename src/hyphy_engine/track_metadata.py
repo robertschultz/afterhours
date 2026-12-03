@@ -20,10 +20,34 @@ PITCH = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 
 BRACKETED_EDITION = re.compile(r'\(([^()]+)\)\s*$|\[([^\[\]]+)\]\s*$')
 SEPARATED_EDITION = re.compile(r'^(.*)\s+[-–—]\s+(.+)$')
+YEAR_EDITION = re.compile(r'^(.*\S)\s+(?:19|20)\d{2}$')
+REWORK_TYPE = re.compile(r'\b(?:remix|dub|edit|remaster(?:ed)?|rework)\b')
 KNOWN_EDITION = re.compile(r'(?:original mix|extended (?:mix|remix|edit|version)|radio (?:edit|mix)|'
+                           r'single version|'
                            r'club (?:mix|remix|edit)|remastered(?: \d{4})?|'
                            r'(?:lofi|lo fi)(?: (?:mix|remix|edit|version))?)')
 EDITION_TYPE = re.compile(r'\b(?:mix|remix|edit|version|dub|remaster|remastered)\b')
+DOTTED_INITIALISM = re.compile(r'\b(?:[A-Za-z]\.)+[A-Za-z]\.?(?!\w|\.\w)')
+
+
+def portable_recording_edition(title, annotation):
+    """Read an edition from either catalog field and reject conflicting labels."""
+    title = str(title or '').strip()
+    edition = normalized(annotation)
+    original = ('','original','original mix')
+    bracketed = BRACKETED_EDITION.search(title)
+    separated = None if bracketed else SEPARATED_EDITION.fullmatch(title)
+    if bracketed or separated:
+        if bracketed:
+            base, suffix = title[:bracketed.start()], bracketed[1] or bracketed[2]
+        else:
+            base, suffix = separated.groups()
+        label = normalized(suffix)
+        if normalized(base) and (label in original[1:] or KNOWN_EDITION.fullmatch(label) or EDITION_TYPE.search(label)):
+            if edition and edition != label and not (edition in original and label in original):
+                return None
+            title, edition = base, label
+    return normalized(title), '' if edition in original else edition
 
 
 def work_credits(track):
@@ -31,6 +55,7 @@ def work_credits(track):
     title = str(track.get('title') or '').strip()
     edition = normalized(track.get('remix') or (track.get('metadata') or {}).get('remix'))
     variant = False
+    rework = bool(REWORK_TYPE.search(edition))
     while title:
         bracketed = BRACKETED_EDITION.search(title)
         separated = None if bracketed else SEPARATED_EDITION.fullmatch(title)
@@ -45,7 +70,11 @@ def work_credits(track):
                                        or (label == edition and EDITION_TYPE.search(label))):
             break
         title, variant = base, True
-    work = normalized(title)
+        rework = rework or bool(REWORK_TYPE.search(label))
+    dated = YEAR_EDITION.fullmatch(title)
+    if dated and rework:
+        title, variant = dated[1], True
+    work = normalized(DOTTED_INITIALISM.sub(lambda part: part[0].replace('.', ''), title))
     return {(work, artist) for artist in credit(track.get('artist')) if work}, variant
 
 

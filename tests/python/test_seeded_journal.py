@@ -93,6 +93,20 @@ class SeededJournalTests(unittest.TestCase):
                 with open_journal(self.path,self.manifest,self.cases,resume=True):
                     pass
 
+    def test_confirmed_opening_binds_the_actual_answer_and_pre_answer_hold(self):
+        self.cases[0]['openingTimingAnswer'] = 'Play it now.'
+        journal = Journal(None,self.manifest,self.cases)
+        result = self.result(0)
+        result['checks']['openingTimingConfirmed'] = True
+        timing = {'question':'Play this now or plan for later?', 'heldBeforeAnswer':True,
+                  'answer':'Play it now.', 'confirmed':True, 'resolverCallsBeforeAnswer':0,
+                  'resolverCalls':1, 'resolvedBrief':'Start now with this set: first artist'}
+        journal.validate({**result,'openingTiming':timing},0)
+        for detail in ({'question':None}, {'heldBeforeAnswer':False}, {'answer':'Not now.'}, {'confirmed':False},
+                       {'resolverCallsBeforeAnswer':1}, {'resolverCalls':2}, {'resolvedBrief':'Play it now.'}):
+            with self.subTest(detail=detail), self.assertRaisesRegex(ValueError,'opening timing confirmation'):
+                journal.validate({**result,'openingTiming':{**timing,**detail}},0)
+
     def test_manifest_binds_raw_cases_timing_and_audio_mode(self):
         options = SimpleNamespace(handoffs=15,entry_seconds=30,timed_opening=False,
                                   drop_after=None,timeout=90,audio_mode='semantic')

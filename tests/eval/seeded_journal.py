@@ -117,6 +117,14 @@ def fixture_seconds(value):
     return type(value) in (int,float) and 0 <= value <= sys.float_info.max
 
 
+def retains_opening_brief(prompt, resolved):
+    from hyphy_engine.playback_requests import normalized_intent
+
+    original = normalized_intent(prompt)
+    actual = normalized_intent(resolved) if isinstance(resolved,str) else None
+    return bool(original and actual and original in actual)
+
+
 def advancing_pairs(starts):
     if not isinstance(starts,list) or any(
             not isinstance(row,dict) or not isinstance(row.get('recordingId'),str) or not row['recordingId']
@@ -178,6 +186,22 @@ class Journal:
             required.add('eraContinued')
         if self.manifest['dropAfter'] is not None:
             required.add('recoveredExactSuccessor')
+        if 'openingTimingAnswer' in case:
+            required.add('openingTimingConfirmed')
+            timing = result.get('openingTiming')
+            if (not isinstance(timing,dict) or type(timing.get('heldBeforeAnswer')) is not bool
+                    or type(timing.get('confirmed')) is not bool
+                    or type(timing.get('resolverCallsBeforeAnswer')) is not int
+                    or type(timing.get('resolverCalls')) is not int
+                    or not 0 <= timing['resolverCallsBeforeAnswer'] <= timing['resolverCalls']
+                    or timing.get('answer') not in (None,case['openingTimingAnswer'])
+                    or timing['confirmed'] and (not timing['heldBeforeAnswer']
+                        or not isinstance(timing.get('question'),str) or not timing['question'].strip()
+                        or timing.get('answer') != case['openingTimingAnswer']
+                        or timing['resolverCallsBeforeAnswer'] != 0 or timing['resolverCalls'] != 1
+                        or not retains_opening_brief(case['prompt'],timing.get('resolvedBrief')))
+                    or not isinstance(checks,dict) or checks.get('openingTimingConfirmed') is not timing['confirmed']):
+                raise ValueError('The receipt has inconsistent opening timing confirmation evidence.')
         handoffs = result.get('verifiedHandoffs')
         score = result.get('score')
         if (not isinstance(checks,dict) or not required <= checks.keys()

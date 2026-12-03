@@ -180,6 +180,9 @@ class SeededSet:
         self.session.native_analysis = True
         self.session.sleep = self.advance
         self.opening_decisions = 0
+        self.opening_inputs = []
+        self.opening_timing = None
+        self.opening_timing_reply = None
         self.agent = DJAgent(self.session, evaluator=self.empty_planner,
                              clock=self.decks.time, opening_resolver=self.opening)
         self.failure_at = None
@@ -196,6 +199,7 @@ class SeededSet:
         from hyphy_curator.opening import recommend_opening
         from hyphy_engine import curated_opening
 
+        self.opening_inputs.append(text)
         opener = self.case['opener']
         year = opener.get('startYear')
         genre = self.rows[0]['genre']
@@ -338,9 +342,8 @@ class SeededSet:
 
     def drive(self, timeout):
         if self.request_source == 'voice':
-            self.agent.enable(True, seconds=240, requests=6)
-        self.agent.message(self.case['prompt'], source=self.request_source, message_id=self.case['id'],
-                           approved=True, approve_preparation=True)
+            self.agent.enable(True, seconds=240, requests=6, talk=True)
+        self.request_set()
         if self.work_schedule is not None:
             return self.drive_scheduled(timeout)
         deadline = perf_counter()+timeout
@@ -364,6 +367,26 @@ class SeededSet:
             self.session.worker.join(timeout=1)
         return self.result()
 
+    def request_set(self):
+        options = {'source':self.request_source, 'approved':True, 'approve_preparation':True}
+        case_id = self.case['id']
+        first = self.agent.message(self.case['prompt'], message_id=case_id, **options)
+        question = first.get('clarification') or {}
+        has_question = question.get('kind')=='opening-timing' and question.get('requestId')==case_id
+        answer = self.case.get('openingTimingAnswer')
+        if not has_question and answer is None:
+            return
+        no_work = not (first.get('playbackRequest') or self.opening_inputs or self.agent.curated_job
+                       or self.agent.awaiting_catalog or self.session.active or self.decks.audit)
+        self.opening_timing = {'question':question['question'] if has_question else None,
+                               'heldBeforeAnswer':has_question and no_work, 'answer':None, 'confirmed':False,
+                               'resolverCallsBeforeAnswer':len(self.opening_inputs)}
+        if not (has_question and no_work and answer is not None):
+            return
+        self.opening_timing_reply = uuid5(NAMESPACE_OID, f'{case_id}/opening-timing-answer').hex
+        self.agent.message(answer, message_id=self.opening_timing_reply, **options)
+        self.opening_timing['answer'] = answer
+
     def drive_scheduled(self, timeout):
         schedule = self.work_schedule
         deadline = perf_counter()+timeout  # Host watchdog, never an outcome clock.
@@ -382,6 +405,16 @@ class SeededSet:
         from hyphy_engine.track_metadata import remember_work, repeats_work
 
         state = self.session.snapshot()
+        request = self.agent.playback_request or {}
+        if self.opening_timing is not None:
+            from seeded_journal import retains_opening_brief
+
+            brief = self.opening_inputs[0] if len(self.opening_inputs)==1 else None
+            self.opening_timing.update(resolverCalls=len(self.opening_inputs), resolvedBrief=brief)
+            self.opening_timing['confirmed'] = (self.opening_timing_reply is not None
+                                               and request.get('id')==self.opening_timing_reply
+                                               and request.get('curatedOpening') is True
+                                               and retains_opening_brief(self.case['prompt'],brief))
         commands = [entry for entry in self.decks.audit if entry['kind'] in ('start', 'start_synced')]
         started = self.decks.advancing_starts
         recovering = [entry for entry in self.decks.audit if entry['kind']=='fixture-stream-promoted']
@@ -462,11 +495,13 @@ class SeededSet:
         if self.drop_after is not None:
             scope_checks['recoveredExactSuccessor']=bool(emergency and emergency in landed and
                                                         recovery_seconds is not None and 0 < recovery_seconds <= 2)
+        if self.case.get('openingTimingAnswer') is not None:
+            scope_checks['openingTimingConfirmed'] = self.opening_timing['confirmed']
         reserve = list(self.reserve_at_entries.values())
         rolling_reserve = [remaining for position, remaining in self.reserve_at_entries.items() if position>0]
         active_since_readback = (self.decks.playback_seconds - started[0]['activePlaybackAt']) if started else 0
         score_groups = {
-            'openingFit': ('guardedOpener', 'genreContinued', 'eraContinued'),
+            'openingFit': ('guardedOpener', 'genreContinued', 'eraContinued', 'openingTimingConfirmed'),
             'queueContinuity': ('handoffHorizon', 'uniqueWorks', 'uniqueRecordings', 'adjacentArtistRotation'),
             'mixTiming': ('cadenceWithinTwoSeconds', 'commandsHaveAdvancingReadback', 'linkedOccurrences', 'declaredTimingPolicy'),
             'mixerContinuity': ('semanticMixerSignalOutsideFault', 'recoveredExactSuccessor', 'pausedAtStop'),
@@ -485,8 +520,8 @@ class SeededSet:
             'fixturePlayed': [{key: row[key] for key in ('id','title','artist','genre','bpm','camelot')} for row in played],
             'timedOpening': self.case.get('timedOpening', False),
             'observedTimedPolicies': sorted(self.timed_policy_samples),
-            'receiptStatus': (self.agent.playback_request or {}).get('status'),
-            'receiptDetail': (self.agent.playback_request or {}).get('message'),
+            'receiptStatus': request.get('status'),
+            'receiptDetail': request.get('message'),
             'score': score, 'scoreBreakdown': scores, 'scoreScope': EVIDENCE_SCOPE,
             'targetHandoffs':self.handoffs, 'verifiedHandoffs':len(confirmed), 'fixtureStarts':len(started),
             'fixtureStartCommands':len(commands),
@@ -509,6 +544,12 @@ class SeededSet:
             'statusMessage':state['message'], 'finishReason':self.stop_reason or 'engine settled',
             'checks':scope_checks,
         }
+        if self.opening_timing is not None:
+            result['openingTiming'] = self.opening_timing
+            if self.opening_timing['question'] and self.opening_timing['answer'] is None:
+                result.update(receiptStatus='awaiting-opening-timing-confirmation',
+                              receiptDetail=self.opening_timing['question'],
+                              finishReason='waiting for explicit playback confirmation')
         if self.work_schedule is not None:
             from seeded_work import policy
             result['fixtureWorkClock'] = policy()
@@ -564,6 +605,10 @@ def main():
     ):
         parser.error('Prompt IDs must be distinct and playback settings valid.')
     for row in records:
+        if 'openingTimingAnswer' in row:
+            answer = row['openingTimingAnswer']
+            if not isinstance(answer,str) or not answer.strip() or len(answer)>240:
+                parser.error('An opening timing answer must contain 1–240 characters.')
         profile = row.get('fixtureProfile')
         if profile is not None and (type(profile) is not int or not 0 <= profile < 2**32):
             parser.error('A fixture profile must be a 32-bit unsigned integer.')

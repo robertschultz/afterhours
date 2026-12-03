@@ -7648,6 +7648,8 @@ class DJSession:
                             if resume_window is None:
                                 raise BridgeError(str(exc)) from exc
                 return_to_verified_exit=False
+                if (resume_window is None and planned and track['id'] in (planned.get('playlistDepartureExits') or {})):
+                    resume_window = copilot_commands.retime(self.snapshot(),current,0 if final else recipe['fadeBeats'],final)
                 window = resume_window or (cue_planner.execution_window(planned['selections'][index],current['beatPosition'],0 if final else recipe['fadeBeats'],final)
                           if planned else segment_window(entries[active], t['decks'][active-1]['beatPosition'],
                                         snapshot['secondsPerTrack'], target, snapshot['mixStyle'], final, recipe))

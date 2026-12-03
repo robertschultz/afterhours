@@ -544,6 +544,7 @@ def compile_plan(review, report, order, seconds, style='phrase'):
                 # Only the tempo planner gets the extra verified space. The
                 # incoming selection and both mix bindings retain their cues.
                 tempo_cues[i] = {**cue,'exitBeat':exit_cue['exitBeat']}
+            result['playlistDepartureExits'] = copy.deepcopy(exits)
         result['tempoSchedule']=tempo_planner.schedule(order,tempo_cues,recipes,report['targetBpm'],
             report.get('maxPitchPercent',8),report.get('tempoTargets'),report.get('frozenTempo'),
             shared_tempo_seconds=seconds if report.get('entryCadence') else None)
@@ -960,8 +961,9 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                 row, later_exit = fit_terminal_departure(snapshot,order[protected],8)
                 edge.update(blendBeats=8,reason=edge['reason']+' The verified exit supports an eight-beat overlap.')
             report['frozenTempo'][protected-1] = row
-            if later_exit:
-                report['playlistDepartureExits'] = {**playlist_exits,row['trackId']:later_exit}
+            if row['durationBeats']:
+                report['playlistDepartureExits'] = {**playlist_exits,
+                    row['trackId']:later_exit or cues[protected-1]['id']}
         next_review = {**review, 'selections':chosen, 'transitions':pairs, 'analysisFingerprint':report['fingerprint'],
                        'missingEvidence':[], 'summary':reason, 'source':source}
         return next_review, compile_plan(next_review, report, order, snapshot['secondsPerTrack'], snapshot['mixStyle'])

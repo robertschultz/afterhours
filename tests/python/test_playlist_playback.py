@@ -687,6 +687,8 @@ class PlaylistPlaybackTests(unittest.TestCase):
             earlier.update(exitBeat=96.,exitSeconds=48.,endBeat=112.,endSeconds=56.,maxBlendBeats=16)
             cues.append({**earlier,'id':'verified-later-outro','exitBeat':160.,'exitSeconds':80.,
                          'endBeat':176.,'endSeconds':88.,'exitReplayVerified':later})
+            cues.append({**earlier,'id':'unverified-exit-near-cadence','exitBeat':188.,'exitSeconds':94.,
+                         'endBeat':204.,'endSeconds':102.,'exitReplayVerified':False})
         report.update(targetBpm=126.,fingerprint=cue_planner.fingerprint(report['tracks']),entryCadence=[60],
                       tempoVersion=tempo_planner.VERSION,maxPitchPercent=8,
                       tempoTargets=[{'trackId':row['id'],'bpm':127.000885} for row in prefix])
@@ -756,11 +758,30 @@ class PlaylistPlaybackTests(unittest.TestCase):
                     self.assertEqual(session.state['analysis']['playlistDepartureExits'],
                                      {records[boundary]['id']:'verified-later-outro'})
                     ready = {**session.snapshot(),'index':boundary}
-                    tempo = copilot_commands.retime(ready,{'id':records[boundary]['id'],'beatPosition':72.,'bpm':127.000885},
-                                                    plan['transitions'][boundary]['fadeBeats'],entry_interval=60)
+                    current = {'id':records[boundary]['id'],'beatPosition':72.,'bpm':127.000885}
+                    fade = plan['transitions'][boundary]['fadeBeats']
+                    tempo = copilot_commands.retime(ready,current,fade,entry_interval=60)
                     self.assertEqual(tempo['entryBeat'],64.)
+                    self.assertEqual(tempo['candidateId'],'verified-later-outro')
                     self.assertGreaterEqual(tempo['mixAtBeat'],160.)
                     self.assertLessEqual(tempo['endBeat'],176.)
+                    resumed = copilot_commands.retime(ready,current,fade,actual_entry=tempo)
+                    self.assertEqual(resumed['candidateId'],'verified-later-outro')
+                    too_late = {**current,'beatPosition':175.}
+                    self.assertEqual(copilot_commands.continuation_runway(ready['analysis'],too_late),0.)
+                    with self.assertRaises(copilot_commands.NoVerifiedHandoff):
+                        copilot_commands.retime(ready,too_late,fade,entry_interval=60,actual_entry=tempo,
+                                                cadence_stage='later-play-window-retry',dispatch_slack_beats=1)
+                    stale = {**tempo,'candidateId':'unverified-exit-near-cadence','mixAtBeat':188.,'endBeat':188.+fade}
+                    with self.assertRaises(copilot_commands.NoVerifiedHandoff):
+                        copilot_commands.go_handoff(ready,too_late,stale,None)
+                    evidence = copy.deepcopy(ready)
+                    evidence['analysis']['tracks'][boundary]['cueCandidates'][1]['exitReplayVerified'] = False
+                    with self.assertRaisesRegex(copilot_commands.NoVerifiedHandoff,'departure exit changed'):
+                        copilot_commands.retime(evidence,current,fade,entry_interval=60)
+                else:
+                    self.assertEqual(plan['playlistDepartureExits'][records[boundary]['id']],
+                                     plan['selections'][boundary]['id'])
                 recompiled = cue_planner.compile_plan(session.state['aiReview'],session.state['analysis'],adopted,60)
                 self.assertEqual(recompiled['id'],plan['id'])
                 self.native.send.assert_not_called()

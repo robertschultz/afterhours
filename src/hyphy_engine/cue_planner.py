@@ -926,8 +926,10 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
             if not beats:raise ValueError('Measured cue windows do not support a background handoff.')
             pairs.append({'fromId':a['id'],'toId':b['id'],'blendBeats':beats,'technique':'restrained-bass-swap',
                 'reason':'Local measured transition. '+recipe['reason']+reason_detail})
+        source = ('Saved playlist; local measured cue and transition planning' if snapshot.get('playlist')
+                  else 'AI queue selection; local measured cue and transition planning')
         next_review = {**review, 'selections':chosen, 'transitions':pairs, 'analysisFingerprint':report['fingerprint'],
-                       'missingEvidence':[], 'summary':reason, 'source':'AI queue selection; local measured cue and transition planning'}
+                       'missingEvidence':[], 'summary':reason, 'source':source}
         return next_review, compile_plan(next_review, report, order, snapshot['secondsPerTrack'], snapshot['mixStyle'])
 
     fitted_review, plan = build(cues, chosen)

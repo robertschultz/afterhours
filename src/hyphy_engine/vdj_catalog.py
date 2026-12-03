@@ -668,6 +668,10 @@ class VirtualDJCatalog:
     def linked_reference(self, lead):
         return linked_apple_recording(lead.get('public_reference'), lead.get('source_url'))
 
+    def read_playlist(self, connection, path, *, send, wait, limit):
+        from hyphy_engine.vdj_playlist import read_playlist
+        return read_playlist(connection,path,send=send,wait=wait,limit=limit)
+
 
 class VirtualDJRecordingLoader:
     """Load guarded selections or private exact VirtualDJ recording handles."""

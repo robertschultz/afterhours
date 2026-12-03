@@ -459,6 +459,19 @@ class Handler(RuntimeStaticHandler):
                     if type(use_mix_cadence) is not bool or use_mix_cadence and 'seconds' in data:
                         raise ValueError('Choose a mix cadence preference or an explicit track span.')
                     result = DJ_SESSION.plan(data.get('ids'), data.get('seconds',track_seconds()), data.get('excerptBars',16),data.get('maxTempoShift',8),data.get('mixStyle','phrase'),quick_blend_seconds=data.get('quickBlendSeconds'),use_mix_cadence=use_mix_cadence)
+                elif action in ('playlist-load','playlist-start'):
+                    fields={'action','expected','path'} if action=='playlist-load' else {'action','expected'}
+                    if set(data)!=fields or not isinstance(data['expected'],dict):
+                        raise ValueError('The playlist operation needs the current booth identity.')
+                    with LIVE_VOICE.lock,DJ_AGENT.lock:
+                        if LIVE_VOICE.status()['status'] not in ('idle','closed','error'):
+                            raise ValueError('Close Talk before loading or starting a saved playlist.')
+                        if DJ_AGENT.playback_pending() or DJ_AGENT.worker and DJ_AGENT.worker.is_alive():
+                            raise ValueError('Wait for the current DJ request to finish before using a saved playlist.')
+                        if action=='playlist-load':
+                            result = DJ_SESSION.load_playlist(data['path'],data['expected'])
+                        else:
+                            result = DJ_SESSION.start_playlist(data['expected'])
                 elif action == 'start':
                     options={'rolling_queue':True} if data.get('rollingQueue') is True else {}
                     if 'entryCadence' in data:

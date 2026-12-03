@@ -2373,6 +2373,8 @@ class DJAgent:
                     self.state.update(status='held',message=str(exc));self.save();return
             reconciliation = getattr(self.session, 'reconciliation_snapshot', self.session.snapshot)
             s = reconciliation()
+            if s.get('fixedPlaylistActive'):
+                return  # The operator's saved order supplies the measured playlist worker.
             self.curation.reconcile(s,self.playback_request,dj_settings.lead(s))
             if self.remember_played_pins(s):
                 self.save();s=reconciliation()

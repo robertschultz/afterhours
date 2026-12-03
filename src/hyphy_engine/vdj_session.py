@@ -1862,6 +1862,146 @@ class DJSession:
         except (BridgeError,OSError,ValueError) as exc:
             raise failure() from exc
 
+    def confirm_fixed_playlist_flat_tempo(self, client, playlist, ramp, reading, observed_at, window, pair, tracks):
+        """Confirm a transient BPM sample while retaining the fixed playlist's exact handoff."""
+        failure = tempo_planner.FlatTempoChanged
+        deadline = getattr(client, 'native_deadline', None)
+        mixer = self.mixer
+        row = ramp.row
+        if (not callable(deadline) or not mixer or not row or ramp.running or not ramp.done or ramp.observed_flat
+                or row['durationBeats'] or (mixer.outgoing,mixer.incoming) != pair):
+            raise failure()
+        active,incoming = pair
+        target = row['toBpm']
+        goal = window['mixAtBeat']
+        with self.lock:
+            scope = self.timed_play_scope()
+            authority = self.timed_play_retry_scope(), self._transport_generation
+            timing = copy.deepcopy(self.state.get('timing'))
+            index = self.state['index']+1
+            cue = tuple((self.state.get('executionPlan') or {}).get('selections', ())[index:index+1])
+            if not cue or cue[0].get('trackId') != tracks[1]['id'] or cue[0].get('replayVerified') is not True:
+                raise failure()
+            cue = copy.deepcopy(cue)
+        pair_state = {'index':0,'order':tracks}
+        witness = {'beat':cue[0]['entryBeat'], 'position':cue[0]['entrySeconds']}
+        evidence = {'plannedBpm':target}
+        cutoff = time.monotonic()+.75
+        reason = 'authority'
+
+        def authorize():
+            self.check()
+            state = self.state
+            plan = state.get('executionPlan') or {}
+            if (time.monotonic() >= cutoff or self.tempo_ramp is not ramp or self.mixer is not mixer
+                    or ramp.running or not ramp.done or ramp.row is not row or row['toBpm'] != target or mixer.ramps
+                    or not mixer.armed or (mixer.outgoing,mixer.incoming) != pair
+                    or (self.timed_play_retry_scope(),self._transport_generation) != authority
+                    or not self.playlist_later_exit_allowed(playlist,scope,pair,tracks)
+                    or state.get('activeHandoff') or state.get('tempoTargets')
+                    or state.get('loopStrategy','none') != 'none' or not plan.get('applied')
+                    or state.get('timing') != timing
+                    or tuple(plan.get('selections', ())[index:index+1]) != cue
+                    or (state.get('cadenceControl') or {}).get('status') == 'pending'):
+                raise failure()
+
+        def clocks(frame):
+            out, paused = copilot_commands.playing_pair({**pair_state,'telemetry':frame})
+            if ((out['deck'],paused['deck']) != pair or not paused_cue_clock_matches(
+                    paused.get('beatPosition'),paused.get('position'),witness,replay=True)):
+                raise failure()
+            return out, paused
+
+        def validate_route(cued, baseline=None):
+            def read(field, deck=None, argument=None):
+                return self.read(client,field,deck,argument)
+
+            count = number(read('deck_count'),2,4)
+            if (count != 4 or as_bool(read('automix')) or as_bool(read('linked_pitch'))
+                    or not as_bool(read('internal_mixer')) or as_bool(read('mixer_bypassed')) or as_bool(read('eq_bypassed'))
+                    or any(not self.matches_recording(client,track,deck) or not as_bool(read('loaded',deck))
+                           or as_bool(read('load_error',deck))
+                           or as_bool(read('loop_active',deck)) for deck,track in zip(pair,tracks,strict=True))
+                    or not paused_cue_clock_matches(read('beat_position',incoming),
+                        number(read('position_ms',incoming),-3_600_000,3_600_000)/1000,cued)):
+                raise failure()
+            pitch = tuple(number(read('pitch_slider',deck),0,1) for deck in pair)
+            if (baseline and any(abs(a-b)>.000001 for a,b in zip(pitch,baseline))
+                    or not self.timed_handoff_route_matches(read,active,incoming,deck_rotation.FOUR)):
+                raise failure()
+            mixer.validate_armed(client,check_stems=False)
+            return pitch
+
+        try:
+            with self.lock:authorize()
+            reason = 'pair-or-cue'
+            trigger, paused = clocks(reading)
+            evidence.update(triggerBpm=trigger['bpm'],triggerIncomingBpm=paused['bpm'])
+            reason = 'tempo-outlier'
+            if abs(trigger['bpm']-target) > .75 or abs(paused['bpm']-target) > .15:
+                raise failure()
+            reason = 'runway'
+            cutoff = min(cutoff,observed_at+(goal-trigger['beatPosition']-copilot_commands.HANDOFF_LEAD_BEATS)*60/target)
+            if time.monotonic() >= cutoff:
+                raise failure()
+            with deadline(cutoff):
+                reason = 'native-route-or-controls'
+                paused_witness = {'beat':paused['beatPosition'],'position':paused['position']}
+                baseline = validate_route(paused_witness)
+                for key in ('first','second'):
+                    reason = 'authority'
+                    with self.lock:authorize()
+                    reason = 'pair-or-cue'
+                    fresh = self.telemetry(client,clock_only=True)
+                    current, cued = clocks(fresh)
+                    if not paused_cue_clock_matches(cued['beatPosition'],cued['position'],paused_witness):
+                        raise failure()
+                    evidence[key+'Bpm'] = current['bpm']
+                    evidence[key+'IncomingBpm'] = cued['bpm']
+                    reason = 'tempo-unconfirmed'
+                    if (abs(current['bpm']-target) > .15 or abs(current['bpm']-cued['bpm']) > .15
+                            or abs(cued['bpm']-paused['bpm']) > .10):
+                        raise failure()
+                    reason = 'clock-unconfirmed'
+                    if (current['beatPosition'] <= trigger['beatPosition'] or current['position'] <= trigger['position']
+                            or abs((current['position']-trigger['position'])
+                                   - (current['phaseClock']-trigger['phaseClock'])) > .20
+                            or not self.continuous_band_clock(trigger,current)
+                            or key == 'second' and abs(current['bpm']-trigger['bpm']) > .10):
+                        raise failure()
+                    trigger = current
+                    if key == 'first':
+                        self.sleep(.06)
+                reason = 'authority'
+                with self.lock:authorize()
+                reason = 'native-route-or-controls'
+                validate_route(paused_witness,baseline)
+                reason = 'runway'
+                runway = self.later_exit_physical_runway(client,pair,current)
+                reason = 'clock-unconfirmed'
+                last_clock = time.monotonic()
+                last_beat = number(self.read(client,'beat_position',active),-10000,100000)
+                last_clock = (last_clock+time.monotonic())/2
+                last_position = number(self.read(client,'position_ms',active),-3_600_000,3_600_000)/1000
+                if (not self.continuous_band_clock(current,{'beatPosition':last_beat,'phaseClock':last_clock})
+                        or abs((last_position-current['position'])-(last_clock-current['phaseClock'])) > .20):
+                    raise failure()
+                reason = 'runway'
+                if (last_beat+copilot_commands.HANDOFF_LEAD_BEATS >= goal
+                        or runway < (window['endBeat']-last_beat)*60/current['bpm']):
+                    raise failure()
+                reason = 'authority'
+                with self.lock:
+                    authorize()
+                    self.event('Fresh deck readings confirmed the planned playlist tempo. The next slot was kept.',
+                               'tempo',stage='fixed-playlist-flat-tempo-check',outcome='transient',**evidence)
+        except (BridgeError,OSError,ValueError) as exc:
+            with self.lock:
+                if self.fixed_playlist is playlist and playlist.owns(self.state):
+                    self.event('Playlist tempo could not be reconfirmed. The next slot was kept.',
+                               'tempo',stage='fixed-playlist-flat-tempo-check',outcome='held',reason=reason,**evidence)
+            raise failure() from exc
+
     @contextmanager
     def timed_preload_ramp(self, client, elapsed_loop_seconds):
         scope=self._preparation_authority
@@ -7948,6 +8088,7 @@ class DJSession:
 
                 recovered_stream = False
                 read_timeouts = 0
+                confirmed_playlist_tempo = False
                 while True:
                     observed_at = time.monotonic()
                     timed_ready = ready_timed_continuation() if timed_rolling else None
@@ -8022,6 +8163,14 @@ class DJSession:
                                 self.update(tempoControl=ramp.tick(client,current,next_deck,
                                     handoff_beat=goal if entry_cadence and not final else None))
                             except tempo_planner.FlatTempoChanged:
+                                cued_bpm = next_deck.get('bpm')
+                                if (_fixed_playlist is not None and not final and loop_strategy == 'none'
+                                        and not confirmed_playlist_tempo and type(cued_bpm) in (int,float)
+                                        and abs(current['bpm']-cued_bpm) > .15):
+                                    self.confirm_fixed_playlist_flat_tempo(client,_fixed_playlist,ramp,t,observed_at,
+                                                                           window,(active,incoming),(track,expected))
+                                    confirmed_playlist_tempo = True
+                                    continue  # Keep the original exit and require the normal Play readbacks.
                                 if single and not _manual_playing and index == 0 and final:
                                     # Continue this queue slice with the verified read.
                                     # Restarting the loop can hit the same jitter indefinitely.

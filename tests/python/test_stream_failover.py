@@ -271,6 +271,113 @@ class StreamFailoverTests(unittest.TestCase):
                          [Action('start', 1), Action('start', 2), Action('start_synced', 1)])
         self.assertEqual(len([row for row in result['events'] if row['kind'] == 'stream-recovered']), 1)
 
+    def preload_fixture(self, peer, *, replay=True):
+        session = DJSession(Lock(),playback=peer)
+        self.addCleanup(session.crate.close)
+        tracks = [{'id':record_id(index),'title':str(index),'artist':'Fixture','bpm':155,'camelot':'2A',
+                   'engine':{'selection_id':record_id(index).removeprefix('virtualdj:')},'engineChecked':True}
+                  for index in range(2)]
+        cue = {'id':'chosen-cue','trackId':tracks[1]['id'],'entryBeat':16,'entrySeconds':16*60/155,
+               'recordingDuration':240,'replayVerified':replay}
+        applied = {'id':'applied','applied':True,'selections':[{},cue]}
+        session.pair_decks = (1,2)
+        session.update(order=tracks,index=0,phase='playing',active=True,startedAt=1,
+                       rollingQueue={'status':'ready'},executionPlan=applied,
+                       analysis={'tracks':[{'id':tracks[1]['id'],'cueCandidates':[dict(cue)]}]})
+        peer.decks[1].update(id=tracks[0]['id'],playing=False,error=True,beat=85)
+        peer.decks[2].update(id=tracks[1]['id'],playing=False,beat=0)
+        return session,tracks,applied
+
+    def test_preload_wakeup_needs_an_exact_paused_pair_current_route_and_replay(self):
+        for change in ('none','still-playing','manual-pause','wrong-deck','spare-play','fader',
+                       'incoming-error','replay','changed-cue','revoked'):
+            with self.subTest(change=change):
+                peer = PlaybackPeer()
+                session,tracks,plan = self.preload_fixture(peer,replay=change!='replay')
+                if change=='still-playing':
+                    peer.decks[1].update(playing=True,error=False)
+                elif change=='manual-pause':
+                    peer.decks[1]['error'] = False
+                elif change=='wrong-deck':
+                    peer.decks[2]['id'] = 'operator-cue'
+                elif change=='spare-play':
+                    peer.decks[3]['playing'] = True
+                elif change=='fader':
+                    peer.crossfader = .2
+                elif change=='incoming-error':
+                    peer.decks[2]['error'] = True
+                elif change=='changed-cue':
+                    session.state['analysis']['tracks'][0]['cueCandidates'][0]['entrySeconds'] += 2
+                observed = session.telemetry(peer,clock_only=True)
+                scoped = session._preparation_authority
+                with session.observe_preload_stream_loss(peer,(1,2),tracks,plan,1):
+                    if change=='revoked':
+                        session._transport_generation += 1
+                    with patch.object(session,'read',wraps=session.read) as read:
+                        self.assertEqual(scoped.preload_stream_loss(observed),change=='none')
+                        unused = read.call_count
+                        self.assertFalse(scoped.preload_stream_loss(observed))
+                        self.assertEqual(read.call_count,unused)
+                        if change=='still-playing':
+                            read.assert_not_called()
+                    self.assertEqual(getattr(scoped,'preload_stream_confirmed',False),change=='none')
+                    if change=='none':
+                        session._transport_generation += 1
+                        with self.assertRaisesRegex(PlaybackError,'lost playback ownership'):
+                            session.execute(peer,Action('start',2))
+                self.assertIsNone(scoped.preload_stream_loss)
+                self.assertFalse(scoped.preload_stream_confirmed)
+                self.assertEqual(peer.actions,[])
+                self.assertEqual(peer.switches,[])
+
+    def test_preload_metadata_wait_only_accelerates_after_confirmed_load(self):
+        for state in ('new-load','prior-occupant','unverified-cue','unconfirmed-load'):
+            with self.subTest(state=state):
+                peer = PlaybackPeer()
+                session,tracks,plan = self.preload_fixture(peer,replay=state!='unverified-cue')
+                if state!='prior-occupant':
+                    peer.decks[2]['id'] = None
+                timestamps = []
+                read = session.read
+
+                def metadata(client, field, deck=None, argument=None):
+                    if field=='key':
+                        return 'Am'
+                    if field=='first_beat_ms':
+                        timestamps.append(peer.now)
+                        return 0
+                    return read(client,field,deck,argument)
+
+                def load(client, track, deck, **_options):
+                    peer.decks[deck]['id'] = track['id']
+                    session.wait_observed(client,.2)
+                    self.assertFalse(getattr(session._preparation_authority,'preload_stream_confirmed',False))
+                    if state=='unconfirmed-load':
+                        raise PlaybackReadTimeout('No exact Load receipt.')
+
+                with (session.observe_preload_stream_loss(peer,(1,2),tracks,plan,1),
+                      patch('hyphy_engine.vdj_session.time.monotonic',side_effect=lambda:peer.now),
+                      patch('hyphy_engine.vdj_session.time.time',side_effect=lambda:peer.now),
+                      patch.object(session,'sleep',side_effect=peer.sleep),
+                      patch.object(session,'read',side_effect=metadata),
+                      patch.object(session,'execute'),
+                      patch.object(session,'load',side_effect=load)):
+                    if state=='unconfirmed-load':
+                        with self.assertRaises(PlaybackReadTimeout):
+                            session.analyze_deck(peer,tracks[1],2)
+                        self.assertEqual(timestamps,[])
+                    else:
+                        result = session.analyze_deck(peer,tracks[1],2)
+                        self.assertEqual(result['id'],tracks[1]['id'])
+                        self.assertEqual(len(timestamps),4)
+                        elapsed = timestamps[-1]-timestamps[0]
+                        if state=='new-load':
+                            self.assertLess(elapsed,1)
+                        else:
+                            self.assertAlmostEqual(elapsed,1.8)
+                self.assertEqual(peer.actions,[])
+                self.assertEqual(peer.switches,[])
+
     def test_stream_drop_at_tail_uses_an_existing_measured_queue_revision(self):
         result, peer = self.run_set('ready tail after stream error')
         self.assertEqual(result['phase'], 'completed', result['message'])

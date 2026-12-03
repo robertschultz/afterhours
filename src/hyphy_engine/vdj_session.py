@@ -204,12 +204,12 @@ def paused_cue_clock_matches(beat, position, witness, *, replay=False):
     return abs(beat-witness['beat']) <= max_beats and abs(position-witness['position']) <= max_seconds
 
 
-def guarded_incoming_cue(recording_id, deck, beat, position, cue):
+def guarded_incoming_cue(recording_id, deck, beat, position, cue, read_started_at):
     """The exact paused readback accepted by the existing native Play guard."""
     return {'recordingId':recording_id,'deck':deck,'paused':True,
             'observedBeat':beat,'observedPositionSeconds':position,
             'intendedBeat':cue['entryBeat'],'intendedPositionSeconds':cue['entrySeconds'],
-            'checkedAt':time.time()}
+            'readStartedAt':read_started_at,'checkedAt':time.time()}
 
 
 def number(value, low, high):
@@ -6184,6 +6184,7 @@ class DJSession:
                 if control['held'] or (control.get('command') or {}).get('status') == 'pending':
                     return None
             began = time.monotonic()
+            read_started_at = time.time() if prepared_handoff is not None else None
             reading = self.telemetry(client, clock_only=True)
             outgoing, cued = reading['decks'][active-1], reading['decks'][incoming-1]
             if (outgoing['id'] != current['id'] or outgoing['playing'] is not True
@@ -6217,7 +6218,7 @@ class DJSession:
                 raise MixerControlChanged('The outgoing beat clock moved before the handoff. No transition was sent.')
             if observed >= goal or attempt == 2:
                 if prepared_handoff is not None and type(position) in (int,float) and math.isfinite(position):
-                    reading['incomingCueProof'] = guarded_incoming_cue(expected_id,incoming,paused_beat,position,cue)
+                    reading['incomingCueProof'] = guarded_incoming_cue(expected_id,incoming,paused_beat,position,cue,read_started_at)
                 return observed, duration, reading, sampled_at
             # Aim just inside the one-beat window using the cost of this
             # connection's last read group. The next group is fully re-read.
@@ -8082,6 +8083,7 @@ class DJSession:
                                 if retimed_play_index == index and retimed_play_later:
                                     runway_sampled_at = time.monotonic()
                                     runway = self.later_exit_physical_runway(client,(active,incoming),outgoing)
+                                    read_started_at = time.time()
                                     incoming_beat = number(self.read(client,'beat_position',incoming),-10_000,100_000)
                                     incoming_position = number(self.read(client,'position_ms',incoming),-3_600_000,86_400_000)/1000
                                     clock = {'beat':cue['entryBeat'], 'position':cue['entrySeconds']}
@@ -8119,7 +8121,8 @@ class DJSession:
                                     if runway < fade_beats*60/outgoing['bpm']+time.monotonic()-runway_sampled_at:
                                         raise MixerControlChanged('The later handoff lost verified physical runway. No Play was sent.')
                                     require_launch_scope(play_scope,'playing')
-                                    incoming_cue = guarded_incoming_cue(expected['id'],incoming,incoming_beat,incoming_position,cue)
+                                    incoming_cue = guarded_incoming_cue(expected['id'],incoming,incoming_beat,incoming_position,
+                                                                        cue,read_started_at)
                                 self.availability.require_track(expected)
                                 if time.monotonic()>=deadline:
                                     raise expired_window()

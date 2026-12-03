@@ -90,6 +90,12 @@ class PlaylistPlaybackTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in session.state['order']],[row['id'] for row in self.rows[:2]])
         self.assertEqual(session.state['setlist']['allowReorder'],False)
         self.assertTrue(session.snapshot()['playlist']['ownsQueue'])
+        for phase,status in (('playing','playing'),('stopped','stopped'),('completed','completed'),('takeover','error')):
+            session.state.update(phase=phase,index=1)
+            view=session.snapshot()['playlist']
+            self.assertTrue(view['ownsQueue'])
+            self.assertEqual(view['position'],2)
+            self.assertEqual(view['status'],status)
 
     def test_newly_prepared_set_cannot_be_replaced_by_a_loaded_playlist(self):
         result=self.load(lambda *a,**k:(FOLDER,self.rows))

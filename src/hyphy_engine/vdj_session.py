@@ -458,11 +458,13 @@ class DJSession:
             playlist = result.get('playlist')
             if playlist:
                 playlist['ownsQueue'] = playlist['id']==self.active_playlist_id
-            if playlist and playlist['ownsQueue'] and playlist['status']!='error':
-                phase = result['phase']
-                status = {'playing':'playing','mixing':'playing','completed':'completed',
-                          'stopped':'stopped','takeover':'error','error':'error'}.get(phase,'ready')
-                playlist.update(status=status,position=max(0,result['index']+1),message=result['message'])
+            if playlist and playlist['ownsQueue']:
+                playlist['position'] = max(0,result['index']+1)
+                if playlist['status']!='error':
+                    phase = result['phase']
+                    status = {'playing':'playing','mixing':'playing','completed':'completed',
+                              'stopped':'stopped','takeover':'error','error':'error'}.get(phase,'ready')
+                    playlist.update(status=status,message=result['message'])
             if self.standing_mix_cadence is not None:
                 result['mixCadence'] = self.standing_mix_cadence
             result['catalogFolder'] = copy.deepcopy(self.folder)

@@ -253,11 +253,12 @@ def verified_outro(candidates, earliest, target, blend, *, allow_bar_shift, late
 
 def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, actual_entry=None,
            latest_beat=None, elapsed_loop_seconds=0, continuation=False, minimum_exit_beat=None,
-           allow_bar_shift=False):
+           allow_bar_shift=False, dispatch_slack_beats=0):
     """Earliest verified exit with lead time, preserving the actual entry.
 
     A different candidate supplies only its measured exit region. The track is
     never sought or restarted, and a pending tempo ramp keeps its settle margin.
+    Dispatch slack reserves measured overlap without changing the fade duration.
     """
     index = snapshot['index']
     plan = snapshot.get('executionPlan') or {}
@@ -294,7 +295,7 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         # A continuous loop spends wall time while replaying the same local
         # beats. Keep the original cue and aim for an earlier verified exit.
         target = entry['entryBeat'] + (entry_interval - elapsed_loop_seconds) * current['bpm'] / 60
-    selected = verified_outro(source.get('cueCandidates', []), earliest, target, 0 if final else fade_beats,
+    selected = verified_outro(source.get('cueCandidates', []), earliest, target, 0 if final else fade_beats+dispatch_slack_beats,
                               allow_bar_shift=not final and (entry_interval is not None or continuation or allow_bar_shift),
                               latest_beat=latest_beat)
     window = cue_planner.execution_window(selected, position, fade_beats, final)

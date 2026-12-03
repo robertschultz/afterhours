@@ -326,6 +326,15 @@ def _restore_cleanup_metadata(session, saved):
             *(source.get('cleanupPending') for source in sources)))
 
 
+def _without_solo_projection(saved):
+    if not isinstance(saved,dict) or not solo_opening_held(saved):
+        return saved
+    pending = merge_cleanup_pending(saved['cleanupPending'])
+    pending.pop('soloOpening')
+    blocked = any(pending.values())
+    return {**saved,'resumeBlocked':blocked,'cleanupPending':pending if blocked else None}
+
+
 class SessionRecovery:
     def __init__(self,path):
         self.path=Path(path);self.digest=None;self.cancel=threading.Event();self.thread=None
@@ -376,7 +385,7 @@ class SessionRecovery:
                 pending=SOLO_OPENING_CLEANUP['cleanupPending']
                 earlier=(cleanup['cleanupPending'],) if cleanup else ()
                 cleanup={'resumeBlocked':True,'cleanupPending':merge_cleanup_pending(*earlier,pending)}
-        record={'version':VERSION,'session':state,'cleanup':cleanup}
+        record={'version':VERSION,'session':state,'cleanup':cleanup,'soloOpeningMarker':True}
         body=json.dumps(record,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
         if len(body)>MAX_BYTES and state is not None and (state.get('analysis') is not None or state.get('aiReview') is not None):
             state['analysis']=None;state['aiReview']=None
@@ -410,8 +419,14 @@ class SessionRecovery:
         if (not isinstance(record,dict) or type(record.get('version')) is not int or
                 record['version'] not in (1, VERSION) or 'session' not in record):
             raise ValueError('The queue recovery record has an unsupported format.')
-        _restore_cleanup_metadata(session,record.get('cleanup'))
+        cleanup=record.get('cleanup')
         state=record['session']
+        if record.get('soloOpeningMarker') is True:
+            # A periodic save can finish after the dedicated hold was cleared.
+            # The file's presence, checked above, governs the solo latch.
+            cleanup=_without_solo_projection(cleanup)
+            state=_without_solo_projection(state)
+        _restore_cleanup_metadata(session,cleanup)
         if state is None:
             if session.state.get('resumeBlocked'):
                 session.update(message='Native automation cleanup remains unconfirmed. Stop playback and verify cleanup before starting another set.')

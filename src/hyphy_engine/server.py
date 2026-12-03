@@ -592,10 +592,12 @@ def main():
         parser.error('--vdj-port must be 1024..65535')
     if not 1024<=args.vdj_reply_port<=65535 or args.vdj_reply_port==args.vdj_port:
         parser.error('--vdj-reply-port must be a different port in 1024..65535')
-    recovery=None if args.no_recovery else SessionRecovery(RUNTIME/'native-set.json')
+    native_recovery=SessionRecovery(RUNTIME/'native-set.json')
+    recovery=None if args.no_recovery else native_recovery
+    if args.no_recovery or args.restore_set:
+        native_recovery.restore_solo_opening(DJ_SESSION)
     if args.restore_set:
         try:
-            if recovery:recovery.restore_solo_opening(DJ_SESSION)
             if args.restore_set.stat().st_size > 2_000_000:
                 raise ValueError('Saved session is larger than 2 MB.')
             restore_explicit_set(DJ_SESSION, json.loads(args.restore_set.read_text()))

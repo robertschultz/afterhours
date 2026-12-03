@@ -558,6 +558,10 @@ class StalledOpeningTests(unittest.TestCase):
             peer.session.worker.join(2)
             self.assertFalse(peer.session.snapshot()['resumeBlocked'])
             self.assertFalse(store.solo_opening_path.exists())
+            recovered=DJSession(Lock(),client_factory=Mock(side_effect=AssertionError('No native recovery call.')))
+            self.addCleanup(recovered.crate.close)
+            self.assertEqual(store.restore(recovered)['status'],'empty')
+            self.assertFalse(recovered.state.get('resumeBlocked'))
 
     def test_durable_hold_write_must_succeed_before_native_play(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -570,7 +574,7 @@ class StalledOpeningTests(unittest.TestCase):
             self.assertFalse(any(peer.playing))
             rolling.assert_not_called()
 
-    def test_pending_play_is_included_in_the_periodic_checkpoint_without_the_marker(self):
+    def test_pending_play_is_projected_in_the_periodic_checkpoint_without_restoring_authority(self):
         with tempfile.TemporaryDirectory() as folder:
             store=SessionRecovery(Path(folder)/'queue.json')
             self.run_opening('stalled',checkpoint=store.save)
@@ -578,12 +582,13 @@ class StalledOpeningTests(unittest.TestCase):
             self.assertEqual(record['cleanup'],{'resumeBlocked':True,'cleanupPending':{
                 'soloOpening':True,'ramps':[],'unknown':False,
             }})
+            self.assertTrue(record['soloOpeningMarker'])
             self.assertIsNone(record['session'])
             native=Mock(side_effect=AssertionError('Recovery must not open the native connection.'))
             restored=DJSession(Lock(),client_factory=native)
             self.addCleanup(restored.crate.close)
-            self.assertFalse(store.restore(restored)['autoplay'])
-            self.assertTrue(restored.state['cleanupPending']['soloOpening'])
+            self.assertEqual(store.restore(restored)['status'],'empty')
+            self.assertFalse(restored.state.get('resumeBlocked'))
             self.assertIsNone(restored.state['startup'])
             native.assert_not_called()
 
@@ -591,8 +596,29 @@ class StalledOpeningTests(unittest.TestCase):
         for kind in ('open clock advances','stalled'):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as folder:
                 store=SessionRecovery(Path(folder)/'queue.json')
-                self.run_opening(kind,recovery=store)
+                self.run_opening(kind,recovery=store,checkpoint=store.save)
                 self.assertFalse(store.solo_opening_path.exists())
+                restored=DJSession(Lock(),client_factory=Mock(side_effect=AssertionError('No native recovery call.')))
+                self.addCleanup(restored.crate.close)
+                self.assertEqual(store.restore(restored)['status'],'empty')
+                self.assertFalse(restored.state.get('resumeBlocked'))
+
+    def test_resolved_solo_projection_keeps_unrelated_native_cleanup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source=DJSession(Lock())
+            self.addCleanup(source.crate.close)
+            source.update(resumeBlocked=True,cleanupPending={'soloOpening':True,'openingPauseScratch':True})
+            store=SessionRecovery(Path(folder)/'queue.json')
+            store.save(source)
+            native=Mock(side_effect=AssertionError('No native recovery call.'))
+            restored=DJSession(Lock(),client_factory=native)
+            self.addCleanup(restored.crate.close)
+            self.assertEqual(store.restore(restored)['status'],'cleanup-required')
+            self.assertTrue(restored.state['resumeBlocked'])
+            self.assertEqual(restored.state['cleanupPending'],{
+                'unknown':False,'ramps':[],'openingPauseScratch':True,
+            })
+            native.assert_not_called()
 
     def test_replacement_load_uses_the_guarded_exact_paused_occupant(self):
         session = DJSession(Lock())

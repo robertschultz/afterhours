@@ -1212,6 +1212,9 @@ class SessionTests(unittest.TestCase):
     def test_ordinary_rolling_handoff_budgets_slow_mixer_readback_before_play(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer',ordinary_mixer=True)
 
+    def test_ordinary_rolling_short_blend_reports_staged_meter(self):
+        self.simulate_run(30,8,128,bpms=[120]*4,control='short-eq-final-meter-verified',ordinary_mixer=True)
+
     def test_ordinary_rolling_handoff_still_refuses_changed_mixer_controls(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-takeover',ordinary_mixer=True)
 
@@ -3455,6 +3458,7 @@ class SessionTests(unittest.TestCase):
                         self.assertEqual([row['id'] for row in result['order']],list(playlist.ids))
                         self.assertEqual([(row['from'],row['to'],row['verified']) for row in result['transitions']],
                                          [('0','1',True),('1','2',True),('2','3',True)])
+                        self.assertTrue(all('shortBlend' not in row for row in result['transitions']))
                         self.assertEqual(result['transitions'][0]['timing']['mixAtBeat'],164)
                         first = result['transitions'][0]
                         proof = first['incomingCueProof']
@@ -3584,6 +3588,15 @@ class SessionTests(unittest.TestCase):
                 self.assertIsNone(state['entryCadence'])
                 self.assertTrue(all(row['verified'] and
                     0<=row['observedStartBeat']-row['timing']['mixAtBeat']<=1 for row in handoffs))
+                short_blend = {
+                    'mode': 'short-eq' if short_eq else 'standard',
+                    'preparedPlay': True,
+                    'leadControl': 'frequency-eq' if short_eq else 'stems',
+                    'preFadeSignalGate': None,
+                }
+                if short_eq:
+                    short_blend['earlyInputMeter'] = 'signal_level'
+                self.assertEqual([row['shortBlend'] for row in handoffs], [short_blend]*3)
                 self.assertTrue(any(deck['playing'] for deck in decks))
                 return
             elif control=='slow-mixer-takeover':
@@ -4428,6 +4441,7 @@ class SessionTests(unittest.TestCase):
             return
         if short_eq:
             transitions=result['transitions']
+            self.assertTrue(all('shortBlend' not in row for row in transitions))
             fades=[cmd.rsplit(' & ',1)[0] for cmd,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in cmd]
             self.assertEqual(len(fades),6)
             self.assertEqual([cmd.rsplit(' ',1)[1] for cmd in fades],['3bt','2bt']*3)

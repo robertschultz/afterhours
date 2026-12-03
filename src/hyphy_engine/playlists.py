@@ -35,10 +35,19 @@ def check_path(path):
     return path
 
 
-def usable_departure_exit(candidate, selection, blend, goal):
-    if (candidate['trackId']!=selection['trackId'] or candidate.get('replayVerified') is not True
-            or candidate['exitBeat']<goal or candidate['exitSeconds']<=selection['entrySeconds']
-            or min(candidate['maxBlendBeats'],candidate['endBeat']-candidate['exitBeat']+1e-4)<blend):
+def usable_departure_exit(recording_id, candidate, selection, blend, goal):
+    # VirtualDJ binds raw cues to their parent report; a raw cue has no trackId.
+    if (not recording_id or recording_id!=selection.get('trackId') or not isinstance(candidate,dict)
+            or candidate.get('trackId',recording_id)!=recording_id or candidate.get('replayVerified') is not True
+            or not isinstance(candidate.get('id'),str) or not candidate['id']):
+        return False
+    exit_beat,exit_seconds,end_beat,end_seconds,capacity = (candidate.get(field) for field in
+        ('exitBeat','exitSeconds','endBeat','endSeconds','maxBlendBeats'))
+    entry_seconds = selection.get('entrySeconds')
+    if (not all(type(value) in (int,float) and math.isfinite(value) for value in
+                (exit_beat,exit_seconds,end_beat,end_seconds,capacity,entry_seconds,goal,blend))
+            or exit_beat<goal or not entry_seconds<exit_seconds<end_seconds
+            or min(capacity,end_beat-exit_beat+1e-4)<blend):
         return False
     return (candidate['id']==selection['id'] or
             (candidate.get('exitReplayVerified') is True and not candidate.get('bassMatchFromTrackId')))
@@ -70,12 +79,16 @@ def fit_terminal_departure(snapshot, successor, fade_beats):
         raise ValueError('The required playlist tempo change exceeds the bounded solo ramp.')
     beats = tempo_planner.required_ramp_beats(target-base)
     goal = cue['entryBeat']+row['startOffsetBeats']+beats+row['settleBeats']
-    if usable_departure_exit(cue,cue,fade_beats,goal):
+    source = next((track for track in (snapshot['analysis'].get('tracks') or ())
+                   if isinstance(track,dict) and track.get('id')==tail['id']),{})
+    candidates = source.get('cueCandidates') or ()
+    primary = next((candidate for candidate in candidates
+                    if isinstance(candidate,dict) and candidate.get('id')==cue['id']),None)
+    if usable_departure_exit(source.get('id'),primary,cue,fade_beats,goal):
         later = None
     else:
-        source = snapshot['analysis']['tracks'][-1]
-        later = min((c for c in source['cueCandidates'] if snapshot.get('entryCadence')
-                     and usable_departure_exit(c,cue,fade_beats,goal)),key=lambda c:c['exitBeat'],default=None)
+        later = min((c for c in candidates if snapshot.get('entryCadence')
+                     and usable_departure_exit(source.get('id'),c,cue,fade_beats,goal)),key=lambda c:c['exitBeat'],default=None)
         if later is None:
             raise ValueError('No verified playlist exit has room for the full solo tempo ramp and blend.')
     return {**row,'toBpm':target,'durationBeats':beats,

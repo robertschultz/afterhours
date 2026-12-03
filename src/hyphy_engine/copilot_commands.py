@@ -297,14 +297,15 @@ def playlist_departure_outro(snapshot, blend):
         return None
     from hyphy_engine.playlists import usable_departure_exit
 
-    source = next((t for t in report.get('tracks',()) if t['id']==recording),{})
-    candidate = next((row for row in source.get('cueCandidates',()) if row['id']==intended),None)
+    source = next((t for t in (report.get('tracks') or ()) if isinstance(t,dict) and t.get('id')==recording),{})
+    candidate = next((row for row in (source.get('cueCandidates') or ())
+                      if isinstance(row,dict) and row.get('id')==intended),None)
     rows = plan.get('tempoSchedule') or ()
     if (intended != observed or candidate is None or index>=len(rows) or not rows[index]['durationBeats']):
         raise NoVerifiedHandoff('The verified playlist departure exit changed. The current track keeps playing.')
     row = rows[index]
     goal = cue['entryBeat']+row['startOffsetBeats']+row['durationBeats']+row['settleBeats']
-    if not usable_departure_exit(candidate,cue,blend,goal):
+    if not usable_departure_exit(source.get('id'),candidate,cue,blend,goal):
         raise NoVerifiedHandoff('The verified playlist departure exit changed. The current track keeps playing.')
     return candidate
 

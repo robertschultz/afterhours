@@ -1180,6 +1180,13 @@ class SessionTests(unittest.TestCase):
                 self.doCleanups()
                 self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-retry-later-'+reason)
 
+    def test_later_handoff_preserves_changed_route_and_pending_native_cleanup(self):
+        for reason in ('final-fader-after-runway','final-master-after-runway','wait-cleanup-pending',
+                       'final-resume-blocked','final-cleanup-after-runway'):
+            with self.subTest(reason=reason):
+                self.doCleanups()
+                self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer-retry-later-'+reason)
+
     def test_preflight_cannot_retime_twice_across_a_change_to_plain_fade(self):
         self.simulate_run(30,16,128,bpms=[120]*4,control='slow-mixer-retry-legacy-window',loop_fallback=True)
 
@@ -1491,6 +1498,7 @@ class SessionTests(unittest.TestCase):
         later_wait_change = timed_retry.removeprefix('later-wait-') if timed_retry and timed_retry.startswith('later-wait-') else None
         later_final_change = timed_retry.removeprefix('later-final-') if timed_retry and timed_retry.startswith('later-final-') else None
         later_changed = []
+        after_later_runway = []
         second_arm_change = timed_retry.removeprefix('second-arm-') if timed_retry and timed_retry.startswith('second-arm-') else None
         if second_arm_change:
             timed_retry = 'second'
@@ -2489,6 +2497,10 @@ class SessionTests(unittest.TestCase):
                     s.update(rollingQueue=None)
                 elif change=='reorder-off':
                     s.set_reorder_preference(False)
+                elif change=='cleanup-pending':
+                    s.update(cleanupPending={'unknown':True})
+                elif change=='resume-blocked':
+                    s.remember_cleanup_failure('handoff',None)
 
             if timed_retry in ('after-reserve','later-after-reserve') or later_wait_change:
                 event = s.event
@@ -2510,6 +2522,22 @@ class SessionTests(unittest.TestCase):
                     return readback
 
                 self.enterContext(patch.object(s,'observe_timed_mixer_exit',side_effect=change_after_final_read))
+                if later_final_change.endswith('-after-runway'):
+                    physical_runway = s.later_exit_physical_runway
+
+                    def change_after_runway(*args):
+                        runway = physical_runway(*args)
+                        if later_changed and not after_later_runway:
+                            after_later_runway.append(len(sent))
+                            if later_final_change=='fader-after-runway':
+                                cross[0]=.25
+                            elif later_final_change=='master-after-runway':
+                                master[0]=2
+                            else:
+                                s.update(cleanupPending={'unknown':True})
+                        return runway
+
+                    self.enterContext(patch.object(s,'later_exit_physical_runway',side_effect=change_after_runway))
             if second_arm_change not in (None, 'none'):
                 observe = s.observe_expired_mixer_arm
                 read = s.read
@@ -2907,6 +2935,10 @@ class SessionTests(unittest.TestCase):
                     if later_wait_change or later_final_change:
                         cut, = later_changed
                         self.assertTrue(all('repeat_stop' in command for command,_,_ in sent[cut:]), sent[cut:])
+                    if later_final_change and later_final_change.endswith('-after-runway'):
+                        self.assertEqual(after_later_runway,later_changed)
+                        self.assertEqual(cross[0],.25 if later_final_change=='fader-after-runway' else 0)
+                        self.assertEqual(master[0],2 if later_final_change=='master-after-runway' else 1)
                 return
             elif timed_retry not in (None,'once','preparation','bass-rescope'):
                 from hyphy_engine.vdj_session import TimedHandoffWindowExpired

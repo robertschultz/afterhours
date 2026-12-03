@@ -5363,6 +5363,14 @@ class DJSession:
             raise MixerControlChanged('Routed playback or bar alignment was not confirmed. No final fade or outgoing Pause was sent.')
         return {**proof, 'meter':'signal_level', 'outgoingLevel':out['level'], 'crossfader':observed['crossfader']}, out
 
+    @staticmethod
+    def timed_handoff_route_matches(read, active, incoming, physical_decks):
+        """Verify native ownership with the crossfader sampled last."""
+        return (as_bool(read('master_deck',active)) and as_bool(read('playing',active))
+                and not any(as_bool(read('playing',deck)) for deck in physical_decks if deck!=active)
+                and all(as_bool(read('crossfader_side',deck,deck_rotation.side(deck))) for deck in (active,incoming))
+                and abs(number(read('crossfader'),0,1)-deck_rotation.crossfader_end(active))<=.02)
+
     def observe_timed_mixer_exit(self, client, active, incoming, current, expected_id, goal,
                                  prepared_handoff=None, cue=None, tracks=(), physical_decks=()):
         """Finish a fresh mixer readback on the bar instead of starting it there."""
@@ -5394,12 +5402,7 @@ class DJSession:
                         or abs(number(read_launch('beat_position',incoming),-10000,100000)-cue['entryBeat'])>.2
                         or (position is not None and abs(position-cue['entrySeconds'])>.2)
                         or abs(native_tempo-cued_tempo)>.15
-                        or not as_bool(read_launch('master_deck',active))
-                        or not as_bool(read_launch('playing',active))
-                        or any(as_bool(read_launch('playing',deck)) for deck in physical_decks if deck!=active)
-                        or not all(as_bool(read_launch('crossfader_side',deck,deck_rotation.side(deck)))
-                                   for deck in (active,incoming))
-                        or abs(number(read_launch('crossfader'),0,1)-deck_rotation.crossfader_end(active))>.02):
+                        or not self.timed_handoff_route_matches(read_launch,active,incoming,physical_decks)):
                     raise MixerControlChanged('The cue, tempo or sync reference changed before the handoff. No Play was sent.')
                 reading = {**reading,'decks':list(reading['decks'])}
                 reading['decks'][active-1] = {**outgoing,'bpm':native_tempo}
@@ -5432,6 +5435,10 @@ class DJSession:
             return 0
         return self.recording_preparation_runway(outgoing['id'],{
             **outgoing,'position':position,'controls':{'durationMs':duration}})
+
+    def later_exit_allowed(self):
+        state = self.state
+        return timed_refill_allowed(state) and not (state.get('resumeBlocked') or state.get('cleanupPending'))
 
     def retry_timed_exit(self, client, expired, pair, authority, current, window, cue, interval, elapsed_loop):
         """Find one new verified exit after a measured deadline with no Play sent."""
@@ -5473,7 +5480,7 @@ class DJSession:
                     replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
                         latest_beat=goal+min(16,outgoing['bpm']*8/60),**options)
                 except copilot_commands.NoVerifiedHandoff:
-                    if interval is None or not timed_refill_allowed(self.state):
+                    if interval is None or not self.later_exit_allowed():
                         return None
                     replacement = None
             later = replacement is None
@@ -5483,7 +5490,7 @@ class DJSession:
                 with deadline(cutoff):
                     runway = self.later_exit_physical_runway(client,pair,outgoing)
                 with self.lock:
-                    if not owns_retry() or not timed_refill_allowed(self.state):
+                    if not owns_retry() or not self.later_exit_allowed():
                         return None
                     age = max(0,time.monotonic()-sampled_at)
                     physical = runway-age
@@ -5496,7 +5503,7 @@ class DJSession:
                         dispatch_slack_beats=TIMED_PLAY_WINDOW_BEATS,
                         minimum_exit_beat=observed+age*rate+copilot_commands.HANDOFF_LEAD_BEATS,**options)
             with self.lock:
-                if not owns_retry() or (later and not timed_refill_allowed(self.state)):
+                if not owns_retry() or (later and not self.later_exit_allowed()):
                     return None
                 if time.monotonic()>=cutoff:
                     return None
@@ -6590,7 +6597,7 @@ class DJSession:
                     if retimed_play_index == index:
                         with self.lock:
                             if (self.timed_play_retry_scope()!=retimed_play_authority
-                                    or (retimed_play_later and not timed_refill_allowed(self.state))):
+                                    or (retimed_play_later and not self.later_exit_allowed())):
                                 raise MixerControlChanged('Control changed before the rescheduled handoff. No Play was sent.')
 
                 def require_launch_scope(scope, phase):
@@ -7069,11 +7076,15 @@ class DJSession:
                                 if retimed_play_index == index and retimed_play_later:
                                     runway_sampled_at = time.monotonic()
                                     runway = self.later_exit_physical_runway(client,(active,incoming),outgoing)
-                                    if (not self.matches_recording(client,track,active)
+                                    def read_route(field, deck=None, argument=None):
+                                        return self.read(client,field,deck,argument)
+
+                                    if ((self.native_analysis and self.read(client,'deck_count') != len(physical_decks))
+                                            or not self.matches_recording(client,track,active)
                                             or not self.matches_recording(client,expected,incoming)
-                                            or not as_bool(self.read(client,'playing',active))
-                                            or as_bool(self.read(client,'playing',incoming))
-                                            or runway < fade_beats*60/outgoing['bpm']+time.monotonic()-runway_sampled_at):
+                                            or not self.timed_handoff_route_matches(read_route,active,incoming,physical_decks)):
+                                        raise MixerControlChanged('The native route changed before the later handoff. No Play was sent.')
+                                    if runway < fade_beats*60/outgoing['bpm']+time.monotonic()-runway_sampled_at:
                                         raise MixerControlChanged('The later handoff lost verified physical runway. No Play was sent.')
                                     require_launch_scope(play_scope,'playing')
                                 self.availability.require_track(expected)

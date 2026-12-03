@@ -768,7 +768,8 @@ def native_genre_shortlist(selection, keywords, *, request_text):
     query = playback_requests.talk_music_query(playback_requests.normalized_intent(request_text)) or ''
     # An open genre fallback cannot safely recover a constraint the model dropped.
     if not query or re.search(
-            r'\b(?:by|from|no|not|never|avoid|skip|without|except|excluding|other than|instead of|rather than|\d{2,4}s?)\b', query):
+            rf'\b(?:by|from|no|not|never|avoid|skip|without|except|excluding|other than|instead of|rather than|\d{{2,4}}s?|{playback_requests.DECADE})\b',
+            query):
         return ()
     from hyphy_curator.opening import OpeningBrief
 

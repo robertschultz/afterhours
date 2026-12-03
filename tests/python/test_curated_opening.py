@@ -1071,6 +1071,7 @@ class CuratedOpeningTests(unittest.TestCase):
         self.assertEqual(searches('play house but no tech house','tech house'),())
         self.assertEqual(searches('play house by The Fixture','house'),())
         self.assertEqual(searches('play 1990s house','house'),())
+        self.assertEqual(searches('play a nineties warm house set','deep house'),())
         self.assertEqual([term for term,_ in searches('play some laid-back jazz','jazz')],['jazz'])
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')

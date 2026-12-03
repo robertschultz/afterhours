@@ -2041,7 +2041,7 @@ class DJSession:
             raise BridgeError('Spare-deck cleanup belongs to the original playback adapter.')
         names=pending.get('ramps') or []
         allowed={'hyphy_engine_'+name for name in ('in_level','out_low','out_mid','out_vocal','out_instru',
-                 'in_low','in_mid','in_vocal','in_instru','out_high','crossfade')}|{tempo_planner.TempoRamp.NAME}
+                 'in_low','in_mid','in_vocal','in_instru','in_high','out_high','crossfade')}|{tempo_planner.TempoRamp.NAME}
         stops=[]
         for descriptor in names:
             deck,separator,name=descriptor.partition(':')
@@ -5587,13 +5587,16 @@ class DJSession:
     def prove_band_fade_route(self, client, pair, ids, decks, fader, *, endpoint=False, previous=None):
         """Read the addressed pair's routed meter, internal mixer, and native bar clocks."""
         outgoing, incoming = pair
-        if ((self.native_analysis and self.read(client, 'deck_count') != len(decks))
-                or not as_bool(self.read(client, 'internal_mixer'))
+        if self.native_analysis and self.read(client, 'deck_count') != len(decks):
+            raise MixerControlChanged('The physical deck layout changed during the measured overlap. No outgoing Pause was sent.')
+        if (not as_bool(self.read(client, 'internal_mixer'))
                 or as_bool(self.read(client, 'mixer_bypassed')) or as_bool(self.read(client, 'eq_bypassed'))
                 or (not endpoint and not as_bool(self.read(client, 'master_deck', outgoing)))
                 or any(as_bool(self.read(client, 'load_error', deck)) for deck in pair)
                 or not all(as_bool(self.read(client, 'crossfader_side', deck, deck_rotation.side(deck))) for deck in pair)):
             raise MixerControlChanged('The measured overlap routing changed. No final fade or outgoing Pause was sent.')
+        if self.native_analysis and any(as_bool(self.read(client, 'playing', deck)) for deck in decks if deck not in pair):
+            raise MixerControlChanged('Another physical deck started during the measured overlap. No outgoing Pause was sent.')
         observed = self.telemetry(client, clock_only=True)
         out, inc = (observed['decks'][deck-1] for deck in pair)
         if ((out.get('id'), inc.get('id')) != ids or not all(d.get('playing') for d in (out, inc))
@@ -7303,6 +7306,16 @@ class DJSession:
                     current={**current,'beatPosition':observed}
                 self.availability.require_track(expected)
                 band_meter = band_meter_for_window()
+                if band_meter is not None and self.native_analysis and prepared_handoff is None:
+                    # A finite measured set can rotate A/B on a four-deck skin.
+                    # Physical C/D still matter for route proof and safe release.
+                    count = number(self.read(client, 'deck_count'), 2, 4)
+                    if count not in (2, 4) or max(self.decks) > count:
+                        raise MixerControlChanged('The native deck layout changed. No Play was sent.')
+                    physical_decks = tuple(range(1, int(count) + 1))
+                    if any(as_bool(self.read(client, 'playing', deck)) for deck in physical_decks
+                           if deck not in (active, incoming)):
+                        raise MixerControlChanged('Another physical deck is playing. No measured handoff Play was sent.')
                 dispatch_at = time.time()
                 observed_start_beat = current['beatPosition']
                 self.handoff=prepared_handoff or NativeHandoff(self.q,self.send,self.sleep)

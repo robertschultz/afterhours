@@ -1257,6 +1257,36 @@ class SessionTests(unittest.TestCase):
     def test_measured_band_fade_holds_on_a_silent_route_before_any_outgoing_cut_or_pause(self):
         self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade-silent')
 
+    def test_measured_ab_band_fades_complete_on_a_four_deck_layout(self):
+        self.simulate_run(30,16,128,bpms=[120]*4,control='band-fade-physical-four')
+
+    def test_measured_ab_band_fade_holds_if_a_spare_starts(self):
+        for boundary in ('before-play','release','endpoint'):
+            with self.subTest(boundary=boundary):
+                self.simulate_run(30,16,128,bpms=[120]*4,control=f'band-fade-spare-{boundary}')
+
+    def test_paused_cleanup_cancels_retained_incoming_treble_ramp(self):
+        session = DJSession(threading.Lock())
+        session.update(resumeBlocked=True,cleanupPending={'ramps':['2:hyphy_engine_in_high']})
+
+        class Peer:
+            def __init__(self):
+                self.commands = []
+
+            def send(self, script):
+                self.commands.append(script)
+
+            def query(self, script, kind=None):
+                if script in ('deck 1 play','deck 2 play') and kind == 'bool':
+                    return False
+                raise AssertionError(f'Unexpected read {script}')
+
+        peer = Peer()
+        session.retry_paused_cleanup(peer)
+        self.assertEqual(peer.commands,["deck 2 repeat_stop 'hyphy_engine_in_high'"])
+        self.assertFalse(session.state['resumeBlocked'])
+        self.assertIsNone(session.state['cleanupPending'])
+
     def test_short_eq_confirms_treble_with_native_ramp_lag(self):
         self.simulate_run(30,8,128,bpms=[125]*4,control='short-eq-treble-lag')
 
@@ -1542,7 +1572,9 @@ class SessionTests(unittest.TestCase):
         solo_proof_reads = []
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
-        band_fade = control in ('band-fade','band-fade-silent')
+        band_spare = control.removeprefix('band-fade-spare-') if control and control.startswith('band-fade-spare-') else None
+        physical_band_layout = control=='band-fade-physical-four' or band_spare is not None
+        band_fade = physical_band_layout or control in ('band-fade','band-fade-silent')
         overlap_failure = control in ('short-eq-stream-rejected','short-eq-stream-rejected-foreign')
         overlap_foreign = control=='short-eq-stream-rejected-foreign'
         overlap_failed = []
@@ -1740,7 +1772,7 @@ class SessionTests(unittest.TestCase):
         scan_jobs=[]
         master=[selected_spare or 1];sync_sources=[]
         from hyphy_engine import deck_rotation
-        numbers=deck_rotation.FOUR if four else deck_rotation.TWO
+        numbers=deck_rotation.FOUR if four or physical_band_layout else deck_rotation.TWO
         controls={n:{'eq_low_freq':.5,'eq_mid_freq':.5,'eq_high_freq':.5,'level':1,'stem Vocal':.5,'stem Instru':.5} for n in numbers}
         decks=[{'deck':n,'loaded':True,'playing':False,'id':'','bpm':155,'beatPosition':64,'phase':0,'level':.2,'sync':True} for n in numbers]
         changed_assignments = set()
@@ -1813,6 +1845,13 @@ class SessionTests(unittest.TestCase):
             if fade[0]:
                 start,initial,endpoint,tempo,actual_blend=fade[0];fraction=min(1,(now[0]-start)/(actual_blend*60/tempo))
                 cross[0]=initial+(endpoint-initial)*fraction
+            if band_spare=='before-play' and s.state['phase']=='playing' and decks[0]['beatPosition']>=mix_at:
+                decks[2]['playing']=True
+            if band_spare in ('release','endpoint') and s.handoff and s.handoff.band_fade:
+                stage = s.handoff.band_fade
+                if (band_spare=='release' and stage['phase']=='overlap' and cross[0]>=stage['hold']
+                        or band_spare=='endpoint' and stage['phase']=='finishing' and cross[0]>=stage['end']):
+                    decks[3]['playing']=True
             for start,deck,key,a,b,duration in ramps.values():
                 fraction=max(0,min(1,(now[0]-start)/duration))
                 controls[deck][key]=a+(b-a)*fraction
@@ -3662,6 +3701,20 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(stale_cue_read[1:], ['returned','kept'])
                 return
             elif band_fade:
+                if band_spare:
+                    from hyphy_engine.vdj_mixing import MixerControlChanged
+                    expected = 'deck is playing' if band_spare=='before-play' else 'deck started'
+                    with self.assertRaisesRegex(MixerControlChanged,expected):
+                        s.start()
+                    fades = [cmd for cmd,_,_ in sent if "repeat_start_fade 'hyphy_engine_crossfade'" in cmd]
+                    self.assertEqual(len(fades),{'before-play':0,'release':1,'endpoint':2}[band_spare])
+                    self.assertEqual(sync_sources,[] if band_spare=='before-play' else [(2,1)])
+                    self.assertTrue(decks[0]['playing'])
+                    self.assertTrue(decks[2 if band_spare=='before-play' else 3]['playing'])
+                    self.assertFalse(any(cmd.endswith(' pause') for cmd,_,_ in sent))
+                    if band_spare!='before-play':
+                        self.assertEqual(s.state['activeHandoff']['bandFade']['status'],'held')
+                    return
                 if control=='band-fade-silent':
                     from hyphy_engine.vdj_mixing import MixerControlChanged
                     with self.assertRaisesRegex(MixerControlChanged,'Routed incoming playback was not confirmed'):
@@ -3690,6 +3743,11 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(stage['endpointSignalProof']['meter'],'signal_level')
                 self.assertLess(stage['routedReleaseProof']['barErrorBeats'],.2)
             self.assertEqual([row['bandFade']['hold'] for row in transitions],[.35,.65,.35])
+            if physical_band_layout:
+                self.assertEqual(s.decks,deck_rotation.TWO)
+                self.assertEqual(sync_sources,[(2,1),(1,2),(2,1)])
+                self.assertEqual([cmd for cmd,_,_ in sent if cmd.endswith(' pause')],
+                                 ['deck 1 pause','deck 2 pause','deck 1 pause','deck 2 pause'])
             return
         if short_eq:
             transitions=result['transitions']

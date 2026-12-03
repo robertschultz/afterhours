@@ -475,9 +475,12 @@ def compile_plan(review, report, order, seconds, style='phrase'):
     for selected,track,source in zip(selections,order,report['tracks']):
         if selected.get('trackId')!=track['id']:
             raise ValueError('The AI plan changed a recording identity.')
-        cue=next((c for c in source.get('cueCandidates',[]) if c['id']==selected.get('candidateId')),None)
+        cue=next((c for c in (source.get('cueCandidates') or ())
+                  if isinstance(c,dict) and c.get('id')==selected.get('candidateId')),None)
         if not cue:
             raise ValueError('The AI plan cited a cue absent from this recording.')
+        if cue.get('trackId',track['id'])!=track['id']:
+            raise ValueError('The selected cue belongs to a different recording.')
         if cue.get('replayVerified') is not True:
             raise ValueError('The selected cue has not passed native replay verification.')
         if not source.get('energyMap') or source['energyMap'].get('coverage')!=1:
@@ -537,9 +540,10 @@ def compile_plan(review, report, order, seconds, style='phrase'):
                 if not (exit_id:=exits.get(cue['trackId'])):
                     continue
                 source = report['tracks'][i]
-                exit_cue = next((c for c in source['cueCandidates'] if c['id']==exit_id),None)
+                exit_cue = next((c for c in (source.get('cueCandidates') or ())
+                                 if isinstance(c,dict) and c.get('id')==exit_id),None)
                 if (i>=len(recipes) or i>=len(frozen) or not frozen[i]['durationBeats'] or exit_cue is None
-                        or not usable_departure_exit(exit_cue,cue,recipes[i]['fadeBeats'],cue['exitBeat'])):
+                        or not usable_departure_exit(source['id'],exit_cue,cue,recipes[i]['fadeBeats'],cue['exitBeat'])):
                     raise ValueError('The measured later playlist exit is no longer verified.')
                 # Only the tempo planner gets the extra verified space. The
                 # incoming selection and both mix bindings retain their cues.

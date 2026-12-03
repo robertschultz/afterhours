@@ -672,7 +672,7 @@ class PlaylistPlaybackTests(unittest.TestCase):
             measured.update(id=track['id'],bpm=track['bpm'],title=track['title'],duration=track['duration'])
             selected['trackId'] = track['id']
             cue = measured['cueCandidates'][0]
-            cue['trackId'] = track['id']
+            cue.pop('trackId',None)  # Raw VirtualDJ candidates belong to the parent track report.
             for key in ('entry','exit','end'):
                 cue[key+'Seconds'] = cue[key+'Beat']*60/track['bpm']
             cue['introEndSeconds'] = (cue['entryBeat']+cue['maxBlendBeats'])*60/track['bpm']
@@ -776,9 +776,16 @@ class PlaylistPlaybackTests(unittest.TestCase):
                     with self.assertRaises(copilot_commands.NoVerifiedHandoff):
                         copilot_commands.go_handoff(ready,too_late,stale,None)
                     evidence = copy.deepcopy(ready)
-                    evidence['analysis']['tracks'][boundary]['cueCandidates'][1]['exitReplayVerified'] = False
-                    with self.assertRaisesRegex(copilot_commands.NoVerifiedHandoff,'departure exit changed'):
-                        copilot_commands.retime(evidence,current,fade,entry_interval=60)
+                    source = evidence['analysis']['tracks'][boundary]
+                    for key,value in (('exitReplayVerified',False),('trackId',records[-1]['id']),('endSeconds',None)):
+                        with self.subTest(invalid_cue_field=key):
+                            candidate = source['cueCandidates'][1]
+                            source['cueCandidates'][1] = {**candidate,key:value}
+                            with self.assertRaisesRegex(copilot_commands.NoVerifiedHandoff,'departure exit changed'):
+                                copilot_commands.retime(evidence,current,fade,entry_interval=60)
+                            with self.assertRaisesRegex(ValueError,'later playlist exit is no longer verified'):
+                                cue_planner.compile_plan(evidence['aiReview'],evidence['analysis'],adopted,60)
+                            source['cueCandidates'][1] = candidate
                 else:
                     self.assertEqual(plan['playlistDepartureExits'][records[boundary]['id']],
                                      plan['selections'][boundary]['id'])

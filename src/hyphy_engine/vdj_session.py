@@ -1153,7 +1153,10 @@ class DJSession:
             self.control_lock.release()
 
     def new_set(self, *, verify_cleanup=False, expected_terminal=None):
-        expected = self.prepare_fresh_set(expected_terminal=expected_terminal) if verify_cleanup else None
+        expected = None
+        if verify_cleanup:
+            expected = (self.prepare_fresh_set() if expected_terminal is None else
+                        self.prepare_fresh_set(expected_terminal=expected_terminal))
         with self.lock:
             if (self.state['active'] or self.worker and self.worker.is_alive()
                     or any(d.get('playing') for d in (self.state.get('telemetry') or {}).get('decks',[]))):

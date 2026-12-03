@@ -456,6 +456,53 @@ class CueTests(unittest.TestCase):
                 self.assertLess(max(cp._verified_cadence_error(plan,2,incoming['cueCandidates'],60,fade_beats=fade)
                                     for fade in (8,16)),2)
 
+    def test_verified_alternate_can_extend_a_future_curated_blend_without_moving_cadence(self):
+        from hyphy_engine.dj_settings import DEFAULT_STYLE
+
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        for condition in ('automatic','operator','playing','pinned','playlist','short preference',
+                          'unverified','incompatible key','too much bass','no following exit'):
+            with self.subTest(condition=condition):
+                exits = (64,80,120,256,272) if condition=='no following exit' else (64,80,120,136,256,272)
+                state,records,queued = self.rolling_tail_fixture(exits,0,bpm=120,cadence=(60,30))
+                outgoing,incoming = records[1:3]
+                state['setlist'] = {'sourceById':{outgoing['id']:'operator' if condition=='operator' else 'planner'}}
+                outgoing.update(camelot='11A',variableTempo=False)
+                incoming.update(camelot='4A' if condition=='incompatible key' else '11A',variableTempo=False)
+                outgoing['cueCandidates'][0]['exit'].update(rmsDb=-18,bassDb=-21)
+                for cue in incoming['cueCandidates']:
+                    cue['entry'].update(rmsDb=-23,bassDb=-21)
+                    if cue['entryBeat']==16:
+                        cue['entry'].update(rmsDb=-21,bassDb=-29 if condition=='too much bass' else -23,
+                                            levelVariationDb=2)
+                        cue['replayVerified'] = condition!='unverified'
+                    if condition=='no following exit' and cue['exitBeat']==120:
+                        cue['maxBlendBeats'] = 16
+                if condition=='playing':
+                    state['index'] = 1
+                if condition=='pinned':
+                    state['setPins'] = [incoming['id']]
+                if condition=='playlist':
+                    state['playlist'] = {'orderMode':'smart-shuffle'}
+                if condition=='short preference':
+                    queued['standingStyle'] = {**DEFAULT_STYLE,'blend':0}
+
+                _,prepared = session.fit_background_tracks(state,queued,records[:3],[],2)
+                plan = prepared['executionPlan']
+                extended = condition=='automatic'
+                self.assertEqual([row['fadeBeats'] for row in plan['transitions']],[8,16 if extended else 8])
+                self.assertEqual(plan['orderIds'],[row['id'] for row in records[:3]])
+                self.assertEqual(plan['selections'][1]['id'],outgoing['cueCandidates'][0]['id'])
+                self.assertTrue(all(row['replayVerified'] for row in plan['selections']))
+                self.assertFalse(plan['transitions'][1]['tonalOverlap'])
+                if extended:
+                    self.assertEqual(plan['selections'][2]['id'],'tail-16')
+                    self.assertEqual(cp._verified_cadence_error(plan,1,outgoing['cueCandidates'],30,
+                                                               wall_clock=True,ramp_margin=2),2.)
+                    self.assertEqual(cp._verified_cadence_error(plan,2,incoming['cueCandidates'],60,fade_beats=16,
+                                                               wall_clock=True,ramp_margin=2),0.)
+
     def test_first_uncommitted_successor_fits_the_following_cadence(self):
         session = DJSession(threading.Lock())
         self.addCleanup(session.crate.close)

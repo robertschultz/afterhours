@@ -929,6 +929,11 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
         for t in old['orderIds']])[:protected]
     playlist_exits = dict(report.get('playlistDepartureExits') or {})
 
+    def timed_blend_fit(outgoing,incoming,harmonic):
+        level_gap = abs(outgoing['exit']['rmsDb']-incoming['entry']['rmsDb'])
+        bass_gap = abs(outgoing['exit']['bassDb']-incoming['entry']['bassDb'])
+        return harmonic and level_gap<=4 and bass_gap<=6,level_gap,bass_gap
+
     def build(cues, chosen):
         pairs=[]
         for i,(a,b) in enumerate(zip(order,order[1:])):
@@ -940,10 +945,7 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
             choices = (8, 16)
             reason_detail = ''
             if cadence:
-                outgoing, incoming = cues[i]['exit'], cues[i+1]['entry']
-                level_gap = abs(outgoing['rmsDb'] - incoming['rmsDb'])
-                bass_gap = abs(outgoing['bassDb'] - incoming['bassDb'])
-                gradual = recipe['harmonicCompatible'] and level_gap <= 4 and bass_gap <= 6
+                gradual,level_gap,bass_gap = timed_blend_fit(cues[i],cues[i+1],recipe['harmonicCompatible'])
                 choices = (8, 16) if gradual else (8,)
                 reason_detail = (f' Measured level gap {level_gap:.1f} dB, bass gap {bass_gap:.1f} dB.'
                                  + (' Both support a longer blend.' if gradual else ' Use a shorter overlap.'))
@@ -1021,30 +1023,52 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                 errors = {**other_errors, index:fit}
             if index not in short_entries or plan['transitions'][index-1]['fadeBeats'] != SHORT_EQ_FADE_BEATS:
                 continue
-            supported = _supported_short_entries(cues[index-1],cues[index],entries)
-            if not supported:
+            edge = index-1
+            outgoing = ids[edge]
+            longer = ()
+            if (preferred_beats==16 and edge>snapshot['index'] and sources.get(outgoing)=='planner'
+                    and outgoing not in retained and outgoing not in picked and not snapshot.get('playlist')
+                    and not tempo_targets and not snapshot.get('tempoTargets')
+                    and cues[edge]['maxBlendBeats']>=16 and all(interval in (30,60) for interval in cadence)):
+                harmonic = plan['transitions'][edge]['harmonicCompatible']
+                # Try only the two best measured entrances that already qualify
+                # for the existing 16-beat blend, before the short fallback.
+                longer = tuple(cue for cue in entries if cue['id']!=cues[index]['id'] and cue['maxBlendBeats']>=16
+                               and timed_blend_fit(cues[edge],cue,harmonic)[0])[:2]
+            shorter = _supported_short_entries(cues[edge],cues[index],entries)
+            if not (longer or shorter):
                 continue
             baseline_wall = {i:error(plan,i,wall_clock=True) for i in errors}
-            for cue in supported:
+            for width,cue in (*((16,c) for c in longer), *((8,c) for c in shorter)):
                 draft = cues.copy()
                 draft[index] = cue
+                pick_reason = ('Local measured cue fit: a verified entrance supports the sixteen-beat overlap.' if width==16
+                               else 'Local measured cue fit: the opening bars better support the short overlap.')
                 selections = chosen.copy()
-                selections[index] = {**chosen[index], 'candidateId':cue['id'],
-                                     'reason':'Local measured cue fit: the opening bars better support the short overlap.'}
+                selections[index] = {**chosen[index], 'candidateId':cue['id'],'reason':pick_reason}
                 try:
                     candidate_review, candidate_plan = build(draft,selections)
                 except ValueError:
                     continue
-                if any(new['fadeBeats'] != old['fadeBeats'] for new,old in
-                       zip(candidate_plan['transitions'],plan['transitions'],strict=True)):
+                previous, revised = plan['transitions'], candidate_plan['transitions']
+                if any(new['fadeBeats'] != (width if i==edge else old['fadeBeats'])
+                       for i,(new,old) in enumerate(zip(revised,previous,strict=True))):
+                    continue
+                # Only the new blend may change. Keep any following
+                # departure bound to its original exit region and mix.
+                if width==16 and (revised[:edge]!=previous[:edge] or revised[index:]!=previous[index:]
+                        or candidate_plan['tempoSchedule'][:index]!=plan['tempoSchedule'][:index]
+                        or index<last_index and any(cue[field]!=cues[index][field] for field in
+                            ('exitBeat','exitSeconds','endBeat','endSeconds','maxBlendBeats'))):
                     continue
                 fitted_errors = {i:error(candidate_plan,i) for i in errors}
-                if (fitted_errors[index] > TIMED_CUE_FIT_SECONDS
+                checked = (edge,index) if width==16 else (index,)
+                if (any(fitted_errors[i]>TIMED_CUE_FIT_SECONDS for i in checked)
                         or any(value > errors[i]+.05 or errors[i] <= TIMED_CUE_FIT_SECONDS < value
                                for i,value in fitted_errors.items())):
                     continue
                 wall = {i:error(candidate_plan,i,wall_clock=True) for i in baseline_wall}
-                if (wall[index] > TIMED_CUE_FIT_SECONDS
+                if (any(wall[i]>TIMED_CUE_FIT_SECONDS for i in checked)
                         or any(value > baseline_wall[i]+.05 or baseline_wall[i] <= TIMED_CUE_FIT_SECONDS < value
                                for i,value in wall.items())):
                     continue

@@ -4,7 +4,7 @@ One worker owns the playback connection while preparing and running. Read-only s
 display, including hidden tabs. Cancellation is checked between bounded reads;
 no load, start, or transition is automatically replayed after uncertainty.
 """
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import copy
 from hashlib import sha256
 import logging
@@ -75,6 +75,7 @@ CUE_DURATION_MATCH_SECONDS = .05
 PAUSED_CUE_WITNESS_SECONDS = .003
 PAUSED_CUE_WITNESS_BEATS = .02
 CUE_REPLAY_TOLERANCE = .2
+TIMED_PLAY_WINDOW_BEATS = 1
 MAX_CUE_DURATION_SECONDS = MAX_SCAN_SECONDS + 1
 
 
@@ -5362,6 +5363,14 @@ class DJSession:
             raise MixerControlChanged('Routed playback or bar alignment was not confirmed. No final fade or outgoing Pause was sent.')
         return {**proof, 'meter':'signal_level', 'outgoingLevel':out['level'], 'crossfader':observed['crossfader']}, out
 
+    @staticmethod
+    def timed_handoff_route_matches(read, active, incoming, physical_decks):
+        """Verify native ownership with the crossfader sampled last."""
+        return (as_bool(read('master_deck',active)) and as_bool(read('playing',active))
+                and not any(as_bool(read('playing',deck)) for deck in physical_decks if deck!=active)
+                and all(as_bool(read('crossfader_side',deck,deck_rotation.side(deck))) for deck in (active,incoming))
+                and abs(number(read('crossfader'),0,1)-deck_rotation.crossfader_end(active))<=.02)
+
     def observe_timed_mixer_exit(self, client, active, incoming, current, expected_id, goal,
                                  prepared_handoff=None, cue=None, tracks=(), physical_decks=()):
         """Finish a fresh mixer readback on the bar instead of starting it there."""
@@ -5393,12 +5402,7 @@ class DJSession:
                         or abs(number(read_launch('beat_position',incoming),-10000,100000)-cue['entryBeat'])>.2
                         or (position is not None and abs(position-cue['entrySeconds'])>.2)
                         or abs(native_tempo-cued_tempo)>.15
-                        or not as_bool(read_launch('master_deck',active))
-                        or not as_bool(read_launch('playing',active))
-                        or any(as_bool(read_launch('playing',deck)) for deck in physical_decks if deck!=active)
-                        or not all(as_bool(read_launch('crossfader_side',deck,deck_rotation.side(deck)))
-                                   for deck in (active,incoming))
-                        or abs(number(read_launch('crossfader'),0,1)-deck_rotation.crossfader_end(active))>.02):
+                        or not self.timed_handoff_route_matches(read_launch,active,incoming,physical_decks)):
                     raise MixerControlChanged('The cue, tempo or sync reference changed before the handoff. No Play was sent.')
                 reading = {**reading,'decks':list(reading['decks'])}
                 reading['decks'][active-1] = {**outgoing,'bpm':native_tempo}
@@ -5421,6 +5425,20 @@ class DJSession:
                 else:
                     self.sleep(delay)
             beat = observed
+
+    def later_exit_physical_runway(self, client, pair, outgoing):
+        """Use current native duration and elapsed playhead for a late handoff."""
+        active = pair[0]
+        duration = number(self.read(client,'duration_ms',active),1,86_400_000)
+        position = number(self.read(client,'position_ms',active),-3_600_000,86_400_000)/1000
+        if any(as_bool(self.read(client,'loop_active',deck)) for deck in pair):
+            return 0
+        return self.recording_preparation_runway(outgoing['id'],{
+            **outgoing,'position':position,'controls':{'durationMs':duration}})
+
+    def later_exit_allowed(self):
+        state = self.state
+        return timed_refill_allowed(state) and not (state.get('resumeBlocked') or state.get('cleanupPending'))
 
     def retry_timed_exit(self, client, expired, pair, authority, current, window, cue, interval, elapsed_loop):
         """Find one new verified exit after a measured deadline with no Play sent."""
@@ -5448,26 +5466,54 @@ class DJSession:
                     return None
                 checked = self.observe_timed_mixer_exit(client,active,incoming,current,expired.tracks[1]['id'],
                                                        current['beatPosition'],proof,cue,expired.tracks,expired.decks)
-            if checked is None or time.monotonic()>=cutoff or checked[0] <= goal+1:
+            if checked is None or time.monotonic()>=cutoff or checked[0] <= goal+TIMED_PLAY_WINDOW_BEATS:
                 return None
-            observed,duration,reading,_ = checked
+            observed,duration,reading,sampled_at = checked
             outgoing = {**reading['decks'][active-1], 'beatPosition':observed}
             if abs(outgoing['bpm']-current['bpm'])>.15:
                 return None
+            options = {'entry_interval':interval, 'actual_entry':window, 'elapsed_loop_seconds':elapsed_loop}
             with self.lock:
                 if not owns_retry():
                     return None
-                replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
-                    entry_interval=interval,actual_entry=window,
-                    latest_beat=goal+min(16,outgoing['bpm']*8/60),elapsed_loop_seconds=elapsed_loop)
+                try:
+                    replacement = copilot_commands.retime(self.snapshot(),outgoing,window['fadeBeats'],
+                        latest_beat=goal+min(16,outgoing['bpm']*8/60),**options)
+                except copilot_commands.NoVerifiedHandoff:
+                    if interval is None or not self.later_exit_allowed():
+                        return None
+                    replacement = None
+            later = replacement is None
+            if later:
+                # The timing target already failed. Keep the exact prepared
+                # pair and look for one later replayed window before the record ends.
+                with deadline(cutoff):
+                    runway = self.later_exit_physical_runway(client,pair,outgoing)
+                with self.lock:
+                    if not owns_retry() or not self.later_exit_allowed():
+                        return None
+                    age = max(0,time.monotonic()-sampled_at)
+                    physical = runway-age
+                    if physical<=0:
+                        return None
+                    rate = outgoing['bpm']/60
+                    fade = window['fadeBeats']
+                    replacement = copilot_commands.retime(self.snapshot(),outgoing,fade,
+                        latest_beat=observed+physical*rate-fade-TIMED_PLAY_WINDOW_BEATS,
+                        dispatch_slack_beats=TIMED_PLAY_WINDOW_BEATS,
+                        minimum_exit_beat=observed+age*rate+copilot_commands.HANDOFF_LEAD_BEATS,**options)
+            with self.lock:
+                if not owns_retry() or (later and not self.later_exit_allowed()):
+                    return None
                 if time.monotonic()>=cutoff:
                     return None
                 replacement['rescheduledFromBeat'] = goal
-                self.event('The Play window expired before dispatch. Waiting for a nearby measured handoff.',
+                self.event(('The Play window expired before dispatch. Waiting for a later verified handoff.' if later else
+                            'The Play window expired before dispatch. Waiting for a nearby measured handoff.'),
                            'timing', missedBeat=goal, observedBeat=observed, nextBeat=replacement['mixAtBeat'],
-                           readbackSeconds=duration)
+                           readbackSeconds=duration, **({'stage':'rolling-later-verified-exit'} if later else {}))
                 reading['decks'][active-1] = outgoing
-                return reading,replacement
+                return reading,replacement,later
         except (BridgeError,OSError,ValueError):
             return None  # Keep the original release/hold path on ambiguous readback.
 
@@ -5909,6 +5955,7 @@ class DJSession:
             rolling_continuation = None
             retimed_play_index = None
             retimed_play_authority = None
+            retimed_play_later = False
             last_interrupted_foreground_revision = None
 
             def prepare_rolling_continuation(reading, actual_entry, timing):
@@ -6527,7 +6574,7 @@ class DJSession:
                     return TimedHandoffWindowExpired(play_scope,prepared_handoff,recipe,(track,expected),physical_decks)
 
                 def reserve_timed_retry(expired):
-                    nonlocal t, rolling_continuation, retimed_play_index, retimed_play_authority, retry_timed_play
+                    nonlocal t, rolling_continuation, retimed_play_index, retimed_play_authority, retimed_play_later, retry_timed_play
                     if retimed_play_index == index or retried_mixer_window:
                         return False
                     interval = cue_planner.cadence_interval(entry_cadence,index,cadence_anchor)
@@ -6535,7 +6582,7 @@ class DJSession:
                         window,planned['selections'][index+1],interval,elapsed_loop_seconds)
                     if recovered is None:
                         return False
-                    t,new_window = recovered
+                    t,new_window,retimed_play_later = recovered
                     # The mixer retains this recipe by reference. Arrangement
                     # evidence is derived again for the replacement exit.
                     recipe.pop('bassSwap',None)
@@ -6546,10 +6593,16 @@ class DJSession:
                     retry_timed_play = True
                     return True
 
+                def require_retimed_play_authority():
+                    if retimed_play_index == index:
+                        with self.lock:
+                            if (self.timed_play_retry_scope()!=retimed_play_authority
+                                    or (retimed_play_later and not self.later_exit_allowed())):
+                                raise MixerControlChanged('Control changed before the rescheduled handoff. No Play was sent.')
+
                 def require_launch_scope(scope, phase):
                     self.check()
-                    if retimed_play_index == index and self.timed_play_retry_scope()!=retimed_play_authority:
-                        raise MixerControlChanged('Control changed before the rescheduled handoff. No Play was sent.')
+                    require_retimed_play_authority()
                     if play_deadline is not None and time.monotonic()>=play_deadline:
                         raise expired_window()
                     control = self.state['copilot']
@@ -6594,10 +6647,7 @@ class DJSession:
                         continue
                     read_timeouts = 0
                     self.check()
-                    if retimed_play_index == index:
-                        with self.lock:
-                            if self.timed_play_retry_scope()!=retimed_play_authority:
-                                raise MixerControlChanged('Control changed before the rescheduled handoff. No Play was sent.')
+                    require_retimed_play_authority()
                     current = t['decks'][active-1]
                     if not current.get('playing') or current.get('id') != track['id']:
                         if (current.get('id') == track['id']
@@ -6786,7 +6836,7 @@ class DJSession:
                             with self.lock:
                                 play_scope = self.timed_play_scope()
                                 launch_authority = self.timed_play_retry_scope()
-                            play_deadline = observed_at+(goal+1-current['beatPosition'])*60/max(40,current['bpm'])
+                            play_deadline = observed_at+(goal+TIMED_PLAY_WINDOW_BEATS-current['beatPosition'])*60/max(40,current['bpm'])
                             if self.native_analysis:
                                 count = number(self.read(client,'deck_count'),2,4)
                                 if count not in (2,4) or max(self.decks)>count:
@@ -7008,21 +7058,62 @@ class DJSession:
                             raise expired_window()
                         budget = native_deadline(play_deadline) if callable(native_deadline) else nullcontext()
                         with budget:
+                            cue = planned['selections'][index+1]
                             checked = self.observe_timed_mixer_exit(client,active,incoming,current,expected['id'],goal,
-                                                                   prepared_handoff,planned['selections'][index+1],
+                                                                   prepared_handoff,cue,
                                                                    (track,expected),physical_decks)
                             if checked is None:
                                 raise MixerControlChanged('The handoff lost its playback authority. No Play was sent.')
-                            last, _, reading, sampled_at = checked
+                            last, readback_duration, reading, sampled_at = checked
                             outgoing = reading['decks'][active-1]
                             if tempo_row and abs(outgoing['bpm']-tempo_row['toBpm'])>.2:
                                 raise MixerControlChanged('Deck tempos moved after alignment. No transition was sent.')
-                            deadline = min(play_deadline,sampled_at+(goal+1-last)*60/max(40,outgoing['bpm']))
-                            if not goal<=last<=goal+1 or time.monotonic()>=deadline:
+                            deadline = min(play_deadline,sampled_at+(goal+TIMED_PLAY_WINDOW_BEATS-last)*60/max(40,outgoing['bpm']))
+                            if not goal<=last<=goal+TIMED_PLAY_WINDOW_BEATS or time.monotonic()>=deadline:
                                 raise expired_window()
                             final_budget = native_deadline(deadline) if callable(native_deadline) else nullcontext()
-                            with self.lock, self.availability.lock, final_budget:
+                            with self.lock, self.availability.lock, final_budget, ExitStack() as refreshed_budget:
                                 require_launch_scope(play_scope,'playing')
+                                if retimed_play_index == index and retimed_play_later:
+                                    runway_sampled_at = time.monotonic()
+                                    runway = self.later_exit_physical_runway(client,(active,incoming),outgoing)
+                                    incoming_beat = number(self.read(client,'beat_position',incoming),-10_000,100_000)
+                                    incoming_position = number(self.read(client,'position_ms',incoming),-3_600_000,86_400_000)/1000
+                                    clock = {'beat':cue['entryBeat'], 'position':cue['entrySeconds']}
+                                    if not paused_cue_clock_matches(incoming_beat,incoming_position,clock,replay=True):
+                                        raise MixerControlChanged('The paused cue moved before the later handoff. No Play was sent.')
+                                    active_position = number(self.read(client,'position_ms',active),-3_600_000,86_400_000)/1000
+                                    active_sampled_at = time.monotonic()
+                                    active_beat = number(self.read(client,'beat_position',active),-10_000,100_000)
+                                    if not goal<=active_beat<=goal+TIMED_PLAY_WINDOW_BEATS:
+                                        raise expired_window()
+                                    age = time.monotonic()-sampled_at
+                                    rate = outgoing['bpm']/60
+                                    beat_advance = active_beat-last
+                                    position_advance = active_position-number(outgoing.get('position'),-3600,86_400)
+                                    # The earlier elapsed sample can predate its beat read by the readback group.
+                                    if (not -CUE_REPLAY_TOLERANCE<=beat_advance<=age*rate+CUE_REPLAY_TOLERANCE
+                                            or not -CUE_REPLAY_TOLERANCE<=position_advance<=(age+readback_duration)*1.08+CUE_REPLAY_TOLERANCE):
+                                        raise MixerControlChanged('The outgoing clock moved before the later handoff. No Play was sent.')
+                                    last = active_beat
+                                    deadline = min(deadline,active_sampled_at+(goal+TIMED_PLAY_WINDOW_BEATS-last)/rate)
+                                    if time.monotonic()>=deadline:
+                                        raise expired_window()
+                                    if callable(native_deadline):
+                                        refreshed_budget.enter_context(native_deadline(deadline))
+
+                                    def read_route(field, deck=None, argument=None):
+                                        return self.read(client,field,deck,argument)
+
+                                    # A route change during the runway or clock reads must still block Play.
+                                    if ((self.native_analysis and self.read(client,'deck_count') != len(physical_decks))
+                                            or not self.matches_recording(client,track,active)
+                                            or not self.matches_recording(client,expected,incoming)
+                                            or not self.timed_handoff_route_matches(read_route,active,incoming,physical_decks)):
+                                        raise MixerControlChanged('The native route changed before the later handoff. No Play was sent.')
+                                    if runway < fade_beats*60/outgoing['bpm']+time.monotonic()-runway_sampled_at:
+                                        raise MixerControlChanged('The later handoff lost verified physical runway. No Play was sent.')
+                                    require_launch_scope(play_scope,'playing')
                                 self.availability.require_track(expected)
                                 if time.monotonic()>=deadline:
                                     raise expired_window()

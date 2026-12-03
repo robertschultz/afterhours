@@ -220,7 +220,8 @@ def _outro_bars(candidate, blend):
     return math.floor((min(span, candidate['maxBlendBeats']) - blend + 1e-4) / 4)
 
 
-def verified_outro(candidates, earliest, target, blend, *, allow_bar_shift, latest_beat=None, selected_cue_id=None):
+def verified_outro(candidates, earliest, target, blend, *, allow_bar_shift, latest_beat=None, selected_cue_id=None,
+                   media_window=None):
     """Choose a replayed exit whose measured span fits the full blend."""
     valid = []
     for candidate in candidates:
@@ -229,7 +230,8 @@ def verified_outro(candidates, earliest, target, blend, *, allow_bar_shift, late
             continue
         exit_beat = candidate['exitBeat']
         if not allow_bar_shift:
-            if exit_beat >= earliest and (latest_beat is None or exit_beat <= latest_beat):
+            if (exit_beat >= earliest and (latest_beat is None or exit_beat <= latest_beat)
+                    and (media_window is None or candidate['exitSeconds'] >= media_window[0])):
                 valid.append(candidate)
             continue
         # Both endpoints were verified on the native grid. Leave all the
@@ -237,11 +239,22 @@ def verified_outro(candidates, earliest, target, blend, *, allow_bar_shift, late
         span = candidate['endBeat']-exit_beat
         first_bar = max(0, math.ceil((earliest-exit_beat)/4))
         last_bar = _outro_bars(candidate, blend)
+        target_bar = (target-exit_beat)/4
+        if media_window is not None:
+            exit_seconds, end_seconds = candidate['exitSeconds'],candidate['endSeconds']
+            if (span <= 0 or not all(math.isfinite(seconds) for seconds in (exit_seconds,end_seconds))
+                    or end_seconds <= exit_seconds):
+                continue
+            seconds_per_bar = (end_seconds-exit_seconds)*4/span
+            if not math.isfinite(seconds_per_bar) or seconds_per_bar <= 0:
+                continue
+            first_bar = max(first_bar, math.ceil((media_window[0]-exit_seconds)/seconds_per_bar))
+            target_bar = (media_window[1]-exit_seconds)/seconds_per_bar
         if latest_beat is not None:
             last_bar = min(last_bar, math.floor((latest_beat-exit_beat)/4))
         if first_bar > last_bar:
             continue
-        bars = min(last_bar, max(first_bar, round((target-exit_beat)/4)))
+        bars = min(last_bar, max(first_bar, round(target_bar)))
         if bars:
             seconds = (candidate['endSeconds']-candidate['exitSeconds']) * bars*4/span
             valid.append({**candidate,'exitBeat':exit_beat+bars*4,'exitSeconds':candidate['exitSeconds']+seconds})
@@ -249,7 +262,21 @@ def verified_outro(candidates, earliest, target, blend, *, allow_bar_shift, late
             valid.append(candidate)
     if not valid:
         raise NoVerifiedHandoff('No verified handoff remains ahead. The current track keeps playing; take over or prepare another exit.')
+    if media_window is not None:
+        return min(valid, key=lambda c: (abs(c['exitSeconds']-media_window[1]), c['exitBeat']))
     return min(valid, key=lambda c: (abs(c['exitBeat']-target), c['exitBeat']))
+
+
+def playlist_opening_media_window(current, entry, interval, *, settle_beats=0):
+    """Map a native-speed opening request to recording time, not its provisional beat zero."""
+    native_bpm = entry['playlistOpeningNativeBpm']
+    position, opened_at, live_bpm = current.get('position'),entry.get('entrySeconds'),current.get('bpm')
+    if (not all(type(value) in (int,float) and math.isfinite(value) for value in
+                (position,opened_at,live_bpm,native_bpm)) or not 40<=native_bpm<=300
+            or abs(live_bpm-native_bpm)>.15 or position<opened_at):
+        raise NoVerifiedHandoff('The playlist opening clock could not be verified at native speed. The current track keeps playing.')
+    beat_seconds = 60/native_bpm
+    return (max(position+HANDOFF_LEAD_BEATS*beat_seconds,opened_at+settle_beats*beat_seconds),opened_at+interval)
 
 
 def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, actual_entry=None,
@@ -280,16 +307,25 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
         # displace it with an earlier measured outro.
         earliest = max(earliest, actual_entry['mixAtBeat'])
     entry = actual_entry or cue
+    playlist_media = index == 0 and entry_interval is not None and 'playlistOpeningNativeBpm' in entry
     rows = plan.get('tempoSchedule') or []
     tempo_minimum = None
+    settle_beats = 0
     if index < len(rows):
         row = rows[index]
         # A pending physical ramp uses its compiled entry. A stable opening
         # may already have started before the cue that supplies its outro.
-        ramp_entry = cue['entryBeat'] if row['durationBeats'] else entry['entryBeat']
-        tempo_minimum = ramp_entry+row['startOffsetBeats']+row['durationBeats']+row['settleBeats']
-        earliest = max(earliest, tempo_minimum)
+        if playlist_media:
+            if row['durationBeats']:
+                raise NoVerifiedHandoff('The native-speed playlist opening cannot use a tempo ramp.')
+            settle_beats = row['startOffsetBeats']+row['settleBeats']
+        else:
+            ramp_entry = cue['entryBeat'] if row['durationBeats'] else entry['entryBeat']
+            tempo_minimum = ramp_entry+row['startOffsetBeats']+row['durationBeats']+row['settleBeats']
+            earliest = max(earliest, tempo_minimum)
     source = next((t for t in (snapshot.get('analysis') or {}).get('tracks', []) if t['id'] == current['id']), {})
+    media_window = None
+    entry_beat = entry['entryBeat']
     if entry_interval is None:
         target = earliest
     else:
@@ -298,16 +334,26 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
             raise ValueError('The elapsed incoming loop time is invalid.')
         # A continuous loop spends wall time while replaying the same local
         # beats. Keep the original cue and aim for an earlier verified exit.
-        target = entry['entryBeat'] + (entry_interval - elapsed_loop_seconds) * current['bpm'] / 60
+        interval = entry_interval - elapsed_loop_seconds
+        if playlist_media:
+            media_window = playlist_opening_media_window(current,entry,interval,settle_beats=settle_beats)
+            # This projection is for progress and diagnostics. The selected
+            # bar uses the verified media span and its own native beat label.
+            rate = entry['playlistOpeningNativeBpm']/60
+            entry_beat = position+(entry['entrySeconds']-current['position'])*rate
+            target = position+(media_window[1]-current['position'])*rate
+        else:
+            target = entry_beat+interval*current['bpm']/60
     selected = verified_outro(source.get('cueCandidates', []), earliest, target, 0 if final else fade_beats+dispatch_slack_beats,
                               allow_bar_shift=not final and (entry_interval is not None or continuation or allow_bar_shift),
-                              latest_beat=latest_beat, selected_cue_id=cue['id'])
+                              latest_beat=latest_beat, selected_cue_id=cue['id'],media_window=media_window)
     window = cue_planner.execution_window(selected, position, fade_beats, final)
-    window.update(entryBeat=entry['entryBeat'], entrySeconds=entry['entrySeconds'],
-                  segmentBeats=window['endBeat']-entry['entryBeat'],
+    window.update(entryBeat=entry_beat, entrySeconds=entry['entrySeconds'],
+                  segmentBeats=window['endBeat']-entry_beat,
                   basis='operator-steered-measured-exit', originalCandidateId=cue['id'])
     if entry_interval is not None:
-        position_seconds = (selected['exitBeat'] - entry['entryBeat']) * 60 / current['bpm']
+        position_seconds = (selected['exitSeconds']-entry['entrySeconds'] if playlist_media else
+                            (selected['exitBeat']-entry_beat)*60/current['bpm'])
         guard = 'playhead-lead'
         if earliest > lead_minimum:
             guard = 'explicit-minimum' if earliest == minimum_exit_beat else 'tempo-settle'
@@ -320,6 +366,10 @@ def retime(snapshot, current, fade_beats, final=False, *, entry_interval=None, a
             selection['tempoMinimumBeat'] = tempo_minimum
         if latest_beat is not None:
             selection['latestExitBeat'] = latest_beat
+        if playlist_media:
+            window['playlistOpeningNativeBpm'] = entry['playlistOpeningNativeBpm']
+            selection.update(targetMediaSeconds=media_window[1],earliestExitMediaSeconds=media_window[0],
+                             selectedExitMediaSeconds=selected['exitSeconds'])
         window.update(basis='cadence-measured-exit', requestedEntryInterval=entry_interval,
                       plannedEntryInterval=position_seconds + elapsed_loop_seconds,cadenceSelection=selection)
         if elapsed_loop_seconds:

@@ -8036,6 +8036,16 @@ class DJSession:
                             deadline = min(play_deadline,sampled_at+(goal+TIMED_PLAY_WINDOW_BEATS-last)*60/max(40,outgoing['bpm']))
                             if not goal<=last<=goal+TIMED_PLAY_WINDOW_BEATS or time.monotonic()>=deadline:
                                 raise expired_window()
+                            if native_bpm := window.get('playlistOpeningNativeBpm'):
+                                # The elapsed read precedes the final beat read
+                                # in this group. Verify the same measured region
+                                # without adding another command on the beat.
+                                position = number(outgoing.get('position'),-3600,86_400)
+                                exit_seconds = window['exitSeconds']
+                                if (abs(outgoing['bpm']-native_bpm)>.15
+                                        or position < exit_seconds-readback_duration-CUE_REPLAY_TOLERANCE
+                                        or position > exit_seconds+60/native_bpm+CUE_REPLAY_TOLERANCE):
+                                    raise MixerControlChanged('The playlist opening position changed before the handoff. No Play was sent.')
                             final_budget = native_deadline(deadline) if callable(native_deadline) else nullcontext()
                             with self.lock, self.availability.lock, final_budget, ExitStack() as refreshed_budget:
                                 require_launch_scope(play_scope,'playing')

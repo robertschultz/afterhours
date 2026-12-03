@@ -15,6 +15,7 @@ from hyphy_engine.playback import PlaybackReadTimeout
 from hyphy_engine.native_recording import ExactRecording
 from hyphy_engine.opening_playback import (
     OpeningHandoffHeld, measured_plan, prepare_rolling_opener, start_and_prepare, start_manual_and_prepare,
+    timed_opening_window,
 )
 from hyphy_engine.rolling_queue import RollingQueue, timed_catalog_scope
 from hyphy_engine.vdj_discovery import CatalogSearch
@@ -663,6 +664,122 @@ class OpeningTests(unittest.TestCase):
                     self.assertNotIn('deck 2 play',trace)
                     self.assertTrue(s.snapshot()['telemetry']['decks'][0]['playing'])
                     s.stop();s.worker.join(3)
+
+    def test_playlist_clock_survives_pair_ready_and_verified_retry_after_native_grid_rebase(self):
+        bpm = 121.99170684814453
+        beat_seconds = 60/bpm
+        grid_origin = 125.155-128*beat_seconds
+
+        def candidate(name, beat):
+            return {'id':name,'trackId':'opening','entryBeat':0.,'entrySeconds':grid_origin,
+                    'exitBeat':beat,'exitSeconds':grid_origin+beat*beat_seconds,
+                    'endBeat':beat+16,'endSeconds':grid_origin+(beat+16)*beat_seconds,
+                    'maxBlendBeats':16,'replayVerified':True}
+
+        near, late = candidate('near',-4),candidate('late',128)
+        prepared = {'index':0,'executionPlan':{'applied':True,'selections':[late],
+                    'tempoSchedule':[{'durationBeats':0,'startOffsetBeats':4,'settleBeats':8}]},
+                    'analysis':{'tracks':[{'id':'opening','cueCandidates':[near,late]}]}}
+        entry = {'entryBeat':0.,'entrySeconds':.854}
+
+        def reading(seconds):
+            return {'id':'opening','beatPosition':(seconds-grid_origin)/beat_seconds,
+                    'position':seconds,'bpm':bpm}
+
+        ordinary = timed_opening_window(prepared,reading(42.526),entry,60,16)
+        self.assertEqual(ordinary['mixAtBeat'],128)
+        self.assertAlmostEqual(ordinary['plannedEntryInterval'],62.955,places=3)
+
+        opened = timed_opening_window(prepared,reading(42.526),
+                                     {**entry,'playlistOpeningNativeBpm':bpm},60,16)
+        paired = timed_opening_window(prepared,reading(48),opened,60,16,pair_ready=True)
+        for window in (opened,paired):
+            self.assertEqual(window['mixAtBeat'],-4)
+            self.assertEqual(window['endBeat']-window['mixAtBeat'],16)
+            self.assertEqual(window['playlistOpeningNativeBpm'],bpm)
+            self.assertAlmostEqual(window['plannedEntryInterval'],near['exitSeconds']-.854)
+            self.assertAlmostEqual(window['cadenceSelection']['targetMediaSeconds'],60.854)
+        self.assertEqual(paired['cadenceSelection']['stage'],'opening-pair-ready')
+
+        retry = copilot_commands.retime(prepared,reading(62),16,entry_interval=60,actual_entry=paired,
+                                        cadence_stage='later-play-window-retry',latest_beat=128)
+        self.assertEqual(retry['mixAtBeat'],128)
+        self.assertAlmostEqual(retry['plannedEntryInterval'],124.301)
+        self.assertEqual(retry['playlistOpeningNativeBpm'],bpm)
+        self.assertEqual(retry['endBeat']-retry['mixAtBeat'],16)
+        with self.assertRaisesRegex(OpeningHandoffHeld,'native speed'):
+            timed_opening_window(prepared,{**reading(48),'bpm':bpm+1},opened,60,16,pair_ready=True)
+        with self.assertRaisesRegex(OpeningHandoffHeld,'No verified handoff'):
+            timed_opening_window(prepared,reading(124),opened,60,16,pair_ready=True)
+
+    def test_playlist_clock_chooses_a_measured_bar_and_keeps_the_fade_inside_the_region(self):
+        selected = {'id':'opening-region','trackId':'opening','entryBeat':0.,'entrySeconds':18.,
+                    'exitBeat':80,'exitSeconds':58.,'endBeat':104,'endSeconds':70.,
+                    'maxBlendBeats':24,'replayVerified':True}
+        prepared = {'index':0,'executionPlan':{'applied':True,'selections':[selected]},
+                    'analysis':{'tracks':[{'id':'opening','cueCandidates':[selected]}]}}
+        current = {'id':'opening','beatPosition':60,'position':48.,'bpm':120.}
+        entry = {'entryBeat':0.,'entrySeconds':.2,'playlistOpeningNativeBpm':120.}
+        timed = timed_opening_window(prepared,current,entry,60,16)
+        self.assertEqual(timed['mixAtBeat'],84)
+        self.assertEqual(timed['endBeat'],100)
+        self.assertAlmostEqual(timed['exitSeconds'],60.)
+        self.assertAlmostEqual(timed['plannedEntryInterval'],59.8)
+
+    def test_paired_playlist_starts_before_checking_its_native_media_clock(self):
+        s,report,trace,playing,_ = self.setup_session()
+        bpm = report['tracks'][0]['bpm']
+        grid_origin = 62.
+        cue = report['tracks'][0]['cueCandidates'][0]
+        for beat_key,seconds_key in (('entryBeat','entrySeconds'),('exitBeat','exitSeconds'),('endBeat','endSeconds')):
+            cue[seconds_key] = grid_origin+cue[beat_key]*60/bpm
+        cue['introEndSeconds'] += grid_origin
+        order = s.snapshot()['order'][:2]
+        s.update(order=order,entryCadence=[60],
+                 setlist={**s.snapshot()['setlist'],'allowReorder':False,'lockedIds':['0','1']})
+        original_telemetry,original_read = s.telemetry,s.read
+
+        def telemetry(client):
+            value = original_telemetry(client)
+            current = value['decks'][0]
+            if not playing[0]:
+                current.update(beatPosition=0.,position=.854)
+            elif 'analyze' in trace:
+                current.update(beatPosition=(42.-grid_origin)*bpm/60,position=42.)
+            s.update(telemetry=value)
+            return value
+
+        def read(client, field, deck=None, argument=None):
+            if field=='deck_count':return 4
+            if field=='deck_number':return deck
+            if field=='automix' or field=='playing' and deck in (3,4):return False
+            if field=='original_bpm':
+                self.assertTrue(playing[0])
+                trace.append('native-bpm')
+            return original_read(client,field,deck,argument)
+
+        def measure(*_args):
+            trace.append('analyze')
+            return Mock(done=True,error=None,cache={},result=report['tracks'][:2],
+                        snapshot=Mock(return_value={'message':'Checked','status':'ready'}))
+
+        with (patch.object(s,'read',side_effect=read),patch.object(s,'telemetry',side_effect=telemetry),
+              patch('hyphy_engine.opening_playback.BackgroundAnalysis',side_effect=measure),
+              patch('hyphy_engine.opening_playback.TransitionMixer') as mixer,
+              patch('hyphy_engine.cue_planner.verify_receipts')):
+            mixer.return_value.baselines={}
+            ready,plan,_,window = start_and_prepare(s,None,order,playlist=True)
+        self.assertEqual([row['id'] for row in ready],['0','1'])
+        self.assertTrue(plan['applied'])
+        play = trace.index('deck 1 play')
+        self.assertLess(play,trace.index('analyze'))
+        self.assertLess(trace.index('analyze'),trace.index('native-bpm'))
+        self.assertEqual(trace.count('deck 1 play'),1)
+        self.assertFalse(any('deck 1 goto' in action for action in trace[play:]))
+        self.assertNotIn('deck 2 play',trace)
+        self.assertEqual(window['playlistOpeningNativeBpm'],bpm)
+        self.assertAlmostEqual(window['plannedEntryInterval'],window['exitSeconds']-.854)
+        self.assertEqual(window['mixAtBeat'],cue['exitBeat'])
 
     def test_forrest_opening_never_replaces_a_pinned_or_operator_successor(self):
         for protected in ('pin','late-pin','operator','spare-playing','late-spare-playing'):

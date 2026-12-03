@@ -1504,6 +1504,110 @@ class DJSession:
                                               'observedBpm':current['bpm']})
         return reading
 
+    def recover_solo_opening_tempo(self, client, ramp, reading, observed_at):
+        """Keep a verified neutral-pitch opener playing through a small native grid refinement."""
+        from hyphy_engine.opening_playback import (
+            OPENING_CONFIRM_CLOCK_SLACK_SECONDS, OPENING_CONFIRM_GRID_SLACK_BEATS,
+            OPENING_SETTLEMENT_AGREEMENT_BPM, OPENING_SETTLEMENT_MAX_BPM,
+            OPENING_SETTLEMENT_MAX_RATIO, require_solo_opening_route,
+        )
+
+        failure = tempo_planner.FlatTempoChanged
+        deadline = getattr(client, 'native_deadline', None)
+        if (not self.mixer or not ramp.done or ramp.running or ramp.observed_flat
+                or ramp.deck != 1 or ramp.row['durationBeats'] or not callable(deadline)):
+            raise failure()
+        pair = (1, 2)
+        track_id = ramp.track['id']
+        target = ramp.row['toBpm']
+        limit = min(OPENING_SETTLEMENT_MAX_BPM, target * OPENING_SETTLEMENT_MAX_RATIO)
+        cutoff = time.monotonic() + 1
+        with self.lock:
+            scope = self.timed_play_retry_scope(), self._transport_generation
+            startup_id = (self.state.get('startup') or {}).get('id')
+
+        def authorize():
+            state = self.state
+            startup = state.get('startup') or {}
+            pending = state.get('queuedUpdate') or {}
+            if (time.monotonic() >= cutoff or self.tempo_ramp is not ramp
+                    or (self.timed_play_retry_scope(),self._transport_generation) != scope
+                    or not self.owns_timed_play_window(scope[0][0],pair)
+                    or state['index'] != 0 or not startup_id or startup.get('id') != startup_id
+                    or startup.get('status') != 'ready' or startup.get('deck') != 1
+                    or startup.get('playingAt') != state.get('startedAt') or startup.get('openingId') != track_id
+                    or [row['id'] for row in state['order']] != [track_id]
+                    or not (state.get('executionPlan') or {}).get('applied')
+                    or dj_settings.lead(state) != 'all' or not state['setlist']['allowReorder']
+                    or not state.get('rollingQueue') or state.get('resumeBlocked') or state.get('activeHandoff')
+                    or state.get('tempoTargets') or pending.get('tempoTargets') or pending.get('mixTransitions')
+                    or pending.get('cueChoices') or pending.get('source') == 'operator'
+                    or (state.get('cadenceControl') or {}).get('status') == 'pending'):
+                raise failure()
+
+        def clocks(frame):
+            outgoing, paused = copilot_commands.playing_pair({**self.state,'telemetry':frame})
+            if (outgoing['deck'],paused['deck']) != pair or outgoing['id'] != track_id:
+                raise failure()
+            return (number(outgoing['beatPosition'],-10000,100000),
+                    number(outgoing['position'],-3600,3600), number(outgoing['bpm'],40,300),
+                    (paused.get('id'),paused.get('loaded')))
+
+        def sample(roster):
+            began = time.monotonic()
+            frame = self.telemetry(client,clock_only=True)
+            ended = time.monotonic()
+            clock = clocks(frame)
+            require_solo_opening_route(self,client,1,track_id,roster,frame)
+            native = number(self.read(client,'original_bpm',1),40,300)
+            if (abs(clock[2]-native) > OPENING_SETTLEMENT_AGREEMENT_BPM or abs(clock[2]-target) > limit
+                    or abs(number(self.read(client,'pitch_slider',1),0,1)-.5) > .0001
+                    or as_bool(self.read(client,'linked_pitch')) or as_bool(self.read(client,'loop_active',1))):
+                raise failure()
+            return frame,clock,began,ended
+
+        def continuous(previous, current, slack, skew):
+            beats, elapsed = current[0]-previous[0], current[1]-previous[1]
+            minimum = max(0,elapsed-skew)*min(previous[2],current[2])/60-OPENING_CONFIRM_GRID_SLACK_BEATS
+            maximum = (elapsed+skew)*max(previous[2],current[2])/60+OPENING_CONFIRM_GRID_SLACK_BEATS
+            return previous[3] == current[3] and 0 <= elapsed <= slack and minimum <= beats <= maximum
+
+        try:
+            with deadline(cutoff):
+                with self.lock:
+                    authorize()
+                    trigger = clocks(reading)
+                trigger_checked = time.monotonic()
+                count = number(self.read(client,'deck_count'),2,4)
+                if count not in (2,4):
+                    raise failure()
+                roster = range(1,int(count)+1)
+                _,first,began,ended = sample(roster)
+                self.sleep(.12)
+                fresh,second,next_begin,next_end = sample(roster)
+                if (not continuous(trigger,first,ended-observed_at+OPENING_CONFIRM_CLOCK_SLACK_SECONDS,
+                                   ended-began+trigger_checked-observed_at)
+                        or not continuous(first,second,next_end-began+OPENING_CONFIRM_CLOCK_SLACK_SECONDS,
+                                          ended-began+next_end-next_begin)
+                        or second[0] <= first[0] or second[1] <= first[1]
+                        or abs(first[2]-second[2]) > OPENING_SETTLEMENT_AGREEMENT_BPM):
+                    raise failure()
+                with self.lock:
+                    authorize()
+                    current = fresh['decks'][0]
+                    if abs(second[2]-target) > .2:
+                        if min(self.recording_preparation_runway(track_id,current),
+                               copilot_commands.continuation_runway(self.state['analysis'],current)) < 16:
+                            raise failure()
+                        ramp.accept_observed_flat(current)
+                        self.update(tempoControl={'status':'complete','targetBpm':second[2],'plannedBpm':target,
+                                                  'basis':'verified-solo-opening-tempo'})
+                        self.event('The opening settled at its verified native tempo. Preparing the next track.',
+                                   'tempo',stage='solo-opening-tempo-settled',previousBpm=target,observedBpm=second[2])
+                return fresh
+        except (BridgeError,OSError,ValueError) as exc:
+            raise failure() from exc
+
     def recover_flat_tempo_handoff(self,client,ramp,reading,window,entry_interval,elapsed_loop_seconds):
         """Adopt one verified solo drift when the cued deck is already aligned."""
         snapshot=self.snapshot()
@@ -6653,8 +6757,11 @@ class DJSession:
                                 self.update(tempoControl=ramp.tick(client,current,next_deck,
                                     handoff_beat=goal if entry_cadence and not final else None))
                             except tempo_planner.FlatTempoChanged:
-                                interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor) if entry_cadence else None
-                                t,window=self.recover_flat_tempo_handoff(client,ramp,t,window,interval,elapsed_loop_seconds)
+                                if single and not _manual_playing and index == 0 and final:
+                                    t=self.recover_solo_opening_tempo(client,ramp,t,observed_at)
+                                else:
+                                    interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor) if entry_cadence else None
+                                    t,window=self.recover_flat_tempo_handoff(client,ramp,t,window,interval,elapsed_loop_seconds)
                                 tempo_row=ramp.row
                                 target=tempo_row['toBpm']
                                 start_beat,goal=window['entryBeat'],window['mixAtBeat']

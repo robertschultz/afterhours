@@ -8,7 +8,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from hyphy_engine import ai_mix, cue_planner, tempo_planner
+from hyphy_engine import ai_mix, copilot_commands, cue_planner, tempo_planner
 from hyphy_engine.background_analysis import BackgroundAnalysis
 from hyphy_engine.catalog import locator_digest, recording_id
 from hyphy_engine.dj_bridge import BridgeError
@@ -662,6 +662,140 @@ class PlaylistPlaybackTests(unittest.TestCase):
                 session.start_playlist({'sessionId':preview['id'],'playlistId':preview['playlist']['id']})
             transport.assert_not_called()
         self.assertEqual(session.snapshot()['order'],[self.prior])
+
+    def terminal_departure_fixture(self, *, later=None, mode='saved'):
+        session = self.session
+        records = [recording(i,bpm=bpm) for i,bpm in enumerate((126.,126.,126.,127.000885,120.,117.),1)]
+        prefix = records[:-1]
+        _,report,proposal = fixture(len(records),seconds=60)
+        for track,measured,selected in zip(records,report['tracks'],proposal['selections'],strict=True):
+            measured.update(id=track['id'],bpm=track['bpm'],title=track['title'],duration=track['duration'])
+            selected['trackId'] = track['id']
+            cue = measured['cueCandidates'][0]
+            cue['trackId'] = track['id']
+            for key in ('entry','exit','end'):
+                cue[key+'Seconds'] = cue[key+'Beat']*60/track['bpm']
+            cue['introEndSeconds'] = (cue['entryBeat']+cue['maxBlendBeats'])*60/track['bpm']
+        measured_next = report['tracks'].pop()
+        proposal['selections'].pop()
+        proposal['transitions'].pop()
+        for i,transition in enumerate(proposal['transitions']):
+            transition.update(fromId=records[i]['id'],toId=records[i+1]['id'],blendBeats=8)
+        if later is not None:
+            cues = report['tracks'][-1]['cueCandidates']
+            earlier = cues[0]
+            earlier.update(exitBeat=96.,exitSeconds=48.,endBeat=112.,endSeconds=56.,maxBlendBeats=16)
+            cues.append({**earlier,'id':'verified-later-outro','exitBeat':160.,'exitSeconds':80.,
+                         'endBeat':176.,'endSeconds':88.,'exitReplayVerified':later})
+        report.update(targetBpm=126.,fingerprint=cue_planner.fingerprint(report['tracks']),entryCadence=[60],
+                      tempoVersion=tempo_planner.VERSION,maxPitchPercent=8,
+                      tempoTargets=[{'trackId':row['id'],'bpm':127.000885} for row in prefix])
+        review = ai_mix.validate_plan(proposal,report,60)
+        plan = cue_planner.compile_plan(review,report,prefix,60)
+        report.update(frozenTempo=plan['tempoSchedule'],tempoTargets=None)
+        plan = cue_planner.compile_plan(review,report,prefix,60)
+        plan['applied'] = True
+        playlist = FixedPlaylist.create(playlist_id='fixture-departure',folder=FOLDER,records=records,
+                                        session_id=session.state['id'],loaded_scope=loaded_scope(session.state))
+        if mode=='smart-shuffle':
+            playlist = playlist.shuffled(tuple(records),timing=(60,(60,)))
+        session.fixed_playlist = playlist
+        session.active_playlist_id = playlist.id
+        session.folder = FOLDER
+        session.update(order=prefix,candidates=prefix,analysis=report,executionPlan=plan,aiReview=review,
+                       active=True,phase='playing',startedAt=10.,secondsPerTrack=60,entryCadence=[60],
+                       playlist=playlist.status(),rollingQueue={'status':'ready'},queuedUpdate=None,
+                       setlist={'allowReorder':False,'lockedIds':[],'sourceById':dict.fromkeys(playlist.ids,'operator')})
+        self.terminal_departure_readback(records,2)
+        return playlist,records,plan,measured_next
+
+    def terminal_departure_readback(self, records, index):
+        self.session.update(index=index,telemetry={'decks':[
+            {'id':records[index]['id'],'playing':True}, {'id':records[index+1]['id'],'playing':False}]})
+
+    def prepare_terminal_departure(self, measured_next):
+        pool = Mock(revision=self.session.state['queuedUpdate']['id'],done=True,error=None,cache={},
+                    result=[measured_next],timed_scope_revoked=False)
+        pool.snapshot.return_value = {'status':'complete','message':'Measured the exact successor.'}
+        with patch('hyphy_engine.vdj_session.BackgroundAnalysis',return_value=pool):
+            self.session.service_background(self.native,60.)
+
+    def test_playlist_terminal_departure_adopts_the_same_order_and_previous_mix(self):
+        session = self.session
+        for mode,later in (('saved',None),('smart-shuffle',True)):
+            with self.subTest(mode=mode):
+                playlist,records,old,measured_next = self.terminal_departure_fixture(later=later,mode=mode)
+                boundary = len(records)-2
+                playlist.tick(session,60)
+                staged = session.state['queuedUpdate']
+                self.assertIsNotNone(staged.get('playlistDeparture'))
+                self.assertEqual(session.state['executionPlan'],old)
+                self.assertEqual(session.state['order'],records[:-1])
+                with patch.object(session,'verify_analysis_receipts'):
+                    session.update(phase='mixing',telemetry={'decks':[
+                        {'id':records[2]['id'],'playing':True},{'id':records[3]['id'],'playing':True}]})
+                    self.assertTrue(session.queue_revision_authorized(staged))
+                    session.update(phase='playing')
+                    self.terminal_departure_readback(records,2)
+                    self.prepare_terminal_departure(measured_next)
+                    self.assertEqual(session.state['queuedUpdate']['status'],'ready',
+                                     session.state['queuedUpdate'].get('error'))
+                    self.terminal_departure_readback(records,3)
+                    adopted,plan = session.adopt_queue(3)
+                self.assertEqual([track['id'] for track in adopted],list(playlist.ids))
+                self.assertEqual(plan['selections'][:-1],old['selections'])
+                self.assertEqual(plan['transitions'][:-1],old['transitions'])
+                self.assertEqual(plan['tempoSchedule'][:boundary],old['tempoSchedule'][:boundary])
+                row = plan['tempoSchedule'][boundary]
+                self.assertEqual(row['fromBpm'],127.000885)
+                self.assertAlmostEqual(row['toBpm'],126.36,places=5)
+                self.assertEqual(row['durationBeats'],24)
+                if later:
+                    self.assertEqual(plan['selections'][boundary]['exitBeat'],96.)
+                    self.assertEqual(session.state['analysis']['playlistDepartureExits'],
+                                     {records[boundary]['id']:'verified-later-outro'})
+                    ready = {**session.snapshot(),'index':boundary}
+                    tempo = copilot_commands.retime(ready,{'id':records[boundary]['id'],'beatPosition':72.,'bpm':127.000885},
+                                                    plan['transitions'][boundary]['fadeBeats'],entry_interval=60)
+                    self.assertEqual(tempo['entryBeat'],64.)
+                    self.assertGreaterEqual(tempo['mixAtBeat'],160.)
+                    self.assertLessEqual(tempo['endBeat'],176.)
+                recompiled = cue_planner.compile_plan(session.state['aiReview'],session.state['analysis'],adopted,60)
+                self.assertEqual(recompiled['id'],plan['id'])
+                self.native.send.assert_not_called()
+
+    def test_future_playlist_departure_yields_if_the_track_is_live_or_exit_is_unverified(self):
+        session = self.session
+        for case in ('already-live','audible-tail','unverified-exit','measured-outside-route','changed-analysis','became-live'):
+            with self.subTest(case=case):
+                playlist,records,old,measured_next = self.terminal_departure_fixture(
+                    later=False if case=='unverified-exit' else None)
+                boundary = len(records)-2
+                if case=='already-live':
+                    self.terminal_departure_readback(records,boundary)
+                if case=='audible-tail':
+                    session.state['telemetry']['decks'].append({'id':records[boundary]['id'],'playing':True})
+                playlist.tick(session,60)
+                if case=='measured-outside-route':
+                    with patch.object(session,'verify_analysis_receipts'):
+                        self.prepare_terminal_departure({**measured_next,'bpm':100.})
+                    self.assertEqual(session.state['queuedUpdate']['status'],'blocked')
+                    self.assertIsNone(session.adopt_queue(session.state['index']))
+                    playlist.tick(session,60)
+                if case in ('changed-analysis','became-live'):
+                    with patch.object(session,'verify_analysis_receipts'):
+                        self.prepare_terminal_departure(measured_next)
+                        self.assertEqual(session.state['queuedUpdate']['status'],'ready')
+                        if case=='changed-analysis':
+                            session.state['analysis']['fingerprint']='changed-measurements'
+                        else:
+                            self.terminal_departure_readback(records,boundary)
+                        self.assertIsNone(session.adopt_queue(session.state['index']))
+                    playlist.tick(session,60)
+                self.assertEqual(session.state['executionPlan'],old)
+                self.assertEqual(session.state['order'],records[:-1])
+                self.assertEqual(session.state['playlist']['status'],'error')
+                self.native.send.assert_not_called()
 
     def test_exact_prefix_extends_past_twelve_through_measured_queue_adoption(self):
         session=self.session

@@ -3597,6 +3597,45 @@ class DJSession:
             with self.lock:
                 job.related_prefetch_running=False
 
+    def playlist_departure_scope(self, tracks, *, solo=False):
+        """The old terminal arrival is protected until this future-only revision adopts."""
+        state = self.state
+        playlist = self.fixed_playlist
+        order = state['order']
+        plan = state.get('executionPlan') or {}
+        analysis = state.get('analysis') or {}
+        rows = plan.get('tempoSchedule') or ()
+        control = state['copilot']
+        command = control.get('command') or {}
+        scope = self.draft_playback_scope()
+        if (playlist is None or not self.has_running_playlist() or not scope or self.cancel.is_set()
+                or state['phase'] not in ('playing','mixing') or (solo and state['phase']!='playing')
+                or state.get('resumeBlocked') or state.get('cleanupPending')
+                or control['held'] or control['mode']=='off' or command.get('status')=='pending'
+                or (state.get('cadenceControl') or {}).get('status')=='pending'
+                or not 0<=state['index']<len(order)-1 or len(tracks)!=len(order)+1
+                or not playlist.order_matches(tracks) or not plan.get('applied') or not analysis.get('fingerprint')
+                or plan.get('orderIds')!=[row['id'] for row in order]
+                or len(rows)!=len(order) or rows[-1]['trackId']!=order[-1]['id']
+                or rows[-1]['durationBeats'] or rows[-1]['fromBpm']!=rows[-1]['toBpm']):
+            return None
+        tail, successor = order[-1],tracks[-1]
+        frames = (state.get('telemetry') or {}).get('decks') or ()
+        playing = {d.get('id') for d in frames if d.get('playing') is True}
+        if state['phase']=='playing':
+            correct_pair = playing=={order[state['index']]['id']}
+        else:
+            correct_pair = bool(playing) and playing.issubset(row['id'] for row in order[state['index']:state['index']+2])
+        if not correct_pair or any(d.get('playing') is not False for d in frames if d.get('id')==tail['id']):
+            return None
+        exact = playlist.tracks[len(order)]
+        handles = tuple((track.get('engine') or {}).get('selection_id') for track in (tail,successor,exact))
+        if not all(is_digest(value) for value in handles) or handles[1]!=handles[2]:
+            return None
+        return (scope,playlist.id,plan['id'],analysis['fingerprint'],dj_settings.selection_epoch(state),
+                control['mode'],command.get('id'),command.get('status'),tuple(state.get('entryCadence') or ()),
+                state.get('entryCadenceRevision'),state.get('entryCadenceAnchor',0),tail['id'],successor['id'],handles)
+
     def revise_queue(self,ids,reason='',mix_transitions=None,tempo_targets=None,preserve_prefix=0,cue_choices=None, *,
                      source=None, announce=True, authorize_stage=None, _playlist=None):
         """Stage a future revision without touching the playing/cued prefix."""
@@ -3625,11 +3664,29 @@ class DJSession:
             quick=s['mixStyle']=='quick'
             opening=old_plan.get('targetBpm')
             if quick and s['order']:opening=s.get('quickTargetBpm') or s['order'][0]['bpm']
-            order=validate_order(ids,s['candidates'],s.get('maxTempoShift',8),s['secondsPerTrack'],tempo_targets,
-                                 frozen or None,opening if audible else None,fixed=quick,
-                                 history_prefix=[t['id'] for t in s['order'][:max(0,s['index'])]] if audible else [],
-                                 committed_prefix=s['order'][:protected] if audible else (),
-                                 playlist_order=_playlist is not None)
+            def validate(rows):
+                return validate_order(ids,s['candidates'],s.get('maxTempoShift',8),s['secondsPerTrack'],tempo_targets,
+                                      rows or None,opening if audible else None,fixed=quick,
+                                      history_prefix=[t['id'] for t in s['order'][:max(0,s['index'])]] if audible else [],
+                                      committed_prefix=s['order'][:protected] if audible else (),
+                                      playlist_order=_playlist is not None)
+
+            departure = None
+            try:
+                order = validate(frozen)
+            except TempoFitError as exc:
+                if _playlist is None or not frozen or [track['id'] for track in exc.tracks]!=ids[-1:]:
+                    raise
+                successor = exc.tracks[0]
+                departure = self.playlist_departure_scope([*s['order'],successor],solo=True)
+                if departure is None:
+                    raise
+                from hyphy_engine.playlists import fit_terminal_departure
+
+                row,_ = fit_terminal_departure(s,successor,8)
+                if row==frozen[-1]:
+                    raise
+                order = validate([*frozen[:-1],row])
             keep_prepared=preserve_prefix>0 and old_plan.get('applied')
             if not audible and not keep_prepared:
                 return self.plan(ids,s['secondsPerTrack'],s['excerptBars'],s.get('maxTempoShift',8),s['mixStyle'],source=source or 'planner',tempo_targets=tempo_targets,quick_blend_seconds=s.get('quickBlendSeconds'),use_mix_cadence=s.get('useMixCadence',False))
@@ -3686,6 +3743,8 @@ class DJSession:
                 'standingStyle':copy.deepcopy(getattr(self,'standing_style',None))}
             if _playlist is not None:
                 pending['playlistId']=_playlist.id
+            if departure is not None:
+                pending['playlistDeparture']=departure
             if authorize_stage is not None and authorize_stage() is not True:
                 raise TimedRefillRevoked('The archive preparation window closed. The playing queue was kept.')
             self.state['queuedUpdate']=pending
@@ -3714,9 +3773,14 @@ class DJSession:
             if reading.get('duration') is not None:
                 track['duration'] = reading['duration']
         fit_provisional_tail = bool(state.get('active') and queued.get('timedScope') and queued.get('rollingTrackId'))
+        playlist_departure = bool(queued.get('playlistDeparture'))
+        if playlist_departure and (self.playlist_departure_scope(tracks,solo=True)!=queued['playlistDeparture']
+                                   or protected!=len(tracks)-1):
+            raise BridgeError('The future playlist departure is no longer available for preparation.')
         prepared = cue_planner.complete_background_queue(state, tracks, measured, queued['reason'], protected,
             queued.get('mixTransitions'), queued.get('tempoTargets'), standing_style=queued.get('standingStyle'),
-            cue_choices=queued.get('cueChoices'), fit_provisional_tail=fit_provisional_tail)
+            cue_choices=queued.get('cueChoices'), fit_provisional_tail=fit_provisional_tail,
+            **({'playlist_departure':True} if playlist_departure else {}))
         return tracks, prepared
 
     def publish_prepared_prefix(self, job):
@@ -3797,6 +3861,8 @@ class DJSession:
                     or not self.has_running_playlist() or self.cancel.is_set()
                     or dj_settings.lead(self.state)=='off' or self.state['copilot']['held']
                     or not playlist.order_matches(pending['tracks'])):
+                return False
+            if (departure:=pending.get('playlistDeparture')) and self.playlist_departure_scope(pending['tracks'])!=departure:
                 return False
         if automatic_queue_revision(pending) and not self.state.get('rollingQueue'):
             return False
@@ -4444,6 +4510,18 @@ class DJSession:
                 self.event('Quick queue revision adopted. Playing cue preserved.','queue-applied')
                 return copy.deepcopy(order),None
             prepared=copy.deepcopy(q.get('partialPrepared') or q['prepared']);self.verify_analysis_receipts(prepared['analysis'])
+            if q.get('playlistDeparture'):
+                current_plan = self.state['executionPlan']
+                fitted = prepared['executionPlan']
+                boundary = len(old)-1
+                if (index>=boundary or self.playlist_departure_scope(order,solo=True)!=q['playlistDeparture']
+                        or fitted['orderIds']!=track_ids or fitted['selections'][:len(old)]!=current_plan['selections']
+                        or fitted['transitions'][:boundary]!=current_plan['transitions']
+                        or fitted['tempoSchedule'][:boundary]!=current_plan['tempoSchedule'][:boundary]
+                        or fitted['tempoSchedule'][boundary]['trackId']!=current_plan['tempoSchedule'][boundary]['trackId']
+                        or fitted['tempoSchedule'][boundary]['fromBpm']!=current_plan['tempoSchedule'][boundary]['fromBpm']):
+                    q.update(status='blocked',error='The protected playlist arrival or earlier mix changed. Its tempo was kept.')
+                    return None
             if q.get('timedReserveScope') and not self.queue_revision_authorized(q):
                 return None
             remaining = None

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import copy
+import math
 
+from hyphy_engine import tempo_planner
 from hyphy_engine.dj_bridge import BridgeError
 
 
@@ -31,6 +33,52 @@ def check_path(path):
             or any(ord(char)<32 or ord(char)==127 for char in path)):
         raise ValueError('Enter one exact saved playlist path.')
     return path
+
+
+def usable_departure_exit(candidate, selection, blend, goal):
+    if (candidate['trackId']!=selection['trackId'] or candidate.get('replayVerified') is not True
+            or candidate['exitBeat']<goal or candidate['exitSeconds']<=selection['entrySeconds']
+            or min(candidate['maxBlendBeats'],candidate['endBeat']-candidate['exitBeat']+1e-4)<blend):
+        return False
+    return (candidate['id']==selection['id'] or
+            (candidate.get('exitReplayVerified') is True and not candidate.get('bassMatchFromTrackId')))
+
+
+def fit_terminal_departure(snapshot, successor, fade_beats):
+    """Keep the exact terminal arrival and fit only the closest legal solo departure."""
+    plan = snapshot['executionPlan']
+    row = plan['tempoSchedule'][-1]
+    tail = snapshot['order'][-1]
+    cue = plan['selections'][-1]
+    base = row['fromBpm']
+    ratio = row['maxPitchPercent']/100
+    native = tempo_planner.finite(successor.get('bpm'),40,300)
+    if native*(1-ratio)-1e-6<=base<=native*(1+ratio)+1e-6:
+        return row,None
+    low = max(tail['bpm']*(1-ratio),native*(1-ratio))
+    high = min(tail['bpm']*(1+ratio),native*(1+ratio))
+    if low>high:
+        raise ValueError('These exact recordings have no common tempo within the pitch limit.')
+    # Leave the target inside the shared range after six-decimal rounding.
+    if base>high:
+        target = math.floor(min(high,base-.021)*1e6)/1e6
+    else:
+        target = math.ceil(max(low,base+.021)*1e6)/1e6
+    if not low-1e-6<=target<=high+1e-6 or abs(target-base)>tempo_planner.MAX_CHANGE:
+        raise ValueError('The required playlist tempo change exceeds the bounded solo ramp.')
+    beats = tempo_planner.required_ramp_beats(target-base)
+    goal = cue['entryBeat']+row['startOffsetBeats']+beats+row['settleBeats']
+    if usable_departure_exit(cue,cue,fade_beats,goal):
+        later = None
+    else:
+        source = snapshot['analysis']['tracks'][-1]
+        later = min((c for c in source['cueCandidates'] if snapshot.get('entryCadence')
+                     and usable_departure_exit(c,cue,fade_beats,goal)),key=lambda c:c['exitBeat'],default=None)
+        if later is None:
+            raise ValueError('No verified playlist exit has room for the full solo tempo ramp and blend.')
+    return {**row,'toBpm':target,'durationBeats':beats,
+            'reason':'Bring the exact next playlist recording into range during this track’s solo passage.'}, (
+                later['id'] if later is not None else None)
 
 
 @dataclass(frozen=True)
@@ -105,6 +153,8 @@ class FixedPlaylist:
             if pending:
                 if pending['status']=='blocked':
                     self.hold(session,end,pending.get('error') or 'The measured cue could not be confirmed.')
+                elif pending.get('playlistDeparture') and not session.queue_revision_authorized(pending):
+                    self.hold(session,end,'The playlist departure lost its future playback window. Its tempo was kept.')
                 return
             if slack<12 or end-state['index']>3:
                 return

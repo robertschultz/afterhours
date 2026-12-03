@@ -1165,6 +1165,40 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(BridgeError,'opening clock was lost'):
             session.require_playlist_opening_exit(window,{**outgoing,'id':'another-recording'},.15)
 
+    def test_guard_records_the_native_paused_beat_and_existing_elapsed_read(self):
+        session = DJSession(threading.Lock())
+        self.addCleanup(session.crate.close)
+        outgoing = {'deck':1,'id':'outgoing','playing':True,'bpm':120.,'beatPosition':100.}
+        incoming = {'deck':2,'id':'incoming','playing':False,'bpm':120.,'beatPosition':63.7}
+        cue = {'entryBeat':64.,'entrySeconds':32.}
+        pair = outgoing,incoming
+        session.mixer = Mock()
+        for position in (32.04,None):
+            reading = {'decks':[outgoing,{**incoming,'position':position}],'crossfader':0.}
+            trace = Mock()
+            trace.clock.side_effect = [1_000.,1_001.]
+            trace.telemetry.return_value = reading
+            handoff = Mock()
+            handoff.read_field.side_effect = [120.,120.,64.08,100.1]
+            trace.attach_mock(handoff.read_field,'native')
+            with (self.subTest(position=position),patch.object(session,'telemetry',trace.telemetry),
+                  patch.object(session,'matches_recording',return_value=True),
+                  patch.object(session,'timed_handoff_route_matches',return_value=True),
+                  patch('hyphy_engine.vdj_session.time.time',trace.clock)):
+                proof = session.observe_timed_mixer_exit(None,1,2,outgoing,'incoming',100.,handoff,cue,pair,(1,2))[2]
+                self.assertEqual([call[0] for call in trace.mock_calls],
+                                 ['clock','telemetry','native','native','native','native']+(['clock'] if position is not None else []))
+                self.assertEqual([call.args[1:] for call in handoff.read_field.call_args_list],
+                                 [('bpm',1,None),('bpm',2,None),('beat_position',2,None),('beat_position',1)])
+                self.assertNotIn('incomingCueProof',reading)
+                if position is None:
+                    self.assertNotIn('incomingCueProof',proof)
+                else:
+                    self.assertEqual(proof['incomingCueProof'],
+                                     {'recordingId':'incoming','deck':2,'paused':True,'observedBeat':64.08,
+                                      'observedPositionSeconds':32.04,'intendedBeat':64.,
+                                      'intendedPositionSeconds':32.,'readStartedAt':1_000.,'checkedAt':1_001.})
+
     def test_ordinary_rolling_handoff_budgets_slow_mixer_readback_before_play(self):
         self.simulate_run(30,8,128,bpms=[120]*4,control='slow-mixer',ordinary_mixer=True)
 
@@ -1837,6 +1871,8 @@ class SessionTests(unittest.TestCase):
         later_changed = []
         after_later_runway = []
         later_position_shift = {}
+        incoming_cue_beat_at = [None]
+        fresh_cue_reads = []
         earlier_dispatch_beat = []
         later_success = timed_retry=='later-verified' or later_final_change=='normal-advance-after-runway'
         second_arm_change = timed_retry.removeprefix('second-arm-') if timed_retry and timed_retry.startswith('second-arm-') else None
@@ -2679,6 +2715,8 @@ class SessionTests(unittest.TestCase):
                     decks[1]['id'] = '2'
                 if band_receipt=='frozen-clock' and band_receipt_changes and deck==2:
                     return s.state['telemetry']['decks'][1]['beatPosition']
+                if fixed_later in ('verified','smart-shuffle') and deck==2 and s.state['index']==0:
+                    incoming_cue_beat_at[0] = now[0]
                 return decks[deck-1]['beatPosition']
             if band_fade and key=='get_time elapsed absolute':
                 position = decks[deck-1]['beatPosition']*60_000/decks[deck-1]['bpm']
@@ -2690,7 +2728,13 @@ class SessionTests(unittest.TestCase):
             if (later_timed_retry or fixed_later) and key=='loop':
                 return deck==1 and (timed_retry=='later-loop' or (later_final_change=='loop' and bool(later_changed)))
             if (later_timed_retry or fixed_later) and key=='get_time elapsed absolute':
-                return decks[deck-1]['beatPosition']*500+later_position_shift.get(deck,0)
+                # Differentiate the later guard's exact elapsed read from
+                # the earlier telemetry position for the same paused deck.
+                later_cue = (fixed_later in ('verified','smart-shuffle') and deck==2
+                             and s.state['index']==0 and decks[0]['beatPosition']>=164)
+                if later_cue:
+                    fresh_cue_reads.append((incoming_cue_beat_at[0],now[0]))
+                return decks[deck-1]['beatPosition']*500+later_position_shift.get(deck,0)+(60 if later_cue else 0)
             if (later_timed_retry or fixed_later) and key=='get_time total absolute':
                 if timed_retry=='later-missing-duration':
                     from hyphy_engine.playback import PlaybackReadTimeout
@@ -3364,9 +3408,24 @@ class SessionTests(unittest.TestCase):
                         self.assertEqual([(row['from'],row['to'],row['verified']) for row in result['transitions']],
                                          [('0','1',True),('1','2',True),('2','3',True)])
                         self.assertEqual(result['transitions'][0]['timing']['mixAtBeat'],164)
+                        first = result['transitions'][0]
+                        proof = first['incomingCueProof']
+                        self.assertEqual((proof['recordingId'],proof['deck'],proof['paused']),('1',2,True))
+                        self.assertAlmostEqual(proof['observedPositionSeconds']-proof['intendedPositionSeconds'],.06)
+                        self.assertAlmostEqual(proof['observedBeat'],proof['intendedBeat'])
+                        beat_at,elapsed_at = fresh_cue_reads[0]
+                        self.assertEqual(proof['readStartedAt'],beat_at)
+                        self.assertLessEqual(beat_at,elapsed_at)
+                        self.assertLessEqual(elapsed_at,proof['checkedAt'])
+                        self.assertLessEqual(proof['checkedAt'],first['at'])
+                        next_proof = result['transitions'][1]['incomingCueProof']
+                        self.assertEqual((next_proof['recordingId'],next_proof['deck']),('2',1))
+                        self.assertAlmostEqual(next_proof['observedPositionSeconds'],next_proof['intendedPositionSeconds'])
+                        self.assertLessEqual(next_proof['readStartedAt'],next_proof['checkedAt'])
                         self.assertEqual(sync_sources,[(2,1),(1,2),(2,1)])
                     else:
                         self.assertEqual(result['transitions'],[])
+                        self.assertNotIn('incomingCueProof',result.get('activeHandoff') or {})
                         self.assertEqual(sync_sources,[(2,1)] if fixed_later in ('uncertain-nearby','uncertain-later') else [])
                         self.assertTrue(decks[0]['playing'])
                         self.assertEqual(cross[0],0)

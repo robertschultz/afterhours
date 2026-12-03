@@ -178,6 +178,17 @@ class Journal:
             required.add('eraContinued')
         if self.manifest['dropAfter'] is not None:
             required.add('recoveredExactSuccessor')
+        if 'openingTimingAnswer' in case:
+            required.add('openingTimingConfirmed')
+            timing = result.get('openingTiming')
+            if (not isinstance(timing,dict) or type(timing.get('heldBeforeAnswer')) is not bool
+                    or type(timing.get('confirmed')) is not bool
+                    or timing.get('answer') not in (None,case['openingTimingAnswer'])
+                    or timing['confirmed'] and (not timing['heldBeforeAnswer']
+                        or not isinstance(timing.get('question'),str) or not timing['question'].strip()
+                        or timing.get('answer') != case['openingTimingAnswer'])
+                    or not isinstance(checks,dict) or checks.get('openingTimingConfirmed') is not timing['confirmed']):
+                raise ValueError('The receipt has inconsistent opening timing confirmation evidence.')
         handoffs = result.get('verifiedHandoffs')
         score = result.get('score')
         if (not isinstance(checks,dict) or not required <= checks.keys()

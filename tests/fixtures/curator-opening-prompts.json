@@ -223,6 +223,15 @@
     "opener": {}
   },
   {
+    "id": "mood-loading-bay-timing",
+    "category": "mood",
+    "prompt": "Give me a set for a concrete loading bay after midnight, with room for it to develop.",
+    "openingTimingAnswer": "Yes, now.",
+    "opener": {
+      "genres": ["Techno"]
+    }
+  },
+  {
     "id": "mood-feel-good",
     "category": "mood",
     "prompt": "Can we get a feel-good set going? Plenty of bounce without turning it into a peak-hour festival.",

@@ -568,8 +568,17 @@ def _cadence_tempo_prefix(plan, report, order, *, eligible, retained, anchor):
         return _verified_cadence_error({**plan,'tempoSchedule':candidate},index,exits[order[index]['id']],interval,
                                       ramp_margin=tempo_planner.LATE_START_TOLERANCE_BEATS,wall_clock=wall_clock)
 
-    def worst_cadence_error(candidate, index):
-        return max(cadence_error(candidate,index),cadence_error(candidate,index,wall_clock=True))
+    def previews(candidate, index):
+        return cadence_error(candidate,index),cadence_error(candidate,index,wall_clock=True)
+
+    def preserves_downstream_exits(candidate, index):
+        for downstream in range(index+1,len(order)-1):
+            before, after = previews(route,downstream),previews(candidate,downstream)
+            if max(before) <= TIMED_CUE_FIT_SECONDS < max(after):
+                return False
+            if any(math.isfinite(old) and not math.isfinite(new) for old,new in zip(before,after)):
+                return False
+        return True
 
     for index, track in enumerate(order[frozen:-1],start=frozen):
         row = route[index]
@@ -595,15 +604,13 @@ def _cadence_tempo_prefix(plan, report, order, *, eligible, retained, anchor):
                                                    row['maxPitchPercent'],frozen=[*route[:index],replacement])
             except ValueError:
                 continue
-            if worst_cadence_error(candidate,index) > TIMED_CUE_FIT_SECONDS:
+            if max(previews(candidate,index)) > TIMED_CUE_FIT_SECONDS:
                 continue
             # Keep any downstream locked or operator tempo row exactly as compiled.
             if any(row['trackId'] in retained and row != candidate[i] for i,row in enumerate(route)):
                 continue
-            # An exit fits only if both previews fit. Protect those exits
-            # while allowing already-late rows to be reconsidered in turn.
-            if any(worst_cadence_error(route,i) <= TIMED_CUE_FIT_SECONDS < worst_cadence_error(candidate,i)
-                   for i in range(index+1,len(order)-1)):
+            # Keep a measured exit available even if it already misses cadence.
+            if not preserves_downstream_exits(candidate,index):
                 continue
             route,through = candidate,index+1
             break

@@ -209,14 +209,16 @@ class CueTests(unittest.TestCase):
         def compile_candidate(*_args, frozen):
             return [*frozen, *route[len(frozen):]]
 
-        for original_wall_error, allowed in ((2.16, True), (1.95, False)):
-            with self.subTest(original_wall_error=original_wall_error):
+        for original_wall_error, adjusted_wall_error, allowed in (
+            (2.16, 2.19, True), (1.95, 2.19, False), (2.16, float('inf'), False),
+        ):
+            with self.subTest(original=original_wall_error, adjusted=adjusted_wall_error):
                 def preview(plan, index, *_args, wall_clock, **_options):
                     shortened = plan['tempoSchedule'][0]['durationBeats'] < 32
                     if index == 0:
                         return (1.1 if wall_clock else .7) if shortened else (2.7 if wall_clock else .8)
                     if shortened:
-                        return 2.19 if wall_clock else 2.03
+                        return adjusted_wall_error if wall_clock else 2.03
                     return original_wall_error if wall_clock else 2.0
 
                 with (patch.object(cp.tempo_planner, 'schedule', side_effect=compile_candidate),
@@ -228,6 +230,30 @@ class CueTests(unittest.TestCase):
                     self.assertEqual([(row['durationBeats'], row['toBpm']) for row in prefix], [(28, 117.875)])
                 else:
                     self.assertIsNone(prefix)
+
+    def test_ramp_adjustment_preserves_a_late_but_measured_downstream_exit(self):
+        def cue(track_id, exit_beat):
+            return {'trackId': track_id, 'id': f'{track_id}-{exit_beat}', 'entryBeat': 0,
+                    'entrySeconds': 0, 'exitBeat': exit_beat, 'exitSeconds': exit_beat / 2,
+                    'endBeat': exit_beat + 16, 'endSeconds': (exit_beat + 16) / 2,
+                    'maxBlendBeats': 16, 'replayVerified': True}
+
+        order = [{'id': name, 'title': name, 'bpm': bpm} for name, bpm in
+                 [('played', 118), ('active', 118), ('next', 119), ('tail', 120)]]
+        exits = [[cue('played', 120)], [cue('active', 60), cue('active', 64)],
+                 [cue('next', 64)], [cue('tail', 120)]]
+        selections = [rows[0] for rows in exits]
+        fades = [{'fadeBeats': 16}] * 3
+        frozen = [{'trackId': 'played', 'fromBpm': 118, 'toBpm': 118, 'durationBeats': 0,
+                   'startOffsetBeats': 4, 'settleBeats': 8, 'maxPitchPercent': 8}]
+        route = cp.tempo_planner.schedule(order, selections, fades, 118, frozen=frozen)
+        plan = {'targetBpm': 118, 'selections': selections, 'transitions': fades, 'tempoSchedule': route}
+        report = {'entryCadence': [60, 30, 30], 'frozenTempo': frozen,
+                  'tracks': [{**track, 'cueCandidates': cues} for track, cues in zip(order, exits)]}
+        downstream = cp._verified_cadence_error(plan, 2, exits[2], 30, ramp_margin=2, wall_clock=True)
+        self.assertAlmostEqual(downstream, 2.1594763421)
+        self.assertIsNone(cp._cadence_tempo_prefix(plan, report, order, eligible={'active', 'next'},
+                                                 retained=set(), anchor=0))
 
     def test_rolling_tempo_keeps_verified_cadence_without_changing_a_protected_route(self):
         for policy in ('automatic','frozen','explicit tempo','unverified exit','tempo incompatible',

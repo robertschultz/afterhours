@@ -448,14 +448,15 @@ class VirtualDJConnection:
             raise StalledOpeningCleanupUnconfirmed('The stalled opening guard could not be cleared.') from exc
 
     def guarded_stalled_opening_pause(self, *, selection_id, folder_id, deck_count, beat, position_ms,
-                                      cutoff, dispatch):
-        """Pause addressed Deck A once if its exact admitted source is still frozen and quiet."""
+                                      cutoff, dispatch, frozen_level=None):
+        """Pause addressed Deck A once if its exact admitted source is still frozen."""
         from hyphy_engine.manual_opening import NATIVE_SCRIPT_LIMIT
         from hyphy_engine.vdj_catalog import fixed_native_clock
 
         if (type(deck_count) is not int or deck_count not in (2,4)
                 or type(beat) not in (float,int) or not -10_000<=beat<=100_000
-                or type(position_ms) not in (float,int) or not -3_600_000<=position_ms<=3_600_000):
+                or type(position_ms) not in (float,int) or not -3_600_000<=position_ms<=3_600_000
+                or frozen_level is not None and (type(frozen_level) not in (int,float) or not 0<frozen_level<=1)):
             return False
         client = self.client
         locator = client.query('deck 1 get_filepath','text')
@@ -477,8 +478,11 @@ class VirtualDJConnection:
                     f'param_equal `deck 1 get_filepath` `{look}`',
                     f'param_equal `deck 1 get_beatpos` {fixed_native_clock(beat)}',
                     f'param_equal `deck 1 get_time elapsed absolute` {fixed_native_clock(position_ms)}']
-        required.extend(f'param_equal `{meter}` 0%'
-                        for meter in ('get_vu_meter','get_level','deck 1 get_level'))
+        if frozen_level is None:
+            required.extend(f'param_equal `{meter}` 0%'
+                            for meter in ('get_vu_meter','get_level','deck 1 get_level'))
+        else:
+            required.append(f'param_equal `deck 1 get_vu_meter` {fixed_native_clock(frozen_level*100)}%')
         for condition in reversed(forbidden):
             command = f'{condition} ? nothing : ( {command} )'
         for condition in reversed(required):

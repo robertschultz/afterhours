@@ -27,7 +27,7 @@ KNOWN_EDITION = re.compile(r'(?:original mix|extended (?:mix|remix|edit|version)
                            r'club (?:mix|remix|edit)|remastered(?: \d{4})?|'
                            r'(?:lofi|lo fi)(?: (?:mix|remix|edit|version))?)')
 EDITION_TYPE = re.compile(r'\b(?:mix|remix|edit|version|dub|remaster|remastered)\b')
-DOTTED_INITIALISM = re.compile(r'\b(?:[A-Za-z]\.)+[A-Za-z]\.?(?!\w)')
+DOTTED_INITIALISM = re.compile(r'\b(?:[A-Za-z]\.)+[A-Za-z]\.?(?!\w|\.\w)')
 
 
 def portable_recording_edition(title, annotation):

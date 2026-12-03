@@ -829,12 +829,15 @@ class CatalogSearch:
                 opening_read_deadline = self.deadline - OPENING_GENRE_RESERVE_SECONDS
             else:
                 opening_read_deadline = self.genre_root_cutoff() if self.has_alternate_genre_root() else self.deadline
+        genre_only = (self.recovery_rows is not None and opening_read_deadline is not None
+                      and getattr(s.catalog,'supports_opening_genre_details',False) is True)
         try:
             native_deadline = getattr(client,'native_deadline',None)
             budget = (native_deadline(opening_read_deadline)
                       if opening_read_deadline is not None and callable(native_deadline) else nullcontext())
             with budget:
-                selected = s.catalog.selected(client, True)
+                options = {'opening_genre_only':True} if genre_only else {}
+                selected = s.catalog.selected(client,True,**options)
             empty_row = selected is None
         except CatalogTemporarilyUnavailable:
             if self.opening_attempt is not None:
@@ -929,7 +932,8 @@ class CatalogSearch:
                 engine = track.get('engine') or {}
                 if selected['id']!=engine.get('selection_id') or engine.get('folder_id')!=self.folder['id']:
                     rejection = 'recordingIdentity'
-                elif selected.get('detail_read_complete') is False:
+                elif (selected.get('opening_genre_details_complete') is not True if genre_only
+                      else selected.get('detail_read_complete') is False):
                     rejection = 'unreadDetails'
                 elif self.cached_opening_deadline is not None:
                     if not self.opening_picks[self.term_index](track):

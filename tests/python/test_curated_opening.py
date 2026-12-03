@@ -1125,6 +1125,74 @@ class CuratedOpeningTests(unittest.TestCase):
                     self.assertEqual(session.positions[identifier]['position'],0)
 
     @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
+    def test_genre_opening_requires_its_own_native_row_proof_without_optional_album(self):
+        from hyphy_curator.opening import OpeningBrief
+        from hyphy_engine.playback import PlaybackReadTimeout
+
+        apple, beatport = 'applemusic:', 'beatport:'
+        for outcome in ('verified','missing-genre','missing-duration','missing-edition','wrong-genre',
+                        'wrong-provider','short-preview','changed-recording','changed-folder','mixed-edition'):
+            with self.subTest(outcome=outcome):
+                session = DJSession(Lock(), client_factory=self.session.factory)
+                self.addCleanup(session.crate.close)
+                self.now = 0
+                brief = OpeningBrief(genres=('soulful house',))
+                selection = curated_opening.OpeningSelection('open',brief,())
+                recovery = curated_opening.native_genre_recovery(selection,session.catalog.keywords)
+                job = CatalogSearch(session,['Wider shortlist'], '', '',40,300,clock=lambda:self.now,
+                    authorize=lambda:None, search_services=True, opening_nonce='genre-proof',
+                    opening_picks=(lambda row:False,), opening_recovery=recovery)
+                fields_read = []
+                locator = 'netsearch://bp527' if outcome=='wrong-provider' else 'netsearch://ap527'
+
+                class GenreDetailsPeer(ExactSearchPeer):
+                    exact_reads = 0
+
+                    def query(self, script, kind=None):
+                        if self.rows:
+                            fields_read.append(script)
+                        if script=='get_browsed_album' and self.rows:
+                            raise PlaybackReadTimeout('Optional album is unavailable')
+                        required = {'get_browsed_genre':'missing-genre',
+                                    "get_browsed_song 'length' 'ms'":'missing-duration',
+                                    "get_browsed_song 'remix'":'missing-edition'}
+                        if self.rows and script in required and outcome==required[script]:
+                            raise PlaybackReadTimeout('Required genre-opener fact is unavailable')
+                        if script=='get_browsed_genre' and self.rows:
+                            return 'House' if outcome=='wrong-genre' else 'Soulful House'
+                        if script=="get_browsed_song 'remix'" and self.rows and outcome=='mixed-edition':
+                            return 'Continuous DJ Mix'
+                        if script=='get_browsed_filepath' and self.rows:
+                            self.exact_reads+=1
+                            if self.exact_reads%2==0:
+                                if outcome=='changed-recording':
+                                    return 'netsearch://ap528'
+                                if outcome=='changed-folder':
+                                    self.folder=beatport
+                        return super().query(script,kind)
+
+                duration = 30_000 if outcome=='short-preview' else 300_000
+                peer = GenreDetailsPeer(apple,{(apple,'soulful house'):((locator,'Warm Fixture',duration,'Fixture Artist'),)})
+                def exercise():
+                    for _ in range(100):
+                        job.step(peer)
+                        if job.done:
+                            return
+                        self.now += .25
+                    self.fail('The bounded genre opening search did not complete.')
+
+                if outcome=='changed-folder':
+                    with self.assertRaisesRegex(BridgeError,'folder changed'):
+                        exercise()
+                else:
+                    exercise()
+                self.assertNotIn('get_browsed_album',fields_read)
+                self.assertIn('get_browsed_genre',fields_read)
+                if outcome!='missing-genre':
+                    self.assertIn("get_browsed_song 'length' 'ms'",fields_read)
+                self.assertEqual(job.first_playable,'virtualdj:'+identity(locator) if outcome=='verified' else None)
+
+    @unittest.skipUnless(find_spec('hyphy_curator'), 'Optional Hyphy Curator is not installed.')
     def test_failed_genre_opener_retains_scoped_native_attempt_causes(self):
         from hyphy_curator.opening import OpeningBrief
         from hyphy_engine.playback import PlaybackReadTimeout
@@ -1164,10 +1232,10 @@ class CuratedOpeningTests(unittest.TestCase):
         job, = jobs
         original_read = self.session.catalog.selected
 
-        def read(client, details):
+        def read(client, details, **options):
             if peer.folder == root and job.terms[job.term_index] == 'An alternate':
                 raise PlaybackReadTimeout('Private native failure text')
-            return original_read(client, details)
+            return original_read(client, details, **options)
 
         with (patch.object(self.session.catalog, 'selected', side_effect=read),
               patch('hyphy_curator.opening.recommend_opening', return_value=()) as rank):

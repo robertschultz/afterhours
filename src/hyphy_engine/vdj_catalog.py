@@ -90,7 +90,7 @@ def folder_state(client):
     return {"id": identity(locator), "name": name}
 
 
-def selection(client, include_details=False):
+def selection(client, include_details=False, *, opening_genre_only=False):
     folder = folder_state(client)
     try:
         locator = text_value(client.query("get_browsed_filepath", "text"))
@@ -118,6 +118,11 @@ def selection(client, include_details=False):
             ("year", "get_browsed_song 'year'"),
             ("duration_ms", "get_browsed_song 'length' 'ms'"),
         )
+        if opening_genre_only:
+            verbs = dict(detail_queries)
+            # An unnamed, undated genre opener still needs its edition to
+            # rule out continuous mixes. Album, label, and year cannot prove it.
+            detail_queries = tuple((field,verbs[field]) for field in ('genre','duration_ms','remix'))
         unread = []
         for index, (field, script) in enumerate(detail_queries):
             try:
@@ -132,7 +137,8 @@ def selection(client, include_details=False):
                 break
         # The explicit ms argument avoids guessing a unit from a formatted
         # length string. Empty/invalid values stay unknown during normalization.
-        track["detail_read_complete"] = not unread
+        proof = "opening_genre_details_complete" if opening_genre_only else "detail_read_complete"
+        track[proof] = not unread
         track["unread_fields"] = ["duration" if name == "duration_ms" else name for name in unread]
     # Do not produce a mixed metadata snapshot if the user changes selection.
     if (text_value(client.query("get_browsed_filepath", "text")) != locator
@@ -607,6 +613,7 @@ class VirtualDJCatalog:
     """Read catalog metadata from the selected VirtualDJ source."""
 
     settle_seconds = 1.5
+    supports_opening_genre_details = True
 
     def validate_query(self, query):
         search_literal(query)
@@ -633,7 +640,9 @@ class VirtualDJCatalog:
                 return send(connection,f'browser_gotofolder "{known[0]}"')
         raise ValueError('Unknown online catalog root.')
 
-    def selected(self, connection, include_details=False):
+    def selected(self, connection, include_details=False, *, opening_genre_only=False):
+        if opening_genre_only:
+            return selection(connection,True,opening_genre_only=True)
         return selection(connection, True) if include_details else selection(connection)
 
     def search(self, connection, query, *, send):

@@ -1695,6 +1695,150 @@ class SessionTests(unittest.TestCase):
                                          (121.74,121.9609375,121.9609375))
                         self.assertEqual(session.state['timing'],window)
 
+    def test_tempo_hold_restores_only_the_exact_still_owned_paused_playlist_arm(self):
+        from hyphy_engine.playlists import FixedPlaylist, loaded_scope
+        from hyphy_engine.vdj_mixing import TransitionMixer
+
+        cases = ('restored','foreign-recording','moved-cue','operator-eq','active-spare','native-refused',
+                 'revoked','unconfirmed')
+        before = {'eq_low_freq':.5,'eq_high_freq':.5,'eq_mid_freq':.5,'stem Vocal':.5,'stem Instru':.5,'level':.5625}
+        written = {'eq_low_freq':0.,'stem Vocal':0.,'stem Instru':0.,'level':.421875}
+        for case in cases:
+            with self.subTest(case=case):
+                session = DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                session.native_analysis = True
+                session.pair_decks = pair = (1,2)
+                session.folder = {'id':identity('playlist-folder'),'name':'Fixture'}
+                order = [{'id':name,'bpm':121.985,'engine':{'selection_id':identity(name)}} for name in ('out','in','later')]
+                playlist = FixedPlaylist.create(playlist_id='playlist',folder=session.folder,records=order,
+                    session_id=session.state['id'],loaded_scope=loaded_scope(session.state))
+                session.fixed_playlist,session.active_playlist_id = playlist,playlist.id
+                cue = {'trackId':'in','entryBeat':32.,'entrySeconds':15.963,'replayVerified':True}
+                session.update(active=True,phase='playing',index=0,startedAt=1.,order=order,entryCadence=[60],
+                    playlist=playlist.status('playing'),executionPlan={'id':'measured','applied':True,'selections':[{},cue]})
+                session.state['setlist']['allowReorder'] = False
+                recipe = {'fadeBeats':8}
+                mixer = session.mixer = TransitionMixer(Mock(),Mock())
+                mixer.outgoing,mixer.incoming,mixer.recipe = 1,2,recipe
+                mixer.arm_readback = before,written
+                armed = {**before,**written}
+                mixer.armed = {1:before,2:armed}
+                controls = {**armed}
+                if case=='operator-eq':controls['stem Vocal'] = .125
+                cue_frame = {'id':'in','playing':False,'beatPosition':32.,'position':15.963}
+                authority = session.timed_play_retry_scope(),session._transport_generation
+                client = Mock()
+                client.native_deadline.side_effect = lambda cutoff:nullcontext()
+
+                def read(_client, field, deck=None, argument=None):
+                    return {'deck_count':4.,'automix':False,'crossfader':0.,'crossfader_side':True,
+                            'master_deck':deck==1,'playing':deck==1 or case=='active-spare' and deck==3,
+                            'beat_position':32.,'position_ms':15963.+(10. if case=='moved-cue' else 0.)}[field]
+
+                def native_restore(pair, ids, *, cue, observed, restore, cutoff, dispatch):
+                    self.assertEqual((pair,ids,cue),((1,2),('out','in'),{'beat':32.,'positionMs':15963.}))
+                    self.assertEqual(observed,armed)
+                    self.assertEqual(restore,{name:before[name] for name in written})
+                    if case=='revoked':session._transport_generation += 1
+                    dispatch('synthetic restore')
+                    if case=='native-refused':return False
+                    if case=='restored':controls.update(restore)
+                    return True
+
+                client.guarded_paused_mixer_restore.side_effect = native_restore
+                with (patch.object(session,'read',side_effect=read),patch.object(session,'send') as send,
+                      patch.object(session,'matches_recording',side_effect=lambda client,track,deck:
+                          not (case=='foreign-recording' and deck==2)),
+                      patch.object(mixer,'read',side_effect=lambda client,deck:controls.copy() if deck==2 else before.copy())):
+                    message = session.restore_fixed_playlist_paused_arm(client,playlist,authority,pair,tuple(order[:2]),
+                                                                        recipe,cue,cue_frame)
+                    allowed_send = case in ('restored','native-refused','unconfirmed')
+                    self.assertEqual(send.call_count,int(allowed_send))
+                    if allowed_send:send.assert_called_once_with(client,'synthetic restore')
+                event = session.state['events'][-1]
+                self.assertEqual((event['stage'],event['deck']),('fixed-playlist-paused-mixer-cleanup',2))
+                self.assertEqual(session.state['order'],order)
+                self.assertEqual(session.state['phase'],'playing')
+                self.assertIn('Deck B',message)
+                if case=='restored':
+                    self.assertEqual(controls,before)
+                    self.assertIsNone(mixer.arm_readback)
+                    self.assertEqual(event['outcome'],'restored')
+                else:
+                    expected = {**armed,'stem Vocal':.125} if case=='operator-eq' else armed
+                    self.assertEqual(controls,expected)
+                    self.assertEqual(event['outcome'],'unconfirmed' if case=='unconfirmed' else 'held')
+                self.assertEqual(bool(session.state.get('resumeBlocked')),case=='unconfirmed')
+                if case=='unconfirmed':
+                    self.assertEqual(session.state['cleanupPending'],{'ramps':[],'unknown':False,
+                                                                     'pausedMixerArm':{'deck':2,'controls':before}})
+                    paused = [False]
+
+                    def recovery_read(reading):
+                        if reading.field=='deck_count':return 4.
+                        if reading.field=='playing':return not paused[0] and reading.deck==3
+                        if reading.field=='control':return controls[reading.argument]
+                        raise AssertionError(reading)
+
+                    class RecoveryPeer:
+                        read = staticmethod(recovery_read)
+                        native_deadline = staticmethod(lambda cutoff:nullcontext())
+                        clear_paused_mixer_restore_scratch = Mock()
+                        execute = Mock()
+
+                    recovery = RecoveryPeer()
+                    with self.assertRaisesRegex(BridgeError,'Stop explicitly'):
+                        session.retry_paused_cleanup(recovery,fresh_set_decks=(1,2))
+                    recovery.clear_paused_mixer_restore_scratch.assert_not_called()
+                    with self.assertRaisesRegex(BridgeError,'Pause all four decks'):
+                        session.retry_paused_cleanup(recovery)
+                    recovery.clear_paused_mixer_restore_scratch.assert_not_called()
+                    paused[0] = True
+                    with self.assertRaisesRegex(BridgeError,'Deck B mixer controls still differ'):
+                        session.retry_paused_cleanup(recovery)
+                    self.assertTrue(session.state['resumeBlocked'])
+                    controls.update(before)  # The operator restores the affected controls in VirtualDJ.
+                    session.retry_paused_cleanup(recovery)
+                    self.assertFalse(session.state['resumeBlocked'])
+                    self.assertIsNone(session.state['cleanupPending'])
+                    self.assertEqual(recovery.clear_paused_mixer_restore_scratch.call_count,2)
+                    recovery.execute.assert_not_called()
+
+    def test_stop_coalesced_with_a_held_playlist_arm_does_not_reset_either_mixer(self):
+        from hyphy_engine.playback import Action
+        from hyphy_engine.vdj_mixing import TransitionMixer
+
+        for held in (False,True):
+            with self.subTest(held=held):
+                session = DJSession(threading.Lock())
+                self.addCleanup(session.crate.close)
+                mixer = session.mixer = TransitionMixer(Mock(),Mock())
+                mixer.baselines = {1:{'level':.5625},2:{'level':.5625}}
+                mixer.preserve_paused_arm_on_stop = held
+                session.update(active=True,phase='playing')
+
+                class StopPeer:
+                    execute = Mock()
+
+                    def read(self, reading):
+                        self_field = reading.field
+                        if self_field=='playing':return False
+                        raise AssertionError(reading)
+
+                stop = StopPeer()
+
+                def failed_worker(_client):
+                    session.stop_audio = True  # An operator Stop joined the terminal handoff worker.
+                    raise BridgeError('Fixture pre-Play tempo hold.')
+
+                session.control_lock.acquire()
+                with patch.object(session,'connect',side_effect=lambda **kwargs:nullcontext(stop)):
+                    session._work(failed_worker)
+                self.assertEqual(stop.execute.call_args_list[0].args,(Action('pause',1),Action('pause',2)))
+                self.assertEqual([call.args for call in stop.execute.call_args_list[1:]],
+                    [] if held else [(Action('set_control',deck,('level',.5625)),) for deck in (1,2)])
+
     def test_solo_opening_tempo_recovery_requires_native_settlement_and_current_authority(self):
         from hyphy_engine.tempo_planner import FlatTempoChanged, TempoRamp
 

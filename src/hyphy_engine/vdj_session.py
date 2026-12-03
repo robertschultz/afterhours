@@ -6088,6 +6088,87 @@ class DJSession:
             self.event(reason,'queue-skipped',trackId=track_id,**facts)
             return retained,plan
 
+    def stage_committed_cue_recheck(self, client, index, change, owner):
+        """Remeasure the last automatic successor while the verified current deck stays live."""
+        with self.lock:
+            state = self.snapshot()
+            order = state['order']
+            policy = state['setlist']
+            if (index != len(order)-1 or index != state['index']+1 or index < 1
+                    or not self.native_analysis or self.decks != deck_rotation.TWO or self.active_playlist_id is not None
+                    or state.get('queuedUpdate') or self.background_job or state.get('resumeBlocked')
+                    or state.get('tempoTargets') or not timed_refill_allowed(state)
+                    or (self.timed_play_retry_scope(),self._transport_generation) != owner
+                    or not self.pair_decks or not self.owns_timed_play_window(owner[0][0],self.pair_decks)):
+                return None
+            rejected = order[index]
+            checked = change.track
+            track_id = rejected['id']
+            old_plan = state.get('executionPlan') or {}
+            cues = old_plan.get('selections') or ()
+            old_tempo = (old_plan.get('tempoSchedule') or [])[:index]
+            selection = (rejected.get('engine') or {}).get('selection_id')
+            if (policy['sourceById'].get(track_id) != 'planner' or track_id in policy['lockedIds']
+                    or track_id in state.get('setPins',()) or self.pair_decks[1] != change.deck
+                    or not old_plan.get('applied') or index >= len(cues) or cues[index].get('replayVerified') is not True
+                    or cues[index].get('trackId') != track_id or checked.get('engineChecked') is not True
+                    or checked.get('id') != track_id or not selection
+                    or (checked.get('engine') or {}).get('selection_id') != selection
+                    or ordinary_tail_catalog_witness(checked) != ordinary_tail_catalog_witness(rejected)):
+                return None
+            try:
+                outgoing, incoming = copilot_commands.playing_pair(state)
+            except ValueError as error:
+                raise PausedMetadataCueChanged('The playback pair changed after the cue moved. Your deck was kept.') from error
+            count = number(self.read(client,'deck_count'),2,4)
+            if count == 2:
+                return None  # Isolated remeasurement needs a dedicated native spare.
+            if (count != 4 or as_bool(self.read(client,'automix'))
+                    or any(as_bool(self.read(client,'playing',deck)) for deck in (3,4))
+                    or (outgoing['deck'],incoming['deck']) != self.pair_decks or incoming.get('loaded') is not True
+                    or not self.matches_recording(client,order[index-1],outgoing['deck'])
+                    or not as_bool(self.read(client,'playing',outgoing['deck']))
+                    or abs(number(self.read(client,'crossfader'),0,1)-deck_rotation.crossfader_end(outgoing['deck'])) > .02):
+                raise PausedMetadataCueChanged('The playback pair changed after the cue moved. Your deck was kept.')
+            self.guard_paused_cue(client,rejected,change.deck)
+            if not as_bool(self.read(client,'loaded',change.deck)):
+                raise PausedMetadataCueChanged('The paused deck unloaded during verification. Your deck was kept.')
+            beat = number(self.read(client,'beat_position',change.deck),-10000,100000)
+            position = number(self.read(client,'position_ms',change.deck),-1200000,1200000)/1000
+            if not paused_cue_clock_matches(beat,position,change.clock):
+                raise PausedMetadataCueChanged('The paused cue changed during verification. Your cue was kept.')
+            if (self.recording_preparation_runway(outgoing['id'],outgoing) < 16
+                    or copilot_commands.continuation_runway(state['analysis'],outgoing) < 16):
+                return None
+            retained = order[:index]
+            reason = f"{rejected['title']}'s cue moved on the paused deck. The current track keeps playing while its cue is verified again."
+            prepared = cue_planner.complete_background_queue(state,retained,[],reason,index)
+            self.verify_analysis_receipts(prepared['analysis'])
+            plan = prepared['executionPlan']
+            if (plan['selections'] != cues[:index] or (plan.get('tempoSchedule') or []) != old_tempo
+                    or plan['transitions'] != old_plan['transitions'][:index-1]):
+                return None
+            plan['applied'] = True
+            before = self.state.copy()
+            try:
+                policy['sourceById'].pop(track_id,None)
+                self.state.update(order=retained,setlist=policy,**prepared,mixPlans=plan['transitions'],
+                                  candidates=[checked if row['id']==track_id else row for row in state['candidates']])
+                self.revise_queue([row['id'] for row in order],reason=reason,source='planner',announce=False)
+                self.state['queuedUpdate'].update(rollingTrackId=track_id,timedScope=timed_catalog_scope(self.state,self.folder),
+                    metadataRecheckId=track_id, pausedCueRecheck={'scope':(self.timed_play_retry_scope(),self._transport_generation),
+                        'decks':self.pair_decks,'clock':change.clock,'deckCount':int(count),'trackId':track_id})
+                if not self.queue_revision_authorized(self.state['queuedUpdate']):
+                    raise PausedMetadataCueChanged('The paused cue could not be fenced. Your cue was kept.')
+            except (BridgeError,OSError,ValueError):
+                self.state.clear()
+                self.state.update(before)
+                raise
+            self.analysis_cache.pop(track_id,None)
+            self.event(reason,'analysis',trackId=track_id,basis='native-committed-paused-cue-moved',
+                       beatDelta=round(change.beat_delta,6),secondsDelta=round(change.seconds_delta,6))
+            return retained,plan
+
     def rebase_preload_draft(self, queued, order, metadata_change):
         """Keep an independent timed scan while dropping its stale protected cue."""
         track_id = metadata_change.track['id']
@@ -6832,6 +6913,8 @@ class DJSession:
                 metadata_recovered = False
                 while index < len(order):
                     self.check()
+                    with self.lock:
+                        preload_owner = (self.timed_play_retry_scope(),self._transport_generation) if entry_cadence else None
                     try:
                         authority = nullcontext()
                         if failed_occupant is not None:
@@ -6853,6 +6936,15 @@ class DJSession:
                         with authority, stream_watch:
                             ready(client,order[index],deck,target,index,measured_rearm=prefer_exact or failed_occupant is not None,
                                   effective_tempo=effective_tempo)
+                    except PausedCueMoved as exc:
+                        if interrupted or not rolling or not preload_owner:
+                            raise
+                        self.telemetry(client,clock_only=True)
+                        recovery = self.stage_committed_cue_recheck(client,index,exc,preload_owner)
+                        if recovery is None:
+                            raise
+                        order,planned = recovery
+                        return
                     except NativeStreamRejected as exc:
                         if not entry_cadence or interrupted:
                             self.telemetry(client,clock_only=True)

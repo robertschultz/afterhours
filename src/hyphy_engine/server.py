@@ -455,7 +455,10 @@ class Handler(RuntimeStaticHandler):
                 if action == 'discover':
                     result = DJ_SESSION.discover(data.get('query'), data.get('artist',''),data.get('genre',''),data.get('bpmMin',40),data.get('bpmMax',300))
                 elif action == 'plan':
-                    result = DJ_SESSION.plan(data.get('ids'), data.get('seconds',track_seconds()), data.get('excerptBars',16),data.get('maxTempoShift',8),data.get('mixStyle','phrase'),quick_blend_seconds=data.get('quickBlendSeconds'))
+                    use_mix_cadence=data.get('useMixCadence',False)
+                    if type(use_mix_cadence) is not bool or use_mix_cadence and 'seconds' in data:
+                        raise ValueError('Choose a mix cadence preference or an explicit track span.')
+                    result = DJ_SESSION.plan(data.get('ids'), data.get('seconds',track_seconds()), data.get('excerptBars',16),data.get('maxTempoShift',8),data.get('mixStyle','phrase'),quick_blend_seconds=data.get('quickBlendSeconds'),use_mix_cadence=use_mix_cadence)
                 elif action == 'start':
                     options={'rolling_queue':True} if data.get('rollingQueue') is True else {}
                     if 'entryCadence' in data:

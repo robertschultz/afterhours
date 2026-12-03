@@ -10,7 +10,7 @@ import hashlib
 import json
 import math
 import statistics
-from hyphy_engine import tempo_planner
+from hyphy_engine import measured_blend, tempo_planner
 
 from hyphy_engine.audio_analysis import read_scan
 from hyphy_engine.vdj_mixing import SHORT_EQ_FADE_BEATS, transition_recipe
@@ -236,7 +236,7 @@ def first_successor_offsets(offsets, span, blend, following_seconds, tempo):
                                *ready[1:2],*offsets[-2:-1],*offsets)))
 
 
-def bass_bars(rows, start, end, beats):
+def _bar_features(rows, start, end, beats):
     """Compact four-beat evidence bounded to a replayed cue window."""
     count = beats // 4
     if not 4 <= count <= 32:
@@ -252,8 +252,67 @@ def bass_bars(rows, start, end, beats):
             values = window_stats(rows[first:last], left, right)
         except (ValueError, IndexError):
             return []
-        result.append([values[key] for key in ('rmsDb', 'bassDb', 'silentFraction')])
+        result.append(values)
     return result
+
+
+def bass_bars(rows, start, end, beats):
+    return [[bar[key] for key in ('rmsDb', 'bassDb', 'silentFraction')]
+            for bar in _bar_features(rows, start, end, beats)]
+
+
+def _cue_bands(rows, entry, intro_end, exit_at, end, beats):
+    local = {'entry':_bar_features(rows, entry, intro_end, beats),
+             'exit':_bar_features(rows, exit_at, end, beats)}
+    return {'bassBars': {edge:[[bar[key] for key in ('rmsDb', 'bassDb', 'silentFraction')] for bar in bars]
+                         for edge,bars in local.items()},
+            'highBars': {edge:[bar['highDb'] for bar in bars] for edge,bars in local.items()}}
+
+
+def with_band_evidence(track, rows):
+    """Add band windows to saved fixed-grid cues after their source digest was verified."""
+    if track.get('variableTempo') is not False:
+        return track
+    cues = []
+    for cue in track.get('cueCandidates', ()):
+        if cue.get('replayVerified') is True and 'highBars' not in cue:
+            fields = tuple(cue.get(key) for key in ('entrySeconds','introEndSeconds','exitSeconds','endSeconds'))
+            beats = cue.get('maxBlendBeats')
+            if (all(type(value) in (int,float) and math.isfinite(value) for value in fields)
+                    and 0 <= fields[0] < fields[1] <= fields[2] < fields[3]
+                    and type(beats) is int and beats in (16,32,64,128)):
+                bands = _cue_bands(rows,*fields,beats)
+                if all(bands['highBars'].values()):
+                    cue = {**cue,**bands}
+        cues.append(cue)
+    return {**track,'cueCandidates':cues} if cues else track
+
+
+def combine_verified_exit(source, entry, exit_cue):
+    """Keep the same replayed entrance and adopt a measured outro on the same grid."""
+    if source.get('variableTempo') is not False:
+        return None
+    span = exit_cue['exitBeat'] - entry['entryBeat']
+    if abs(span-round(span/4)*4) > .15:
+        return None
+    try:
+        rows = measured_rows(source)
+        body = window_stats(rows,entry['entrySeconds'],exit_cue['endSeconds'])
+    except (OSError,ValueError):
+        return None
+    exit_fields = ('exitBeat','exitSeconds','endBeat','endSeconds','exit','exitChangeDb','exitBassChangeDb')
+    combined = {**entry,**{key:exit_cue[key] for key in exit_fields},'body':body,'spanBeats':round(span),
+                'id':fingerprint([VERSION,source['id'],entry['id'],exit_cue['id']])[:20],
+                'entrySourceId':entry['id'],'exitSourceId':exit_cue['id']}
+    combined.pop('exitReplayVerified',None)
+    if exit_cue.get('exitReplayVerified') is True:
+        combined['exitReplayVerified'] = True
+    for field in ('bassBars','highBars'):
+        if field in entry and field in exit_cue:
+            combined[field] = {'entry':entry[field]['entry'],'exit':exit_cue[field]['exit']}
+        else:
+            combined.pop(field,None)
+    return combined
 
 
 def candidate(evidence, rows, native, policy):
@@ -275,8 +334,7 @@ def candidate(evidence, rows, native, policy):
     bass = {}
     if evidence.get('variableTempo') is False:
         # Interpolation from the replayed endpoints is valid on a fixed grid.
-        bass = {'bassBars': {'entry': bass_bars(rows, entry, first_blend_end, policy['blendBeats']),
-                             'exit': bass_bars(rows, exit_at, end, policy['blendBeats'])}}
+        bass = _cue_bands(rows,entry,first_blend_end,exit_at,end,policy['blendBeats'])
     return {'id': fingerprint([VERSION,evidence['id'],evidence['energyMap']['reportDigest'],native])[:20],
             **{k:round(v,6) for k,v in native.items()},
             'spanBeats':policy['spanBeats'],'maxBlendBeats':policy['blendBeats'],
@@ -346,6 +404,8 @@ def compile_plan(review, report, order, seconds, style='phrase'):
                       executionAdjustment=adjustment,reason=(row.get('reason','')+' '+adjustment).strip(),
                       fadeBeats=beats,tonalOverlap=False,phraseBeats=4,
                       basis='AI selection from measured native cue candidates')
+        if technique != 'short-handoff' and (profile := measured_blend.band_profile(cues[i],cues[i+1],beats)):
+            recipe['bandProfile'] = profile
         recipes.append(recipe)
     result={'version':VERSION,'analysisFingerprint':report['fingerprint'],
             'secondsBetweenEntries':seconds,'orderIds':ids,'targetBpm':report['targetBpm'],
@@ -648,7 +708,8 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
         if cue is None or reconsider:
             def cost(c):
                 before=cues[-1]['exit'] if cues else c['entry']
-                return (abs(c['entry']['rmsDb']-before['rmsDb']) + .4*abs(c['entry']['bassDb']-before['bassDb'])
+                continuity = measured_blend.overlap_penalty(cues[-1],c,preferred_beats) if cues else 0
+                return (continuity + abs(c['entry']['rmsDb']-before['rmsDb']) + .4*abs(c['entry']['bassDb']-before['bassDb'])
                         + c['entry']['levelVariationDb'] + c['entry']['silentFraction']*100)
             if cadence:
                 bpm = report['targetBpm']
@@ -699,6 +760,16 @@ def _background_fit(snapshot, order, measured, reason, protected, transitions=No
                     previous['provisionalCadence'] = True
         if fit_provisional_tail and previous.get('provisionalCadence') is True and (i < last_index or not can_fit_tail):
             previous = {name:value for name,value in previous.items() if name != 'provisionalCadence'}
+        if (not cadence and i > protected_cues and not offered[i-1]
+                and ids[i-1] not in retained and ids[i-1] not in picked):
+            outgoing = evidence[ids[i-1]]
+            beats = min(preferred_beats, cues[-1]['maxBlendBeats'], cue['maxBlendBeats'])
+            better = (measured_blend.better_exit(cues[-1],cue,outgoing['cueCandidates'],beats)
+                      if outgoing.get('variableTempo') is False else None)
+            if better is not None and (combined := combine_verified_exit(outgoing,cues[-1],better)):
+                outgoing['cueCandidates'].append(combined)
+                cues[-1] = combined
+                chosen[-1].update(candidateId=combined['id'],reason='Nearby measured exit keeps the groove through the bass handoff.')
         chosen.append(copy.deepcopy(previous));cues.append(cue)
     report['tracks']=[evidence[i] for i in ids];report['fingerprint']=fingerprint(report['tracks'])
     report.update(tempoVersion=tempo_planner.VERSION,tempoTargets=tempo_targets,

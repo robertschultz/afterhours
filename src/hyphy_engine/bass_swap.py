@@ -3,6 +3,7 @@ import math
 
 
 MEASURED_BASS_SWAP = 'measured-bass-entry'
+MEASURED_BASS_SUPPORT = 'measured-bass-support'
 LOOP_BASS_SWAP = 'measured-loop-landing'
 
 
@@ -84,6 +85,36 @@ def swap_for_cues(outgoing, incoming, exit_beat, entry_beat, fade_beats):
     return arrangement_swap(*bars, fade_beats) if bars else None
 
 
+def support_swap_for_cues(outgoing, incoming, exit_beat, entry_beat, fade_beats):
+    """Pick a supported bar boundary when the incoming lows already have a groove."""
+    if fade_beats not in (16, 32, 64, 128):
+        return None
+    aligned = _aligned_bars(outgoing, incoming, exit_beat, entry_beat)
+    if aligned is None:
+        return None
+    left, right = aligned
+    ramp = fade_beats // 8
+    choices = []
+    for index in range(1, min(len(left), len(right)-1, fade_beats * 5 // 32) + 1):
+        at = index * 4
+        if at-ramp < 2:
+            continue
+        together = (left[index-1],right[index],right[index+1])
+        if not all(map(_usable,together)):
+            continue
+        levels = [_bar_values(row) for row in together]
+        if any(bass < max(-38, rms-14) for rms,bass,_ in levels):
+            continue
+        bass = [row[1] for row in levels]
+        gap = max(abs(value-bass[0]) for value in bass[1:])
+        if gap <= 6:
+            choices.append((gap + abs(at-fade_beats/2)/fade_beats, at))
+    if not choices:
+        return None
+    _, at = min(choices)
+    return {'outBeat':at-ramp,'inBeat':at,'rampBeats':ramp,'basis':MEASURED_BASS_SUPPORT}
+
+
 def loop_arrangement_swap(outgoing_bars, incoming_bars, fade_beats, *, landing_offset, landmark_offset):
     """Require real bass support on both sides of an incoming loop release."""
     if (type(fade_beats) is not int or fade_beats not in (16, 32, 64, 128)
@@ -122,5 +153,5 @@ def valid_swap(value, fade_beats):
         return False
     if value.get('basis') == LOOP_BASS_SWAP:
         return ramp == 1 and incoming <= fade_beats - 4
-    return (value.get('basis') == MEASURED_BASS_SWAP and ramp == fade_beats // 8
+    return (value.get('basis') in (MEASURED_BASS_SWAP, MEASURED_BASS_SUPPORT) and ramp == fade_beats // 8
             and incoming <= fade_beats * 5 / 8)

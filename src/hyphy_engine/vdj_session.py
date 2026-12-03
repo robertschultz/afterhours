@@ -28,6 +28,7 @@ from hyphy_engine.catalog import (CatalogTemporarilyUnavailable, is_digest, loca
 from hyphy_engine.vdj_mixing import (
     NativeHandoff, TransitionMixer, MixerControlChanged,
     ShortEQControlUnverified, ShortEQEndpointUnverified, ShortEQInputUnverified,
+    BAND_FADE_FINAL_BEATS,
     SHORT_EQ_FADE_BEATS, SHORT_EQ_FINAL_BEATS, SHORT_EQ_TEMPO_TOLERANCE_BPM, SHORT_EQ_TREBLE_MAX,
     mixer_control_readback, transition_recipe,
 )
@@ -35,7 +36,7 @@ from hyphy_engine.native_analysis import NativeAnalysisUnsettled, PausedMetadata
 from hyphy_engine.audio_analysis import MAX_SCAN_SECONDS, exceeds_scan_duration, scan_track, verified_energy
 from hyphy_engine.waveform_analysis import scan_waveform, verified_waveform
 from hyphy_engine.opening_playback import OpeningHandoffHeld, confirm_started, timed_opening_window
-from hyphy_engine.bass_swap import loop_swap_for_cues, swap_for_cues
+from hyphy_engine.bass_swap import loop_swap_for_cues, support_swap_for_cues, swap_for_cues
 from hyphy_engine import cue_planner, curated_opening
 from hyphy_engine import ai_mix
 from hyphy_engine import tempo_planner
@@ -66,6 +67,7 @@ from hyphy_engine.queue_eligibility import (
 
 
 _UNSCOPED_STOP = object()
+_UNSET_ENTRY_CADENCE = object()
 _VOICE_STOP_PLAYBACK_CHANGED = object()
 VOICE_STOP_EVIDENCE_SECONDS = .15
 MIXER_ARM_DIAGNOSTIC_MAX_AGE = 2
@@ -375,6 +377,8 @@ class DJSession:
         self.copilot_requests = {}
         self.cadence_requests = {}
         self.pending_cadence = None
+        self.standing_mix_cadence = None
+        self.mix_cadence_saved = False
         self.availability = availability if availability is not None else RecordingAvailability()
         self.crate = crate if crate is not None else RecordCrate()
         self.crate.availability = self.availability
@@ -389,7 +393,7 @@ class DJSession:
         self.state = {'id': uuid.uuid4().hex, 'phase': 'idle', 'active': False,
                       'message': 'Discover music to build a live set.', 'candidates': [],
                       'order': [], 'events': [], 'transitions': [], 'telemetry': None,
-                      'index': -1, 'secondsPerTrack': track_seconds(), 'excerptBars': 16,
+                      'index': -1, 'secondsPerTrack': track_seconds(), 'excerptBars': 16, 'useMixCadence': True,
                       'mixStyle': 'phrase', 'phraseBeats': 64, 'fadeBeats': 64,
                       'analysis': None, 'aiReview': None, 'executionPlan': None, 'preparationSelection': None,
                       'queuedUpdate': None, 'lastQueueApplication': None, 'lastQueueRepair': None, 'catalogSearch': None,
@@ -437,6 +441,8 @@ class DJSession:
                 if queued:
                     source['queuedUpdate'] = {key: queued.get(key) for key in ('id','tracks','status','reason')}
             result = copy.deepcopy(source)
+            if self.standing_mix_cadence is not None:
+                result['mixCadence'] = self.standing_mix_cadence
             result['catalogFolder'] = copy.deepcopy(self.folder)
             result['cadenceContext'] = copilot_commands.cadence_context(self.state)
         result['copilotContext'] = copilot_commands.context(result)
@@ -2533,10 +2539,13 @@ class DJSession:
 
     def plan(self, ids, seconds=30, excerpt_bars=16, max_tempo_shift=8, mix_style='phrase',
              source='planner', tempo_targets=None, _tempo_route=None, _archive_boundary=True, quick_blend_seconds=None,
-             *, _single_rolling_opener=False):
+             *, _single_rolling_opener=False, use_mix_cadence=False):
         with self.lock:
             if self.state['active']:
                 raise ValueError('Wait for the current session operation to finish.')
+            if use_mix_cadence:
+                if mix_style != 'phrase':raise ValueError('Mix cadence needs measured phrase mixing.')
+                seconds=dj_settings.MIX_CADENCE_SECONDS.get(self.standing_mix_cadence,seconds)
             if type(seconds) not in (int, float) or not math.isfinite(seconds) or not 15 <= seconds <= 300:
                 raise ValueError('Choose 15–300 seconds per track.')
             if type(excerpt_bars) is not int or not 0 <= excerpt_bars <= 32:
@@ -2579,6 +2588,7 @@ class DJSession:
             if _archive_boundary:self.archive_call('boundary')
             self._finish_cadence('cancelled', 'The set was replanned before the cadence took effect.')
             self.state.update(order=order, recoveryRemainder=[], secondsPerTrack=seconds, excerptBars=excerpt_bars,
+                              useMixCadence=use_mix_cadence,
                               entryCadence=None, entryCadenceAnchor=0, entryCadenceRevision=None,
                               setlist={**policy,'sourceById':sources},
                               maxTempoShift=max_tempo_shift, mixStyle=mix_style, quickBlendSeconds=quick_blend_seconds, quickTargetBpm=None,
@@ -2922,7 +2932,7 @@ class DJSession:
                                  committed_prefix=s['order'][:protected] if audible else ())
             keep_prepared=preserve_prefix>0 and old_plan.get('applied')
             if not audible and not keep_prepared:
-                return self.plan(ids,s['secondsPerTrack'],s['excerptBars'],s.get('maxTempoShift',8),s['mixStyle'],source=source or 'planner',tempo_targets=tempo_targets,quick_blend_seconds=s.get('quickBlendSeconds'))
+                return self.plan(ids,s['secondsPerTrack'],s['excerptBars'],s.get('maxTempoShift',8),s['mixStyle'],source=source or 'planner',tempo_targets=tempo_targets,quick_blend_seconds=s.get('quickBlendSeconds'),use_mix_cadence=s.get('useMixCadence',False))
             if audible and s['phase'] not in ('playing','mixing','loading'):
                 raise ValueError('Manual playback keeps control. Stop or return to the scheduled set before applying a new queue.')
             if not quick and not old_plan.get('applied'):
@@ -3770,7 +3780,7 @@ class DJSession:
             elif operation=='reorder':
                 if not isinstance(ids,list) or len(ids)!=len(current) or any(not isinstance(i,str) for i in ids) or set(ids)!=set(current):
                     raise ValueError('Manual reordering must preserve every track exactly once.')
-                result=self.plan(ids,self.state['secondsPerTrack'],self.state['excerptBars'],self.state.get('maxTempoShift',8),self.state['mixStyle'],source='operator',quick_blend_seconds=self.state.get('quickBlendSeconds'))
+                result=self.plan(ids,self.state['secondsPerTrack'],self.state['excerptBars'],self.state.get('maxTempoShift',8),self.state['mixStyle'],source='operator',quick_blend_seconds=self.state.get('quickBlendSeconds'),use_mix_cadence=self.state.get('useMixCadence',False))
                 self.update(message='Setlist reordered. Analyze this order again before planning the mix.')
                 return self.snapshot()
             else:raise ValueError('Unknown setlist edit.')
@@ -3787,12 +3797,14 @@ class DJSession:
             self.update(setlist=policy)
             return self.snapshot()
 
-    def prepare_analysis(self, entry_cadence=None):
+    def prepare_analysis(self, entry_cadence=_UNSET_ENTRY_CADENCE):
         """Preload and verify full-track numerical features while paused."""
         if self.analysis_backend is None and not self.native_analysis:
             raise ValueError('This session has no measured analysis adapter.')
-        entry_cadence = validate_entry_cadence(entry_cadence)
         snapshot=self.snapshot()
+        if entry_cadence is _UNSET_ENTRY_CADENCE:
+            snapshot['secondsPerTrack'],entry_cadence=dj_settings.mix_entry_timing(snapshot)
+        entry_cadence = validate_entry_cadence(entry_cadence)
         if snapshot['mixStyle']!='phrase':
             raise ValueError('Choose genre-aware EQ mixing to prepare measured cue candidates.')
         order=validate_order([t['id'] for t in snapshot['order']],snapshot['candidates'],snapshot.get('maxTempoShift',8),snapshot['secondsPerTrack'],snapshot.get('tempoTargets'))
@@ -3801,6 +3813,7 @@ class DJSession:
             if before['automix'] or any(d['playing'] for d in before['decks']):
                 raise BridgeError('Pause both decks and turn Automix off before preparing analysis.')
             self.update(analysis=None, aiReview=None, executionPlan=None, preparationSelection=None,
+                        secondsPerTrack=snapshot['secondsPerTrack'],
                         entryCadence=None, entryCadenceAnchor=0, entryCadenceRevision=None)
             checked=[];candidates={};skipped=[]
             def omit(track,exc,code):
@@ -4148,6 +4161,14 @@ class DJSession:
                 # outro. Only the isolated first successor changes its span.
                 span = min(span,cue_planner.excerpt_beats(following_seconds,following_tempo))
         preferred_span=span
+        if not timed and seconds>=dj_settings.MIX_CADENCE_SECONDS['measured']:
+            # Keep room for the outgoing blend near the measured sound end.
+            # A full 256-beat body may miss by a few bars, so establish the
+            # longest feasible four-bar span before trying the short fallback.
+            sound_end=next((row['seconds'] for row in evidence['points'] if row['label']=='realEnd'),saved)
+            available=math.floor((sound_end-anchor_time-.5)*track['bpm']/60)
+            body=available-64 if available>=192 else available*2//3
+            span=min(span,max(32,body//16*16))
         probe_budget = cue_planner.FIRST_SUCCESSOR_PROBE_LIMIT if first_successor_cadence is not None else None
         early = None
         # Requested pacing can exceed a short recording's verified audio.
@@ -4580,6 +4601,7 @@ class DJSession:
                           # the entire observer snapshot for a valid cue position.
                           'position': number(q(client, 'position_ms', deck), -3_600_000, 3_600_000) / 1000,
                           'beatPosition': beat_position,
+                          'barPhase': phase,
                           'phase': (phase * 4) % 1,
                           'phaseClock': phase_clock,
                           'level': number(q(client, 'signal_level', deck), 0, 1),
@@ -5240,13 +5262,19 @@ class DJSession:
             return False
 
     def _arm_measured_bass(self, client, *, recipe, planned, index, window, incoming_beat, outgoing, incoming,
-                           loop_swap=None):
+                           loop_swap=None, band_meter=None):
         """Bind mix timing to the selected measured window before any transport."""
-        if getattr(client, 'supports_source_signal', False) is not True:
+        measured_bass = getattr(client, 'supports_source_signal', False) is True
+        if not measured_bass and band_meter is None:
             return None
         out_cue, in_cue = self._handoff_cues(planned, index, window)
-        swap = swap_for_cues(out_cue, in_cue, window['mixAtBeat'], incoming_beat, window['fadeBeats'])
-        if swap is None and loop_swap is None:
+        swap = None
+        if measured_bass or band_meter is not None:
+            bass_cues = (out_cue, in_cue, window['mixAtBeat'], incoming_beat, window['fadeBeats'])
+            swap = swap_for_cues(*bass_cues)
+            if swap is None and band_meter is not None:
+                swap = support_swap_for_cues(*bass_cues)
+        if swap is None and loop_swap is None and band_meter is None:
             return None
         if swap is not None:
             recipe['bassSwap'] = swap
@@ -5255,7 +5283,7 @@ class DJSession:
         def before_crossfade():
             if loop_swap is not None and self.handoff.incoming_plan is not None:
                 recipe['bassSwap'] = loop_swap
-            elif swap is None:
+            elif swap is None and band_meter is None:
                 # The native loop was skipped. Preserve the conventional mix.
                 return
             try:
@@ -5273,13 +5301,18 @@ class DJSession:
                     if not all(as_bool(self.read(client, 'crossfader_side', deck, deck_rotation.side(deck)))
                                for deck in (outgoing, incoming)):
                         raise MixerControlChanged('Deck crossfader assignments changed while checking incoming signal. No crossfade was sent.')
-                    level = number(self.read(client, 'source_signal_level', incoming), 0, 1)
+                    level = number(self.read(client, band_meter or 'source_signal_level', incoming), 0, 1)
                     incoming_state = {**incoming_state, 'level': level}
                     remaining = deadline - time.monotonic()
-                    if remaining >= 0 and self.mixer.signal_proof(incoming_state, outgoing_state) is not None:
-                        recipe['bassSwapInitialProof'] = self.mixer.confirm_incoming(
+                    signal = (self.mixer.band_signal_proof if band_meter is not None else self.mixer.signal_proof)
+                    if remaining >= 0 and (proof := signal(incoming_state, outgoing_state)) is not None:
+                        self.mixer.confirm_incoming(
                             incoming_state, outgoing_state, expected_ids=expected_ids,
                         )
+                        if 'bassSwap' in recipe:
+                            recipe['bassSwapInitialProof'] = proof
+                        if band_meter is not None:
+                            recipe.update(bandProfileStatus='signal-verified', bandProfileInitialProof=proof)
                         return
                     if attempt == 4 or remaining <= 0:
                         break
@@ -5299,6 +5332,35 @@ class DJSession:
                 raise MixerControlChanged(str(exc) + cleanup) from exc
 
         return before_crossfade
+
+    @staticmethod
+    def continuous_band_clock(previous, current):
+        expected = (current['phaseClock']-previous['phaseClock'])*previous['bpm']/60
+        advanced = current['beatPosition']-previous['beatPosition']
+        return expected >= 0 and advanced >= -.05 and abs(advanced-expected)<=.30
+
+    def prove_band_fade_route(self, client, pair, ids, decks, fader, *, endpoint=False, previous=None):
+        """Read the addressed pair's routed meter, internal mixer, and native bar clocks."""
+        outgoing, incoming = pair
+        if ((self.native_analysis and self.read(client, 'deck_count') != len(decks))
+                or not as_bool(self.read(client, 'internal_mixer'))
+                or as_bool(self.read(client, 'mixer_bypassed')) or as_bool(self.read(client, 'eq_bypassed'))
+                or (not endpoint and not as_bool(self.read(client, 'master_deck', outgoing)))
+                or any(as_bool(self.read(client, 'load_error', deck)) for deck in pair)
+                or not all(as_bool(self.read(client, 'crossfader_side', deck, deck_rotation.side(deck))) for deck in pair)):
+            raise MixerControlChanged('The measured overlap routing changed. No final fade or outgoing Pause was sent.')
+        observed = self.telemetry(client, clock_only=True)
+        out, inc = (observed['decks'][deck-1] for deck in pair)
+        if ((out.get('id'), inc.get('id')) != ids or not all(d.get('playing') for d in (out, inc))
+                or any(d.get('playing') for d in observed['decks'] if d.get('deck') not in pair)
+                or abs(observed['crossfader']-fader) > (.001 if endpoint else .005)):
+            raise MixerControlChanged('The measured overlap playing pair or crossfader changed.')
+        proof = self.mixer.band_signal_proof(inc, out)
+        if (proof is None or (not endpoint and out['level'] < .01)
+                or (previous is not None and not all(self.continuous_band_clock(old,new)
+                                                     for old,new in zip(previous,(out,inc),strict=True)))):
+            raise MixerControlChanged('Routed playback or bar alignment was not confirmed. No final fade or outgoing Pause was sent.')
+        return {**proof, 'meter':'signal_level', 'outgoingLevel':out['level'], 'crossfader':observed['crossfader']}, out
 
     def observe_timed_mixer_exit(self, client, active, incoming, current, expected_id, goal,
                                  prepared_handoff=None, cue=None, tracks=(), physical_decks=()):
@@ -5482,14 +5544,13 @@ class DJSession:
         anchor = curated_artist_name(curator_artist)
         if curator_artist is not None and anchor is None:
             raise ValueError('The requested artist needs a bounded catalog name.')
-        cadence_setting = setting('ROLLING_ENTRY_CADENCE', '').strip()
-        try:
-            entry_cadence = validate_entry_cadence([int(item) for item in cadence_setting.split(',')]) if cadence_setting else None
-        except ValueError as error:
-            raise ValueError('Set ROLLING_ENTRY_CADENCE to one to eight comma-separated intervals between 30 and 180 seconds.') from error
-
         with self.lock:
             state=self.state
+            cadence_setting = '' if self.mix_cadence_saved else setting('ROLLING_ENTRY_CADENCE', '').strip()
+            try:
+                entry_cadence = validate_entry_cadence([int(item) for item in cadence_setting.split(',')]) if cadence_setting else None
+            except ValueError as error:
+                raise ValueError('Set ROLLING_ENTRY_CADENCE to one to eight comma-separated intervals between 30 and 180 seconds.') from error
             if manual_playing and (not callable(authorize_request) or replaces_rejected is not None
                     or not (scope:=playback_requests.manual_playing_scope(state))
                     or any(manual_playing.get(key)!=value for key,value in scope.items())
@@ -5517,7 +5578,7 @@ class DJSession:
                     authorize_request()
                     state['order']=[]
                 self.plan([recording_id],state['secondsPerTrack'],0,state.get('maxTempoShift',8),'phrase',
-                          _single_rolling_opener=True,_archive_boundary=False)
+                          _single_rolling_opener=True,_archive_boundary=False,use_mix_cadence=entry_cadence is None)
                 if first_release:
                     state['order'][0]['firstRelease'] = copy.deepcopy(first_release)
                 state['curatorOpeningArtist'] = anchor
@@ -5536,7 +5597,7 @@ class DJSession:
                 raise
 
     def start(self, resume=False, initialize_mixer=False, immediate=False, adopt_mixer=False, resume_paused=False,
-              held_recording=None, rolling_queue=False, entry_cadence=None, loop_handoffs=False, loop_strategy=None,
+              held_recording=None, rolling_queue=False, entry_cadence=_UNSET_ENTRY_CADENCE, loop_handoffs=False, loop_strategy=None,
               request_id=None, expected=None, *, startup_id=None, trajectory=None, opening_variety=True,
               _single_rolling_opener=False, _replaces_rejected=None, _replaces_stalled=None,
               _manual_playing=None, _authorize_request=None):
@@ -5554,12 +5615,19 @@ class DJSession:
         for track in snapshot['order']:
             self.require_recording_identity(track)
         self.dig_restart()
+        planned=snapshot.get('executionPlan')
+        if entry_cadence is _UNSET_ENTRY_CADENCE:
+            entry_cadence=snapshot.get('entryCadence') if resume or (planned or {}).get('applied') else None
+            if not resume and not (planned or {}).get('applied'):
+                # An explicit genre trajectory owns its entry sequence. Other new
+                # sets take the current preference before any native load.
+                snapshot['secondsPerTrack'],entry_cadence=dj_settings.mix_entry_timing(snapshot,allow_timed=not trajectory)
         entry_cadence = validate_entry_cadence(entry_cadence)
         if trajectory is not None:
             trajectory = genre_trajectory.validate(trajectory)
             if resume or not rolling_queue or entry_cadence or snapshot['mixStyle']!='phrase':
                 raise ValueError('A new genre trajectory needs an ordinary rolling phrase set.')
-        cadence_anchor = 0
+        cadence_anchor = snapshot.get('entryCadenceAnchor',0) if resume else 0
         if loop_strategy is None:
             loop_strategy = 'outgoing' if loop_handoffs else snapshot.get('loopStrategy', 'none') if resume else 'none'
         if loop_strategy not in ('none', 'outgoing', 'incoming'):
@@ -5571,7 +5639,6 @@ class DJSession:
         rolling = RollingQueue(self.discovery) if rolling_queue else None
         if snapshot.get('resumeBlocked'):
             raise ValueError('Native automation cleanup is unconfirmed. Stop playback and verify cleanup before starting another set.')
-        planned=snapshot.get('executionPlan')
         immediate=bool(immediate and not resume and not (planned or {}).get('applied'))
         if startup_id is not None and not immediate:
             raise ValueError('The opening preparation changed before Start. No control was sent.')
@@ -5717,7 +5784,8 @@ class DJSession:
         def work(client):
             nonlocal order,planned,entry_cadence,cadence_anchor
             self.update(rollingQueue={'status': 'ready'} if rolling else None,
-                        entryCadence=entry_cadence, entryCadenceAnchor=0, entryCadenceRevision=None,
+                        secondsPerTrack=snapshot['secondsPerTrack'],entryCadence=entry_cadence,
+                        entryCadenceAnchor=cadence_anchor,entryCadenceRevision=snapshot.get('entryCadenceRevision') if resume else None,
                         genreTrajectory=snapshot.get('genreTrajectory') if resume else genre_trajectory.begin(trajectory) if trajectory else None,
                         loopHandoffs=loop_strategy == 'outgoing',
                         loopStrategy=loop_strategy, timedContinuation=[])
@@ -6411,6 +6479,16 @@ class DJSession:
                           if planned else segment_window(entries[active], t['decks'][active-1]['beatPosition'],
                                         snapshot['secondsPerTrack'], target, snapshot['mixStyle'], final, recipe))
                 resume_window = None
+
+                def band_meter_for_window():
+                    if self.mixer and self.mixer.band_profile and planned and not final:
+                        return self.mixer.restrict_band_profile(
+                            client, window=window, incoming_cue=planned['selections'][index+1],
+                            incoming_beat=entries[incoming], looping=loop_strategy != 'none',
+                        )
+                    return None
+
+                band_meter_for_window()
                 start_beat, goal = window['entryBeat'], window['mixAtBeat']
                 self.update(segmentBeats=window['segmentBeats'], targetBeat=goal, fadeBeats=window['fadeBeats'],
                             timing=dict(window), message=f"Playing {track['title']}")
@@ -6462,6 +6540,7 @@ class DJSession:
                     # evidence is derived again for the replacement exit.
                     recipe.pop('bassSwap',None)
                     recipe.pop('bassSwapInitialProof',None)
+                    recipe.pop('bandProfileInitialProof',None)
                     rolling_continuation = recipe,new_window
                     retimed_play_index,retimed_play_authority = index,launch_authority
                     retry_timed_play = True
@@ -6916,6 +6995,7 @@ class DJSession:
                         raise BridgeError('Mixer checks missed the transition window. No late transition was started.')
                     current={**current,'beatPosition':observed}
                 self.availability.require_track(expected)
+                band_meter = band_meter_for_window()
                 dispatch_at = time.time()
                 observed_start_beat = current['beatPosition']
                 self.handoff=prepared_handoff or NativeHandoff(self.q,self.send,self.sleep)
@@ -6966,9 +7046,57 @@ class DJSession:
                 if self.mixer and planned and loop_strategy != 'outgoing':
                     gate = self._arm_measured_bass(client, recipe=recipe, planned=planned, index=index, window=window,
                                                    incoming_beat=entries[incoming], outgoing=active, incoming=incoming,
-                                                   loop_swap=loop_swap)
+                                                   loop_swap=loop_swap, band_meter=band_meter)
                     if gate is not None:
                         handoff_options['before_crossfade'] = gate
+                staged_band = band_meter is not None
+                if staged_band:
+                    band_ids = (track['id'], expected['id'])
+                    band_scope = (self.timed_play_retry_scope(),self._transport_generation)
+                    band_pair = (active,incoming)
+                    band_end = window['endBeat']
+                    native_budget = getattr(client, 'native_deadline', None)
+                    band_previous = None
+
+                    def band_budget(cutoff):
+                        return native_budget(cutoff) if callable(native_budget) else nullcontext()
+
+                    def require_band_mix():
+                        self.check()
+                        if (not self.state['active'] or self.state['phase'] != 'mixing'
+                                or (self.timed_play_retry_scope(),self._transport_generation) != band_scope
+                                or self.pair_decks != band_pair or self.state.get('resumeBlocked')):
+                            raise MixerControlChanged('The measured crossfade lost its playback authority.')
+
+                    @contextmanager
+                    def band_fade_guard(fader, duration, leg):
+                        cutoff = time.monotonic()+.30
+                        with band_budget(cutoff):
+                            beat_at = time.monotonic()
+                            if leg == 'final':
+                                self.mixer.verify_handoff(client)
+                                proof, witnessed = self.prove_band_fade_route(client,band_pair,band_ids,physical_decks,fader,
+                                                                             previous=band_previous)
+                                beat = witnessed['beatPosition']
+                                last_start = band_end-duration
+                            else:
+                                beat = number(self.read(client,'beat_position',active),-10000,100000)
+                                last_start = goal+1.25
+                            cutoff = min(cutoff,beat_at+(last_start-beat)*60/current['bpm'])
+                            with self.lock, band_budget(cutoff):
+                                require_band_mix()
+                                if beat < goal-.1 or time.monotonic() >= cutoff:
+                                    raise MixerControlChanged('The measured crossfade window expired. No late fade was sent.')
+                                yield beat
+                            if leg == 'final':
+                                self.handoff.band_fade['routedReleaseProof'] = proof
+
+                    def record_band_hold(exc):
+                        stage = self.handoff.band_fade or {}
+                        handoff = self.state.get('activeHandoff') or {'from':track['id'],'to':expected['id'],'timing':window}
+                        self.update(activeHandoff={**handoff,'bandFade':{**stage,'status':'held','reason':str(exc)}})
+
+                    handoff_options['band_fade_guard'] = band_fade_guard
                 staged_eq = (prepared_handoff is not None and fade_beats == SHORT_EQ_FADE_BEATS
                              and self.mixer.lead_mode == 'frequency-eq' and gate is None)
                 if staged_eq:
@@ -7297,6 +7425,8 @@ class DJSession:
                         raise missed from exc
                     if staged_eq and self.handoff.play_receipt is not None:
                         record_short_hold(exc)
+                    if staged_band:
+                        record_band_hold(exc)
                     raise
                 if staged_eq:
                     try:
@@ -7359,13 +7489,46 @@ class DJSession:
                             with short_budget(bass_cutoff):
                                 t = self.telemetry(client,clock_only=True)
                         else:
-                            t = self.telemetry(client, clock_only=True) if incoming_loop or staged_eq else self.telemetry(client)
+                            t = self.telemetry(client, clock_only=True) if incoming_loop or staged_eq or staged_band else self.telemetry(client)
                         incoming_reading, outgoing_reading = t['decks'][incoming-1], t['decks'][active-1]
                         loop_readback = self.handoff.advance_incoming_loop(client, outgoing_reading, incoming_reading)
                         progress = incoming_reading['beatPosition'] - entries[incoming]
                         if incoming_loop:
                             progress = outgoing_reading['beatPosition'] - goal
                             incoming_reading = {**incoming_reading, 'loopLanded': loop_readback['status'] == 'landed'}
+                        if staged_band:
+                            stage = self.handoff.band_fade
+                            travel = (t['crossfader']-stage['start']) / (stage['end']-stage['start'])
+                            hold_travel = (stage['hold']-stage['start']) / (stage['end']-stage['start'])
+                            if ((outgoing_reading.get('id'),incoming_reading.get('id')) != band_ids
+                                    or not all(d.get('playing') for d in (outgoing_reading,incoming_reading))
+                                    or (stage['phase'] == 'overlap' and not -.01 <= travel <= hold_travel+.01)):
+                                raise MixerControlChanged('The playing pair or crossfader changed during the measured blend.')
+                            clocks = (outgoing_reading,incoming_reading)
+                            if band_previous is not None and not all(self.continuous_band_clock(old,new)
+                                                                    for old,new in zip(band_previous,clocks,strict=True)):
+                                raise MixerControlChanged('The native playhead moved outside the measured blend.')
+                            band_previous = clocks
+                            routed_phase = self.mixer.band_signal_proof(incoming_reading,outgoing_reading)
+                            routed_input = routed_phase is not None and travel >= .08 and outgoing_reading['level'] >= .01
+                            if stage['phase'] == 'finishing' and routed_phase is None:
+                                raise MixerControlChanged('Routed incoming playback was lost during release. No outgoing Pause was sent.')
+
+                            @contextmanager
+                            def band_step_guard(name, last_beat):
+                                cutoff = read_started+(last_beat-progress)*60/incoming_reading['bpm']
+                                with band_budget(cutoff):
+                                    if name.startswith('out_') and (
+                                            number(self.read(client,'signal_level',incoming),0,1)<.01
+                                            or number(self.read(client,'signal_level',active),0,1)<.01
+                                            or not all(as_bool(self.read(client,'crossfader_side',deck,deck_rotation.side(deck)))
+                                                       for deck in band_pair)):
+                                        raise MixerControlChanged('Routed playback changed before a measured EQ move.')
+                                    with self.lock:
+                                        require_band_mix()
+                                        if time.monotonic() >= cutoff:
+                                            raise MixerControlChanged('The measured EQ window expired. No late change was sent.')
+                                        yield
                         if staged_eq:
                             short_eq_progress = outgoing_reading['beatPosition']-goal
                             short_fade = self.handoff.short_fade
@@ -7473,16 +7636,24 @@ class DJSession:
                         if self.mixer:
                             # Tick reads the outgoing bass prerequisite before step_guard runs.
                             with short_budget(bass_cutoff) if retrying_bass else nullcontext():
-                                if self.mixer.signal_pair and self.mixer.recipe.get('bassSwap'):
+                                if self.mixer.signal_pair and (band_meter or self.mixer.recipe.get('bassSwap')):
                                     incoming_reading = {**incoming_reading,
-                                                        'level': self.read(client, 'source_signal_level', incoming)}
+                                                        'level': self.read(client, band_meter or 'source_signal_level', incoming)}
                                 options = {'step_guard': step_guard} if staged_eq else {}
+                                if staged_band:
+                                    options = {'routed_input':routed_input, 'step_guard':band_step_guard}
                                 controls = self.mixer.tick(client, progress, incoming_state=incoming_reading,
                                                            outgoing_state=outgoing_reading, **options)
                             if retrying_bass and 'in_low' not in self.mixer.done:
                                 raise MixerControlChanged('Outgoing bass was not confirmed down during the bass signal recheck.')
                             self.update(transitionControl=controls)
                             evidence['mixerSamples'].append(controls)
+                            if staged_band and stage['phase'] == 'overlap':
+                                if (routed_input and abs(t['crossfader']-stage['hold'])<=.005
+                                        and self.mixer.band_fade_ready(controls)):
+                                    self.handoff.finish_band_fade(client, band_fade_guard)
+                                elif outgoing_reading['beatPosition'] >= band_end-BAND_FADE_FINAL_BEATS:
+                                    raise MixerControlChanged('Routed takeover was not confirmed in time. The crossfade stayed at the overlap hold.')
                             if staged_eq and short_fade['phase']=='overlap':
                                 release_by = verified_fade_end-SHORT_EQ_FINAL_BEATS
                                 if (self.mixer.short_fade_ready(controls)
@@ -7491,6 +7662,8 @@ class DJSession:
                                 elif outgoing_reading['beatPosition']>=release_by:
                                     raise BridgeError('The short EQ and incoming signal were not confirmed in time. No final fade was sent.')
                     except (BridgeError,OSError,ValueError) as exc:
+                        if staged_band:
+                            record_band_hold(exc)
                         if staged_eq:
                             if (bass_retry is None and isinstance(exc,ShortEQInputUnverified)
                                     and exc.proof['step']=='in_low' and exc.proof['status']=='signal-quiet'
@@ -7531,12 +7704,19 @@ class DJSession:
                         exc = MixerControlChanged('Crossfader reached the endpoint before the verified short fade finished.')
                         record_short_hold(exc,evidence['mixerSamples'])
                         raise exc
+                    if staged_band and endpoint and (stage['phase'] != 'finishing'
+                            or outgoing_reading['beatPosition'] < stage['finalStartBeat']+BAND_FADE_FINAL_BEATS-.25):
+                        failure = MixerControlChanged('The measured crossfade reached its endpoint outside the authorized release.')
+                        record_band_hold(failure)
+                        raise failure
                     if endpoint and incoming_reading['playing'] and (not incoming_loop or loop_readback['status'] == 'landed'):
                         break
                 else:
                     exc = BridgeError('Transition completion was not confirmed. Scheduling stopped; no repeat mix was sent.')
                     if staged_eq:
                         record_short_hold(exc,evidence['mixerSamples'])
+                    if staged_band:
+                        record_band_hold(exc)
                     raise exc
                 if overlap_recovered:
                     try:
@@ -7618,6 +7798,22 @@ class DJSession:
                         except (PlaybackReadTimeout,BridgeDeadlineReached,OSError) as exc:
                             raise BridgeError('Outgoing Pause could not be confirmed during playback. No repeat Pause was sent.') from exc
                         evidence['shortFade'] = {**self.handoff.short_fade,'endpointSignalProof':signal_proof}
+                    elif staged_band:
+                        cutoff = time.monotonic()+.30
+                        with band_budget(cutoff):
+                            self.mixer.verify_handoff(client)
+                            proof, _ = self.prove_band_fade_route(client,band_pair,band_ids,physical_decks,stage['end'],
+                                                                 endpoint=True,previous=band_previous)
+                            with self.lock:
+                                require_band_mix()
+                                if (not self.matches_recording(client,track,active)
+                                        or not self.matches_recording(client,expected,incoming)
+                                        or abs(number(self.read(client,'crossfader'),0,1)-stage['end'])>.001
+                                        or time.monotonic()>=cutoff):
+                                    raise MixerControlChanged('The measured endpoint proof changed. No outgoing Pause was sent.')
+                                evidence['completedAt'] = time.time()
+                                self.execute(client, Action('pause', active))
+                            evidence['bandFade'] = {**stage, 'endpointSignalProof':proof}
                     else:
                         if self.mixer:
                             self.mixer.verify_handoff(client)
@@ -7626,6 +7822,8 @@ class DJSession:
                 except (BridgeError,OSError,ValueError) as exc:
                     if staged_eq:
                         record_short_hold(exc,evidence['mixerSamples'])
+                    if staged_band:
+                        record_band_hold(exc)
                     raise
                 self.sleep(.15)
                 try:

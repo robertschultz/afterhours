@@ -1169,6 +1169,9 @@ class DJAgent:
             if hasattr(self.session,'set_reorder_preference'):
                 self.session.set_reorder_preference(self.settings.state['allowReorder'])
             self.session.standing_style=copy.deepcopy(self.settings.state['style'])
+            mode=self.settings.state.get('mixCadence')
+            self.session.standing_mix_cadence=mode or 'measured'
+            self.session.mix_cadence_saved=mode is not None
             if hasattr(self.session,'set_pins'):
                 known=[tid for tid in self.settings.state['pins'] if self.session.crate.get(tid)]
                 self.session.set_pins(known,restoring=True)
@@ -1401,7 +1404,21 @@ class DJAgent:
                 reply['settings']['receipt']=copy.deepcopy(prior)
                 return reply
             change=dj_settings.validate_change(change)
-            if change['kind']=='lead':
+            if change['kind']=='mixCadence':
+                mode=change['value']
+                previous=copy.deepcopy(self.settings.state)
+                self.settings.state['mixCadence']=mode
+                label=dj_settings.MIX_CADENCE_LABELS[mode]
+                self.settings.confirmed(request_id,change,expected,s,self.state['revision'],self.clock(),
+                                        f'{label} saved for the next set.')
+                try:self.save()
+                except OSError as exc:
+                    self.settings.state=previous
+                    self.state['settings']=copy.deepcopy(previous)
+                    raise ValueError('The mix cadence could not be saved. Try again.') from exc
+                self.session.standing_mix_cadence=mode
+                self.session.mix_cadence_saved=True
+            elif change['kind']=='lead':
                 action={'all':'on','mix':'mix','off':'off'}[change['value']]
                 self.copilot_action(action,request_id,copilot_commands.context(s))
             else:
@@ -2480,7 +2497,8 @@ class DJAgent:
                                 self.fail_planning('The catalog or operator control changed before the corrected artist could be started.')
                                 return
                         try:
-                            self.session.plan(pair,s.get('secondsPerTrack',30),0,s.get('maxTempoShift',8),'phrase')
+                            self.session.plan(pair,s.get('secondsPerTrack',30),0,s.get('maxTempoShift',8),'phrase',
+                                              use_mix_cadence=s.get('useMixCadence',False))
                         except (ValueError,OSError,BridgeError) as exc:
                             if correction:
                                 self.fail_planning(f'The corrected opening could not be planned. {exc}')
@@ -4020,7 +4038,8 @@ class DJAgent:
             if not pair:
                 return False
             try:
-                self.session.plan(pair,session.get('secondsPerTrack',30),0,session.get('maxTempoShift',8),'phrase')
+                self.session.plan(pair,session.get('secondsPerTrack',30),0,session.get('maxTempoShift',8),'phrase',
+                                  use_mix_cadence=session.get('useMixCadence',False))
             except (ValueError,OSError,BridgeError):
                 return False
             self.awaiting_catalog=False
@@ -4598,11 +4617,14 @@ class DJAgent:
         # edits still cancel the pending start and never inherit its permission.
         selection=s.get('preparationSelection') or {}
         actual=[t['id'] for t in s.get('order',[])]
+        timed_plan=bool(s.get('entryCadence') and (s.get('executionPlan') or {}).get('applied'))
+        skip_codes=('limited-decoded-audio','recording-unavailable','native-stream-rejected') if timed_plan else (
+            'limited-decoded-audio','recording-unavailable')
         if (p['stage']=='wait-analysis' and not s.get('active') and s.get('analysis')
                 and selection.get('fromIds')==p['ids'] and selection.get('orderIds')==actual
                 and len(actual)>=2 and actual==[i for i in p['ids'] if i in actual]
                 and {r.get('trackId') for r in selection.get('skipped',[])}==set(p['ids'])-set(actual)
-                and all(r.get('code') in ('limited-decoded-audio','recording-unavailable') for r in selection.get('skipped',[]))):
+                and all(r.get('code') in skip_codes for r in selection.get('skipped',[]))):
             if self.playback_request and self.playback_request.get('orderIds')==p['ids']:
                 self.playback_request['orderIds']=actual
             p['ids']=actual
@@ -4622,6 +4644,7 @@ class DJAgent:
             external=self._external_for(p)
             if s.get('phase')=='error' and not p.pop('initialError',False):raise ValueError(s.get('message','Queue preparation stopped.'))
             stage=p['stage']
+            if stage=='wait-analysis' and timed_plan:stage='wait-apply'
             if stage=='analyze':
                 self.session.prepare_analysis();p['stage']='wait-analysis'
                 self.state['message']=f'{len(p["ids"])} tracks queued. Checking their audio and mix points.'

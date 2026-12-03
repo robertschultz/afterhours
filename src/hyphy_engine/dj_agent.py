@@ -3227,7 +3227,9 @@ class DJAgent:
                 manualOrderIds=job['manualOrderIds'],
                 manualWitness=job['manualWitness'],manualLead=job['lead'],message='Finding the requested set while your track plays.')
         self.curated_opening_match=(nonce,searches,opening)
-        recovery=None if genre_seed else curated_opening.native_genre_recovery(opening,self.session.catalog.keywords)
+        recovery=None if genre_seed else curated_opening.native_genre_recovery(
+            opening,self.session.catalog.keywords,
+            request_text=None if manual or manual_playing else latest['text'],candidates=snapshot['candidates'])
         try:
             self.session.discover_more(None,opening_shortlist=searches,
                 opening_nonce=nonce, search_services=True,

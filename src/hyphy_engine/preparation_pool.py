@@ -256,6 +256,7 @@ class PreparationPool:
                     job.authorize=self.playlist_retry_guard
                     job.playlist_retry_preflight=preflight
                     job.playlist_retry_baseline=self.playlist_retry['baseline']
+                    job.playlist_retry_cutoff=self.playlist_retry['cutoff']
                 job.exact_preparation=self.exact_handles.get(track['id'])
                 job.require_fresh_decode=track['id'] in self.fresh_decode_ids
                 job.first_successor_cadence=self.first_successor_cadence

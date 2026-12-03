@@ -4104,10 +4104,12 @@ class DJSession:
 
         def check(client=None, *, reserve=False, cutoff=None):
             with self.lock:authorize(reserve=reserve)
+            if cutoff is not None and time.monotonic()>=cutoff:
+                raise BridgeError('The saved playlist stream retry ran out of preparation time. No repeat Load was sent.')
             if client is None:
                 return
             deadline = getattr(client,'native_deadline',None)
-            if not callable(deadline) or cutoff is None or time.monotonic()>=cutoff:
+            if not callable(deadline) or cutoff is None:
                 raise BridgeError('The saved playlist stream retry ran out of preparation time. No repeat Load was sent.')
             with deadline(min(cutoff,time.monotonic()+1.5)):
                 self.require_paused_playlist_decks(client,prepare=True,playing_deck=active)

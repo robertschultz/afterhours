@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import queue
 import re
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -475,6 +476,7 @@ class PlaylistPlaybackTests(unittest.TestCase):
                 job.thread = Mock()
                 job.owned = True
                 job.playlist_retry_baseline = {'volume':1.,'pfl':False,'effect':'Fixture Analyzer'}
+                job.playlist_retry_cutoff = time.monotonic()+5
                 owned,handle = session.playlist_load_handle(recording)
                 target = session.loader.paused_target(peer,3)
 
@@ -501,6 +503,63 @@ class PlaylistPlaybackTests(unittest.TestCase):
                     self.assertIsNone(result)
                     self.assertEqual(peer.loads,[(3,recording['engine']['selection_id'])])
                     self.assertEqual(job.load_dispatches,1)
+
+    def test_playlist_retry_refuses_effect_or_time_change_while_staging_the_locator(self):
+        session = self.session
+        owner = self.own_playlist()
+        recording = self.rows[-1]
+        session.update(phase='playing',queuedUpdate={
+            'id':'next','playlistId':owner,'tracks':self.rows,'status':'analyzing'})
+        for changed in (None,'effect','active-effect','deadline'):
+            with self.subTest(changed=changed):
+                peer = SavedPlaylistLoadPeer()
+                clock = [100.]
+                send_text = peer.send_text
+
+                def stage_locator(command,value):
+                    send_text(command,value)
+                    if changed=='effect':
+                        peer.controls[3,'get_effect_name 1']='Echo'
+                    elif changed=='active-effect':
+                        peer.controls[3,'effect_active 1']=True
+                    elif changed=='deadline':
+                        clock[0]=105.
+
+                with (patch.object(peer,'send_text',side_effect=stage_locator) as staging,
+                      patch('hyphy_engine.background_analysis.time.monotonic',side_effect=lambda:clock[0])):
+                    job = BackgroundAnalysis(session,'next',[recording],deck=3)
+                    job.thread = Mock()
+                    job.owned = True
+                    job.playlist_retry_baseline = {'volume':1.,'pfl':False,'effect':'Fixture Analyzer'}
+                    job.playlist_retry_preflight = Mock()
+                    job.playlist_retry_cutoff = 104.
+                    owned,handle = session.playlist_load_handle(recording)
+                    target = session.loader.paused_target(peer,3)
+                    request = {'track':recording,'browserEpoch':job.browser_epoch,'folderId':FOLDER['id'],
+                               'located':(handle,target),'playlistOwner':owned}
+                    response = queue.Queue()
+                    job.pending.put(('load','',request,response))
+                    job.step(peer,40)
+                    result = response.get_nowait()
+                    staging.assert_called_once()
+                    self.assertEqual(peer.scratch['$hyphy_engine_restore_3'],0)
+                    if changed:
+                        self.assertIsInstance(result,BridgeError)
+                        self.assertEqual(peer.loads,[])
+                        self.assertEqual(job.load_dispatches,0)
+                        self.assertIsNone(job.requested_load)
+                        if changed=='deadline':
+                            self.assertIn('ran out of preparation time',str(result))
+                            with self.assertRaisesRegex(BridgeError,'ran out of preparation time'):
+                                job.check()  # Thread-side authorization also rejects the expired lease.
+                        else:
+                            self.assertIn('preparation effect changed',str(result))
+                    else:
+                        self.assertIsNone(result)
+                        self.assertEqual(peer.loads,[(3,recording['engine']['selection_id'])])
+                        self.assertEqual(job.load_dispatches,1)
+                        clock[0] = 105.
+                        job.check()  # A dispatched Load keeps the ordinary decoder budget.
 
     def test_fixed_playlist_retries_one_conclusive_isolated_stream_failure(self):
         session = self.session

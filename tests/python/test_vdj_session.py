@@ -1445,8 +1445,9 @@ class SessionTests(unittest.TestCase):
                             session.recover_solo_opening_tempo(client,ramp,initial,99.97)
                         self.assertFalse(ramp.observed_flat)
                     else:
-                        result = session.recover_solo_opening_tempo(client,ramp,initial,99.97)
+                        result, sampled_at = session.recover_solo_opening_tempo(client,ramp,initial,99.97)
                         self.assertEqual(len(observations),2)
+                        self.assertEqual(sampled_at,observations[-1])
                         if case=='settled':
                             self.assertEqual(ramp.observed_tempo_for_flat_row(row),settled)
                             self.assertEqual(session.state['tempoControl']['basis'],'verified-solo-opening-tempo')
@@ -1463,7 +1464,9 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(session.state['queuedUpdate']['id'],'current-draft')
 
     def test_solo_opening_settles_and_passes_native_tempo_to_the_first_handoff(self):
-        self.simulate_run(30,8,128,control='solo-flat-drift',background=True)
+        for readback in ('drift','borderline','transient'):
+            with self.subTest(readback=readback):
+                self.simulate_run(30,8,128,control='solo-flat-'+readback,background=True)
 
     def test_recovered_pitch_write_is_native_guarded_if_pitch_link_changes_during_dispatch(self):
         from hyphy_engine.playback import Reading
@@ -1494,8 +1497,9 @@ class SessionTests(unittest.TestCase):
     def simulate_run(self,seconds,blend,mix_at,revise=False,bpms=None,background=False,control=None,selected_spare=None,four=False,quick_insert=False,late_background=False,rolling_rescue=None,tail=None,*,loop_fallback=False,ordinary_mixer=False):
         """Deterministic peer simulation; this does not play or assess music."""
         flat_drift=control.removeprefix('flat-drift-') if control and control.startswith('flat-drift-') else None
-        solo_drift = control=='solo-flat-drift'
-        settled_opening_bpm = 154.725
+        solo_drift = control in ('solo-flat-drift','solo-flat-borderline','solo-flat-transient')
+        settled_opening_bpm = {'solo-flat-borderline':154.805,'solo-flat-transient':155.}.get(control,154.725)
+        solo_proof_reads = []
         flat_observations=[]
         short_eq = bool(control and control.startswith('short-eq'))
         band_fade = control in ('band-fade','band-fade-silent')
@@ -1790,11 +1794,16 @@ class SessionTests(unittest.TestCase):
                 s.update(rollingQueue=None)  # End the finite witness after the staged queue adopts.
             if solo_drift and s.state['phase']=='playing':
                 if s.state['index']==0 and s.state.get('timing'):
-                    decks[0]['bpm'] = settled_opening_bpm
+                    rate = settled_opening_bpm
+                    if (control!='solo-flat-drift' and len(s.state['order'])==1
+                            and not kwargs.get('clock_only')):
+                        rate = 154.795
+                    decks[0]['bpm'] = rate
                 elif s.state['index']==1:
                     s.update(rollingQueue=None)
                 for row in decks:
-                    row['position'] = row['beatPosition'] * 60 / row['bpm']
+                    rate = 155 if row['deck']==1 else row['bpm']
+                    row['position'] = row['beatPosition'] * 60 / rate
             if flat_drift and s.state['phase']=='playing' and s.state['index']==0 and s.state.get('timing'):
                 if not flat_observations:
                     decks[0]['bpm']=120.4
@@ -1973,7 +1982,8 @@ class SessionTests(unittest.TestCase):
             return t
         def prepare(c,track,deck,target,cue=None,checked=None,*,guarded_pitch=False,measured_rearm=False,keep_loaded=False):
             if solo_drift:
-                self.assertEqual((track['id'],deck,target,guarded_pitch),('1',2,settled_opening_bpm,True))
+                self.assertEqual((track['id'],deck,target,guarded_pitch),
+                                 ('1',2,settled_opening_bpm,control!='solo-flat-transient'))
             if shorter_exit and track['id']=='2':
                 self.assertTrue(measured_rearm)
                 self.assertEqual(s._preparation_authority.first_successor_target,[2,1,'0',True])
@@ -2171,7 +2181,10 @@ class SessionTests(unittest.TestCase):
                     head,amount=command.rsplit(' ',1);_,deck,key=head.split(maxsplit=2)
                     controls[int(deck)][key]=float(amount.rstrip('%'))/100
         def query(c,script,kind=None):
-            if script=='automix' and solo_drift:return False
+            if script=='automix' and solo_drift:
+                solo_proof_reads.append(now[0])
+                self.assertLessEqual(len(solo_proof_reads),12,'Solo tempo checks starved the rolling queue')
+                return False
             if script=='get_decks':
                 if rolling_rescue=='moved-cue-seek-during-adoption-read' and final_cue_frames and not physical_claims:
                     seek_prepared_cue(1)
@@ -2327,7 +2340,8 @@ class SessionTests(unittest.TestCase):
             if key=='loaded':return decks[deck-1]['loaded']
             if key=='deck_has_error':return decks[deck-1].get('error',False)
             if key=='get_bpm absolute':
-                if solo_drift and deck==1:return settled_opening_bpm
+                if solo_drift and deck==1:
+                    return 154.800 if control=='solo-flat-borderline' else settled_opening_bpm
                 return 111.3 if flat_drift=='pitch-limit' and flat_observations else pool[int(decks[deck-1]['id'])]['bpm']
             if key=='get_filepath':return decks[deck-1]['id']
             if key=='pitch_range':return .08
@@ -2898,6 +2912,8 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual([(row['from'],row['to']) for row in state['transitions']],[('0','1')])
                 self.assertEqual(state['transitions'][0]['tempoPlan']['toBpm'],settled_opening_bpm)
                 self.assertEqual(state['executionPlan']['tempoSchedule'][0]['toBpm'],155)
+                settlements = [event for event in state['events'] if event.get('stage')=='solo-opening-tempo-settled']
+                self.assertEqual(len(settlements),int(control!='solo-flat-transient'))
                 self.assertFalse(any('deck 1 pitch' in command for command,_,_ in sent))
                 return
             elif flat_drift:

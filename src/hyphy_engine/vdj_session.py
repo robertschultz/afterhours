@@ -1595,7 +1595,7 @@ class DJSession:
                 with self.lock:
                     authorize()
                     current = fresh['decks'][0]
-                    if abs(second[2]-target) > .2:
+                    if abs(second[2]-target) > OPENING_SETTLEMENT_AGREEMENT_BPM:
                         if min(self.recording_preparation_runway(track_id,current),
                                copilot_commands.continuation_runway(self.state['analysis'],current)) < 16:
                             raise failure()
@@ -1604,7 +1604,9 @@ class DJSession:
                                                   'basis':'verified-solo-opening-tempo'})
                         self.event('The opening settled at its verified native tempo. Preparing the next track.',
                                    'tempo',stage='solo-opening-tempo-settled',previousBpm=target,observedBpm=second[2])
-                return fresh
+                    else:
+                        self.update(tempoControl={'status':'complete','targetBpm':target})
+                return fresh,next_begin
         except (BridgeError,OSError,ValueError) as exc:
             raise failure() from exc
 
@@ -6758,15 +6760,21 @@ class DJSession:
                                     handoff_beat=goal if entry_cadence and not final else None))
                             except tempo_planner.FlatTempoChanged:
                                 if single and not _manual_playing and index == 0 and final:
-                                    t=self.recover_solo_opening_tempo(client,ramp,t,observed_at)
+                                    # Continue this queue slice with the verified read.
+                                    # Restarting the loop can hit the same jitter indefinitely.
+                                    t,observed_at=self.recover_solo_opening_tempo(client,ramp,t,observed_at)
+                                    self.check()
+                                    current=t['decks'][active-1]
+                                    tempo_row=ramp.row
+                                    target=tempo_row['toBpm']
                                 else:
                                     interval=cue_planner.cadence_interval(entry_cadence,index,cadence_anchor) if entry_cadence else None
                                     t,window=self.recover_flat_tempo_handoff(client,ramp,t,window,interval,elapsed_loop_seconds)
-                                tempo_row=ramp.row
-                                target=tempo_row['toBpm']
-                                start_beat,goal=window['entryBeat'],window['mixAtBeat']
-                                loop_window=loop_plan=loop_swap=None
-                                continue
+                                    tempo_row=ramp.row
+                                    target=tempo_row['toBpm']
+                                    start_beat,goal=window['entryBeat'],window['mixAtBeat']
+                                    loop_window=loop_plan=loop_swap=None
+                                    continue
                     change = self.service_copilot(client, current, incoming, ready, target, window)
                     if change:
                         window = change['window']
